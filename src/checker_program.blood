@@ -29,6 +29,8 @@ priv struct Unit {
     /// The calls of `require` in a CommonJS module.
     loads: Vec<u64> = []
     import_types: Vec<u64> = []
+    /// The specifiers of `import()` calls.
+    dynamic_imports: Vec<u64> = []
     synthetic_default: bool = false
 }
 
@@ -277,7 +279,9 @@ priv fn Checker.parse_unit(mut c: Checker, file: tsbl.modules.File) -> Unit {
         let at = if c.at(n.t) == "typeof" { n.t+1 } else { n.t }
         if c.at(at) == "import" && c.at(at+1) == "(" && c.kind(at+2) == "string" { import_types.push(x) }
     }
-    Unit { plain, commonjs, import_types: move import_types, loads: move loads, umd, esm: file.esm, path: file.path.clone(), scope: c.cur, start, skip, statements: move xs, exports, origins: Map.new(), type_exports, export_assignment, synthetic_default, helpers: move helpers }
+    let dynamic_imports: Vec<u64> = []
+    if !skip { for x in first_node..c.n.len() { if c.imported_module(x) is .Some(t) { dynamic_imports.push(t) } } }
+    Unit { plain, commonjs, import_types: move import_types, dynamic_imports: move dynamic_imports, loads: move loads, umd, esm: file.esm, path: file.path.clone(), scope: c.cur, start, skip, statements: move xs, exports, origins: Map.new(), type_exports, export_assignment, synthetic_default, helpers: move helpers }
 }
 
 priv fn Checker.requires_extension(mut c: Checker, n: Node, file: tsbl.modules.File, spec: str, units: Vec<Unit>) -> bool {
@@ -458,7 +462,7 @@ priv fn Checker.link_inline_types(mut c: Checker, files: Vec<tsbl.modules.File>,
             let query = c.at(c.n[x].t) == "typeof"
             let at = c.n[x].t + (if query { 1 } else { 0 })
             let spec = unquote(c.at(at+2))
-            let next = c.skip_group(at+1)
+            let next = c.import_end(at)
             let .Some(target) = files[i].target(spec, c.tok[at+2].start - files[i].offset) else { continue }
             let member = c.at(next) == "."
             if !member && query && !units[target].export_assignment { continue }
@@ -900,7 +904,7 @@ priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>
             c.visit_unit(other, files, units, mut seen)
             // A bare typeof import refers to the module namespace. Materialize
             // it after visiting the dependency so inferred exports are ready.
-            if c.at(t) == "typeof" && c.at(c.skip_group(t+2)) != "." && !units[other].export_assignment && units[other].scope != 0 {
+            if c.at(t) == "typeof" && c.at(c.import_end(t+1)) != "." && !units[other].export_assignment && units[other].scope != 0 {
                 let display = module_label(units[other].path)
                 let value = c.mk(Ty { kind: .Object, ps: c.export_props(units[other]), name: "typeof import(\"$display\")" })
                 c.inline_namespaces.insert(x, value)
@@ -909,6 +913,11 @@ priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>
     }
     for t in units[i].loads {
         if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) { c.visit_unit(other, files, units, mut seen) }
+    }
+    for t in units[i].dynamic_imports {
+        if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) && !c.reaches_open(other, files, units, seen) {
+            c.visit_unit(other, files, units, mut seen)
+        }
     }
     if files[i].path.ends_with(".tsx") || files[i].path.ends_with(".jsx") {
         // The namespace of an implicit import must be bound before its use.
@@ -959,6 +968,12 @@ priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>
         if files[i].target(spec, c.tok[t].start - files[i].offset) is .Some(target) {
             let value = c.module_value(units[target], module_label(units[target].path))
             c.required.insert(t, value)
+        }
+    }
+    for t in units[i].dynamic_imports {
+        if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(target) && c.finished_units.contains(target) {
+            let value = c.dynamic_module(units[target], files[i].esm)
+            if value != ANY { c.dynamic_modules.insert(t, value) }
         }
     }
     let declares = path.ends_with(".d.ts")
@@ -1048,6 +1063,60 @@ priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>
         if (c.options.commonjs || c.cjs) && !c.declaration_file && !c.options.no_emit { c.check_module_marker(units[i].statements) }
     }
     if units[i].skip { c.quiet -= 1 }
+    let _ = c.finished_units.insert(i)
+}
+
+/// Whether visiting the file `first` would come back to a file that is still being checked. An
+/// `import()` in such a cycle must not change which of its files are checked first.
+priv fn Checker.reaches_open(c: Checker, first: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>, seen: Set<u64>) -> bool {
+    let known: Set<u64> = Set.new()
+    let pending: Vec<u64> = [first]
+    while !pending.is_empty() {
+        let i = pending.pop() ?? first
+        if c.finished_units.contains(i) || !known.insert(i) { continue }
+        if seen.contains(i) { return true }
+        for x in units[i].statements {
+            if !(c.n[x].kind is .Import | .ReExport) || c.n[x].a == 0 { continue }
+            let t = c.n[x].a
+            if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) { pending.push(other) }
+        }
+        for x in units[i].import_types {
+            let t = c.n[x].t + (if c.at(c.n[x].t) == "typeof" { 3 } else { 2 })
+            if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) { pending.push(other) }
+        }
+        for t in units[i].loads {
+            if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) { pending.push(other) }
+        }
+    }
+    false
+}
+
+/// The specifier of the `import()` call `x`, if it is a string.
+priv fn Checker.imported_module(c: Checker, x: u64) -> Option<u64> {
+    let n = c.n[x]
+    if n.kind != .Call || n.xs.is_empty() || c.n[n.a].kind != .Unknown || c.at(c.n[n.a].t) != "import" { return .None }
+    let arg = c.n[n.xs[0]]
+    if arg.kind == .StringLiteral { .Some(arg.t) } else { .None }
+}
+
+/// What the promise of an `import()` call holds. A module without a default export can get one
+/// that stands for the whole module, as in `getTypeWithSyntheticDefaultImportType`.
+priv fn Checker.dynamic_module(mut c: Checker, unit: Unit, esm: bool) -> u64 {
+    let value = c.module_value(unit, module_label(unit.path))
+    let node = c.options.node_version != 0
+    if value == ANY { return ANY }
+    // In Node.js, a JSON module only has a default export.
+    if node && unit.path.ends_with(".json") { return c.mk(Ty { kind: .Object, ps: [Prop { name: "default", ty: value }] }) }
+    let synthetic = if node { !unit.esm } else {
+        unit.export_assignment || unit.synthetic_default && !unit.exports.contains("default") && !(esm && unit.esm)
+    }
+    if !synthetic { return value }
+    // The statics of an assigned class or function are not modeled here.
+    let surface = c.t(value)
+    if surface.kind != .Object || !surface.xs.is_empty() { return ANY }
+    let fields: Vec<Prop> = [Prop { name: "default", ty: value }]
+    for field in surface.ps { if field.name != "default" { fields.push(Prop { fl: field.fl & OPT, ..field.clone() }) } }
+    c.mk(Ty { kind: .Object, ps: move fields })
 }
 
 pub struct Checked {

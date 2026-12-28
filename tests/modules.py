@@ -616,6 +616,46 @@ case('an invalid phased import leaves following identifier references intact', {
     'main.ts(1,24): TS2304', 'main.ts(1,28): TS1434', 'main.ts(1,28): TS2304',
 ], status=1)
 
+DUAL = {
+    'node_modules/pkg/package.json': package(exports={'import': './import.js', 'require': './require.js'}),
+    'node_modules/pkg/import.d.ts': 'export interface I {}',
+    'node_modules/pkg/require.d.ts': 'export interface R {}',
+}
+
+case('an import type without its attribute keyword ends where the parser gives up', {
+    **DUAL, 'main.ts': 'export type T =\n  & import("pkg", {"resolution-mode": "require"}).R\n'
+                       '  & import("pkg", {"resolution-mode": "import"}).I;',
+}, [*NODE, '--strict', 'false', '--noWrite'], [
+    'main.ts(2,5): TS1340', 'main.ts(2,20): TS1005', 'main.ts(2,37): TS1005', 'main.ts(2,48): TS1128',
+    'main.ts(2,49): TS1128', 'main.ts(2,50): TS1128', 'main.ts(2,51): TS2304', 'main.ts(3,20): TS2353', 'main.ts(3,50): TS2339',
+], prints=["does not exist in type 'ImportCallOptions'", 'on type \'Promise<{ default: typeof import("'], status=1)
+
+case('a name in place of import attributes continues the variable list', {
+    **DUAL, 'main.ts': 'Late;\nexport const a = (null as any as import("pkg", Late).R);',
+}, [*NODE, '--strict', 'false', '--noWrite'], [
+    'main.ts(1,1): TS2448', 'main.ts(2,34): TS1340', 'main.ts(2,48): TS1005', 'main.ts(2,52): TS1005',
+    'main.ts(2,53): TS1134', 'main.ts(2,55): TS1005',
+], status=1)
+
+case('a dynamic import promises the namespace of its module', {
+    'a.ts': 'export const x = 1; export interface I {}', 'b.ts': 'export default "b";',
+    'main.ts': 'export async function f() {\n  const a = await import("./a.js"); const s: string = a.x;\n'
+               '  a.y; a.default;\n  const n: number = (await import("./b.js")).default;\n  import("./a.js").x;\n}',
+}, BUNDLER, [
+    'main.ts(2,43): TS2322', 'main.ts(3,5): TS2339', 'main.ts(3,10): TS2339', 'main.ts(4,9): TS2322', 'main.ts(5,20): TS2339',
+], prints=["on type 'typeof import("])
+
+case('a dynamic import of a CommonJS module has a default in Node.js', {
+    'package.json': '{"type": "module"}', 'a.cts': 'export const x = 1;', 'b.mts': 'export const x = 1;', 'c.cts': 'class C { y = 1 } export = C;',
+    'main.ts': 'const a = await import("./a.cjs"); a.x; a.default.x; a.default.z;\n'
+               'const b = await import("./b.mjs"); b.x; b.default;\nconst c = await import("./c.cjs"); new c.default().y;',
+}, NODE, ['main.ts(1,64): TS2339', 'main.ts(2,43): TS2339'])
+
+case('dynamic imports in a cycle do not change how its files are checked', {
+    'a.ts': 'export const lazy = () => import("./b.js"); export const one = 1;',
+    'b.ts': 'import { one } from "./a.js"; export const two: string = one;',
+}, BUNDLER, ['b.ts(1,44): TS2322'], roots=('a.ts', 'b.ts'))
+
 case('namespace writes distinguish imports, local aliases and exported constants', {
     'a.ts': 'export var x = 1; export const y = 2;',
     'main.ts': 'import * as a from "./a"; import b = require("./a"); const c = a;\n'
