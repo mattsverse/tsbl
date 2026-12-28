@@ -22,6 +22,11 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('only exported namespace errors include the module name', {
+    'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
+}, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
+     prints=["Namespace '\"main\".N' has no exported member 'Missing'.", "Namespace 'Local' has no exported member 'Missing'."])
+
 case('invalid dynamic type arguments still resolve the module', {
     'main.ts': 'import<>("./other");\nimport<Promise<any>>("./missing");',
 }, BUNDLER, ['main.ts(1,1): TS1326', 'main.ts(1,10): TS2307',
