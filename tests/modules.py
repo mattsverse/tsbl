@@ -473,6 +473,13 @@ let item: Base.T = {n: 1};
 const invalid: number = Base.added;
 const valid: number = Base.original;""",
 }, ['--module', 'commonjs'], ['main.ts(5,7): TS2322'])
+case('unique symbol keys use the declaring module after a re-export', {
+    'keys.ts': 'export const key: unique symbol=Symbol();',
+    'barrel.ts': 'export {key} from "./keys";',
+    'main.ts': '''import {key as alias} from "./barrel";
+declare const o:{};
+o[alias];''',
+}, BUNDLER, ['main.ts(3,1): TS7053'], prints=['''Property '["./keys".key]' does not exist'''])
 case('renamed imports and exported values have conflicting visibility', {
     'a.ts': 'export const a=1;',
     'main.ts': '''import {a as X} from "./a";
