@@ -10,10 +10,13 @@ Each executable had one warm-up followed by eight measured runs. A balanced Lati
 
 ## Reproduction on a fresh Boat Linux machine
 
-Copy package.blood, src and bench into the same directory. Install Blood 0.0.25 outside the source directory, along with Python 3, Git, a C compiler and npm. Run from that directory in a disposable checkout. To refresh repository selection separately, use `python3 bench/rank.py` with an authenticated GitHub CLI and inspect the new pins.
+Install Blood 0.0.25 outside the source directory, along with Python 3, Git, a C compiler and npm. Start at the repository root with the full Git history available. To refresh repository selection separately, use `python3 bench/rank.py` with an authenticated GitHub CLI and inspect the new pins.
 
 ```sh
-patch -p1 < bench/measured.patch
+scratch=$(mktemp -d)
+git archive f3ace5b8fe420e7225c777d5ba1f254f806882cb package.blood src bench | tar -xf - -C "$scratch"
+cd "$scratch"
+git apply --whitespace=nowarn bench/measured.patch
 blood load .
 blood build --release -o tsbl
 npm install --ignore-scripts typescript@7.1.2 tsrs@7.1.0 tsc-rs@0.9.1

@@ -22,10 +22,13 @@ The ten project medians total 159.18 seconds of wall time and 159.14 seconds of 
 
 ## Reproduce
 
-Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Run in a disposable copy of the project before creating dependency trees inside it. The patch reconstructs the measured compiler from this checkout.
+Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Start at the repository root with the full Git history available. The archive supplies the exact source revision the patch expects.
 
 ```sh
-git apply bench/projects/measured.patch
+scratch=$(mktemp -d)
+git archive f3ace5b8fe420e7225c777d5ba1f254f806882cb package.blood src bench | tar -xf - -C "$scratch"
+cd "$scratch"
+git apply --whitespace=nowarn bench/projects/measured.patch
 blood load .
 blood build --release -o tsbl
 npm install --ignore-scripts typescript@7.1.2 tsrs@7.1.0 tsc-rs@0.9.1
