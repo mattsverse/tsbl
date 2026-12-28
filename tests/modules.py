@@ -44,6 +44,13 @@ case('namespace import leaves an outer interface visible for a bare type', {
     'main.ts': 'import * as Existing from "./a";\ndeclare const value: Existing;\nconst n: number = value.x;\nExisting.x;',
 }, [], ['main.ts(3,7): TS2322'], roots=('globals.d.ts', 'main.ts'))
 
+case('strict type queries and identifiers followed by a line break', {
+    'main.ts': 'var yield;\nfunction* g(){ var v: typeof yield; }\n'
+               'function f(interface:number, I:string){\n    interface\n    I\n    {}\n}',
+}, ['--alwaysStrict', '--noImplicitAny', 'false'], [
+    'main.ts(1,5): TS1212', 'main.ts(2,30): TS1212', 'main.ts(3,12): TS1212', 'main.ts(4,5): TS1212',
+])
+
 case('private identifier checks are grammar diagnostics for brand tests', {
     'main.ts': 'function f(v:any){ return #x in v; }',
 }, ['--noWrite'], ['main.ts(1,27): TS18016'], status=1)
