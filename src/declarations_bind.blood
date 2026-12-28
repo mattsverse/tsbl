@@ -42,6 +42,8 @@ struct Token {
 
 /// The part of the shared token, node and text lists that one file fills, and what printing it needs.
 struct SourceFile {
+    /// Whether `<` can start an element, and never an assertion.
+    jsx: bool = false
     /// Its tokens are `first_token..end_token`. Those from `source_end` on were read from JSDoc.
     first_token: u64 = 0
     end_token: u64 = 0
@@ -309,6 +311,8 @@ struct Checker {
     forced_module: bool = false
     parser: ParserState = ParserState {}
     library: Library = Library {}
+    /// The names of all library files in the program.
+    library_files: Set<str> = Set.new()
     modules: ModuleGraph = ModuleGraph {}
     memo: Memo = Memo {}
     printer: Printer = Printer {}
@@ -396,7 +400,13 @@ fn Checker.load_tokens(mut c: Checker, source: str, tokens: Vec<tsbl.scan.Token>
         if t.end <= t.start || t.end > source.len() { continue }
         let line = false
         for b in std.bytes.of_str(source[last..t.start]) { if b == '\n' || b == '\r' { line = true } }
-        c.tokens.push(Token { text: source[t.start..t.end].clone(), kind: token_kind(t.kind), start: base + t.start, end: base + t.end, new_line: line })
+        let text = source[t.start..t.end].clone()
+        // A keyword with escapes is an error, but still that keyword unless it names a property.
+        if t.kind is .Identifier | .Keyword && text.contains("\\") && (c.tokens.is_empty() || !c.is_at(c.tokens.len() - 1, ".")) {
+            let plain = unquote("\"$text\"")
+            if is_reserved(plain) && !(byte_at(source, jsx_space(source, t.end)) is ':' | '?' | ',' | '}') { text = plain }
+        }
+        c.tokens.push(Token { text, kind: token_kind(t.kind), start: base + t.start, end: base + t.end, new_line: line })
         last = t.end
     }
 }
@@ -406,7 +416,17 @@ fn Checker.scope(mut c: Checker, up: u64, nd: u64, sym: u64) -> u64 {
     c.scopes.len() - 1
 }
 
-/// A property or export name without its quotes. Escapes are decoded.
+/// Whether the digits of an escape that start at `from` are all there and stand for a code point.
+fn whole_escape(body: str, from: u64, short: bool) -> bool {
+    let braces = !short && from < body.len() && body.byte(from) == '{'
+    let i = if braces { from + 1 } else { from }
+    let first = i
+    let end = if braces { body.len() } else { i + if short { 2 } else { 4 } }
+    let code: u32 = 0
+    while i < end && i < body.len() && (body.byte(i) == '0' || hex(body.byte(i)) > 0) { if code < 0x110000 { code = code * 16 + hex(body.byte(i)) }; i += 1 }
+    if braces { i > first && i < body.len() && body.byte(i) == '}' && code < 0x110000 } else { i == end }
+}
+
 /// The code point of an escape whose digits start at `from`, and where it ends.
 fn escape_code(body: str, from: u64, short: bool) -> (u32, u64) {
     let i = from
@@ -420,6 +440,7 @@ fn escape_code(body: str, from: u64, short: bool) -> (u32, u64) {
     while i < end { code = code * 16 + hex(body.byte(i)); i += 1 }
     (code, end)
 }
+/// A property or export name without its quotes. Escapes are decoded.
 fn unquote(s: str) -> str {
     if s.len() < 2 { return s.clone() }
     let end = if s.byte(s.len()-1) == s.byte(0) { s.len()-1 } else { s.len() }
@@ -441,8 +462,17 @@ fn unquote(s: str) -> str {
         match e {
             '\r' => if i < body.len() && body.byte(i) == '\n' { i += 1 },
             'n' => out.push("\n"), 't' => out.push("\t"), 'r' => out.push("\r"), 'b' => out.push("\u{8}"),
-            'v' => out.push("\u{b}"), 'f' => out.push("\u{c}"), '0' => out.push("\u{0}"), '\n' => {}
+            'v' => out.push("\u{b}"), 'f' => out.push("\u{c}"), '\n' => {}
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+                // Octal escapes are errors that still have a value.
+                let code = e.to_u32() - 48
+                let end = std.num.min(i + (if e < '4' { 2 } else { 1 }), body.len())
+                while i < end && body.byte(i) >= '0' && body.byte(i) <= '7' { code = code * 8 + body.byte(i).to_u32() - 48; i += 1 }
+                push_code(mut out, code)
+            }
             'x' | 'u' => {
+                // What lacks its digits stands for itself.
+                if !whole_escape(body, i, e == 'x') { out.push(body[i - 2..i]); continue }
                 let (code, end) = escape_code(body, i, e == 'x')
                 i = end
                 if code >= 0xD800 && code < 0xDC00 && i + 2 <= body.len() && body[i..i + 2] == "\\u" {

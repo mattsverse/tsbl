@@ -185,6 +185,7 @@ fn Checker.modifiers_of(mut c: Checker, member: bool) -> u64 {
             if c.is_at(j, "*") && !c.is("async") && !c.is("static") && !c.is("public") && !c.is("private") && !c.is("protected") && !c.is("override") { break }
             if c.on_new_line(j) && !c.is("export") && !c.is("default") && !c.is("static") { break }
             if c.is("static") && c.is_at(j, "{") { break }
+            if !member && c.is("export") && c.exports_names(j) { break }
             if !member && c.is_at(j, "in") && !c.is("out") && !c.is("in") && !c.is("const") { break }
         }
         // `static static` is a property called `static`.
@@ -205,6 +206,11 @@ fn Checker.modifiers_of(mut c: Checker, member: bool) -> u64 {
 fn Checker.annotation(mut c: Checker) -> u64 { if c.eat(":") { c.parse_type() } else { 0 } }
 /// What a function returns, which can be a type predicate.
 fn Checker.return_annotation(mut c: Checker) -> u64 { if c.eat(":") { c.signature_node_return() } else { 0 } }
+/// The same for a signature without a body, where `=>` is an error that reads as a colon.
+fn Checker.signature_annotation(mut c: Checker) -> u64 {
+    if c.eat("=>") { c.parser.syntax_failed = true; return c.signature_node_return() }
+    c.return_annotation()
+}
 
 fn Checker.signature_node_return(mut c: Checker) -> u64 {
     let a = c.parser.cursor
@@ -740,14 +746,14 @@ fn Checker.member(mut c: Checker, context: MemberContext) -> u64 {
     if !class && start == a && (c.is("(") || c.is("<")) {
         let ts = c.type_parameters()
         let ps = c.params()
-        let t = c.return_annotation()
+        let t = c.signature_annotation()
         return c.finish_member(Node { kind: .CallSignature, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl }, allow_body)
     }
     if !class && c.is("new") && (c.is_at(start + 1, "(") || c.is_at(start + 1, "<")) {
         c.parser.cursor += 1
         let ts = c.type_parameters()
         let ps = c.params()
-        let t = c.return_annotation()
+        let t = c.signature_annotation()
         return c.finish_member(Node { kind: .ConstructSignature, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl }, allow_body)
     }
     if c.is("[") && c.starts_index_signature(start + 1) {
@@ -770,7 +776,7 @@ fn Checker.member(mut c: Checker, context: MemberContext) -> u64 {
         if ctor { kind = .Constructor } else if kind == .PropertyDeclaration { kind = .Method }
         let ts = c.type_parameters()
         let ps = c.params()
-        let t = c.return_annotation()
+        let t = if allow_body { c.return_annotation() } else { c.signature_annotation() }
         return c.finish_member(Node { kind: kind, first_token: a, name: n, type_params: ts, params: ps, type_node: t, flags: fl }, allow_body)
     }
     let t = c.annotation()
@@ -834,49 +840,67 @@ fn Checker.statement(mut c: Checker) -> u64 {
     r
 }
 
+/// An `export` that is no modifier, or 0. The modifiers in front of it start at token `a`.
+fn Checker.export_statement(mut c: Checker, a: u64) -> u64 {
+    let j = c.parser.cursor + 1
+    let type_only = c.is_at(j, "type") && (c.is_at(j + 1, "{") || c.is_at(j + 1, "*"))
+    if type_only { j += 1 }
+    if c.is_at(j, "{") || c.is_at(j, "*") {
+        c.parser.cursor = j
+        return c.export_decl(a, if type_only { TYPE_ONLY } else { 0 })
+    }
+    let k = j
+    while c.is_at(k, "export") || c.is_at(k, "declare") { k += 1 }
+    if c.is_at(k, "=") { j = k }
+    if c.is_at(j, "=") {
+        c.parser.cursor = j + 1
+        let x = c.parse_expression()
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .ExportAssign, first_token: a, first: x })
+    }
+    if c.is_at(j, "as") && c.is_at(j + 1, "namespace") {
+        c.parser.cursor = j + 2
+        let n = c.add_leaf(.Identifier)
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .ExportAs, first_token: a, name: n })
+    }
+    if c.is_at(j, "default") {
+        if !c.starts_default_declaration(j + 1) {
+            c.parser.cursor = j + 1
+            let x = c.assign()
+            c.eat_semicolon()
+            return c.add_node(Node { kind: .ExportAssign, first_token: a, first: x, flags: DEFAULT })
+        }
+    }
+    0
+}
+/// Whether what follows `export default` at `k` is a declaration instead of an expression.
+fn Checker.starts_default_declaration(c: Checker, k: u64) -> bool {
+    c.is_at(k, "class") || c.is_at(k, "function") || (c.is_at(k, "abstract") && c.is_at(k + 1, "class"))
+        || (c.is_at(k, "async") && c.is_at(k + 1, "function") && !c.on_new_line(k + 1)) || c.is_at(k, "@")
+        || (c.is_at(k, "interface") && c.is_word_token(k + 1) && !c.on_new_line(k + 1))
+}
+/// Whether `export` in front of token `j` starts a statement of its own instead of being a modifier.
+fn Checker.exports_names(c: Checker, j: u64) -> bool {
+    let k = if c.is_at(j, "type") { j + 1 } else { j }
+    c.is_at(k, "{") || c.is_at(k, "*") || c.is_at(j, "=") || c.is_at(j, "default") && !c.starts_default_declaration(j + 1)
+}
+
 fn Checker.statement_inner(mut c: Checker) -> u64 {
     let a = c.parser.cursor
     if c.eat(";") { return c.add_node(Node { kind: .Empty, first_token: a }) }
     if c.is("{") { return c.block() }
     if c.is("declare") && c.is_at(a + 1, "export") && c.is_at(a + 2, "=") { c.parser.cursor += 1 }
     if c.is("export") {
-        let j = c.parser.cursor + 1
-        let type_only = c.is_at(j, "type") && (c.is_at(j + 1, "{") || c.is_at(j + 1, "*"))
-        if type_only { j += 1 }
-        if c.is_at(j, "{") || c.is_at(j, "*") {
-            c.parser.cursor = j
-            return c.export_decl(a, if type_only { TYPE_ONLY } else { 0 })
-        }
-        let k = j
-        while c.is_at(k, "export") || c.is_at(k, "declare") { k += 1 }
-        if c.is_at(k, "=") { j = k }
-        if c.is_at(j, "=") {
-            c.parser.cursor = j + 1
-            let x = c.parse_expression()
-            c.eat_semicolon()
-            return c.add_node(Node { kind: .ExportAssign, first_token: a, first: x })
-        }
-        if c.is_at(j, "as") && c.is_at(j + 1, "namespace") {
-            c.parser.cursor = j + 2
-            let n = c.add_leaf(.Identifier)
-            c.eat_semicolon()
-            return c.add_node(Node { kind: .ExportAs, first_token: a, name: n })
-        }
-        if c.is_at(j, "default") {
-            let k = j + 1
-            let decl = c.is_at(k, "class") || c.is_at(k, "function") || (c.is_at(k, "abstract") && c.is_at(k + 1, "class"))
-                || (c.is_at(k, "async") && c.is_at(k + 1, "function") && !c.on_new_line(k + 1)) || c.is_at(k, "@")
-                || (c.is_at(k, "interface") && c.is_word_token(k + 1) && !c.on_new_line(k + 1))
-            if !decl {
-                c.parser.cursor = k
-                let x = c.assign()
-                c.eat_semicolon()
-                return c.add_node(Node { kind: .ExportAssign, first_token: a, first: x, flags: DEFAULT })
-            }
-        }
+        let made = c.export_statement(a)
+        if made != 0 { return made }
     }
     // `out[0] = 1` is an expression, whatever `out` means elsewhere.
     let fl: u64 = if c.is_word_token(a) && (c.is_at(a + 1, "[") || c.is_at(a + 1, "...")) { 0 } else { c.modifiers() }
+    if c.is("export") && c.parser.cursor > a {
+        let made = c.export_statement(a)
+        if made != 0 { return made }
+    }
     let s = c.parser.cursor
     if s >= c.tokens.len() || !c.is_word_token(s) {
         if fl != 0 { c.parser.cursor = s }
@@ -941,7 +965,7 @@ fn Checker.statement_inner(mut c: Checker) -> u64 {
         c.require_token("}")
         return c.add_node(Node { kind: .Enum, first_token: a, name: n, items: xs, flags: fl })
     }
-    if (c.is("namespace") && named) || (c.is("module") && !c.on_new_line(s + 1) && (c.is_name_at(s + 1) || s + 1 < c.tokens.len() && c.tokens[s + 1].kind == .String)) || (c.is("global") && c.is_at(s + 1, "{")) {
+    if (c.is("namespace") && named) || (c.is("module") && !c.on_new_line(s + 1) && (c.is_name_at(s + 1) || s + 1 < c.tokens.len() && c.tokens[s + 1].kind == .String)) || (c.is("global") && (c.is_at(s + 1, "{") || c.is_at(s + 1, "export") || c.is_name_at(s + 1) && !is_keyword(c.tokens[s + 1].text))) {
         if !c.is("global") { c.parser.cursor += 1 }
         return c.module_rest(a, fl)
     }
@@ -1402,6 +1426,12 @@ fn Checker.assign_inner(mut c: Checker) -> u64 {
         return c.add_node(Node { kind: .Yield, first_token: a, first: x, flags: fl })
     }
     let x = c.binary(1)
+    if c.kind(x) == .Nil && c.is("=>") {
+        // An arrow alone lacks all its parameters. Behind something else the missing expression is one.
+        let ps: Vec<u64> = []
+        if c.parser.cursor > a { let p = c.add_node(Node { kind: .Param, first_token: a, name: x }); ps.push(p) }
+        return c.arrow_body(Node { kind: .Arrow, first_token: a, params: ps })
+    }
     if c.is("?") {
         c.parser.cursor += 1
         let old = c.parser.in_cond
@@ -1458,6 +1488,8 @@ fn Checker.binary(mut c: Checker, min: u64) -> u64 {
         let q = precedence(op)
         if q < min || q == 0 { break }
         if op == "in" && c.parser.no_in { break }
+        // Behind an element this would be another one, or nothing.
+        if op == "<" && c.kind(x) == .Jsx { break }
         if op == "as" || op == "satisfies" {
             if c.on_new_line(c.parser.cursor) { break }
             c.parser.cursor += 1
@@ -1506,7 +1538,7 @@ fn Checker.unary(mut c: Checker) -> u64 {
         let x = c.unary()
         return c.add_node(Node { kind: .Await, first_token: a, first: x })
     }
-    if c.is("<") {
+    if c.is("<") && !c.file.jsx {
         c.parser.cursor += 1
         let is_const = c.is("const") && c.is_at(c.parser.cursor + 1, ">")
         let t: u64 = if is_const { c.add_leaf(.KeywordType) } else { c.parse_type() }
@@ -1612,6 +1644,13 @@ fn Checker.member_chain(mut c: Checker, calls: bool) -> u64 {
     c.chain(a, x, calls)
 }
 
+/// `x.` without a name behind the dot, which is no property of anything.
+fn Checker.nameless_member(mut c: Checker, a: u64, x: u64) -> u64 {
+    c.parser.syntax_failed = true
+    let n = c.missing_name()
+    c.add_node(Node { kind: .Member, first_token: a, first: x, name: n })
+}
+
 fn Checker.chain(mut c: Checker, a: u64, start: u64, calls: bool) -> u64 {
     let x = start
     while c.parser.cursor < c.tokens.len() {
@@ -1635,11 +1674,11 @@ fn Checker.chain(mut c: Checker, a: u64, start: u64, calls: bool) -> u64 {
             c.parser.cursor += 1
             // A word on the next line that is followed by another one starts a statement instead.
             let next = c.parser.cursor
-            if c.on_new_line(next) && c.is_word_token(next) && c.is_word_token(next + 1) && !c.on_new_line(next + 1) { c.parser.syntax_failed = true; continue }
+            if c.on_new_line(next) && c.is_word_token(next) && c.is_word_token(next + 1) && !c.on_new_line(next + 1) { x = c.nameless_member(a, x); continue }
             if c.is_word_token(c.parser.cursor) || (c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Private) {
                 let n = c.add_leaf(if c.tokens[c.parser.cursor].kind == .Private { .Private } else { .Identifier })
                 x = c.add_node(Node { kind: .Member, first_token: a, first: x, name: n })
-            } else { c.parser.syntax_failed = true }
+            } else { x = c.nameless_member(a, x) }
             continue
         }
         // After a decorator, a bracket starts the name of what it decorates.
@@ -1812,6 +1851,8 @@ fn Checker.primary(mut c: Checker) -> u64 {
             return c.add_node(Node { kind: .Nil, first_token: a })
         }
         let _ = c.modifiers()
+        // Only a class can have decorators. Whatever else follows them is left for the lists around.
+        if !c.is("class") { c.parser.syntax_failed = true; return c.missing_name() }
         let x = c.primary()
         // The class itself starts behind its decorators.
         if c.decorators.lookup(a) is .Some(list) { c.decorators.insert(c.nodes[x].first_token, list) }
@@ -1842,6 +1883,6 @@ fn Checker.primary(mut c: Checker) -> u64 {
         let n: u64 = if c.is_word_token(c.parser.cursor) { c.add_leaf(.Identifier) } else { 0 }
         return c.add_node(Node { kind: .MetaProperty, first_token: a, name: n })
     }
-    if among(c.tokens[a].text, " case default else catch finally extends instanceof in return var const ") { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    if is_reserved(c.tokens[a].text) && !(c.is("import") && (c.is_at(a + 1, "(") || c.is_at(a + 1, "<"))) { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
     c.add_leaf(.Identifier)
 }
