@@ -561,6 +561,14 @@ case('require aliases preserve ambient class identity and constructor values', {
      roots=('lib.d.ts', 'main.ts'), prints=["Type 'string'", "Type 'typeof Foo'"])
 
 
+case('an invalid phased import leaves following identifier references intact', {
+    'a.ts': 'export const x = 1;',
+    'main.ts': 'import defer type * as ns1 from "./a";',
+}, ['--module', 'esnext', '--noWrite'], [
+    'main.ts(1,19): TS1005', 'main.ts(1,19): TS1141', 'main.ts(1,24): TS1005',
+    'main.ts(1,24): TS2304', 'main.ts(1,28): TS1434', 'main.ts(1,28): TS2304',
+], status=1)
+
 case('namespace writes distinguish imports, local aliases and exported constants', {
     'a.ts': 'export var x = 1; export const y = 2;',
     'main.ts': 'import * as a from "./a"; import b = require("./a"); const c = a;\n'
