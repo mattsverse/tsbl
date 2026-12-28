@@ -473,6 +473,13 @@ let item: Base.T = {n: 1};
 const invalid: number = Base.added;
 const valid: number = Base.original;""",
 }, ['--module', 'commonjs'], ['main.ts(5,7): TS2322'])
+case('type-only cycles initialize exported values before their consumers', {
+    'a.ts': '''import type {T} from "./b";
+export const obj = {get:(v:T)=>v};''',
+    'b.ts': '''import {obj} from "./a";
+export type T=number;
+export const result=obj.missing;''',
+}, BUNDLER, ['b.ts(3,25): TS2339'], roots=('a.ts', 'b.ts'))
 case('unique symbol keys use the declaring module after a re-export', {
     'keys.ts': 'export const key: unique symbol=Symbol();',
     'barrel.ts': 'export {key} from "./keys";',
