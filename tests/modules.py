@@ -33,6 +33,17 @@ for target, errors in [
         'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
     }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
 
+case('namespace import leaves global types visible in bare type positions', {
+    'a.ts': 'export const x = 1;',
+    'main.ts': 'import * as Array from "./a";\nlet a:Array<number> = [""];\nArray.x;',
+}, [], ['main.ts(2,24): TS2322'])
+
+case('namespace import leaves an outer interface visible for a bare type', {
+    'a.ts': 'export const x = 1;',
+    'globals.d.ts': 'interface Existing { x: string; }',
+    'main.ts': 'import * as Existing from "./a";\ndeclare const value: Existing;\nconst n: number = value.x;\nExisting.x;',
+}, [], ['main.ts(3,7): TS2322'], roots=('globals.d.ts', 'main.ts'))
+
 case('private identifier checks are grammar diagnostics for brand tests', {
     'main.ts': 'function f(v:any){ return #x in v; }',
 }, ['--noWrite'], ['main.ts(1,27): TS18016'], status=1)
