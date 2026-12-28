@@ -22,6 +22,18 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+for roots, sites in [
+    (('a.ts', 'b.ts'), ('a.ts', 'b.ts')),
+    (('a.ts', 'c.js'), ('a.ts', 'c.js')),
+    (('c.js', 'a.ts'), ('a.ts',)),
+    (('c.js', 'd.js'), ()),
+]:
+    case(f'global function implementations in {roots}', {
+        path: 'function foo(){return 1}' for path in roots
+    }, ['--allowJs', '--checkJs', '--target', 'esnext'],
+        [f'{path}(1,10): TS2393' for path in sites], roots=roots)
+
+
 case('DOM dataset properties and generic CSS keys', {
     'main.ts': 'declare let e:HTMLElement;\nconst x:string=e.dataset.title;\ne.dataset.name=42;\n'
                'function read<K extends keyof CSSStyleDeclaration>(k:K){return e.dataset[k]}',
