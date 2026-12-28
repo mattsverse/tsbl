@@ -22,6 +22,17 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+for target, errors in [
+    ('es2015', [(13, 1503), (24, 1503), (32, 1501), (33, 1501), (34, 1501), (50, 18062)]),
+    ('es2018', [(32, 1501), (34, 1501), (50, 18062)]),
+    ('es2022', [(34, 1501), (50, 18062)]),
+    ('es2024', [(50, 18062)]),
+    ('es2025', []),
+]:
+    case(f'regular expression features available in {target}', {
+        'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
+    }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
+
 case('function names require the ES2015 core declarations', {
     'main.ts': 'class C{}; C.name;function f(){};f.name;',
 }, ['--lib', 'es5'], ['main.ts(1,14): TS2339', 'main.ts(1,36): TS2339'])
