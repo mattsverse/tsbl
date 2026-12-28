@@ -561,6 +561,17 @@ case('require aliases preserve ambient class identity and constructor values', {
      roots=('lib.d.ts', 'main.ts'), prints=["Type 'string'", "Type 'typeof Foo'"])
 
 
+case('namespace writes distinguish imports, local aliases and exported constants', {
+    'a.ts': 'export var x = 1; export const y = 2;',
+    'main.ts': 'import * as a from "./a"; import b = require("./a"); const c = a;\n'
+               'a.x = 1; b.x = 1; c.x = 1;\n'
+               'a.y = 2; b.y = 2; c.y = 2;\n'
+               'a["x"] = 1; b["x"] = 1; c["x"] = 1;',
+}, ['--target', 'es2015', '--module', 'commonjs'], [
+    'main.ts(2,3): TS2540', 'main.ts(3,3): TS2540', 'main.ts(3,12): TS2540',
+    'main.ts(3,21): TS2540', 'main.ts(4,3): TS2540',
+])
+
 case('namespace wraps an assigned function but require preserves callability', {
     'foo.d.ts': 'declare function foo(): void; declare namespace foo {} export = foo;',
     'main.ts': 'import * as ns from "./foo";\nimport fn = require("./foo");\n'
