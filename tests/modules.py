@@ -280,6 +280,10 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+case('nonempty object after a heritage comma still needs a class body', {
+    'main.ts': 'class A{}class C extends A, { x=1 }\n',
+}, [], ['main.ts(2,1): TS1005'])
+
 case('invalid import type attribute recovers at the comma expression', {
     'types.ts': 'export interface Thing{}',
     'main.ts': 'type T=import("./types",{with:{123,"resolution-mode":"require"}}).Thing;',
