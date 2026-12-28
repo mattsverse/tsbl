@@ -280,6 +280,15 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+case('invalid import type attribute recovers at the comma expression', {
+    'types.ts': 'export interface Thing{}',
+    'main.ts': 'type T=import("./types",{with:{123,"resolution-mode":"require"}}).Thing;',
+}, [*BUNDLER, '--noWrite', '--noEmit'], [
+    'main.ts(1,8): TS1340', 'main.ts(1,32): TS2695', 'main.ts(1,32): TS1478',
+    'main.ts(1,53): TS1005', 'main.ts(1,63): TS1128', 'main.ts(1,64): TS1128',
+    'main.ts(1,65): TS1128', 'main.ts(1,66): TS1128', 'main.ts(1,67): TS2304',
+], status=1)
+
 case('Node20 require resolves the explicit module.exports binding', {
     'main.cts': 'import C = require("./api.mjs");\nconst x: string = new C().id;',
     'api.mts': 'export default class Default {} class C { id = 1 } export { C as "module.exports" };',
