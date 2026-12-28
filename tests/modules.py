@@ -33,6 +33,16 @@ for target, errors in [
         'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
     }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
 
+case('script variables conflict with core functions and incompatible constructor declarations', {
+    'main.ts': 'var Promise;\nvar Array: number;\nvar Object: ObjectConstructor;\nvar Date: any;\nvar parseInt;',
+}, ['--skipDefaultLibCheck'], ['main.ts(1,5): TS2403', 'main.ts(2,5): TS2403',
+    'main.ts(4,5): TS2403', 'main.ts(5,5): TS2300'], prints=["must be of type 'PromiseConstructor'"])
+
+case('an async call with await as an arrow parameter is not an async arrow', {
+    'main.ts': 'var foo = async (a = await => await): Promise<void> => {}',
+}, ['--strict', 'false', '--noWrite'], ['main.ts(1,11): TS2304', 'main.ts(1,18): TS2304',
+    'main.ts(1,37): TS1005', 'main.ts(1,39): TS2403', 'main.ts(1,46): TS1005', 'main.ts(1,53): TS1109'], status=1)
+
 case('namespace import leaves global types visible in bare type positions', {
     'a.ts': 'export const x = 1;',
     'main.ts': 'import * as Array from "./a";\nlet a:Array<number> = [""];\nArray.x;',

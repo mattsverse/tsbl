@@ -79,6 +79,18 @@ with (root/'src/lib_index.blood').open('w') as out:
         by_file(out, f'library_{kind}', f'The global {kind} that a library file declares, in source order.',
                 [(quoted(globals_in(file)[i]), [file]) for file in order if globals_in(file)[i]])
 
+    # Simple global variable types in the core libraries can be compared
+    # directly with a script's var declarations.
+    variables = {}
+    for file in order:
+        if not file.startswith('es'): continue
+        for symbol, ty in re.findall(r'^(?:declare )?var (\w+): (\w+);', global_source(file), re.M):
+            assert variables.setdefault(symbol, ty) == ty
+    print('\n/// The declared type of a core global variable.\npub fn variable_type(name: str) -> str {\n    match name {', file=out)
+    for symbol, ty in sorted(variables.items()):
+        print(f'        "{symbol}" => "{ty}",', file=out)
+    print('        _ => "",\n    }\n}', file=out)
+
     functions = sorted({symbol for file in order for symbol in
                         re.findall(r'^(?:declare )?function (\w+)', global_source(file), re.M)})
     print(f'\n/// Global functions can merge with ambient classes.\npub fn library_function(name: str) -> bool {{\n    match name {{', file=out)
