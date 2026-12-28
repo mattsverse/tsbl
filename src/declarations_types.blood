@@ -1181,10 +1181,11 @@ fn Checker.this_at(mut c: Checker, i: u64, m: u64) -> u64 {
         if k is .PropertyDeclaration | .Get | .Set | .Constructor | .StaticBlock {
             member = j
             if k is .Get | .Set && !c.nodes[j].params.is_empty() { let p = c.nodes[j].params[0]; if c.text_of(c.nodes[p].name) == "this" && c.nodes[p].type_node != 0 { return c.type_of_node(c.nodes[p].type_node, m) } }
-            if c.kind(c.nodes[j].parent) == .Object { return c.object_this(c.nodes[j].parent) }
+            if c.kind(c.nodes[j].parent) == .Object { return if k is .Get | .Set { c.accessor_this(j) } else { c.object_this(c.nodes[j].parent) } }
         }
         if k is .Method | .FunctionDeclaration | .FunctionExpression {
             let ps = c.nodes[j].params.clone()
+            if k != .FunctionDeclaration && c.kind(i) == .This && (ps.is_empty() || c.text_of(c.nodes[ps[0]].name) != "this") { let given = c.this_from_context(j); if given != 0 { return given } }
             if k == .Method && (c.kind(i) != .This || ps.is_empty() || c.text_of(c.nodes[ps[0]].name) != "this" || c.nodes[ps[0]].type_node == 0) { member = j; if c.kind(c.nodes[j].parent) == .Object { return c.object_this(c.nodes[j].parent) }; j = c.nodes[j].parent; continue }
             if ps.len() > 0 && c.text_of(c.nodes[ps[0]].name) == "this" { return c.type_of_node(c.nodes[ps[0]].type_node, m) }
             if c.kind(c.nodes[j].parent) == .PropertyAssignment { return c.object_this(c.nodes[c.nodes[j].parent].parent) }
@@ -1195,13 +1196,96 @@ fn Checker.this_at(mut c: Checker, i: u64, m: u64) -> u64 {
     }
     ANY
 }
+/// `this` in the members of the object literal `nd`: what a `ThisType<T>` around it says, or else the
+/// type that is expected of the literal, or its own.
 fn Checker.object_this(mut c: Checker, nd: u64) -> u64 {
+    if c.implicit_this && !c.in_javascript(nd) { return ANY }
+    let key = "this$nd"
+    if c.is_open(key) { return ANY }
+    let _ = c.resolving.insert(key.clone())
+    let t = c.expected_this(nd)
+    if t == 0 { t = c.type_of_expression(nd, 0) }
+    let _ = c.resolving.remove(key)
+    t
+}
+fn Checker.expected_this(mut c: Checker, nd: u64) -> u64 {
+    let own = c.literal_want(nd)
+    let want = own.clone()
+    let literal = nd
+    loop {
+        let marked = if want.wanted == 0 { 0 } else { c.this_marker(want.wanted) }
+        if marked != 0 { return if want.open.any({ p => c.has_this_param(marked, p) }) { ANY } else { c.instantiate(marked, want.type_map) } }
+        if c.kind(c.nodes[literal].parent) != .PropertyAssignment { break }
+        literal = c.nodes[c.nodes[literal].parent].parent
+        want = c.literal_want(literal)
+    }
+    if own.wanted == 0 { return 0 }
+    // A type parameter expects what its constraint does.
+    let t = c.non_null(if c.type_kind(own.wanted) == .Param { c.constraint(own.wanted) } else { own.wanted })
+    if t is ANY | UNKNOWN || c.type_kind(t) == .Param || own.open.any({ p => c.has_this_param(t, p) }) { return 0 }
+    c.instantiate(t, own.type_map)
+}
+/// `this` in the accessor `f` of an object literal. The type of an accessor in an argument is asked for
+/// while the call is resolved. Where other members wait for their context, nothing is known then, and
+/// otherwise only a `ThisType<T>` counts.
+fn Checker.accessor_this(mut c: Checker, f: u64) -> u64 {
+    let nd = c.nodes[f].parent
+    if c.implicit_this && !c.in_javascript(nd) { return ANY }
+    let x = nd
+    while c.kind(c.nodes[x].parent) is .Paren | .PropertyAssignment | .Object | .Array { x = c.nodes[x].parent }
+    if !(c.kind(c.nodes[x].parent) is .Call | .New) || c.nodes[c.nodes[x].parent].first == x { return c.object_this(nd) }
+    if c.sensitive(nd) { return ANY }
+    let literal = nd
+    loop {
+        let want = c.literal_want(literal)
+        if want.wanted != 0 && c.this_marker(want.wanted) != 0 { return if c.sensitive(x) { ANY } else { c.object_this(nd) } }
+        if c.kind(c.nodes[literal].parent) != .PropertyAssignment { break }
+        literal = c.nodes[c.nodes[literal].parent].parent
+    }
     let key = "this$nd"
     if c.is_open(key) { return ANY }
     let _ = c.resolving.insert(key.clone())
     let t = c.type_of_expression(nd, 0)
     let _ = c.resolving.remove(key)
     t
+}
+/// `T` if `t` is `ThisType<T>` or an intersection with it, or 0.
+fn Checker.this_marker(mut c: Checker, t: u64) -> u64 {
+    let found: Vec<u64> = []
+    for u in c.parts(c.plain(t)) {
+        let p = c.plain(u)
+        let members: Vec<u64> = if c.type_kind(p) == .Intersection { c.types[p].members.clone() } else { [p] }
+        for x in members {
+            if c.type_kind(x) != .Ref || c.types[x].members.len() != 1 { continue }
+            let sym = c.symbols[c.types[x].symbol].clone()
+            if sym.name == "ThisType" && c.nodes[sym.declarations[0]].first_token >= c.user_tokens { found.push(c.types[x].members[0]); break }
+        }
+    }
+    if found.is_empty() { 0 } else { c.union(found) }
+}
+/// The type that is expected of the object or array literal `nd` where it stands.
+fn Checker.literal_want(mut c: Checker, nd: u64) -> LiteralWant {
+    let x = nd
+    while c.kind(c.nodes[x].parent) == .Paren { x = c.nodes[x].parent }
+    let up = c.nodes[x].parent
+    match c.kind(up) {
+        .Call | .New => c.memo.literal_wants.lookup(nd) ?? LiteralWant {},
+        .PropertyAssignment | .Array => {
+            let outer = c.literal_want(if c.kind(up) == .Array { up } else { c.nodes[up].parent })
+            if outer.wanted == 0 { return outer }
+            let wanted = if c.kind(up) == .Array { c.element_type(outer.wanted) } else { c.want_prop(outer.wanted, c.key(c.nodes[up].name)) }
+            LiteralWant { wanted: if wanted == ANY { 0 } else { wanted }, type_map: outer.type_map, open: outer.open }
+        }
+        _ => { let wanted = c.expected(nd, c.nodes[nd].parent); LiteralWant { wanted } }
+    }
+}
+/// The type of the `this` parameter that context gives the function `f`, or 0.
+fn Checker.this_from_context(mut c: Checker, f: u64) -> u64 {
+    let want = c.memo.contexts.lookup(f) ?? return 0
+    let sigs = c.call_signatures(c.non_null(want))
+    if sigs.len() != 1 { return 0 }
+    let ps = c.signature_params(sigs[0])
+    if ps.is_empty() || ps[0].name != "this" { 0 } else { ps[0].value_type }
 }
 
 fn Checker.own_params(mut c: Checker, sym: u64) -> Vec<u64> {
@@ -2337,7 +2421,7 @@ fn Checker.prop_type(mut c: Checker, p: Property) -> u64 {
 
 fn Checker.member_type(mut c: Checker, nd: u64, ds: Vec<u64>) -> u64 {
     // Accessors decide the type of a property that has their name.
-    if c.kind(nd) == .PropertyDeclaration && c.nodes[nd].type_node == 0 && ds.any({ d => c.kind(d) is .Get | .Set }) { return c.accessor_type(ds) }
+    if (c.kind(nd) == .PropertyDeclaration && c.nodes[nd].type_node == 0 || c.kind(nd) is .PropertyAssignment | .ShorthandProperty) && ds.any({ d => c.kind(d) is .Get | .Set }) { return c.accessor_type(ds) }
     match c.kind(nd) {
         .PropertyDeclaration | .PropertyAssignment | .ShorthandProperty | .Declarator | .BindingElement | .Param => c.declared_type(nd),
         .Method => {
@@ -2892,6 +2976,7 @@ fn Checker.assignable(mut c: Checker, s0: u64, t0: u64) -> bool {
     if s == BOOLEAN && t != BOOLEAN && kt != .Union { return false }
     if kt == .Union {
         for x in c.types[t].members.clone() { if c.assignable(s, x) { return true } }
+        if ks == .Literal { return c.boolean_variants_fit(s, t) }
         return s == BOOLEAN && c.assignable(TRUE, t) && c.assignable(FALSE, t)
     }
     if kt == .Intersection { for x in c.types[t].members.clone() { if !c.assignable(s, x) { return false } }; return true }
@@ -3059,6 +3144,30 @@ fn Checker.fits_template(mut c: Checker, s: u64, t: u64) -> bool {
     true
 }
 
+/// A boolean property can distinguish two arms of a union even when neither
+/// arm accepts the unsplit object. Check the other properties in both arms.
+fn Checker.boolean_variants_fit(mut c: Checker, s: u64, t: u64) -> bool {
+    for i in 0..c.types[s].properties.len() {
+        let p = c.types[s].properties[i].clone()
+        if p.value_type != BOOLEAN || has(p.flags, OPTIONAL) { continue }
+        let yes = false
+        let no = false
+        for arm in c.types[t].members.clone() {
+            if !(c.type_kind(arm) is .Literal | .Ref) { continue }
+            let .Some(q) = c.prop(arm, p.name) else { continue }
+            let value = c.prop_raw(q)
+            if !(value is TRUE | FALSE) { continue }
+            let variant = c.types[s].clone()
+            variant.properties[i].value_type = value
+            if c.assignable(c.intern_type(move variant), arm) {
+                if value == TRUE { yes = true } else { no = true }
+                if yes && no { return true }
+            }
+        }
+    }
+    false
+}
+
 fn Checker.assignable_object(mut c: Checker, s: u64, t: u64) -> bool {
     let ks = c.type_kind(s)
     let kt = c.type_kind(t)
@@ -3167,17 +3276,15 @@ fn Checker.assignable_signature(mut c: Checker, s0: Signature, t0: Signature, al
     // Without strict checks a parameter may also be more specific than what is asked for.
     let strict = c.strict && c.strict_functions && !(c.kind(t0.node) is .Method | .Constructor | .ConstructSignature)
     let any_tp = !own.is_empty() || !theirs.is_empty()
-    if !any_tp || c.exact {
-        let i: u64 = 0
-        while i < std.num.max(a.len(), if c.strict { b.len() } else { 0 }) {
-            let x = if c.strict { c.param_at(a, i) } else if has(a[i].flags, REST) { c.element_type(a[i].value_type) } else { a[i].value_type }
-            let y = c.param_at(b, i)
-            if x == 0 || y == 0 { break }
-            if !c.assignable(y, x) && (strict || !c.assignable(x, y)) { return false }
-            // Of two functions that take the same, the one whose parameter may be missing stays.
-            if c.strict && i >= need && i < needed && c.assignable(x, y) { return false }
-            i += 1
-        }
+    let i: u64 = 0
+    while i < std.num.max(a.len(), if c.strict { b.len() } else { 0 }) {
+        let x = if c.strict { c.param_at(a, i) } else if has(a[i].flags, REST) { c.element_type(a[i].value_type) } else { a[i].value_type }
+        let y = c.param_at(b, i)
+        if x == 0 || y == 0 { break }
+        if !c.assignable(y, x) && (strict || !c.assignable(x, y)) { return false }
+        // Of two functions that take the same, the one whose parameter may be missing stays.
+        if c.strict && i >= need && i < needed && c.assignable(x, y) { return false }
+        i += 1
     }
     let r = c.signature_return(t)
     if r == VOID || r == ANY { return true }

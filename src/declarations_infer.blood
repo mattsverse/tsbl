@@ -104,13 +104,16 @@ fn Checker.in_const(c: Checker, i: u64) -> bool {
     while x != 0 {
         if c.memo.const_nodes.contains(x) { return true }
         x = c.nodes[x].parent
-        if !(c.kind(x) is .Array | .Object | .Paren | .Spread | .PropertyAssignment | .ShorthandProperty | .Prefix | .Template) { return false }
+        if !(c.kind(x) is .Array | .Object | .Paren | .Spread | .PropertyAssignment | .ShorthandProperty | .Prefix | .Template) || c.spreads_object(x) { return false }
     }
     false
 }
+/// Whether `x` spreads into an object literal, which keeps `as const` from what is spread.
+fn Checker.spreads_object(c: Checker, x: u64) -> bool { c.kind(x) == .Spread && c.kind(c.nodes[x].parent) == .Object }
 fn Checker.under_as_const(c: Checker, i: u64) -> bool {
     let p = c.nodes[i].parent
     while p != 0 {
+        if c.spreads_object(p) { return false }
         match c.kind(p) {
             .As => return has(c.nodes[p].flags, CONST),
             .Array | .Object | .Paren | .Spread | .PropertyAssignment | .ShorthandProperty | .Prefix | .Template => p = c.nodes[p].parent,
@@ -896,7 +899,8 @@ fn Checker.assign_context(mut c: Checker, f: u64, want: u64) {
     if sigs.is_empty() && c.type_kind(w) == .Union { for x in c.types[w].members.clone() { let ss = c.call_signatures(x); if ss.len() == 1 { sigs = ss; break } } }
     if sigs.len() != 1 { return }
     let s = sigs[0].clone()
-    let ps = c.signature_params(s)
+    // What it says about `this` isn't one of the arguments.
+    let ps = [p.clone() for p in c.signature_params(s) if p.name != "this"]
     let i: u64 = 0
     for p in c.nodes[f].params.clone() {
         if c.text_of(c.nodes[p].name) == "this" && c.kind(c.nodes[p].name) == .Identifier { continue }
@@ -1021,17 +1025,17 @@ fn Checker.return_type(mut c: Checker, f: u64) -> u64 {
     t
 }
 
-/// Whether the function `f` is, or is in, an argument that a type parameter is inferred from as a whole.
+/// Whether the function `f` is, or is in, something that a type parameter is inferred from as a whole.
 fn Checker.in_inferred_argument(mut c: Checker, f: u64) -> bool {
     // Accessors have no context, and what an `async` function returns isn't what its result is.
     if c.kind(f) is .Get | .Set || has(c.nodes[f].flags, ASYNC) { return false }
     let x = f
+    // The expressions around the function, innermost first.
+    let path: Vec<u64> = [f]
     loop {
         let up = c.nodes[x].parent
         match c.kind(up) {
-            .Paren | .PropertyAssignment | .Array | .Return => x = up,
-            .Object => x = up,
-            .Block => x = up,
+            .Paren | .PropertyAssignment | .Array | .Return | .Object | .Block => x = up,
             .Arrow | .FunctionExpression => { if c.only_return(up) == 0 || c.nodes[up].first != x { return false }; x = up }
             .Call => {
                 if x == f && c.kind(f) == .Method { return false }
@@ -1040,16 +1044,52 @@ fn Checker.in_inferred_argument(mut c: Checker, f: u64) -> bool {
                 let callee = c.type_of_expression(c.nodes[up].first, 0)
                 for s in c.call_signatures(c.non_null(callee)) {
                     let tps = c.signature_type_params(s)
-                    if tps.is_empty() || c.shares_type_params(up, at, s) { continue }
+                    if tps.is_empty() || c.shares_type_params(up, at, s, x != f) { continue }
                     let t = c.param_at(c.signature_params(s), at)
-                    if c.kind(x) is .Object | .Array || tps.contains(t) { if tps.any({ p => c.parts(t).contains(p) || c.type_kind(t) == .Intersection && c.types[t].members.contains(p) }) { return true } }
-                    else if x != f && !c.parts(t).any({ p => tps.contains(p) }) {
-                        for part in c.parts(t) { if c.only_signature(part) is .Some(one) { let r = c.signature_return(one.0); if c.parts(r).any({ p => tps.contains(p) }) { return true } } }
-                    }
+                    if c.taken_whole(path, t, tps) { return true }
                 }
                 return false
             }
             _ => return false,
+        }
+        path.push(x)
+    }
+    false
+}
+/// Whether `t` is one of the type parameters `tps` or a property of one, alone or next to other types.
+fn Checker.is_whole(c: Checker, t: u64, tps: Vec<u64>) -> bool {
+    for u in c.parts(t) {
+        if tps.contains(u) || c.type_kind(u) == .Index && tps.contains(c.types[u].members[0]) { return true }
+        if c.type_kind(u) == .Intersection && c.types[u].members.any({ x => tps.contains(x) }) { return true }
+    }
+    false
+}
+/// Whether what the parameter type `t0` wants from one of the expressions `path`, the last of which is
+/// the argument, is one of the type parameters `tps`.
+fn Checker.taken_whole(mut c: Checker, path: Vec<u64>, t0: u64, tps: Vec<u64>) -> bool {
+    let t = t0
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        let x = path[at]
+        if t == 0 || t is ANY | UNKNOWN { return false }
+        match c.kind(x) {
+            .Paren | .Return | .Block => continue,
+            .Object | .Array => {
+                if c.is_whole(t, tps) { return true }
+                if c.kind(x) == .Array { t = c.element_type(t) } else if at > 0 { t = c.want_prop(t, c.key(c.nodes[path[at - 1]].name)) }
+            }
+            .Arrow | .FunctionExpression | .Method => {
+                if c.is_whole(t, tps) { return true }
+                if at == 0 { return false }
+                let back: Vec<u64> = []
+                for part in c.parts(t) { if c.only_signature(part) is .Some(one) { let r = c.signature_return(one.0); back.push(r) } }
+                if back.is_empty() { return false }
+                t = c.union(back)
+                // A function that an object stands in the result of has the object's place.
+                if c.parts(t).any({ p => tps.contains(p) }) { return true }
+            }
+            _ => {}
         }
     }
     false
@@ -1070,7 +1110,7 @@ fn Checker.calls_itself(mut c: Checker, x0: u64, f: u64) -> bool {
 
 fn Checker.return_inner(mut c: Checker, f: u64) -> u64 {
     let fl = c.nodes[f].flags
-    if c.kind(f) is .CallSignature | .ConstructSignature | .FunctionType | .ConstructorType || !has(fl, HAS_BODY) { return ANY }
+    if c.kind(f) is .CallSignature | .ConstructSignature | .FunctionType | .ConstructorType || !has(fl, HAS_BODY) { return if c.kind(f) == .Get && c.is_at(c.nodes[f].end_token, ",") { VOID } else { ANY } }
     if c.full_signature(f) is .Some(sig) { let t = if sig.node != 0 { c.nodes[sig.node].type_node } else { 0 }; return if c.kind(t) == .TypePredicate && has(c.nodes[t].flags, DECLARE) { VOID } else { c.signature_return(sig) } }
     if c.kind(f) is .Arrow | .FunctionExpression { c.give_context(f) }
     let body = c.nodes[f].first
@@ -1877,6 +1917,57 @@ fn Checker.joined(mut c: Checker, left: Vec<IndexInfo>, right: Vec<IndexInfo>, b
     for a in left { for b in right { if a.key == b.key { let value_type = c.union_of_two(a.value_type, b.value_type); out.push(IndexInfo { key: a.key, value_type, flags: a.flags }) } } }
     out
 }
+/// What the members of an object literal with one name declare together. A method shares its name with
+/// nothing, and a getter or setter not with a second one of its kind. Then the later member declares
+/// something of its own, which hides what came before. `late` is one whose name had to be inferred.
+struct LiteralSymbol { name: str, declarations: Vec<u64>, late: bool = false, hidden: bool = false, readable: bool = false, writable: bool = false, method: bool = false }
+/// `READONLY` for what has a getter alone.
+fn LiteralSymbol.read_only(s: LiteralSymbol) -> u64 { if s.readable && !s.writable { READONLY } else { 0 } }
+/// Adds the member `e` to what the members in front of it declare, and returns where it belongs.
+fn Checker.declare_member(c: Checker, mut symbols: Vec<LiteralSymbol>, e: u64, name: str, late: bool) -> u64 {
+    let kind = c.kind(e)
+    let at: u64 = 0
+    while at < symbols.len() && (symbols[at].name != name || symbols[at].late != late || symbols[at].hidden) { at += 1 }
+    if at < symbols.len() {
+        let s = symbols[at].clone()
+        if !(kind == .Method || s.method || kind == .Get && s.readable || kind == .Set && s.writable) {
+            symbols[at].declarations.push(e)
+            if kind == .Get { symbols[at].readable = true }
+            if kind == .Set { symbols[at].writable = true }
+            return at
+        }
+        // From then on, nothing merges with half an accessor.
+        if s.readable != s.writable && !(kind == .Get && s.readable || kind == .Set && s.writable) { symbols[at].readable = true; symbols[at].writable = true }
+        symbols.push(LiteralSymbol { name: name.clone(), declarations: [e], late, hidden: true, readable: kind == .Get, writable: kind == .Set, method: kind == .Method })
+        return symbols.len() - 1
+    }
+    let made = LiteralSymbol { name: name.clone(), declarations: [e], late, readable: kind == .Get, writable: kind == .Set, method: kind == .Method }
+    // An inferred name joins a written one.
+    if late && kind != .Method {
+        for s in symbols {
+            if s.name == name && !s.late && !s.hidden && !s.method && !(kind == .Get && s.readable || kind == .Set && s.writable) {
+                let all = s.declarations.clone()
+                all.push(e)
+                made.declarations = move all
+                made.readable = made.readable || s.readable
+                made.writable = made.writable || s.writable
+                break
+            }
+        }
+    }
+    symbols.push(move made)
+    symbols.len() - 1
+}
+/// Puts `p` in the place of the property at `at`, if both have the same first declaration or that one
+/// was spread into the object `i`. Otherwise it goes behind the others.
+fn Checker.place_member(c: Checker, mut ps: Vec<Property>, at: u64, i: u64, move p: Property) {
+    if at < ps.len() {
+        let old = ps[at].declarations.clone()
+        if old.is_empty() || c.nodes[old[0]].parent != i || old[0] == p.declarations[0] { ps[at] = move p; return }
+        ps = ps.filter { q => q.name != p.name }
+    }
+    ps.push(move p)
+}
 fn Checker.object_type(mut c: Checker, i: u64, want: u64) -> u64 {
     if c.nodes[i].items.any({ e => c.nodes[e].name != 0 && c.kind(c.nodes[e].name) == .Nil && c.tokens[c.nodes[e].first_token].kind == .Template }) { return ANY }
     if c.nodes[i].items.is_empty() { let filled = c.filled_object(i); if filled != 0 { return filled } }
@@ -1891,6 +1982,7 @@ fn Checker.object_type(mut c: Checker, i: u64, want: u64) -> u64 {
     let wide: Vec<u64> = []
     // Nothing came before them.
     let bare = true
+    let symbols: Vec<LiteralSymbol> = []
     for e in c.nodes[i].items.clone() {
         if c.kind(e) == .Spread {
             spread = true
@@ -1946,7 +2038,8 @@ fn Checker.object_type(mut c: Checker, i: u64, want: u64) -> u64 {
         let nn = c.nodes[e].name
         if c.kind(nn) == .BigInt { continue }
         let name = c.key(nn)
-        if (name.is_empty() || name.starts_with("[")) && c.kind(nn) == .Computed && !(c.kind(c.nodes[nn].first) is .String | .PlainTemplate) {
+        let late = (name.is_empty() || name.starts_with("[")) && c.kind(nn) == .Computed && !(c.kind(c.nodes[nn].first) is .String | .PlainTemplate)
+        if late {
             name = c.computed_name(nn)
             // An unknown key becomes an index signature.
             if name.is_empty() { wide.push(e); continue }
@@ -1954,21 +2047,23 @@ fn Checker.object_type(mut c: Checker, i: u64, want: u64) -> u64 {
         names.push(name.clone())
         let at: u64 = 0
         while at < ps.len() && ps[at].name != name { at += 1 }
+        let own = symbols[c.declare_member(mut symbols, e, name, late)].clone()
         match c.kind(e) {
             .PropertyAssignment => {
                 let w = if want != 0 { c.want_prop(want, name) } else { 0 }
                 let ty = if c.nodes[e].type_node != 0 { c.type_of_node(c.nodes[e].type_node, 0) } else { c.mutable(c.nodes[e].first, w) }
                 let known = !c.strict_nulls && (ty == UNDEFINED || ty == NULL) && c.nodes[e].type_node == 0 && c.is_declared(ty, if c.kind(e) == .PropertyAssignment { c.nodes[e].first } else { c.nodes[e].name })
-                let p = Property { name, declarations: [e], value_type: ty, flags: ro | (if known { SETTLED } else { 0 }) }
-                // The first of two equal names decides the place, and the last one the type.
-                if at < ps.len() { if !ps[at].declarations.is_empty() && c.nodes[ps[at].declarations[0]].parent == i { p.declarations = ps[at].declarations.clone() }; ps[at] = move p } else { ps.push(move p) }
+                let p = Property { name, declarations: own.declarations.clone(), value_type: ty, flags: ro | own.read_only() | (if known { SETTLED } else { 0 }) }
+                // The first of two members that merge decides the place, and the last one the type.
+                c.place_member(mut ps, at, i, move p)
             }
             .ShorthandProperty => {
-                let ty = if c.nodes[e].type_node != 0 { c.type_of_node(c.nodes[e].type_node, 0) } else { c.declared_type(e) }
+                // Outside of a pattern, `x = 1` is an error that reads as `x: 1`.
+                let ty = if c.nodes[e].type_node != 0 { c.type_of_node(c.nodes[e].type_node, 0) } else if c.nodes[e].first != 0 { let w = if want != 0 { c.want_prop(want, name) } else { 0 }; c.mutable(c.nodes[e].first, w) } else { c.declared_type(e) }
                 let known = !c.strict_nulls && (ty == UNDEFINED || ty == NULL) && c.nodes[e].type_node == 0 && c.is_declared(ty, if c.kind(e) == .PropertyAssignment { c.nodes[e].first } else { c.nodes[e].name })
-                let p = Property { name, declarations: [e], value_type: ty, flags: ro | (if known { SETTLED } else { 0 }) }
-                // The first of two equal names decides the place, and the last one the type.
-                if at < ps.len() { if !ps[at].declarations.is_empty() && c.nodes[ps[at].declarations[0]].parent == i { p.declarations = ps[at].declarations.clone() }; ps[at] = move p } else { ps.push(move p) }
+                let p = Property { name, declarations: own.declarations.clone(), value_type: ty, flags: ro | own.read_only() | (if known { SETTLED } else { 0 }) }
+                // The first of two members that merge decides the place, and the last one the type.
+                c.place_member(mut ps, at, i, move p)
             }
             .Method => {
                 let w = if want != 0 { c.want_prop(want, name) } else { 0 }
@@ -1976,25 +2071,15 @@ fn Checker.object_type(mut c: Checker, i: u64, want: u64) -> u64 {
                 if c.full_signature(e) is .Some(sig) {
                     let ty = c.intern_type(Type { kind: .Literal, call_signatures: [sig] })
                     let p = Property { name, value_type: ty, flags: ro | (if konst { 0 } else { METHOD }) }
-                    if at < ps.len() { ps[at] = move p } else { ps.push(move p) }
+                    ps = ps.filter { q => q.name != p.name }
+                    ps.push(move p)
                     continue
                 }
                 let ty = c.intern_type(Type { kind: .Function, node: e, member_flags: [e] })
-                let p = Property { name, declarations: [e], value_type: ty, flags: ro | (if konst { 0 } else { METHOD }) }
-                if at < ps.len() { ps[at] = move p } else { ps.push(move p) }
+                c.place_member(mut ps, at, i, Property { name, declarations: [e], value_type: ty, flags: ro | (if konst { 0 } else { METHOD }) })
             }
-            .Get | .Set => {
-                if at < ps.len() && ps[at].declarations.any({ d => c.kind(d) == c.kind(e) }) {
-                    // A second one of a kind takes the place of all before it.
-                    ps[at] = Property { name, declarations: [e], flags: if c.kind(e) == .Get { READONLY } else { 0 } }
-                }
-                else if at < ps.len() {
-                    ps[at].declarations.push(e)
-                    ps[at].flags = READONLY
-                    for d in ps[at].declarations { if c.kind(d) != .Get { ps[at].flags = 0 } }
-                }
-                else { ps.push(Property { name, declarations: [e], flags: if c.kind(e) == .Get { READONLY } else { 0 } }) }
-            }
+            // Accessors decide the type of a property that they share the name with.
+            .Get | .Set => c.place_member(mut ps, at, i, Property { name, declarations: own.declarations.clone(), flags: own.read_only() }),
             _ => {}
         }
     }
@@ -2002,7 +2087,17 @@ fn Checker.object_type(mut c: Checker, i: u64, want: u64) -> u64 {
         let made = c.literal_indexes(ps, names, wide, ro)
         ix = c.joined(ix, made, bare)
     }
-    if spread { ps = c.in_order(ps) }
+    if spread {
+        // Next to a spread, an accessor is what reading it once gives.
+        if !konst {
+            for at in 0..ps.len() {
+                let p = ps[at].clone()
+                if p.declarations.is_empty() || c.nodes[p.declarations[0]].parent != i || !p.declarations.any({ d => c.kind(d) is .Get | .Set }) { continue }
+                if !p.declarations.any({ d => c.kind(d) == .Get }) { ps[at].value_type = UNDEFINED } else { ps[at].flags = p.flags & ~READONLY }
+            }
+        }
+        ps = c.in_order(ps)
+    }
     // Spreading nothing at all gives the same `{}` everywhere, which was declared nowhere.
     let bare_spread = spread && ps.is_empty() && ix.is_empty() && c.nodes[i].items.all({ e => c.kind(e) == .Spread })
     let t = c.intern_type(Type { kind: .Literal, node: if bare_spread { 0 } else { i }, properties: ps, indexes: ix, flags: if spread { FRESH | SPREAD } else { FRESH } })
@@ -2271,6 +2366,7 @@ fn Checker.tells_parameters(mut c: Checker, t: u64) -> bool { t != ANY && !c.cal
 fn Checker.sensitive(c: Checker, x: u64) -> bool {
     match c.kind(x) {
         .Arrow | .FunctionExpression | .Method => {
+            if c.kind(x) != .Arrow && (c.nodes[x].params.is_empty() || c.text_of(c.nodes[c.nodes[x].params[0]].name) != "this") && c.uses_this(x) { return true }
             for p in c.nodes[x].params { if c.nodes[p].type_node == 0 { return true } }
             c.kind(x) == .Arrow && c.kind(c.nodes[x].first) != .Block && c.sensitive(c.nodes[x].first)
         }
@@ -2278,6 +2374,35 @@ fn Checker.sensitive(c: Checker, x: u64) -> bool {
         .PropertyAssignment | .Paren | .Spread => c.sensitive(c.nodes[x].first),
         .Conditional => c.sensitive(c.nodes[x].second) || c.sensitive(c.nodes[x].third),
         _ => false,
+    }
+}
+
+/// Whether the body or a parameter of the function `f` has a `this` that is its own.
+fn Checker.uses_this(c: Checker, f: u64) -> bool {
+    let at = c.nodes[f].first_token
+    while at < c.nodes[f].end_token && c.tokens[at].text != "this" { at += 1 }
+    at < c.nodes[f].end_token && (c.reads_this(c.nodes[f].first) || c.nodes[f].params.any({ p => c.reads_this(p) }))
+}
+fn Checker.reads_this(c: Checker, x: u64) -> bool {
+    if x == 0 { return false }
+    if c.kind(x) == .This { return true }
+    if is_function(c.kind(x)) && c.kind(x) != .Arrow || c.kind(x) is .Class | .ClassExpression { return false }
+    for y in [c.nodes[x].name, c.nodes[x].first, c.nodes[x].second, c.nodes[x].third] { if c.reads_this(y) { return true } }
+    c.nodes[x].items.any({ y => c.reads_this(y) }) || c.nodes[x].params.any({ y => c.reads_this(y) })
+}
+/// Remembers what the parameter `pt` wants from the literal argument `x0`, for `this` in its members.
+fn Checker.note_literal(mut c: Checker, x0: u64, pt: u64, type_map: u64, open: Vec<u64>) {
+    let x = c.skip_parens(x0)
+    if c.kind(x) is .Object | .Array { c.memo.literal_wants.insert(x, LiteralWant { wanted: pt, type_map, open: open.clone() }) }
+}
+/// Forgets what the functions in the literal `x0` return where that depends on `this`.
+fn Checker.forget_this(mut c: Checker, x0: u64) {
+    let x = c.skip_parens(x0)
+    match c.kind(x) {
+        .Object | .Array => for e in c.nodes[x].items.clone() { c.forget_this(e) },
+        .PropertyAssignment => c.forget_this(c.nodes[x].first),
+        .Method | .Get | .FunctionExpression => if c.uses_this(x) { let _ = c.memo.returns.remove(x); c.forget(c.nodes[x].first) },
+        _ => {}
     }
 }
 
@@ -2329,6 +2454,15 @@ fn Checker.pick_overload(mut c: Checker, call: u64, sigs: Vec<Signature>, want: 
     t
 }
 fn Checker.pick_candidate(mut c: Checker, call: u64, sigs0: Vec<Signature>, want: u64) -> u64 {
+    let outer = (c.choosing, c.retrying)
+    c.choosing = false
+    c.retrying = false
+    let t = c.candidate_inner(call, sigs0, want)
+    c.choosing = outer.0
+    c.retrying = outer.1
+    t
+}
+fn Checker.candidate_inner(mut c: Checker, call: u64, sigs0: Vec<Signature>, want: u64) -> u64 {
     let sigs = c.in_call_order(sigs0)
     if sigs.len() == 1 && c.kind(call) != .Tagged && c.nodes[call].items.is_empty() && c.nodes[call].type_params.is_empty() && c.signature_type_params(sigs[0]).is_empty() { return c.signature_return(sigs[0]) }
     let fallback: Vec<Signature> = []
@@ -2344,6 +2478,7 @@ fn Checker.pick_candidate(mut c: Checker, call: u64, sigs0: Vec<Signature>, want
     }
     let last = usable.len() - 1
     if last > 0 {
+        c.choosing = true
         // With a choice, one that takes the arguments without help from `any` comes first.
         for s in usable {
             c.exact = true
@@ -2351,6 +2486,7 @@ fn Checker.pick_candidate(mut c: Checker, call: u64, sigs0: Vec<Signature>, want
             c.exact = false
             if ok { return t }
             c.forget_args(args)
+            c.retrying = true
         }
     }
     let n: u64 = 0
@@ -2400,7 +2536,14 @@ fn Checker.forget_args(mut c: Checker, args: Vec<u64>) {
         if a == 0 { continue }
         let x = c.skip_parens(a)
         if c.kind(x) is .Object | .Array { c.forget(x); c.forget(a) }
-        else if c.kind(x) is .Arrow | .FunctionExpression && c.sensitive(x) { c.forget_context(x); c.forget(a) }
+        else if c.kind(x) is .Arrow | .FunctionExpression && c.sensitive(x) {
+            // The first candidate that gives its parameters types does so for all others.
+            let given: Vec<TypeArgument> = []
+            for p in c.nodes[x].params { if c.memo.contexts.lookup(p) is .Some(t) { given.push(TypeArgument { param: p, value: t }) } }
+            c.forget_context(x)
+            c.forget(a)
+            for g in given { c.memo.contexts.insert(g.param, g.value) }
+        }
     }
 }
 
@@ -2461,6 +2604,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         i += 1
         if x == 0 || c.kind(x) == .Spread { types.push(0); continue }
         if pt == 0 { types.push(0); continue }
+        c.note_literal(x, pt, m, tps)
         if c.sensitive(x) { types.push(0); continue }
         // What a generic function before it leads to may be what the call's own functions take.
         if !generics.is_empty() && c.kind(c.skip_parens(x)) == .Call && c.nodes[c.skip_parens(x)].items.any({ e => c.sensitive(e) }) { types.push(0); continue }
@@ -2476,7 +2620,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         }
         types.push(t)
         if tps.is_empty() && force { c.ask_function(x, t, w) }
-        if !tps.is_empty() { c.infer(t, pt, tps, mut got, false) }
+        if !tps.is_empty() { t = c.fit_nested(x, t, pt, s, tps, mut got, mut adopted); c.infer(t, pt, tps, mut got, false) }
     }
     if args.len() > 0 && c.kind(args[args.len() - 1]) == .Spread && !tps.is_empty() {
         let at = args.len() - 1
@@ -2509,6 +2653,18 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
             i += 1
             if types[i - 1] == 0 || pt == 0 { continue }
             let w = c.instantiate(pt, m)
+            if c.type_kind(types[i - 1]) != .Opaque && c.type_kind(w) != .Opaque && !c.assignable(types[i - 1], w) { return (false, ANY) }
+        }
+        i = 0
+    }
+    if !tps.is_empty() && !force && c.choosing && generics.is_empty() {
+        // A candidate that doesn't take the other arguments never gets to tell functions what they are given.
+        let first = c.solve(s, tps, got, false)
+        for x in args {
+            let pt = c.param_at(ps, i)
+            i += 1
+            if x == 0 || c.kind(x) == .Spread || types[i - 1] == 0 || pt == 0 { continue }
+            let w = c.instantiate(pt, first)
             if c.type_kind(types[i - 1]) != .Opaque && c.type_kind(w) != .Opaque && !c.assignable(types[i - 1], w) { return (false, ANY) }
         }
         i = 0
@@ -2552,6 +2708,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
                 m = c.new_map(pairs)
             }
         }
+        c.note_literal(x, pt, m, tps.filter { p => !got.contains(p) })
         let w = c.instantiate(pt, m)
         // An element of the arguments that a rest parameter takes together is what their constraint says.
         if c.type_kind(pt) == .Index && tps.contains(c.types[pt].members[0]) && !c.tells_parameters(w) {
@@ -2573,13 +2730,15 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
             }
             if ss.len() > 0 { let qs = c.signature_params(ss[0]); if qs.len() < need && !qs.any({ q => has(q.flags, REST) }) { ok = false; break } }
         }
+        let told = c.retrying && c.kind(c.skip_parens(x)) is .Arrow | .FunctionExpression && c.nodes[c.skip_parens(x)].params.any({ p => c.memo.contexts.contains(p) })
         let t = c.type_of_expression(x, w)
         if force { if tps.is_empty() { c.ask_function(x, t, w) }; continue }
         if !tps.is_empty() {
             // It counts together with the other ones that a rest parameter takes.
             if c.type_kind(pt) == .Index && tps.contains(c.types[pt].members[0]) { types[i - 1] = t; late = true; c.infer_element(t, pt, tps, mut got); continue }
+            t = c.fit_nested(x, t, pt, s, tps, mut got, mut adopted)
             c.infer_lambda(x, t, pt, tps, mut got)
-            c.settle_params(x, pt, tps, m, mut got)
+            if !told { c.settle_params(x, pt, tps, m, mut got) }
         }
         else if !force && !c.assignable(t, w) { ok = false; break }
     }
@@ -2594,6 +2753,9 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
             for p in tps { if !got.contains(p) { if hints.lookup(p) is .Some(xs) { let kept = c.within_bound(s, p, xs); got.insert(p, kept) } } }
         }
         m = c.solve(s, tps, got, true)
+        // Now `this` in the members of a literal is settled too.
+        i = 0
+        for x in args { let pt = c.param_at(ps, i); i += 1; if x != 0 && pt != 0 && c.kind(c.skip_parens(x)) is .Object | .Array { c.note_literal(x, pt, m, []); c.forget_this(x) } }
         if !force {
             i = 0
             for x in args { let pt = c.param_at(ps, i); i += 1; if ok && types[i - 1] != 0 && pt != 0 && x != 0 { let w = c.instantiate(pt, m); if c.type_kind(types[i - 1]) != .Opaque && c.type_kind(w) != .Opaque && !c.assignable(types[i - 1], w) { ok = false } } }
@@ -2766,12 +2928,13 @@ fn Checker.infer_lambda(mut c: Checker, x0: u64, t: u64, pt: u64, tps: Vec<u64>,
 /// A type parameter that gave a function's parameter its type can't change any more.
 fn Checker.settle_params(mut c: Checker, x0: u64, pt: u64, tps: Vec<u64>, m: u64, mut got: Map<u64, Vec<u64>>) {
     let x = c.skip_parens(x0)
-    if !(c.kind(x) is .Arrow | .FunctionExpression) { return }
+    if !(c.kind(x) is .Arrow | .FunctionExpression | .Method) { return }
     let sigs = c.call_signatures(c.non_null(pt))
     if sigs.len() != 1 { return }
-    let ps = c.signature_params(sigs[0])
+    let ps = [p.clone() for p in c.signature_params(sigs[0]) if p.name != "this"]
     let i: u64 = 0
     for q in c.nodes[x].params.clone() {
+        if c.text_of(c.nodes[q].name) == "this" && c.kind(c.nodes[q].name) == .Identifier { continue }
         if i >= ps.len() { return }
         let w = ps[i].value_type
         i += 1
@@ -2850,6 +3013,40 @@ fn Checker.fit_generic(mut c: Checker, t: u64, pt0: u64, s: Signature, tps: Vec<
     for p in own { let a = c.mapped_to(k, p); args.push(if a == 0 { UNKNOWN } else { a }) }
     c.apply_args(t, args)
 }
+/// The type `t` of the argument `x0`, where generic functions in an object literal, or in what a function
+/// returns, are called the way that `pt` wants them to be.
+fn Checker.fit_nested(mut c: Checker, x0: u64, t: u64, pt0: u64, s: Signature, tps: Vec<u64>, mut got: Map<u64, Vec<u64>>, mut adopted: Vec<u64>) -> u64 {
+    let x = c.skip_parens(x0)
+    let pt = c.non_null(pt0)
+    if tps.contains(pt) { return t }
+    if c.kind(x) == .Object && c.type_kind(t) == .Literal && c.types[t].node == x {
+        let v = c.types[t].clone()
+        let changed = false
+        for i in 0..v.properties.len() {
+            let p = v.properties[i].clone()
+            if p.declarations.len() != 1 || !(c.kind(p.declarations[0]) is .PropertyAssignment | .ShorthandProperty) { continue }
+            let want = c.want_prop(pt, p.name)
+            if want == 0 { continue }
+            let own = c.prop_raw(p)
+            let e = c.nodes[p.declarations[0]].first
+            let made = if c.waits(own, want, tps) { c.fit_generic(own, want, s, tps, mut got, mut adopted) } else if e != 0 { c.fit_nested(e, own, want, s, tps, mut got, mut adopted) } else { own }
+            if made != own { v.properties[i].value_type = made; changed = true }
+        }
+        return if changed { c.intern_type(move v) } else { t }
+    }
+    if c.kind(x) is .Arrow | .FunctionExpression && c.nodes[x].type_node == 0 && c.nodes[x].type_params.is_empty() && !has(c.nodes[x].flags, ASYNC | STAR) {
+        let e = c.only_return(x)
+        if e == 0 || !(c.kind(c.skip_parens(e)) is .Object | .Arrow | .FunctionExpression) { return t }
+        let .Some(mine) = c.only_signature(t) else { return t }
+        let .Some(theirs) = c.only_signature(pt) else { return t }
+        let own = c.signature_return(mine.0)
+        let made = c.fit_nested(e, own, c.signature_return(theirs.0), s, tps, mut got, mut adopted)
+        if made == own { return t }
+        let params = c.signature_params(mine.0)
+        return c.intern_type(Type { kind: .Literal, call_signatures: [Signature { params, return_type: made }] })
+    }
+    t
+}
 fn Checker.has_this_param(mut c: Checker, t: u64, p: u64) -> bool {
     let m = c.new_map([TypeArgument { param: p, value: ANY }])
     let one = c.instantiate(t, m)
@@ -2882,6 +3079,7 @@ fn Checker.step_members(mut c: Checker, x: u64, pt: u64, s: Signature, tps: Vec<
             if is_unit(c.type_kind(own)) && c.wants_literal(want, own) { c.regular(own) } else { c.mutable(v, w) }
         }
         c.infer(t, want, tps, mut got, false)
+        c.settle_params(v, want, tps, m, mut got)
     }
 }
 
@@ -3025,14 +3223,19 @@ fn Checker.at_top(mut c: Checker, s: Signature, p: u64) -> bool {
     true
 }
 /// Whether another argument of `call` gives candidates for a type parameter that the one at `at` is for.
-fn Checker.shares_type_params(mut c: Checker, call: u64, at: u64, s: Signature) -> bool {
+fn Checker.shares_type_params(mut c: Checker, call: u64, at: u64, s: Signature, inner: bool) -> bool {
     let ps = c.signature_params(s)
     let own: Vec<u64> = []
-    c.named_type_params(c.param_syntax(ps, at), mut own)
+    // What an inner function is part of is the result of the argument.
+    let syntax = c.param_syntax(ps, at)
+    if inner && c.kind(c.skip_parens(c.nodes[call].items[at])) is .Arrow | .FunctionExpression && c.kind(syntax) == .FunctionType { syntax = c.nodes[syntax].type_node }
+    c.named_type_params(syntax, mut own)
     let args = c.nodes[call].items.clone()
     for i in 0..args.len() {
         let x = args[i]
         if i == at || c.sensitive(x) || c.kind(x) == .Null || c.kind(x) == .Identifier && c.text_of(x) == "undefined" { continue }
+        // A literal is told apart from an inner function without asking what that returns.
+        if inner && c.kind(c.skip_parens(x)) is .Arrow | .FunctionExpression && c.nodes[c.skip_parens(x)].type_node == 0 && is_literal(c.kind(c.skip_parens(c.only_return(c.skip_parens(x))))) { continue }
         let other: Vec<u64> = []
         c.named_type_params(c.param_syntax(ps, i), mut other)
         if other.any({ p => own.contains(p) }) { return true }
