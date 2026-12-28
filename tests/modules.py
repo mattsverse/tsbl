@@ -707,6 +707,10 @@ case('attribute requirements separate exports and reject unmatched imports', {
      roots=('types.d.ts', 'main.ts'), prints=['typeof import("*.asset", { with: { type: "css" } })'])
 
 
+case('type-only exports retain their declaration spaces in an import conflict', {
+    'values.ts': 'function A(){} interface B{} export type {A,B};',
+    'main.ts': 'import {A,B} from "./values"; namespace A{export const x=1;} namespace B{export const x=2;}',
+}, BUNDLER, ['main.ts(1,9): TS2440'])
 case('named exports from shorthand modules propagate through barrels', {
     'decls.d.ts': 'declare module "legacy";',
     'adapter.ts': 'export {run as execute} from "legacy";',
