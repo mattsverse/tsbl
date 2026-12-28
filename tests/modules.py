@@ -280,6 +280,13 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+case('default exports distinguish cyclic values, deferred reads and aliases', {
+    'a.ts': "import D from './a'; export default { mixins:[D] };",
+    'b.ts': "import D from './b'; export default { fn:()=>D };",
+    'c.ts': "import D from './c'; export default D;",
+}, BUNDLER, ['a.ts(1,22): TS7022', 'c.ts(1,8): TS2303', 'c.ts(1,22): TS2303'],
+    roots=('a.ts', 'b.ts', 'c.ts'))
+
 case('nonempty object after a heritage comma still needs a class body', {
     'main.ts': 'class A{}class C extends A, { x=1 }\n',
 }, [], ['main.ts(2,1): TS1005'])
