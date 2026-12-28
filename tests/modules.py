@@ -280,6 +280,16 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+for module in ('es2015', 'es2020', 'es2022'):
+    case(f'quoted import and export names in {module}', {
+        'main.ts': 'const x=1; export {x as "a"};\nimport {"a" as y} from "./main";\n'
+                   'export {"a" as "b"} from "./main";\nexport * as "c" from "./main";',
+    }, ['--module', module], [] if module == 'es2022' else [
+        'main.ts(1,25): TS18057', 'main.ts(2,9): TS18057', 'main.ts(3,9): TS18057',
+        'main.ts(3,16): TS18057', 'main.ts(4,13): TS18057',
+    ])
+
+
 case('default exports distinguish cyclic values, deferred reads and aliases', {
     'a.ts': "import D from './a'; export default { mixins:[D] };",
     'b.ts': "import D from './b'; export default { fn:()=>D };",
