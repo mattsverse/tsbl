@@ -303,14 +303,54 @@ priv fn Checker.parameter_name(c: Checker, x: u64) -> str {
     if n.kind == .ArrayBinding { "[$contents]" } else if contents.is_empty() { "{}" } else { "{ $contents }" }
 }
 
+/// Padding an object initializer requires the types of its missing defaults.
+/// A sibling read during that step depends on the very shape being built.
+/// Calls resolve their argument types provisionally before this step.
+priv fn Checker.padding_reads(c: Checker, expr: u64, siblings: Map<str, u64>, mut cycles: Set<u64>) {
+    let todo: Vec<u64> = [expr]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        if x == 0 { continue }
+        let n = c.n[x]
+        if n.kind is .Function | .Class | .Call | .New { continue }
+        if n.kind == .Identifier && siblings.lookup(n.s) is .Some(id) {
+            cycles.insert(id)
+            continue
+        }
+        todo.append_cloned(c.children(x))
+    }
+}
+
+priv fn Checker.padded_default(mut c: Checker, expr: u64, siblings: Map<str, u64>) -> u64 {
+    let n = c.node(c.unparenthesized(expr))
+    if n.kind != .Call || siblings.is_empty() { return c.widen(c.peek(expr, 0)) }
+    // A provisional any directly supplied to a generic signature contributes
+    // no inference candidate. Inside an array it still gives an any element.
+    let saved: Vec<(u64,u64)> = []
+    for arg in n.xs {
+        let value = c.n[c.unparenthesized(arg)]
+        if value.kind != .Identifier || !siblings.contains(value.s) { continue }
+        let id = c.find_val(value.s)
+        if id == 0 || c.syms[id].kind != .Parameter || c.syms[id].ty != ANY { continue }
+        saved.push((id, c.syms[id].ty))
+        c.syms[id].ty = UNKNOWN
+    }
+    let ty = c.widen(c.peek(expr, 0))
+    for (id, original) in saved { c.syms[id].ty = original }
+    ty
+}
+
 /// A default on a binding makes the corresponding property optional.
 /// Only add it from the pattern when the initializer has no such field.
 priv fn Checker.object_parameter(mut c: Checker, q: Node) -> u64 {
     let source = c.peek(q.b, 0)
     if !c.is_k(source, .Object) { return source }
     let result = c.t(source)
+    let siblings: Map<str,u64> = Map.new()
+    let cycles: Set<u64> = Set.new()
     for id in c.n[q.c].xs.clone() {
         let item = c.node(id)
+        if c.n[item.a].kind == .BindingIdentifier { siblings.insert(c.n[item.a].s.clone(), id) }
         if item.b == 0 || item.c != 0 || has(item.fl, REST) { continue }
         let present = for i in 0..result.ps.len() {
             if result.ps[i].name != item.s { continue }
@@ -318,10 +358,19 @@ priv fn Checker.object_parameter(mut c: Checker, q: Node) -> u64 {
             break true
         } else { false }
         if !present {
-            let ty = c.widen(c.peek(item.b, 0))
+            c.padding_reads(item.b, siblings, mut cycles)
+            let ty = c.padded_default(item.b, siblings)
             if c.options.strict_nulls { ty = c.union([ty, UNDEF]) }
             result.ps.push(Prop { name: item.s.clone(), ty, fl: OPT })
         }
+    }
+    for id in cycles.items_view() {
+        let item = c.node(id)
+        let binding = c.node(item.a)
+        if c.options.implicit_any {
+            c.err(binding.t, 7022, "'${binding.s}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+        }
+        for i in 0..result.ps.len() { if result.ps[i].name == item.s { result.ps[i].ty = ANY } }
     }
     c.mk(move result)
 }
