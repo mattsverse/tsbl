@@ -79,6 +79,11 @@ with (root/'src/lib_index.blood').open('w') as out:
         by_file(out, f'library_{kind}', f'The global {kind} that a library file declares, in source order.',
                 [(quoted(globals_in(file)[i]), [file]) for file in order if globals_in(file)[i]])
 
+    functions = sorted({symbol for file in order for symbol in
+                        re.findall(r'^(?:declare )?function (\w+)', global_source(file), re.M)})
+    print(f'\n/// Global functions can merge with ambient classes.\npub fn library_function(name: str) -> bool {{\n    match name {{', file=out)
+    print('        ' + ' | '.join(map(json.dumps, functions)) + ' => true,\n        _ => false,\n    }\n}', file=out)
+
 # These fragments decide which members an edition or a selected fragment supplies.
 pieces = {p.name[4:-5] for p in lib.glob('lib.es*.*.d.ts') if '.full.' not in p.name}
 
