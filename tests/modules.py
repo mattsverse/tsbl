@@ -22,6 +22,16 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('control flow limits are local to the function and point at its first statement', {
+    'main.ts': 'function f(b:boolean){\n  let x:string|number=1;\n' + 'if(b){}\n' * 1000 +
+               'return x;\n}\nfunction g(){\n  const a=[];\n' + 'a[0]=1;\n' * 2001 + '}',
+}, ['--strict'], ['main.ts(2,3): TS2563', 'main.ts(1006,3): TS2563'])
+
+case('control flow at the last supported depth still resolves', {
+    'main.ts': 'function f(b:boolean){ let x:string|number=1;' + 'if(b){}' * 999 +
+               'return x; } function g(){ const a=[];' + 'a.push(1);' * 2000 + '}',
+}, ['--strict'])
+
 case('JavaScript defaults widen empty arrays even with strict null checks', {
     'main.js': 'function f(a = null, b = undefined, c = []) {}',
 }, ['--checkJs', '--noImplicitAny', '--strictNullChecks'], ['main.js(1,37): TS7006'], roots=('main.js',))
