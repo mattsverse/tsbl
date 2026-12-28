@@ -14,6 +14,10 @@ with tempfile.TemporaryDirectory() as work:
                    'function twice(n: number): number { return n * 2; }\n'
                    'const x: number = twice(21);\nconsole.log(x);\n')
     run('--noEmit','main.ts')
+    run('--singleThreaded','--noEmit','main.ts')
+    run('--checkers','1','--noEmit','main.ts')
+    assert "TS6044" in run('--checkers','bad','main.ts',expected=1).stderr
+    assert "Unsupported checker count" in run('--checkers','2','main.ts',expected=1).stderr
     assert not out.exists()
     streamed=run('--stdout','main.ts').stdout
     assert not out.exists()
