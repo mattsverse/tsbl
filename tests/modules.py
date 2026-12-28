@@ -61,6 +61,13 @@ case('control flow at the last supported depth still resolves', {
                'return x; } function g(){ const a=[];' + 'a.push(1);' * 2000 + '}',
 }, ['--strict'])
 
+for flag in ['true', 'false']:
+    case(f'JavaScript base defaults retain their origin under noImplicitAny={flag}', {
+        'lib.d.ts': 'export declare class Base<T={}, U=unknown, V=string> { t:T; u:U; v:V }',
+        'sub.js': 'import {Base} from "./lib";export class Sub extends Base {}',
+        'main.ts': 'import {Sub} from "./sub";\ndeclare let s:Sub;\ns.t.x;\ns.u.x;\ns.v.x;',
+    }, ['--allowJs', '--noImplicitAny', flag], ['main.ts(5,5): TS2339'])
+
 case('JavaScript defaults widen empty arrays even with strict null checks', {
     'main.js': 'function f(a = null, b = undefined, c = []) {}',
 }, ['--checkJs', '--noImplicitAny', '--strictNullChecks'], ['main.js(1,37): TS7006'], roots=('main.js',))
