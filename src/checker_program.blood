@@ -309,6 +309,7 @@ priv fn Checker.requires_extension(mut c: Checker, n: Node, file: tsbl.modules.F
 // Re-exports point at the defining scope. Iteration terminates when all names
 // have propagated, including through cycles of export-star declarations.
 priv fn Checker.link_exports(mut c: Checker, files: Vec<tsbl.modules.File>, mut units: Vec<Unit>) {
+    c.bind_assigned_members(files, mut units)
     let changed = true
     while changed {
         changed = false
@@ -515,7 +516,7 @@ priv fn Checker.link_namespace(mut c: Checker, symbol: u64, unit: Unit, display:
     c.namespace_scopes.insert(symbol, shared)
     c.relink()
     c.namespace_paths.insert(symbol, "\"$display\"")
-    c.syms[symbol].ty = c.mk(Ty { kind: .Object, ps: move props, name: "typeof import(\"$display\")" })
+    c.syms[symbol].ty = c.namespace_object(unit, display, move props)
 }
 
 /// Exported constants stay readonly through aliases. Other bindings are
@@ -749,7 +750,9 @@ priv fn Checker.link_import(mut c: Checker, n: Node, file: tsbl.modules.File, un
                 if !units[target].export_assignment || units[target].commonjs { c.missing_import(b.a, spec, remote, units[target].export_assignment) }
             } else if remote == "default" && (n.kind != .ReExport || b.a == 0) { c.err(b.t, 1192, "Module '\"$display\"' has no default export.") }
             else if units[target].export_assignment && !units[target].commonjs && units[target].exports.lookup("default") == .Some(remote.clone()) { c.report_assigned_import(b.a, remote, spec) }
-            else if c.link_assigned_member(b, units[target], display) {
+            else if n.kind == .ReExport && !c.finished_units.contains(target) && c.module_value(units[target], display) == ANY {
+                // A cycle of files leads back here before the value is known.
+            } else if c.link_assigned_member(if n.kind == .ReExport { c.find_val("@member:$binding") } else { c.find_val(b.s) }, b, units[target], display) {
                 if units[target].commonjs { c.n[binding].fl = c.n[binding].fl | PURE_VALUE }
             } else { c.missing_member(b.a, spec, units[target]) }
             continue
@@ -898,7 +901,7 @@ priv fn Checker.star_conflicts(mut c: Checker, i: u64, file: tsbl.modules.File, 
             let scope = units[target].origins.lookup(name) ?? units[target].scope
             let local = units[target].exports.lookup(name) ?? ""
             if prior.lookup(name) is .Some(previous) {
-                if previous.0 != scope || previous.1 != local {
+                if !c.same_export(previous.0, previous.1, scope, local) {
                     c.err(n.t, 2308, "Module \"${previous.2}\" has already exported a member named '$name'. Consider explicitly re-exporting to resolve the ambiguity.")
                 }
             } else { prior.insert(name.clone(), (scope, local.clone(), spec.clone())) }
@@ -906,19 +909,27 @@ priv fn Checker.star_conflicts(mut c: Checker, i: u64, file: tsbl.modules.File, 
     }
 }
 
-priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>, mut seen: Set<u64>) {
+pub fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>, mut seen: Set<u64>) {
+    let whole = std.mem.replace(mut c.whole_module, false)
     if !seen.insert(i) { return }
-    for x in units[i].statements {
+    let reads = if c.open_modules.is_empty() { Set.new() } else { c.export_reads(units[i].start) }
+    for x in c.load_order(units[i]) {
         if (c.n[x].kind is .Import | .ReExport) && c.n[x].a != 0 {
             let spec = unquote(c.at(c.n[x].a))
-            if files[i].target(spec, c.tok[c.n[x].a].start - files[i].offset) is .Some(other) { c.visit_unit(other, files, units, mut seen) }
-            else if c.ambient_units.lookup(spec) is .Some(providers) {
+            if files[i].target(spec, c.tok[c.n[x].a].start - files[i].offset) is .Some(other) {
+                let listed = c.lists_assigned(x, units[i], units[other])
+                if listed && whole { c.open_modules.insert(units[i].start) }
+                let needed = listed || c.n[x].xs.any({ b => reads.contains(b) })
+                c.visit_dependency(other, Load { needed, whole: c.loads_whole(x) }, files, units, mut seen)
+                c.settle_members(x, units[i], units[other])
+            } else if c.ambient_units.lookup(spec) is .Some(providers) {
                 // A bare module can be supplied by several global declaration files.
                 // Finish their merged namespaces before copying the imported value.
                 for other in providers { c.visit_unit(other, files, units, mut seen) }
             }
         }
     }
+    c.open_modules.remove(units[i].start)
     // Inline import queries also need initialized values and namespace
     // bodies, even when there is no corresponding import statement.
     for x in units[i].import_types {
@@ -926,18 +937,21 @@ priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>
         let token = if c.at(t) == "typeof" { t+3 } else { t+2 }
         let spec = unquote(c.at(token))
         if files[i].target(spec, c.tok[token].start - files[i].offset) is .Some(other) {
-            c.visit_unit(other, files, units, mut seen)
+            c.visit_dependency(other, Load { needed: reads.contains(x), whole: true }, files, units, mut seen)
             // A bare typeof import refers to the module namespace. Materialize
             // it after visiting the dependency so inferred exports are ready.
             if c.at(t) == "typeof" && c.at(c.import_end(t+1)) != "." && !units[other].export_assignment && units[other].scope != 0 {
                 let display = module_label(units[other].path)
-                let value = c.mk(Ty { kind: .Object, ps: c.export_props(units[other]), name: "typeof import(\"$display\")" })
+                let value = c.namespace_object(units[other], display, c.export_props(units[other]))
                 c.inline_namespaces.insert(x, value)
             }
         }
     }
     for t in units[i].loads {
-        if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) { c.visit_unit(other, files, units, mut seen) }
+        if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) {
+            let needed = reads.items_view().any({ x => c.n[x].kind == .StringLiteral && c.n[x].t == t })
+            c.visit_dependency(other, Load { needed, whole: true }, files, units, mut seen)
+        }
     }
     for t in units[i].dynamic_imports {
         if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) && !c.reaches_open(other, files, units, seen) {
@@ -965,6 +979,7 @@ priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>
     c.plain = units[i].plain
     defer { c.plain = false }
     if units[i].skip { c.quiet += 1 }
+    c.file_quiet = if units[i].skip { 1 } else { 0 }
     c.jsx = files[i].path.ends_with(".tsx") || c.js
     if c.jsx { c.setup_jsx(files[i], units) }
     c.star_conflicts(i, files[i], units)
@@ -1249,10 +1264,9 @@ priv fn check_in_order(files: Vec<tsbl.modules.File>, options: Options, first: u
         }
     }
     if first < files.len() { c.visit_unit(first, files, units, mut seen) }
-    for i in 0..files.len() {
+    for index in c.check_sequence(units, options.check_order is .Reverse | .TypesFirst) {
         // Type queries first visit source files in reverse order. Diagnostics
         // are sorted back into source order after all files have been visited.
-        let index = if options.check_order is .Reverse | .TypesFirst { files.len() - 1 - i } else { i }
         c.visit_unit(index, files, units, mut seen)
     }
     c.settle_references()
@@ -1279,17 +1293,10 @@ priv fn Checker.check_module_marker(mut c: Checker, statements: Vec<u64>) {
 
 /// A named import of the value that `export =` assigns.
 /// Imports a property of the value that a module assigns to its exports. Returns whether there is one.
-priv fn Checker.link_assigned_member(mut c: Checker, binding: Node, unit: Unit, display: str) -> bool {
+priv fn Checker.link_assigned_member(mut c: Checker, id: u64, binding: Node, unit: Unit, display: str) -> bool {
     if !unit.export_assignment { return false }
-    let id = c.find_val(binding.s)
-    if id == 0 || c.syms[id].kind != .Import { return false }
-    let whole = c.module_value(unit, display)
-    if whole == ANY { return false }
-    // A named import has to exist on every possible export assignment.
-    // Property lookup alone also returns partial members of a union.
-    let key = unquote(c.at(binding.a))
-    if c.is_k(whole, .Union) && c.parts(whole).any({ part => c.prop(part, key).is_none() }) { return false }
-    let .Some(field) = c.prop(whole, key) else { return false }
+    if id == 0 || !(c.syms[id].kind is .Import | .Export) { return false }
+    let .Some(field) = c.assigned_member(unit, display, unquote(c.at(binding.a))) else { return false }
     c.syms[id].ty = field.ty
     c.relink()
     true

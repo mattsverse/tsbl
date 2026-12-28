@@ -1,0 +1,204 @@
+namespace tsbl.checker
+
+/// A named re-export of a property of the value that a CommonJS file assigns
+/// to `module.exports`. The property is only known once that value is.
+priv struct AssignedMember {
+    /// Where the file that assigns the value starts.
+    owner: u64
+    key: str
+}
+
+/// How a file loads another one.
+@derive(Copy)
+priv struct Load {
+    /// Whether the value that is being evaluated depends on it.
+    needed: bool
+    /// Whether it loads the module as one object, instead of some exports.
+    whole: bool
+}
+
+priv fn assigned_value(unit: Unit) -> bool { unit.commonjs && unit.export_assignment }
+
+/// Give every re-export of a property of `module.exports` a symbol of its own,
+/// before other files copy the exports. A type of the same name keeps its
+/// meaning, because the property only supplies a value.
+pub fn Checker.bind_assigned_members(mut c: Checker, files: Vec<tsbl.modules.File>, mut units: Vec<Unit>) {
+    if !units.any({ unit => assigned_value(unit) }) { return }
+    for i in 0..units.len() {
+        let bound = false
+        for x in units[i].statements.clone() {
+            let n = c.node(x)
+            if n.kind != .ReExport || n.c != 0 || n.xs.is_empty() { continue }
+            let .Some(target) = files[i].target(unquote(c.at(n.a)), c.tok[n.a].start - files[i].offset) else { continue }
+            if !assigned_value(units[target]) { continue }
+            for b in n.xs {
+                let item = c.node(b)
+                let key = unquote(c.at(item.a))
+                if key == "default" || units[target].exports.contains(key) { continue }
+                let scope = units[i].scope
+                let local = units[i].exports.lookup(item.s) ?? ""
+                if units[i].origins.contains(item.s) || c.sc[scope].vals.contains(local) { continue }
+                let binding = "@member:$b"
+                let old = c.cur
+                c.cur = scope
+                let id = c.declare(binding, .Export, ANY, x, item.t)
+                c.cur = old
+                if c.sc[scope].types.lookup(local) is .Some(ty) { c.sc[scope].types.insert(binding.clone(), ty) }
+                c.assigned_members.insert(id, AssignedMember { owner: units[target].start, key })
+                units[i].exports.insert(item.s.clone(), binding)
+                if c.at(n.t+1) == "type" || has(item.fl, TYPE_EXPORT) { units[i].type_exports.insert(item.s.clone()) }
+                bound = true
+            }
+        }
+        if bound { units[i].exports = c.source_order(units[i]) }
+    }
+}
+
+/// The exports of a file in the order of their declarations.
+priv fn Checker.source_order(c: Checker, unit: Unit) -> Map<str, str> {
+    let names = unit.exports.keys()
+    names.sort_by { a, b => std.Ord.cmp(c.export_position(unit, a), c.export_position(unit, b)) }
+    let ordered: Map<str, str> = Map.new()
+    for name in names { ordered.insert(name.clone(), unit.exports.lookup(name) ?? "") }
+    ordered
+}
+
+priv fn Checker.export_position(c: Checker, unit: Unit, name: str) -> u64 {
+    let scope = c.sc[unit.origins.lookup(name) ?? unit.scope]
+    let local = unit.exports.lookup(name) ?? ""
+    let id = scope.vals.lookup(local) ?? scope.types.lookup(local) ?? 0
+    if id == 0 { std.u64.MAX } else { c.syms[id].pos }
+}
+
+/// The property that a CommonJS file exports by assigning an object. It has to
+/// exist on every possible value, while a lookup in a union finds partial ones.
+pub fn Checker.assigned_member(mut c: Checker, unit: Unit, display: str, key: str) -> Option<Prop> {
+    let whole = c.module_value(unit, display)
+    if whole == ANY || c.is_k(whole, .Union) && c.parts(whole).any({ part => c.prop(part, key).is_none() }) { return .None }
+    c.prop(whole, key)
+}
+
+/// Type the re-exports of `x` as soon as their source is checked. Files that
+/// are visited before the rest of this one can already read them.
+pub fn Checker.settle_members(mut c: Checker, x: u64, unit: Unit, target: Unit) {
+    if c.n[x].kind != .ReExport || !assigned_value(target) { return }
+    for b in c.n[x].xs.clone() {
+        let .Some(id) = c.sc[unit.scope].vals.lookup("@member:$b") else { continue }
+        if c.assigned_member(target, module_label(target.path), unquote(c.at(c.n[b].a))) is .Some(field) { c.syms[id].ty = field.ty }
+    }
+}
+
+/// Whether listing the properties of the module `unit` evaluates the value that
+/// another file assigns to `module.exports`, by way of the statement `x`.
+/// An alias of any other export resolves without evaluating anything.
+pub fn Checker.lists_assigned(c: Checker, x: u64, unit: Unit, target: Unit) -> bool {
+    if c.assigned_members.is_empty() { return false }
+    let n = c.n[x]
+    if n.kind == .Import {
+        return assigned_value(target) && n.xs.any({ b =>
+            c.n[b].a != 0 && c.at(c.n[b].a) != "*" && unit.exports.values_view().any({ local => local == c.n[b].s })
+        })
+    }
+    if n.kind != .ReExport || n.c != 0 { return false }
+    let names = if n.xs.is_empty() { target.exports.keys() } else { n.xs.map { b => c.n[b].s.clone() } }
+    names.any({ name =>
+        let scope = unit.origins.lookup(name) ?? unit.scope
+        c.assigned_members.contains(c.sc[scope].vals.lookup(unit.exports.lookup(name) ?? "") ?? 0)
+    })
+}
+
+/// Whether the statement `x` loads a module as one object.
+pub fn Checker.loads_whole(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if n.kind == .ReExport { return n.c != 0 }
+    n.xs.any({ b => c.n[b].a != 0 && c.at(c.n[b].a) == "*" || c.n[b].a == 0 && n.a >= 2 && c.at(n.a-2) == "require" })
+}
+
+/// The statements of a file in the order that they load other files. Nothing
+/// evaluates an unchecked file except reads of its exports. Listing those
+/// resolves the names that the file exports itself before the ones of stars.
+pub fn Checker.load_order(c: Checker, unit: Unit) -> Vec<u64> {
+    if c.assigned_members.is_empty() || !unit.skip { return unit.statements.clone() }
+    let own: Vec<u64> = []
+    let stars: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for x in unit.statements {
+        let n = c.n[x]
+        if n.kind == .ReExport && n.c == 0 { if n.xs.is_empty() { stars.push(x) } else { own.push(x) } }
+        else { rest.push(x) }
+    }
+    for x in stars { own.push(x) }
+    for x in rest { own.push(x) }
+    own
+}
+
+/// The order in which the program asks for the types of its files. With
+/// re-exported members of assigned values, the first read of a cycle decides
+/// what the others see, so unchecked modules wait until a checked file loads them.
+pub fn Checker.check_sequence(c: Checker, units: Vec<Unit>, reverse: bool) -> Vec<u64> {
+    let checked: Vec<u64> = []
+    let waiting: Vec<u64> = []
+    for i in 0..units.len() {
+        let index = if reverse { units.len() - 1 - i } else { i }
+        let unit = units[index]
+        if !c.assigned_members.is_empty() && unit.skip && unit.scope != 0 && !tsbl.modules.declaration(unit.path) { waiting.push(index) }
+        else { checked.push(index) }
+    }
+    for index in waiting { checked.push(index) }
+    checked
+}
+
+/// Visit a file that another one loads. Unless the value under evaluation
+/// needs it, the file does not see that the properties of a module are being listed.
+pub fn Checker.visit_dependency(mut c: Checker, i: u64, load: Load, files: Vec<tsbl.modules.File>, units: Vec<Unit>, mut seen: Set<u64>) {
+    c.whole_module = load.whole
+    if load.needed || c.open_modules.is_empty() { c.visit_unit(i, files, units, mut seen); return }
+    let open = std.mem.take(mut c.open_modules)
+    c.visit_unit(i, files, units, mut seen)
+    c.open_modules = move open
+}
+
+/// The type of a module namespace. It keeps its members while they are being
+/// listed, but until then they cannot be enumerated.
+pub fn Checker.namespace_object(mut c: Checker, unit: Unit, display: str, move props: Vec<Prop>) -> u64 {
+    let ty = c.mk(Ty { kind: .Object, ps: move props, name: "typeof import(\"$display\")" })
+    if c.open_modules.contains(unit.start) { c.open_namespaces.insert(ty, unit.start) }
+    ty
+}
+
+/// Whether the spread `x` copies a module whose properties are still being
+/// listed, as part of the value that the listing waits for. It finds none yet.
+pub fn Checker.spreads_open_module(c: Checker, x: u64, source: u64) -> bool {
+    if c.open_modules.is_empty() { return false }
+    let .Some(module) = c.open_namespaces.lookup(source) else { return false }
+    c.open_modules.contains(module) && c.export_reads(c.file_start).contains(x)
+}
+
+/// The nodes that determine the type of `module.exports` in the file at
+/// `start`. The bodies of functions and classes are evaluated later.
+pub fn Checker.export_reads(c: Checker, start: u64) -> Set<u64> {
+    let reads: Set<u64> = Set.new()
+    let .Some(module) = c.commonjs_files.lookup(start) else { return reads }
+    let pending: Vec<u64> = []
+    for x in module.names.lookup(WHOLE) ?? [] { pending.push(c.n[x].b) }
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        if x == 0 || !reads.insert(x) { continue }
+        let n = c.n[x]
+        if n.kind is .Function | .Class { continue }
+        // An annotation replaces the type of the initializer.
+        if n.kind == .Variable && n.a != 0 { pending.push(n.a); continue }
+        if n.kind is .As | .Satisfies { pending.push(n.b) }
+        if n.kind == .Identifier && c.sc[module.scope].vals.lookup(n.s) is .Some(id) && c.syms[id].pos >= start { pending.push(c.syms[id].node) }
+        for y in c.children(x) { pending.push(y) }
+    }
+    reads
+}
+
+/// Two re-exports of the same property are the same export.
+pub fn Checker.same_export(c: Checker, scope: u64, local: str, other_scope: u64, other: str) -> bool {
+    if scope == other_scope && local == other { return true }
+    let .Some(a) = c.assigned_members.lookup(c.sc[scope].vals.lookup(local) ?? 0) else { return false }
+    let .Some(b) = c.assigned_members.lookup(c.sc[other_scope].vals.lookup(other) ?? 0) else { return false }
+    a.owner == b.owner && a.key == b.key
+}
