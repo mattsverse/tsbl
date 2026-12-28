@@ -473,6 +473,18 @@ let item: Base.T = {n: 1};
 const invalid: number = Base.added;
 const valid: number = Base.original;""",
 }, ['--module', 'commonjs'], ['main.ts(5,7): TS2322'])
+case('an imported class needs a merged namespace to qualify a type', {
+    'db.ts': 'export default class db {} export class Linked {} export namespace Linked { export interface Data {a:string} }',
+    'main.ts': """import Db, {Linked} from "./db";
+declare let bad: Db.Data;
+function f(Db: Db.Data):void {}
+declare let good: Linked.Data;""",
+}, BUNDLER, ['main.ts(2,18): TS2702', 'main.ts(3,16): TS2702'])
+case('a JSDoc parameter cannot qualify a type through a class', {
+    'main.js': '''class A {}
+/** @param {A.Inner} a */
+function f(a){}''',
+}, ['--target', 'esnext', '--allowJs', '--checkJs'], ['main.js(2,13): TS2702'], roots=('main.js',))
 case('a plain exported function has no namespace', {
     'base.ts': 'function f() {} export = f;',
     'main.ts': """import f = require('./base');
