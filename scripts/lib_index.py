@@ -116,7 +116,7 @@ pieces = {p.name[4:-5] for p in lib.glob('lib.es*.*.d.ts') if '.full.' not in p.
 # Store each interface once, with its direct bases and property modifiers.
 def platform_type(ty):
     raw = ty.removesuffix(' | null')
-    code = {'string': 's', 'boolean': 'b', 'number': 'n'}.get(raw, 'a')
+    code = {'string': 's', 'boolean': 'b', 'number': 'n', 'DOMStringMap': 'd'}.get(raw, 'a')
     if raw != ty:
         code = code.upper()
     return code
@@ -124,6 +124,7 @@ def platform_type(ty):
 def platform_shapes(out, group):
     source = (lib / f'lib.{group}.d.ts').read_text()
     groups = defaultdict(list)
+    iterable = set()
     for name, header, body in re.findall(r'^interface (\w+)([^\n{]*)\{\n(.*?)^\}', source, re.M | re.S):
         parents = header.partition(' extends ')[2]
         bases = re.findall(r'(?:^|,\s*)(\w+)', parents)
@@ -133,6 +134,10 @@ def platform_shapes(out, group):
             code = platform_type(ty)
             flags = int(bool(ro)) + 2 * int(bool(opt))
             fields[key] = f'{key}:{code}{flags}'
+        if '[Symbol.iterator](' in body:
+            iterable.add(name)
+        for key, value in re.findall(r'^    \[\w+: (number|string)\]: (string(?: \| undefined)?);$', body, re.M):
+            fields['[' + key + ']'] = f'[{key}]:{"u" if "undefined" in value else "s"}0'
         # Web IDL can expose a different setter type from the getter type.
         # Record the read type and mark getter-only properties as readonly.
         setters = set(re.findall(r'^    set (\w+)\(', body, re.M))
@@ -140,6 +145,8 @@ def platform_shapes(out, group):
             fields[key] = f'{key}:{platform_type(ty)}{int(key not in setters)}'
         row = name + '|' + ' '.join(bases) + '| ' + ' '.join(fields.values())
         groups[name[0]].append(row)
+    print(f'\npub fn {group}_iterable(s: str) -> bool {{', file=out)
+    print('    match s {', '        ' + ' | '.join(map(json.dumps, sorted(iterable))) + ' => true,', '        _ => false,', '    }', '}', sep='\n', file=out)
     print(f'\npub fn {group}_members(s: str) -> str {{',file=out)
     print('    if s.is_empty() { return "" }\n    match s.byte(0) {',file=out)
     for prefix, rows in sorted(groups.items()):

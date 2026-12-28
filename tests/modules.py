@@ -22,6 +22,12 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('DOM dataset properties and generic CSS keys', {
+    'main.ts': 'declare let e:HTMLElement;\nconst x:string=e.dataset.title;\ne.dataset.name=42;\n'
+               'function read<K extends keyof CSSStyleDeclaration>(k:K){return e.dataset[k]}',
+}, ['--lib', 'esnext,dom', '--target', 'es2015'], ['main.ts(2,7): TS2322', 'main.ts(3,1): TS2322', 'main.ts(4,64): TS2536'])
+
+
 for module_kind in ('module', 'commonjs'):
     case(f'bundler default imports from a {module_kind} package', {
         'main.ts': 'import x from "pkg";\nx.toString();\nconst y=await import("pkg");\ny.default;',
