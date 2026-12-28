@@ -33,6 +33,14 @@ for target, errors in [
         'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
     }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
 
+case('private identifier checks are grammar diagnostics for brand tests', {
+    'main.ts': 'function f(v:any){ return #x in v; }',
+}, ['--noWrite'], ['main.ts(1,27): TS18016'], status=1)
+
+case('a syntax error suppresses grammar checks on private brand tests', {
+    'main.ts': 'const bad = ;\nfunction f(v:any){ return #x in v; }',
+}, ['--noWrite'], ['main.ts(1,13): TS1109'], status=1)
+
 case('Intl methods and symbol keys follow the selected library edition', {
     'main.ts': 'const a=new Intl.DateTimeFormat().formatToParts(); const b=Symbol.matchAll; const c=Symbol.dispose;',
 }, ['--lib', 'es2015'], ['main.ts(1,35): TS2550', 'main.ts(1,67): TS2550', 'main.ts(1,92): TS2550'])
