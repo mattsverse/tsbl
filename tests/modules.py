@@ -121,6 +121,11 @@ for flag in ['true', 'false']:
         'main.ts': 'import {Sub} from "./sub";\ndeclare let s:Sub;\ns.t.x;\ns.u.x;\ns.v.x;',
     }, ['--allowJs', '--noImplicitAny', flag], ['main.ts(5,5): TS2339'])
 
+case('a named CommonJS export retains a unique symbol used as a computed key', {
+    'lib.js': 'const sym = Symbol(); exports.S = sym;',
+    'main.js': 'const x = require("./lib.js");\nconst z = x[x.S];',
+}, ['--checkJs', '--strict', '--target', 'esnext'], ['main.js(2,11): TS7053'], roots=('main.js',))
+
 case('JavaScript defaults widen empty arrays even with strict null checks', {
     'main.js': 'function f(a = null, b = undefined, c = []) {}',
 }, ['--checkJs', '--noImplicitAny', '--strictNullChecks'], ['main.js(1,37): TS7006'], roots=('main.js',))
