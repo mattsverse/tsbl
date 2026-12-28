@@ -22,6 +22,16 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('function names require the ES2015 core declarations', {
+    'main.ts': 'class C{}; C.name;function f(){};f.name;',
+}, ['--lib', 'es5'], ['main.ts(1,14): TS2339', 'main.ts(1,36): TS2339'])
+
+case('empty DOM interfaces qualify for a library suggestion', {
+    'main.ts': 'interface Element {} interface EventTarget {} interface Node { id:number }\n'
+               'declare const e:Element & EventTarget, n:Node;\ne.textContent;\nn.textContent;',
+}, ['--lib', 'esnext'], ['main.ts(3,3): TS2812', 'main.ts(4,3): TS2339'],
+     prints=["include 'dom'"])
+
 case('control flow limits are local to the function and point at its first statement', {
     'main.ts': 'function f(b:boolean){\n  let x:string|number=1;\n' + 'if(b){}\n' * 1000 +
                'return x;\n}\nfunction g(){\n  const a=[];\n' + 'a[0]=1;\n' * 2001 + '}',
