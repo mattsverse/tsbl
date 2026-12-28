@@ -41,6 +41,11 @@ with tempfile.TemporaryDirectory() as work:
     recovered=run('--noWrite','main.ts',expected=1).stderr
     assert all(f'TS{code}' in recovered for code in (1138,2304,2322)), recovered
     assert "Parameter ':'" not in recovered, recovered
+    for malformed, count in [('class C { public {[name:string]:Value}; }', 1),
+                             ('var x = { private [x: string]: string; }', 2)]:
+        src.write_text(malformed)
+        recovered=run('--noWrite','--strict','false','main.ts',expected=1).stderr
+        assert recovered.count('error TS2693:') == count, recovered
     src.write_text("let x: number = null; class Foo { value: number; } function f(z) { return z; }")
     run('--noEmit','--strict','false','main.ts')
     for flag, code in [('--strictPropertyInitialization',2564),('--strictNullChecks',2322),('--noImplicitAny',7006)]:
