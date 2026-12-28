@@ -22,6 +22,16 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('an alias collision across namespaces points to the local binding in each file', {
+    'a.ts': 'namespace Base { export interface T{} }\nnamespace N {export import V = Base.T}',
+    'b.ts': 'namespace N {export type V = string}',
+}, [], ['a.ts(2,28): TS2300', 'b.ts(1,26): TS2300'], roots=('a.ts', 'b.ts'))
+
+case('a value import can share a name with a type in another namespace body', {
+    'a.ts': 'namespace Base {export const value=1} namespace N {export import V = Base.value;}',
+    'b.ts': 'namespace N {export type V = string}',
+}, [], roots=('b.ts', 'a.ts'))
+
 case('an interface alone can merge with a global class', {
     'main.ts': 'class Promise<T>{}',
 }, ['--target', 'es2015', '--lib', 'es5', '--skipLibCheck'])
