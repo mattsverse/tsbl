@@ -280,6 +280,11 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+case('invalid class and module names recover without declaring those names', {
+    'main.ts': 'class void {}\ndeclare module `M` {}\n',
+}, ['--noWrite'], ['main.ts(1,7): TS1005', 'main.ts(2,1): TS2304',
+    'main.ts(2,9): TS2591', 'main.ts(2,16): TS1443'], status=1)
+
 for module in ('es2015', 'es2020', 'es2022'):
     case(f'quoted import and export names in {module}', {
         'main.ts': 'const x=1; export {x as "a"};\nimport {"a" as y} from "./main";\n'
