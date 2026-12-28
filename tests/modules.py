@@ -294,6 +294,14 @@ case('invalid class and module names recover without declaring those names', {
 }, ['--noWrite'], ['main.ts(1,7): TS1005', 'main.ts(2,1): TS2304',
     'main.ts(2,9): TS2591', 'main.ts(2,16): TS1443'], status=1)
 
+case('for await needs both a module and a supported target', {
+    'main.ts': 'for await (const x of [1]) {}',
+}, ['--target', 'es2015', '--module', 'es2022'], ['main.ts(1,5): TS1431', 'main.ts(1,5): TS1432'])
+
+case('top-level module reparsing distinguishes calls from await operators', {
+    'main.ts': 'export {};\nawait 1;\nawait (1);\nawait [1];\nawait\n 2;',
+}, ['--target', 'es2015', '--module', 'es2022'], ['main.ts(2,1): TS1378'])
+
 case('declaration syntax allows await bindings and quoted exports', {
     'main.d.ts': 'declare const await:any; declare class C extends await {} export { C as "a" };',
     'other.ts': 'const x=1; export {x as "a"};',
