@@ -1,0 +1,237 @@
+/// Whether names that differ only in case are one file, and the diagnostics for programs that mix
+/// them. Ported from `getProcessedFiles` in `internal/compiler/filesparser.go` and
+/// `internal/compiler/includeprocessor.go`.
+namespace tsbl.modules
+
+/// `path` in the case that all spellings of it share. Like the compiler, this keeps `İ`, which has
+/// no single lowercase letter.
+pub fn fold_case(path: str) -> str {
+    if !path.contains("İ") { return path.lower() }
+    let parts: Vec<str> = []
+    for part in path.split("İ") { parts.push(part.lower()) }
+    std.text.join(parts, "İ")
+}
+
+/// What identifies the file at an absolute `path`.
+pub fn path_key(path: str, case_sensitive: bool) -> str { if case_sensitive { path.clone() } else { fold_case(path) } }
+
+/// Whether the disk that holds `path` tells names apart by case. Assumes that it does if `path`
+/// does not exist or has no letters.
+pub fn disk_case_sensitive(path: str) -> bool needs { std.sys.Fs } {
+    let swapped = if path.lower() == path { path.upper() } else { path.lower() }
+    if swapped == path { return true }
+    let one = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return true }
+    let other = std.sys.Fs.lstat(swapped) catch { std.sys.IoError { .. } => return true }
+    one.inode != other.inode || one.inode_hi != other.inode_hi || one.dev != other.dev
+}
+
+/// Finds `path` below `root` with the wanted case sensitivity. Returns it as the disk spells it, or
+/// an empty path if there is no such entry. Paths outside `root` are left to the disk.
+priv fn disk_spelling(root: str, cwd: str, case_sensitive: bool, path: str) -> str needs { std.sys.Fs } {
+    let full = if path.starts_with("/") { std.path.normalize(path) } else { child(cwd, path) }
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    if !full.starts_with(prefix) || full.len() == prefix.len() { return path.clone() }
+    let at = root.clone()
+    let rest = full[prefix.len()..full.len()].clone()
+    for part in rest.split("/") {
+        let entries = std.sys.Fs.list(at) catch { std.sys.IoError { .. } => return "" }
+        let name = ""
+        for entry in entries {
+            if entry.name == part { name = entry.name.clone(); break }
+            if !case_sensitive && name.is_empty() && fold_case(entry.name) == fold_case(part) { name = entry.name.clone() }
+        }
+        if name.is_empty() { return "" }
+        at = std.path.join(at, name)
+    }
+    at
+}
+
+priv fn found_spelling(root: str, cwd: str, case_sensitive: bool, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = disk_spelling(root, cwd, case_sensitive, path)
+    if found.is_empty() { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    found
+}
+
+/// A file system that looks up names below `root` with the given case sensitivity, for projects
+/// that assume another one than the disk has. It reads a directory for every part of a path.
+pub layer CasedFs(move root: str, move cwd: str, case_sensitive: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(found_spelling(root, cwd, case_sensitive, path)?)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(found_spelling(root, cwd, case_sensitive, path)?)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(found_spelling(root, cwd, case_sensitive, dir)?)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(found_spelling(root, cwd, case_sensitive, path)?)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        let found = disk_spelling(root, cwd, case_sensitive, path)
+        !found.is_empty() && std.sys.Fs.exists(found)?
+    }
+    ..
+}
+
+/// How the program reaches a file, in the order in which the compiler follows them from one file.
+/// `Augment` stands for `declare module "name"`, and `Expression` for an import that is no statement.
+@derive(std.Eq, std.Ord, Copy)
+priv enum Reach { Root, Automatic, Path, Types, Helpers, Runtime, Statement, Expression, Augment }
+
+/// One reason why a file is in the program. `path` is absolute and spells the file as this reason
+/// does. `name` is the text that names it in the file `from`, at `start`.
+priv struct Inclusion { from: u64 = 0, target: u64, path: str, reach: Reach, name: str, start: u64 = 0 }
+
+priv fn Inclusion.placed(i: Inclusion) -> bool {
+    i.reach != .Root && i.reach != .Automatic && i.reach != .Helpers && i.reach != .Runtime
+}
+
+/// Two spellings of the file `key`: `first` was in the program before the inclusion `by` came.
+priv struct Clash { key: str, first: str, by: u64, already: bool }
+
+/// A path without its root, because drives may be written in either case.
+priv fn rootless(o: Resolution, path: str) -> str {
+    let rest = if o.root.is_empty() || !path.starts_with("${o.root}/") { path.clone() } else { path[o.root.len()..path.len()].clone() }
+    if !o.root.is_empty() && drive(rest) { rest[3..rest.len()].clone() } else { rest }
+}
+
+/// Whether a path below the virtual root starts with a drive, as `/C:/`.
+priv fn drive(path: str) -> bool {
+    path.len() >= 4 && path.byte(2) == ':' && path.byte(3) == '/' && std.text.ascii_lower(path.byte(1)) >= 'a' && std.text.ascii_lower(path.byte(1)) <= 'z'
+}
+
+/// The volume of an absolute path: a drive below the virtual root, or `/`.
+pub fn volume(root: str, path: str) -> str {
+    if root.is_empty() || !path.starts_with("$root/") { return "/" }
+    let rest = path[root.len()..path.len()]
+    if drive(rest) { rest[1..3].clone() } else { "/" }
+}
+
+/// Lists all inclusions of a program: those that the queue noted, then the imports.
+priv fn inclusions(queue: Queue, files: Vec<File>, uses: Vec<Import>, r: Resolver) -> Vec<Inclusion> {
+    let out = queue.inclusions.clone()
+    for use in uses {
+        let .Some(target) = use.target else { continue }
+        let text = files[use.file].text
+        let start = use.spec.start
+        let reach: Reach = match use.spec.role {
+            .Augmentation => .Augment,
+            .Call | .Require | .ImportType => .Expression,
+            _ => .Statement,
+        }
+        out.push(Inclusion { from: use.file, target, path: r.absolute(use.found), reach, name: text[start..start+use.spec.text.len()+2].clone(), start })
+    }
+    out
+}
+
+/// Follows the inclusions depth first, as the compiler does, which decides the spelling that a
+/// program uses for a file. Renames the files accordingly and reports the other spellings.
+fn Resolver.casing_issues(mut r: Resolver, o: Resolution, mut queue: Queue, mut files: Vec<File>, uses: Vec<Import>, traits: Vec<Traits>) -> Vec<Issue>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = inclusions(queue, files, uses, r)
+    let pending: Vec<u64> = []
+    let below: Vec<Vec<u64>> = []
+    for _ in files { below.push([]) }
+    for i in 0..all.len() {
+        if all[i].reach == .Root || all[i].reach == .Automatic { pending.push(i) } else { below[all[i].from].push(i) }
+    }
+    for list in mut below { list.sort_by { a, b => if all[a].reach == all[b].reach { std.Ord.cmp(a, b) } else { std.Ord.cmp(all[a].reach, all[b].reach) } } }
+    pending.reverse()
+    let reasons: Map<str, Vec<u64>> = Map.new()
+    let names: Map<str, str> = Map.new()
+    // On a case-sensitive disk, the first of the files whose names differ only in case.
+    let similar: Map<str, str> = Map.new()
+    let clashes: Vec<Clash> = []
+    while (try pending.pop()).ok() is .Some(i) {
+        let item = all[i]
+        let source = queue.sources.contains(item.target)
+        let path = if source { queue.full[item.target].clone() } else { item.path.clone() }
+        let key = path_key(path, o.case_sensitive)
+        let known = reasons.lookup(key) ?? []
+        known.push(i)
+        reasons.insert(key.clone(), move known)
+        let earlier = names.lookup(key)
+        let other = key.clone()
+        if earlier.is_none() {
+            names.insert(key.clone(), path.clone())
+            if o.case_sensitive {
+                let folded = fold_case(key)
+                if similar.lookup(folded) is .Some(first) { earlier = .Some(first.clone()); other = first.clone() } else { similar.insert(move folded, path.clone()) }
+            }
+            // Another copy of a package leads nowhere, because the first one stands for it.
+            if key == path_key(queue.full[item.target], o.case_sensitive) {
+                let list = below[item.target]
+                for j in 0..list.len() { pending.push(list[list.len() - 1 - j]) }
+            }
+        }
+        let .Some(first) = earlier else { continue }
+        if o.case_sensitive && other == key || !o.case_sensitive && (!o.consistent_casing || rootless(o, first) == rootless(o, path)) { continue }
+        let referenced = (reasons.lookup(other) ?? []).any({ j => all[j].reach != .Root && all[j].reach != .Automatic })
+        let root = item.reach == .Root || item.reach == .Automatic
+        clashes.push(Clash { key: other, first, by: i, already: root && referenced })
+    }
+    for id in 0..files.len() {
+        let .Some(name) = names.lookup(path_key(queue.full[id], o.case_sensitive)) else { continue }
+        if name == queue.full[id] { continue }
+        let shown = if files[id].path.starts_with("/") { name.clone() } else { std.path.relative(r.cwd, name) }
+        queue.full[id] = name
+        queue.paths[id] = shown.clone()
+        let ending = if files[id].mapped is .Some(m) { files[id].path[m.path.len()..files[id].path.len()].clone() } else { "" }
+        if files[id].mapped is .Some(m) { files[id].mapped = .Some(Mapped { path: shown.clone(), ..m.clone() }) }
+        files[id].path = "$shown$ending"
+    }
+    let unplaced: Vec<Issue> = []
+    for clash in clashes {
+        let list = (reasons.lookup(clash.key) ?? []).clone()
+        if !list.contains(clash.by) { list.push(clash.by) }
+        let path = if queue.sources.contains(all[clash.by].target) { queue.full[all[clash.by].target].clone() } else { all[clash.by].path.clone() }
+        let code: u64 = if clash.already { 1261 } else { 1149 }
+        let message = if clash.already { "Already included file name '${clash.first}' differs from file name '$path' only in casing." }
+            else { "File name '$path' differs from already included file name '${clash.first}' only in casing." }
+        message.push("\n  The file is in the program because:")
+        let place: Option<u64> = if all[clash.by].placed() { .Some(clash.by) } else { .None }
+        for i in list {
+            message.push("\n    ${r.explain(o, all[i], files)?}")
+            if place.is_none() && all[i].placed() { place = .Some(i) }
+        }
+        message.push(r.explain_format(o, queue, all[list[0]], clash.key, files, traits)?)
+        let .Some(at) = place else { unplaced.push(Issue { start: 0, code, message, global: true }); continue }
+        let from = all[at].from
+        if !traits[from].quiet { files[from].issues.push(Issue { start: all[at].start, code, message }) }
+    }
+    unplaced
+}
+
+/// Says why a file is in the program.
+priv fn Resolver.explain(mut r: Resolver, o: Resolution, i: Inclusion, files: Vec<File>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if i.reach == .Root { return i.name.clone() }
+    let id = r.package_id(i.path)?
+    let package = if id.is_empty() { "" } else { " with packageId '$id'" }
+    if i.reach == .Automatic {
+        return if o.types.contains("*") { "Entry point for implicit type library '${i.name}'$package" } else { "Entry point of type library '${i.name}' specified in compilerOptions$package" }
+    }
+    let file = r.absolute(files[i.from].name())
+    match i.reach {
+        .Path => "Referenced via '${i.name}' from file '$file'",
+        .Types => "Type library referenced via '${i.name}' from file '$file'$package",
+        .Helpers => "Imported via \"${i.name}\" from file '$file'$package to import 'importHelpers' as specified in compilerOptions",
+        .Runtime => "Imported via \"${i.name}\" from file '$file'$package to import 'jsx' and 'jsxs' factory functions",
+        _ => "Imported via ${i.name} from file '$file'$package",
+    }
+}
+
+/// Says which file stands for the file `key`, and why a module has the format it has.
+priv fn Resolver.explain_format(mut r: Resolver, o: Resolution, queue: Queue, i: Inclusion, key: str, files: Vec<File>, traits: Vec<Traits>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = queue.full[i.target]
+    if path_key(path, o.case_sensitive) != key { return "\n  File redirects to file '$path'" }
+    let out = ""
+    if queue.sources.lookup(i.target) is .Some(source) { out.push("\n  File is output of project reference source '$source'") }
+    if !traits[i.target].external || path.ends_with(".json") { return out }
+    let scope = r.scope(o, directory(files[i.target].path))?
+    let manifest = if scope.is_empty() { "" } else { r.absolute(child(scope, "package.json")) }
+    let ending = path.ends_with(".mts") || path.ends_with(".mjs") || path.ends_with(".cts") || path.ends_with(".cjs")
+    let typed = o.node && !ending || in_node_modules(path)
+    let kind = if typed && !scope.is_empty() { string_field(r.package(scope)?, "type") } else { "" }
+    let module = path.ends_with(".mts") || path.ends_with(".mjs") || !ending && kind == "module"
+    if !o.node_module && !ending && kind != "module" && kind != "commonjs" { return out }
+    if module {
+        if kind == "module" { out.push("\n  File is ECMAScript module because '$manifest' has field \"type\" with value \"module\"") }
+    } else if !kind.is_empty() { out.push("\n  File is CommonJS module because '$manifest' has field \"type\" whose value is not \"module\"") }
+    else if !scope.is_empty() { out.push("\n  File is CommonJS module because '$manifest' does not have field \"type\"") }
+    else { out.push("\n  File is CommonJS module because 'package.json' was not found") }
+    out
+}

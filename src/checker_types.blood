@@ -1,0 +1,2543 @@
+namespace tsbl.checker
+
+// ---------------------------------------------------------------- types
+
+pub fn Checker.mk(mut c: Checker, move t: Ty) -> u64 {
+    // Keep a single copy of each type in the arena. Hash collisions chain
+    // through arena indices and always require structural equality.
+    let key = std.Hash.hash(t)
+    let head = c.intern.lookup(key) ?? 0
+    let i = head
+    while i != 0 {
+        if c.ty[i] == t { return i }
+        i = c.previous_type[i]
+    }
+    c.previous_type.push(head)
+    c.fixed.push(c.unaffected(t))
+    c.ty.push(move t)
+    let id = c.ty.len() - 1
+    c.intern.insert(key, id)
+    id
+}
+/// Whether `subst` would rebuild `t` as it is. Generic types that it evaluates
+/// again and declarations inside generic functions always count as affected.
+priv fn Checker.unaffected(c: Checker, t: Ty) -> bool {
+    if t.kind is .TypeParameter | .Recursive | .Mapped | .Indexed | .Keys | .Conditional | .ConditionalAlias | .SignatureUtility | .StringMapping | .TemplateLiteral { return false }
+    if t.kind == .Object && !t.xs.is_empty() { return false }
+    if (t.kind is .Reference | .Constructor) && t.sym != 0 {
+        let owner = c.sc[c.syms[t.sym].scope].func
+        if owner != 0 && !c.n[owner].ys.is_empty() { return false }
+    }
+    if t.kind != .Function && !t.xs.all({ x => c.fixed[x] }) { return false }
+    c.fixed[t.alias] && c.fixed[t.omitted] && c.fixed[t.ret] && c.fixed[t.tuple_rest] && c.fixed[t.this_ty] && c.fixed[t.guard] &&
+        t.ps.all({ p => c.fixed[p.ty] && c.fixed[p.write_ty] })
+}
+pub fn Checker.t(c: Checker, i: u64) -> Ty { c.ty[i].clone() }
+/// `t` without its constituents and members, which can be many.
+pub fn Checker.head(c: Checker, i: u64) -> Ty {
+    let t = c.ty[i]
+    Ty { kind: t.kind, name: t.name.clone(), sym: t.sym, statics: t.statics, readonly: t.readonly, js_literal: t.js_literal }
+}
+pub fn Checker.is_k(c: Checker, i: u64, kind: TypeKind) -> bool { c.ty[i].kind == kind }
+pub fn Checker.lit(mut c: Checker, kind: TypeKind, s: str) -> u64 {
+    if kind == .NumberLiteral && s.ends_with("n") { return c.mk(Ty { kind: .BigIntLiteral, name: tsbl.numeric.bigint_name(s) }) }
+    let name = if kind == .StringLiteral { tsbl.scan.literal_unicode(s) }
+        else if kind == .NumberLiteral && !s.is_empty() && (s.byte(0) >= '0' && s.byte(0) <= '9' || s.byte(0) == '.') && (s.contains(".") || s.contains("_") || s.contains("e") || s.contains("E") || s.starts_with("0") && s.len() > 1) {
+            tsbl.numeric.show_number(tsbl.numeric.read_number(s))
+        } else { s.clone() }
+    c.mk(Ty { kind, name: move name })
+}
+pub fn Checker.arr(mut c: Checker, e: u64) -> u64 { c.mk(Ty { kind: .Array, xs: [e] }) }
+pub fn Checker.parts(c: Checker, t: u64) -> Vec<u64> { if c.is_k(t, .Union) { c.ty[t].xs.clone() } else { [t] } }
+
+/// Boolean has a compact representation. Distribution and per-constituent
+/// diagnostics observe both literals in the compiler's canonical order.
+pub fn Checker.distributive_parts(c: Checker, t: u64) -> Vec<u64> {
+    let parts = c.parts(t)
+    if !parts.contains(BOOL) { return parts }
+    let expanded: Vec<u64> = []
+    for part in parts {
+        if part == BOOL { expanded.push(FALSE); expanded.push(TRUE) }
+        else { expanded.push(part) }
+    }
+    expanded
+}
+// Primitive types have a canonical order. Preserve declaration order
+// among user-defined and literal types.
+priv fn literal_rank(kind: TypeKind) -> u64 {
+    match kind { .StringLiteral => 0, .NumberLiteral => 1, .TemplateLiteral => 2, _ => 3 }
+}
+
+priv fn union_rank(t: u64) -> u64 {
+    if t == UNDEF { return 0 }
+    if t == NULL { return 1 }
+    if t == VOID { return 2 }
+    if t == STR { return 3 }
+    if t == NUM { return 4 }
+    if t == BIG { return 5 }
+    if t == SYMB { return 6 }
+    if t == BOOL { return 7 }
+    if t == OBJECT { return 8 }
+    9
+}
+
+/// Widening a collection of object literals gives each alternative an
+/// optional property for keys present only in sibling alternatives.
+/// Named and explicitly annotated types retain their declared shape.
+pub fn Checker.inferred_union(mut c: Checker, items: Vec<u64>) -> u64 {
+    // Equivalent projections are reduced in type creation order. The
+    // earlier one supplies the read flags of the surviving projection.
+    if items.len() == 2 && c.is_k(items[0], .Indexed) && c.is_k(items[1], .Indexed) &&
+        c.ty[items[0]].xs == c.ty[items[1]].xs && c.ty[items[0]].alias == c.ty[items[1]].alias {
+        return std.num.min(items[0], items[1])
+    }
+    let combined = c.union(items)
+    if !c.is_k(combined, .Union) { return combined }
+    let parts = c.parts(combined)
+    if !parts.any({ t => c.ty[t].object_literal }) { return combined }
+    let names: Vec<str> = []
+    let last: Map<str, u64> = Map.new()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !c.ty[part].object_literal { continue }
+        for field in c.ty[part].ps {
+            if !last.contains(field.name) { names.push(field.name.clone()) }
+            last.insert(field.name.clone(), i)
+        }
+    }
+    let results: Vec<u64> = []
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if !c.ty[part].object_literal { results.push(part); continue }
+        // An existing structural alternative subsumes a fresh literal
+        // when all its properties are known and compatible.
+        let absorbed = for target in parts {
+            if c.ty[target].object_literal || !(c.ty[target].kind is .Object | .Reference) { continue }
+            if c.is_k(target, .Object) && c.ty[target].ps.is_empty() { continue }
+            if c.ty[part].ps.clone().all({ p => c.prop(target, p.name).is_some() }) && c.ok(part, target) { break true }
+        } else { false }
+        if absorbed { continue }
+        // A missing property borrows its declaration from the last
+        // sibling that supplies it. Keep the literal's own fields together.
+        let literal = c.t(part)
+        let own = std.mem.take(mut literal.ps)
+        let after: Vec<Prop> = []
+        for name in names {
+            if own.any({ p => p.name == name }) { continue }
+            let missing = Prop { name: name.clone(), ty: if c.options.exact_optional { NEVER } else { UNDEF }, fl: OPT | ABSENT_PROPERTY }
+            if (last.lookup(name) ?? i) < i { literal.ps.push(move missing) } else { after.push(move missing) }
+        }
+        if literal.ps.is_empty() && after.is_empty() { results.push(part); continue }
+        literal.ps.append_cloned(own)
+        literal.ps.append_cloned(after)
+        results.push(c.mk(move literal))
+    }
+    c.union(results)
+}
+
+pub fn Checker.union(mut c: Checker, xs: Vec<u64>) -> u64 {
+    let r: Vec<u64> = []
+    // Keep source order in the vector. A small union needs no index, but
+    // distributing template literals can produce thousands of alternatives.
+    let seen: Set<u64> = Set.new()
+    for x in xs {
+        for y in c.parts(x) {
+            if y == ANY { return ANY }
+            if y == NEVER { continue }
+            if r.len() < 16 {
+                if r.contains(y) { continue }
+                r.push(y)
+                if r.len() == 16 { for item in r { seen.insert(item) } }
+            } else if seen.insert(y) { r.push(y) }
+        }
+    }
+    if !c.options.strict_nulls && r.any({ x => x != NULL && x != UNDEF }) {
+        r = r.filter { x => x != NULL && x != UNDEF }
+    }
+    if r.contains(UNKNOWN) { return UNKNOWN }
+    if r.contains(TRUE) && r.contains(FALSE) && !r.contains(BOOL) { r.push(BOOL) }
+    let q: Vec<u64> = []
+    let strings = r.contains(STR)
+    let numbers = r.contains(NUM)
+    let bigints = r.contains(BIG)
+    let booleans = r.contains(BOOL)
+    for y in r {
+        let k = c.ty[y].kind
+        let drop = (k is .StringLiteral | .TemplateLiteral | .StringMapping) && strings || k == .NumberLiteral && numbers || k == .BigIntLiteral && bigints || (y == TRUE || y == FALSE) && booleans
+        if !drop { q.push(y) }
+    }
+    if q.any({ t => c.pattern(t) }) && q.any({ t => c.is_k(t, .StringLiteral) }) {
+        // A pattern already covers the string literals that match it.
+        let patterns = q.filter { t => c.pattern(t) }
+        q.retain { t => !c.is_k(t, .StringLiteral) || !patterns.any({ target => c.ok(t, target) }) }
+    }
+    if q.is_empty() { return NEVER }
+    if q.len() == 1 { return q[0] }
+    // Adding nothing to a named union keeps its name.
+    for x in xs {
+        if c.is_k(x, .Union) && c.ty[x].alias != 0 && c.ty[x].xs.len() == q.len() && q.all({ y => c.ty[x].xs.contains(y) }) { return x }
+    }
+    if q.any({ t => t <= OBJECT }) { q.sort_by { a, b => std.Ord.cmp(union_rank(a), union_rank(b)) } }
+    let origin = c.union_origin(xs, q)
+    c.mk(Ty { kind: .Union, xs: move q, alias: origin })
+}
+
+/// How to write a union that was made from a named one, as in `Name | undefined`.
+/// The result is a union that is not flattened, or 0 without such a name.
+priv fn Checker.union_origin(mut c: Checker, from: Vec<u64>, members: Vec<u64>) -> u64 {
+    let named: Vec<u64> = []
+    let covered: Vec<u64> = []
+    for x in from {
+        if !c.is_k(x, .Union) || c.ty[x].alias == 0 || named.contains(x) { continue }
+        // Overlapping names would repeat members.
+        if c.ty[x].xs.any({ y => covered.contains(y) || !members.contains(y) }) { return 0 }
+        for y in c.ty[x].xs { covered.push(y) }
+        named.push(x)
+    }
+    if named.is_empty() { return 0 }
+    let parts = members.filter { y => !covered.contains(y) }
+    for x in named { parts.push(x) }
+    c.mk(Ty { kind: .Union, xs: move parts, origin: true })
+}
+pub fn Checker.widen(mut c: Checker, t: u64) -> u64 {
+    let k = c.ty[t].kind
+    if !c.options.strict_nulls && (t == NULL || t == UNDEF) { return ANY }
+    if k == .EnumLiteral { return c.syms[c.ty[t].sym].ty }
+    if k == .UniqueSymbol { return SYMB }
+    if k == .StringLiteral { return STR }
+    if k == .NumberLiteral { return NUM }
+    if k == .BigIntLiteral { return BIG }
+    if t == TRUE || t == FALSE { return BOOL }
+    if k == .Union {
+        let r: Vec<u64> = []
+        for x in c.parts(t) { r.push(c.widen(x)) }
+        if r == c.ty[t].xs { return t }
+        return c.union(r)
+    }
+    t
+}
+pub fn Checker.without(mut c: Checker, t: u64, f: Vec<u64>) -> u64 {
+    if t == ANY || t == UNKNOWN { return t }
+    let r: Vec<u64> = []
+    if c.is_k(t, .Union) && (c.ty[c.ty[t].alias].kind is .Keys | .Object) && !c.ty[t].xs.any({ item => f.contains(item) }) { return t }
+    let named = c.is_k(t, .Union) && c.ty[t].alias != 0 && c.ty[c.ty[t].alias].origin
+    for x in if named { c.ty[c.ty[t].alias].xs.clone() } else { c.parts(t) } {
+        if f.contains(x) { continue }
+        if c.is_k(x, .Union) { r.push(c.without(x, f)); continue }
+        let generic = c.is_k(x, .SignatureUtility) && one_of(c.ty[x].name, "Exclude Extract")
+        r.push(if generic && f.contains(NULL) && f.contains(UNDEF) { c.utility("NonNullable", [x]) } else { x })
+    }
+    c.union(r)
+}
+/// Optional tuple slots and parameters store optionality separately
+/// from the element type. Reconstruct the type seen at a read site.
+priv fn Checker.show_optional(c: Checker, ty: u64, text: str) -> str {
+    if !c.options.strict_nulls || ty == ANY || ty == UNKNOWN || c.parts(ty).contains(UNDEF) { return text.clone() }
+    if ty == NEVER { return "undefined" }
+    if c.arrow_type(ty) { return "($text) | undefined" }
+    "$text | undefined"
+}
+
+pub fn Checker.show_signature(c: Checker, mut path: Vec<u64>, y: Ty, member: bool) -> str {
+    let p: Vec<str> = []
+    if y.this_ty != 0 { p.push("this: ${c.show_path(mut path, y.this_ty)}") }
+    let required = required_count(y)
+    for i in 0..y.ps.len() {
+        let x = y.ps[i]
+        let positional = i < required && has(x.fl, PARAM_DEFAULT)
+        let q = if !positional && has(x.fl, OPT) && !has(x.fl, JS_PARAM) { "?" } else { "" }
+        let d = if has(x.fl, REST) { "..." } else { "" }
+        let shown = c.show_path(mut path, x.ty)
+        if positional || has(x.fl, OPT) && !has(x.fl, PARAM_DEFAULT) { shown = c.show_optional(x.ty, shown) }
+        p.push("$d${x.name}$q: $shown")
+    }
+    let parameters: Vec<str> = []
+    for id in y.xs {
+        let node = c.n[id]
+        let name = if node.t > 0 && c.at(node.t-1) == "const" { "const ${node.s}" } else { node.s.clone() }
+        if c.bounds.lookup(id) is .Some(bound) && bound != ANY { name.push(" extends ${c.show_path(mut path, bound)}") }
+        if c.defaults.lookup(id) is .Some(value) { name.push(" = ${c.show_path(mut path, value)}") }
+        parameters.push(move name)
+    }
+    let prefix = if parameters.is_empty() { "" } else { "<${std.text.join(parameters, ", ")}>" }
+    let separator = if member { ": " } else { " => " }
+    let result = c.signature_result(mut path, y)
+    return "${prefix}(${std.text.join(p, ", ")})$separator$result"
+}
+
+pub fn Checker.signature_result(c: Checker, mut path: Vec<u64>, y: Ty) -> str {
+    let result = c.show_path(mut path, y.ret)
+    if y.guarded == RECEIVER_GUARD || y.guarded != 0 && y.guarded <= y.ps.len() {
+        let subject = if y.guarded == RECEIVER_GUARD { "this" } else { y.ps[y.guarded-1].name.clone() }
+        result = if y.ret == VOID { "asserts $subject" } else { subject }
+        if y.guard != 0 { result.push(" is ${c.show_path(mut path, y.guard)}") }
+    }
+    result
+}
+
+/// The named members of a type, each followed by "; ".
+priv fn Checker.show_members(c: Checker, mut path: Vec<u64>, members: Vec<Prop>) -> str {
+    let s = ""
+    for x in members {
+        if (x.name == "()" || x.name == "new") && (c.ty[x.ty].kind is .Function | .Overloads) || x.name == "[]" && x.index_key != 0 { continue }
+        if !has(x.fl, MODULE_BINDING) && (has(x.fl, RO) || has(x.fl, GET) && x.write_ty == 0) { s.push("readonly ") }
+        s.push(c.show_key(x))
+        if has(x.fl, OPT) { s.push("?") }
+        if has(x.fl, METHOD) {
+            let signatures = c.parts(x.ty).filter { t => t != UNDEF }
+            if signatures.len() == 1 && c.is_k(signatures[0], .Function) {
+                s.push("${c.show_signature(mut path, c.ty[signatures[0]], true)}; ")
+                continue
+            }
+        }
+        s.push(": ${c.show_path(mut path, x.ty)}; ")
+    }
+    s
+}
+
+priv fn Checker.arrow_type(c: Checker, t: u64) -> bool {
+    let item = c.ty[t]
+    item.kind == .Function || item.kind == .Object && item.ps.len() == 1 && item.ps[0].name == "new" && item.name.starts_with("new ")
+}
+
+pub fn Checker.show(c: Checker, t: u64) -> str {
+    let path: Vec<u64> = []
+    let text = c.show_path(mut path, t)
+    let limit: u64 = if c.options.no_error_truncation { 2000000 } else { 320 }
+    if text.len() < limit { return text }
+    let end = limit - 3
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    "${text[0..end]}..."
+}
+
+/// TypeScript estimates the size of type nodes before printing their
+/// punctuation. A property costs its name, a separator and its type.
+priv fn Checker.display_cost(c: Checker, t: u64, text: str) -> u64 {
+    let v = c.ty[t]
+    if v.kind != .Object || !v.name.is_empty() || v.alias != 0 || !v.xs.is_empty() { return text.len() }
+    let cost: u64 = 2
+    for p in v.ps {
+        let field = c.ty[p.ty]
+        if !(field.kind is .StringLiteral | .NumberLiteral | .Primitive) { return text.len() }
+        cost += p.name.len() + 1 + field.name.len()
+        if field.kind == .StringLiteral { cost += 2 }
+    }
+    cost
+}
+
+/// The name that orders an object type among the alternatives of a union.
+priv fn Checker.order_name(c: Checker, t: u64) -> str {
+    let v = c.ty[t]
+    if v.alias != 0 && !c.ty[v.alias].origin && !(c.ty[v.alias].kind is .Keys | .Object) { return c.ty[v.alias].name.clone() }
+    if v.kind == .Array { return if v.readonly { "ReadonlyArray" } else { "Array" } }
+    if v.kind is .Reference | .Library { v.name.clone() } else { "" }
+}
+
+/// Order tuple alternatives by their shape and labels, then their elements.
+priv fn Checker.compare_tuples(c: Checker, left: u64, right: u64) -> std.Ordering {
+    let a = c.ty[left]
+    let b = c.ty[right]
+    if a.readonly != b.readonly { return std.Ord.cmp(a.readonly, b.readonly) }
+    let count_a = a.xs.len() + (if a.tuple_rest == 0 { 0 } else { 1 })
+    let count_b = b.xs.len() + (if b.tuple_rest == 0 { 0 } else { 1 })
+    if count_a != count_b { return std.Ord.cmp(count_a, count_b) }
+    if a.xs.len() != b.xs.len() { return std.Ord.cmp(b.xs.len(), a.xs.len()) }
+    if a.tuple_optional != b.tuple_optional { return std.Ord.cmp(a.tuple_optional, b.tuple_optional) }
+    if a.ps.len() != b.ps.len() { return std.Ord.cmp(a.ps.len(), b.ps.len()) }
+    for i in 0..a.ps.len() {
+        if a.ps[i].name != b.ps[i].name { return std.Ord.cmp(a.ps[i].name, b.ps[i].name) }
+    }
+    for i in 0..count_a {
+        let x = if i < a.xs.len() { a.xs[i] } else { a.tuple_rest }
+        let y = if i < b.xs.len() { b.xs[i] } else { b.tuple_rest }
+        if x == y { continue }
+        if union_rank(x) != union_rank(y) { return std.Ord.cmp(union_rank(x), union_rank(y)) }
+        let p = c.ty[x]
+        let q = c.ty[y]
+        if p.kind != q.kind { return std.Ord.cmp(literal_rank(p.kind), literal_rank(q.kind)) }
+        if p.kind == .NumberLiteral {
+            let l = std.num.parse_f64(p.name) ?? 0.0
+            let r = std.num.parse_f64(q.name) ?? 0.0
+            if l < r { return .Less }
+            if l > r { return .Greater }
+        }
+        if p.name != q.name { return std.Ord.cmp(p.name, q.name) }
+    }
+    .Equal
+}
+
+// TypeScript orders literals among primitives, then object types,
+// followed by template literals. Nullish members move to the end only
+// when rendering, so comparisons still explain undefined first.
+priv fn Checker.display_rank(c: Checker, t: u64) -> u64 {
+    if t == BOOL || t == TRUE || t == FALSE { return 10 }
+    if t == OBJECT { return 11 }
+    if t <= OBJECT { return union_rank(t) }
+    match c.ty[t].kind {
+        .StringLiteral => 7,
+        .NumberLiteral => 8,
+        .BigIntLiteral => 9,
+        .TemplateLiteral => 13,
+        _ => 12,
+    }
+}
+
+/// Keep the display order independent of the order of type queries.
+pub fn Checker.order_union(c: Checker, mut items: Vec<u64>, explain: bool) {
+    if items.all({ x => x <= FALSE || (c.ty[x].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral | .TemplateLiteral | .Object | .Reference | .Library | .Function | .Overloads | .Array | .Tuple | .Constructor) }) {
+        items.sort_by { a, b =>
+            // Diagnostics explain the first incompatible constituent,
+            // testing nullish types before the displayed alternatives.
+            if explain && (a == NULL || a == UNDEF || b == NULL || b == UNDEF) {
+                return std.Ord.cmp(union_rank(a), union_rank(b))
+            }
+            let rank = c.display_rank(a)
+            let other = c.display_rank(b)
+            if rank != other { return std.Ord.cmp(rank, other) }
+            if rank == 12 { return std.Ordering.Equal }
+            let left = c.ty[a]
+            let right = c.ty[b]
+            if left.kind == .NumberLiteral {
+                let x = std.num.parse_f64(left.name) ?? 0.0
+                let y = std.num.parse_f64(right.name) ?? 0.0
+                if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal }
+            } else if left.kind == .BigIntLiteral {
+                // Compare signed decimal digits without losing precision.
+                let negative = left.name.starts_with("-")
+                let other_negative = right.name.starts_with("-")
+                if negative != other_negative { return std.Ord.cmp(other_negative, negative) }
+                let x = if negative { right.name.clone() } else { left.name.clone() }
+                let y = if negative { left.name.clone() } else { right.name.clone() }
+                if x.len() != y.len() { std.Ord.cmp(x.len(), y.len()) } else { std.Ord.cmp(x, y) }
+            } else if left.kind == .TemplateLiteral { std.Ord.cmp(c.template_key(a), c.template_key(b)) }
+            else { std.Ord.cmp(left.name, right.name) }
+        }
+    }
+    c.order_named(mut items)
+}
+
+/// Object types come in the order of their names, before those without one.
+/// Other alternatives keep their places.
+pub fn Checker.order_named(c: Checker, mut items: Vec<u64>) {
+    if items.any({ t => c.ty[t].kind is .Keys | .SignatureUtility }) && items.all({ t => c.ty[t].kind is .StringLiteral | .NumberLiteral | .Keys | .SignatureUtility }) {
+        items.sort_by { a, b => std.Ord.cmp(c.deferred(a), c.deferred(b)) }
+        return
+    }
+    if items.len() > 1 && items.all({ t => c.is_k(t, .Tuple) && c.ty[t].alias == 0 }) {
+        items.sort_by { a, b => c.compare_tuples(a, b) }
+        return
+    }
+    let places: Vec<u64> = []
+    let objects: Vec<(str, u64)> = []
+    for i in 0..items.len() {
+        if !(c.ty[items[i]].kind is .Array | .Tuple | .Reference | .Library | .Object | .Function | .Overloads | .Constructor) { continue }
+        places.push(i)
+        objects.push((c.order_name(items[i]), items[i]))
+    }
+    objects.sort_by { a, b =>
+        if a.0.is_empty() != b.0.is_empty() { std.Ord.cmp(a.0.is_empty(), b.0.is_empty()) } else { std.Ord.cmp(a.0, b.0) }
+    }
+    for i in 0..places.len() { items[places[i]] = objects[i].1 }
+}
+
+/// Generic bounds can point back to the signature being printed through
+/// typeof. Stop only the recursive branch and keep printing its siblings.
+priv fn Checker.show_path(c: Checker, mut path: Vec<u64>, t: u64) -> str {
+    if path.contains(t) { return "..." }
+    path.push(t)
+    defer { let _ = path.pop() ?? 0 }
+    let y = c.ty[t]
+    if y.alias != 0 && (c.ty[y.alias].origin || (c.ty[y.alias].kind is .Keys | .Object)) { return c.show_path(mut path, y.alias) }
+    if y.alias != 0 {
+        let alias = c.ty[y.alias]
+        let args: Vec<str> = []
+        for x in alias.xs { args.push(c.show_path(mut path, x)) }
+        return if args.is_empty() { alias.name.clone() } else { "${alias.name}<${std.text.join(args, ", ")}>" }
+    }
+    if y.kind == .EnumLiteral { return c.enum_type_name(y) }
+    if y.kind is .StringMapping | .SignatureUtility {
+        let args: Vec<str> = []
+        for x in y.xs { args.push(c.show_path(mut path, x)) }
+        return "${y.name}<${std.text.join(args, ", ")}>"
+    }
+    if y.kind == .TemplateLiteral {
+        let text = "`"
+        for i in 0..y.xs.len() {
+            if i % 2 == 0 { text.push(c.ty[y.xs[i]].name) }
+            else { text.push("$${"); text.push(c.show_path(mut path, y.xs[i])); text.push("}") }
+        }
+        return "$text`"
+    }
+    if y.kind == .Mapped {
+        let readonly = if has(y.sym, RO) { "readonly " } else if has(y.sym, 4) { "-readonly " } else { "" }
+        let optional = if has(y.sym, OPT) { "?" } else if has(y.sym, 8) { "-?" } else { "" }
+        let missing = if has(y.sym, OPT) && c.options.strict_nulls && !c.options.exact_optional && !c.parts(y.xs[2]).contains(UNDEF) { " | undefined" } else { "" }
+        let remap = if y.xs[1] == y.xs[3] { "" } else { " as ${c.show_path(mut path, y.xs[3])}" }
+        let keys = if y.xs.len() > 4 { c.show_path(mut path, y.xs[4]) } else { "keyof ${c.show_path(mut path, y.xs[0])}" }
+        return "{ $readonly[${c.show_path(mut path, y.xs[1])} in $keys$remap]$optional: ${c.show_path(mut path, y.xs[2])}$missing; }"
+    }
+    if y.kind == .Conditional {
+        let checked = c.show_path(mut path, y.xs[0])
+        if c.arrow_type(y.xs[0]) || c.is_k(y.xs[0], .Conditional) { checked = "($checked)" }
+        let against = c.show_path(mut path, y.xs[1])
+        if c.is_k(y.xs[1], .Conditional) { against = "($against)" }
+        return "$checked extends $against ? ${c.show_path(mut path, y.xs[2])} : ${c.show_path(mut path, y.xs[3])}"
+    }
+    if y.kind == .Keys {
+        let shown = c.show_path(mut path, y.xs[0])
+        return if c.is_k(y.xs[0], .Object) && !c.ty[y.xs[0]].xs.is_empty() || c.is_k(y.xs[0], .Union) { "keyof ($shown)" } else { "keyof $shown" }
+    }
+    if y.kind == .Indexed { return "${c.show_path(mut path, y.xs[0])}[${c.show_path(mut path, y.xs[1])}]" }
+    if y.kind == .StringLiteral { return "\"${y.name}\"" }
+    if y.kind == .Array {
+        let s = c.show_path(mut path, y.xs[0])
+        let prefix = if y.readonly { "readonly " } else { "" }
+        let item = c.ty[y.xs[0]]
+        // An alias prints as its name, unless it stands for a union's origin or what it was made from.
+        let named = item.alias != 0 && !c.ty[item.alias].origin && !(c.ty[item.alias].kind is .Keys | .Object)
+        return if !named && ((item.kind is .Union | .Conditional) || item.kind == .Object && !item.xs.is_empty() || c.arrow_type(y.xs[0]) || item.readonly && (item.kind is .Tuple | .Array)) { "$prefix($s)[]" } else { "$prefix$s[]" }
+    }
+    if y.kind == .Object && y.this_ty != 0 && y.xs.is_empty() && y.ps.is_empty() { return "ThisType<${c.show_path(mut path, y.this_ty)}>" }
+    if y.kind == .Object && !y.xs.is_empty() {
+        let parts: Vec<str> = []
+        for part in y.xs {
+            let shown = c.show_path(mut path, part)
+            let distributed = c.is_k(part, .Union) && (c.ty[part].alias == 0 || c.is_k(c.ty[part].alias, .Object))
+            parts.push(if distributed || c.is_k(part, .Conditional) || c.arrow_type(part) && c.ty[part].alias == 0 { "($shown)" } else { shown })
+        }
+        return std.text.join(parts, " & ")
+    }
+    if y.omitted != 0 {
+        let params: Vec<str> = []
+        for x in y.xs { params.push(c.show_path(mut path, x)) }
+        let base = if params.is_empty() { y.name.clone() } else { "${y.name}<${std.text.join(params, ", ")}>" }
+        return "Omit<$base, ${c.show_path(mut path, y.omitted)}>"
+    }
+    if y.kind == .Tuple || y.kind == .Union || y.kind == .Reference || y.kind == .Library || y.kind == .ConditionalAlias {
+        let p: Vec<str> = []
+        // Literal unions have a deterministic display order. Keep the
+        // underlying order for inference and overload selection.
+        let items = y.xs.clone()
+        if y.kind == .Union {
+            if items.any({ part => c.is_k(part, .EnumLiteral) }) { c.group_enum_members(mut items) }
+            c.order_union(mut items, false)
+        }
+        let length: u64 = 0
+        let limit: u64 = if c.options.no_error_truncation { 1000000 } else { 160 }
+        for i in 0..items.len() {
+            let x = items[i]
+            if y.kind == .Union && length > limit && i + 4 < items.len() {
+                p.push("... ${items.len() - i - 1} more ...")
+                let last = items[items.len()-1]
+                if last != NULL && last != UNDEF { p.push(if c.is_k(last, .Object) && c.ty[last].alias == 0 { "..." } else { c.show_path(mut path, last) }) }
+                break
+            }
+            let s = if length > limit && c.is_k(x, .Object) && c.ty[x].alias == 0 { "..." } else { c.show_path(mut path, x) }
+            if y.kind == .Union { length += 2 + c.display_cost(x, s) }
+            if y.kind != .Union || x != NULL && x != UNDEF { p.push(if y.kind == .Union && (c.arrow_type(x) || c.is_k(x, .Conditional) || c.is_k(x, .Object) && !c.ty[x].xs.is_empty()) && c.ty[x].alias == 0 { "($s)" } else { s }) }
+        }
+        if y.kind == .Union {
+            if y.xs.contains(NULL) { p.push("null") }
+            if y.xs.contains(UNDEF) { p.push("undefined") }
+        }
+        if y.kind == .Tuple {
+            for i in 0..y.xs.len() {
+                if c.ty[y.xs[i]].spread_element { p[i] = "...${c.show_path(mut path, c.ty[y.xs[i]].xs[0])}" }
+            }
+            for i in y.xs.len()-y.tuple_optional..y.xs.len() {
+                let item = p[i].clone()
+                if !c.options.exact_optional { item = c.show_optional(y.xs[i], item) }
+                let grouped = c.is_k(y.xs[i], .Union) || c.arrow_type(y.xs[i]) || item != p[i] && item != "undefined"
+                p[i] = if grouped { "($item)?" } else { "$item?" }
+            }
+            if y.tuple_rest != 0 { p.push("...${c.show_path(mut path, y.tuple_rest)}[]") }
+            if !y.ps.is_empty() && y.ps.len() == p.len() {
+                for i in 0..p.len() {
+                    let part = y.ps[i]
+                    let label = part.name.clone()
+                    if label.is_empty() { continue }
+                    if has(part.fl, REST) { p[i] = "...$label: ${c.show_path(mut path, part.ty)}" }
+                    else if has(part.fl, OPT) { let item = c.show_path(mut path, y.xs[i]); p[i] = "$label?: ${c.show_optional(y.xs[i], item)}" }
+                    else { p[i] = "$label: ${p[i]}" }
+                }
+            }
+            let prefix = if y.readonly { "readonly " } else { "" }
+            return "$prefix[${std.text.join(p, ", ")}]"
+        }
+        if y.kind == .Union { return std.text.join(p, " | ") }
+        let name = y.name.clone()
+        if y.kind == .Reference && y.captures != 0 {
+            let owner = c.sc[c.syms[y.sym].scope].func
+            if owner != c.sc[c.cur].func && !c.n[owner].s.is_empty() { name = "${c.n[owner].s}.$name" }
+        }
+        return if p.is_empty() { name } else { "$name<${std.text.join(p, ", ")}>" }
+    }
+    if y.statics != 0 && !c.ty[y.statics].name.is_empty() { return c.ty[y.statics].name.clone() }
+    if y.kind == .Function && y.statics != 0 {
+        let members = c.ty[y.statics].ps.clone()
+        if !members.is_empty() { return "{ ${c.show_signature(mut path, y, true)}; ${c.show_members(mut path, members)}}" }
+    }
+    if y.kind == .Function { return c.show_signature(mut path, y, false) }
+    if y.kind == .Overloads {
+        let signatures = "{ "
+        for id in y.xs {
+            signatures.push(c.show_signature(mut path, c.ty[id], true))
+            signatures.push("; ")
+        }
+        signatures.push("}")
+        return signatures
+    }
+    if y.kind == .Object {
+        if !y.name.is_empty() { return y.name.clone() }
+        if y.ps.is_empty() { return "{}" }
+        let s = "{ "
+        for x in y.ps {
+            if (x.name == "()" || x.name == "new") && c.is_k(x.ty, .Overloads) {
+                for sig in c.ty[x.ty].xs {
+                    if x.name == "new" { s.push("new ") }
+                    s.push(c.show_signature(mut path, c.ty[sig], true))
+                    s.push("; ")
+                }
+            }
+            if (x.name == "()" || x.name == "new") && c.is_k(x.ty, .Function) {
+                if x.name == "new" { s.push("new ") }
+                s.push(c.show_signature(mut path, c.ty[x.ty], true))
+                s.push("; ")
+            }
+        }
+        for x in y.ps {
+            if x.name == "[]" && x.index_key != 0 {
+                if has(x.fl, RO) { s.push("readonly ") }
+                if y.computed_keys != 0 {
+                    let keys = c.ty[y.computed_keys].ps
+                    if keys.all({ p => p.index_key != x.index_key || !p.name.is_empty() }) {
+                        for p in keys {
+                            if p.index_key == x.index_key || x.index_key == STR && p.index_key == NUM {
+                                s.push("[${p.name}]: ${c.show_path(mut path, p.ty)}; ")
+                            }
+                        }
+                        continue
+                    }
+                }
+                s.push("[${x.index_name}: ${c.show_path(mut path, x.index_key)}]: ${c.show_path(mut path, x.ty)}; ")
+            }
+        }
+        s.push(c.show_members(mut path, y.ps))
+        s.push("}")
+        return s
+    }
+    if y.kind is .Constructor | .EnumObject { return "typeof ${y.name}" }
+    y.name.clone()
+}
+
+pub fn Checker.err_at(mut c: Checker, start: u64, code: u64, m: str) {
+    c.report_span(start, start, code, m)
+}
+
+/// Two subexpressions can begin at the same token but occupy different
+/// spans. Report each span once across repeated type queries.
+pub fn Checker.report_span(mut c: Checker, start: u64, end: u64, code: u64, m: str) {
+    if c.quiet > 0 {
+        if code < 7000 { c.denied += 1 }
+        return
+    }
+    if c.plain && !plain_error(code) { return }
+    let key = if code == 2308 || code == 2339 || code == 2493 || code == 2374 || code == 2413 || code == 2411 || code == 2416 || code == 2320 || code == 2420 || code == 2720 || code == 2430 || code == 2343 || code == 2537 || code == 2538 { "$start:$code:$m" } else { "$start:$code" }
+    if code == 7022 { key.push(m) }
+    if end > start { key.push(":$end") }
+    if c.seen.insert(move key) { c.out.push(Diagnostic { start, code, message: m.clone() }) }
+}
+/// Grammar diagnostics require a syntactically complete source file.
+/// Report them separately from binding and type errors after recovery.
+pub fn Checker.grammar_error(mut c: Checker, tok: u64, code: u64, m: str) {
+    let count = c.out.len()
+    c.err(tok, code, m)
+    if c.out.len() > count { c.out[count].grammar = true }
+}
+pub fn Checker.err(mut c: Checker, tok: u64, code: u64, m: str) {
+    if tok < c.tok.len() { c.err_at(c.tok[tok].start, code, m) }
+}
+
+// ---------------------------------------------------------------- type nodes
+
+pub fn Checker.bind_tparams(mut c: Checker, ys: Vec<u64>, args: Vec<u64>) {
+    if c.options.no_unused_parameters && c.quiet == 0 && args.is_empty() && !ys.is_empty() {
+        c.parameter_groups.insert(ys[0], ys.clone())
+    }
+    for i in 0..ys.len() {
+        let n = c.node(ys[i])
+        if args.is_empty() && one_of(n.s, "implements interface let package private protected public static yield") { c.strict_name(n.s, n.t) }
+        let t = if i < args.len() { args[i] } else { c.mk(Ty { kind: .TypeParameter, name: n.s.clone(), sym: ys[i] }) }
+        c.declare_type(n.s, .TypeParameter, ys[i], t)
+    }
+    if !args.is_empty() { c.use_constraints(ys); return }
+    let optional = false
+    for y in ys {
+        let n = c.node(y)
+        let bound = c.resolve(n.a)
+        let previous = c.default_type_parameter
+        let outer = c.default_type_scope
+        c.default_type_parameter = y
+        c.default_type_scope = c.cur
+        let fallback = c.resolve(n.b)
+        c.default_type_parameter = previous
+        c.default_type_scope = outer
+        // A parameter that extends `any` can still be anything, so it is no `any` itself.
+        let anything = bound == ANY && c.n[n.a].s == "any" && (c.n[n.a].kind is .TypeName | .OtherType)
+        if n.a != 0 && !has(n.fl, CIRCULAR_BOUND) { c.set_bound(y, if anything { UNKNOWN } else { bound }) }
+        if n.b != 0 {
+            optional = true
+            if c.circular_defaults.contains(y) {
+                c.err(c.n[n.b].t, 2716, "Type parameter '${n.s}' has a circular default.")
+            }
+            c.defaults.insert(y, fallback)
+            c.check_bound(n.b, fallback, bound)
+        } else if optional {
+            c.err(n.t, 2706, "Required type parameters may not follow optional type parameters.")
+        }
+    }
+}
+/// Supplied arguments replace the constraints and defaults of `ys`. Resolving
+/// those still marks the names in them as used, which one pass achieves.
+priv fn Checker.use_constraints(mut c: Checker, ys: Vec<u64>) {
+    if ys.is_empty() || !c.constraints_used.insert(ys[0]) { return }
+    let outer = c.begin()
+    for y in ys {
+        c.resolve(c.n[y].a)
+        c.resolve(c.n[y].b)
+    }
+    c.finish(outer)
+    // Names count as used even inside a cycle, but not beyond a depth limit.
+    if c.limited != outer.limited { c.constraints_used.remove(ys[0]) }
+    // The types themselves are unused, so the caller depends on nothing here.
+    c.provisional = outer.provisional
+    c.unlinked = outer.unlinked
+    c.stops.truncate(outer.stops)
+    c.limited = outer.limited
+    c.lowest = outer.lowest
+    c.deepest = outer.deepest
+    c.entered.truncate(outer.entered)
+}
+/// Each instantiation of the declaration around a parameter gives its bound anew.
+pub fn Checker.set_bound(mut c: Checker, parameter: u64, bound: u64) {
+    // A method instantiated with its own parameter (S extends T on
+    // Chain<S>) must not replace the lexical constraint with S extends S.
+    if c.is_k(bound, .TypeParameter) && c.ty[bound].sym == parameter { return }
+    if c.bounds.lookup(parameter) == .Some(bound) { return }
+    c.rebound += 1
+    c.bounds.insert(parameter, bound)
+}
+pub fn Checker.check_bound(mut c: Checker, x: u64, actual: u64, bound: u64) {
+    if c.quiet > 0 || bound == ANY || c.ok(actual, bound) { return }
+    if c.implied_fits(actual, bound) { return }
+    let given = if c.implied.is_empty() { actual } else { c.implied_operand(actual) }
+    let shown = if c.is_k(bound, .StringLiteral) || c.is_k(bound, .NumberLiteral) || c.is_k(bound, .Union) { given } else { c.widen(given) }
+    if (c.ty[bound].kind is .Object | .Reference) && ((c.ty[shown].kind is .Object | .Reference) || c.weak_members(bound).is_some()) {
+        let problem = c.explain(shown, bound, false)
+        if problem.code == 2741 || problem.code == 2739 || problem.code == 2740 || problem.code == 2559 || problem.code == 2560 {
+            c.err(c.n[x].t, problem.code, problem.message)
+            return
+        }
+    }
+    let detail = c.relation_detail(shown, bound, "  ")
+    c.err(c.n[x].t, 2344, "Type '${c.show(shown)}' does not satisfy the constraint '${c.show(bound)}'.$detail")
+}
+pub fn Checker.type_key(mut c: Checker, y: u64) -> u64 {
+    c.mk(Ty { kind: .TypeParameter, name: c.n[y].s.clone(), sym: y })
+}
+/// Required properties with disjoint literal tags cannot coexist.
+priv fn Checker.conflicting_tags(c: Checker, prefix: Vec<u64>, part: u64) -> bool {
+    for p in c.ty[part].ps {
+        if has(p.fl, OPT) || !c.case_literal(p.ty) { continue }
+        if prefix.any({ prior => c.ty[prior].ps.any({ q => q.name == p.name && !has(q.fl, OPT) && c.case_literal(q.ty) && q.ty != p.ty }) }) { return true }
+    }
+    false
+}
+
+/// Distribute an intersection over finite object unions. Keep the
+/// individual constituents so member lookup and errors retain their origin.
+priv fn Checker.object_alternatives(mut c: Checker, items: Vec<u64>) -> u64 {
+    let products: Vec<Vec<u64>> = [[]]
+    for item in items {
+        let options = c.parts(item)
+        if options.len() * products.len() > 256 || !options.all({ t => c.ty[t].kind is .Object | .Reference }) { return ANY }
+        let next: Vec<Vec<u64>> = []
+        for prefix in products {
+            for part in options {
+                if c.conflicting_tags(prefix, part) { continue }
+                let row = prefix.clone()
+                row.push(part)
+                next.push(move row)
+            }
+        }
+        products = move next
+    }
+    let variants: Vec<u64> = []
+    for row in products { variants.push(c.mk(Ty { kind: .Object, xs: row.clone() })) }
+    let result = c.union(variants)
+    // Keep the source spelling of a distributed intersection. The alias
+    // describes presentation only, never the set of union constituents.
+    if c.is_k(result, .Union) && items.any({ part => c.is_k(part, .Union) && c.ty[part].alias != 0 }) {
+        let value = c.t(result)
+        value.alias = c.mk(Ty { kind: .Object, xs: items.clone() })
+        return c.mk(move value)
+    }
+    result
+}
+
+pub fn Checker.resolve(mut c: Checker, x: u64) -> u64 {
+    if x == 0 { return ANY }
+    let n = c.node(x)
+    if n.kind == .UniqueType {
+        if n.a == 0 { return ANY }
+        return c.mk(Ty { kind: .UniqueSymbol, name: "typeof ${n.s}", sym: n.a })
+    }
+    if (n.kind is .TypeName | .OtherType) && one_of(n.s, "implements interface let package private protected public static yield") {
+        c.strict_name(n.s, n.t)
+    }
+    if n.kind == .TypeName {
+        if has(n.fl, DECLARED) && c.doc_type_name(n) is .Some(ty) { return ty }
+        return c.type_name(n)
+    }
+    if n.kind == .OtherType && c.inline_namespaces.lookup(x) is .Some(namespace_type) { return namespace_type }
+    if n.kind == .OtherType && c.inline_types.lookup(x) is .Some(link) {
+        let at = link.token
+        if link.symbol == 0 {
+            if link.assigned {
+                c.err(at, 2694, "Namespace '\"${link.module}\".export=' has no exported member '${c.at(at)}'.")
+                return ANY
+            }
+            if at == n.t && c.at(at) == "import" {
+                c.err(at, 1340, "Module '${link.module}' does not refer to a type, but is used as a type here. Did you mean 'typeof import('${link.module}')'?")
+                return ANY
+            }
+            c.err(at, 2694, "Namespace '\"${link.module}\"' has no exported member '${c.at(at)}'.")
+            return ANY
+        }
+        if link.query {
+            let value = c.sym_type(link.symbol)
+            if link.assigned && value != ANY {
+                let .Some(prop) = c.index_member(value, c.at(at)) else {
+                    c.err(at, 2694, "Namespace '\"${link.module}\".export=' has no exported member '${c.at(at)}'.")
+                    return ANY
+                }
+                value = prop.ty
+            }
+            while c.at(at+1) == "." && value != ANY {
+                at += 2
+                let .Some(prop) = c.index_member(value, c.at(at)) else {
+                    c.err(at, 2694, "Namespace '\"${link.module}\".${c.at(link.token)}' has no exported member '${c.at(at)}'.")
+                    return ANY
+                }
+                value = prop.ty
+            }
+            if !n.xs.is_empty() { return c.instantiate_query(value, Node { kind: .TypeQuery, t: at, ys: n.xs.clone() }) }
+            return value
+        }
+        if !link.module.is_empty() {
+            return c.namespace_type(Node { kind: .OtherType, t: at, s: "\"${link.module}\".${c.at(at)}", xs: n.xs.clone() }, link.symbol)
+        }
+        return c.named_type(Node { kind: .TypeName, t: at, s: c.syms[link.symbol].name.clone(), xs: n.xs.clone() }, link.symbol, true)
+    }
+    if n.kind == .OtherType && one_of(n.s, "@parameter @return @this") { return c.doc_projection(n) }
+    if n.kind == .OtherType && !n.s.is_empty() && c.at(n.t+1) == "." {
+        let value = c.find_val(n.s)
+        c.use_import(n.s, n.t)
+        let sym = c.find_type(n.s)
+        if sym != 0 && c.syms[sym].kind == .Enum {
+            let member = c.enum_member(sym, c.at(n.t+2))
+            if member != 0 { return c.enum_literal(sym, member) }
+        }
+        if value != 0 && c.namespace_scopes.contains(value) { return c.namespace_type(n, value) }
+        if value != 0 && c.syms[value].kind == .Import {
+            let origin = c.syms[value].origin
+            if origin != 0 && (c.syms[origin].kind is .Function | .Var | .Let | .Const) && !c.namespace_declarations.contains(origin) {
+                c.missing_namespace(n.t, n.s)
+                return ANY
+            }
+        }
+        if value != 0 && (c.namespace_declarations.contains(value) || c.syms[value].kind == .Import) {
+            c.unlinked += 1
+            return ANY
+        }
+        if c.js {
+            if sym == 0 { c.check_doc_namespace(n, value) }
+        } else if sym != 0 && c.syms[sym].kind == .Enum {
+            c.err(n.t+2, 2694, "Namespace '${n.s}' has no exported member '${c.at(n.t+2)}'.")
+        } else if sym != 0 && (c.syms[sym].kind is .Class | .Interface | .TypeAlias) {
+            c.err(n.t, 2702, "'${n.s}' only refers to a type, but is being used as a namespace here.")
+        } else if sym == 0 && (value == 0 || !(c.syms[value].kind is .Import | .Namespace)) && !c.global_type(n.s) && !c.global_value(n.s) {
+            c.missing_namespace(n.t, n.s)
+        }
+    }
+    if n.kind == .ArrayType { return c.arr(c.resolve(n.a)) }
+    if n.kind == .ReadonlyType {
+        let t = c.resolve(n.a)
+        if !(c.ty[t].kind is .Array | .Tuple) { return t }
+        let value = c.t(t)
+        value.readonly = true
+        return c.mk(move value)
+    }
+    if n.kind == .TypePredicate {
+        c.resolve(n.a)
+        return if has(n.fl, ASSERTS) { VOID } else { BOOL }
+    }
+    if n.kind == .Template { return c.template_type(n) }
+    if n.kind == .LiteralType {
+        if n.s == "true" { return TRUE }
+        if n.s == "false" { return FALSE }
+        return if c.kind(n.t) == "string" { c.lit(.StringLiteral, unquote(n.s)) } else { c.lit(.NumberLiteral, n.s) }
+    }
+    if n.kind is .OtherType | .TupleType && c.at(n.t) == "[" { c.check_tuple_elements(n.t) }
+    if n.kind == .OtherType && !n.ys.is_empty() && n.b == 0 && c.tuple_elements.lookup(n.t) is .Some(parts) {
+        let items: Vec<u64> = []
+        for part in parts {
+            let item = c.resolve(part.node)
+            if !part.rest { items.push(item) }
+            else if c.is_k(item, .Tuple) {
+                items.append_cloned(c.ty[item].xs)
+                let tail = c.ty[item].tuple_rest
+                if tail != 0 { items.push(c.tuple_spread(c.arr(tail))) }
+            } else if c.ty[item].kind is .Array | .TypeParameter { items.push(c.tuple_spread(item)) }
+            else { return ANY }
+        }
+        let fields: Vec<Prop> = []
+        if c.tuple_labels.lookup(n.t) is .Some(labels) && labels.len() == items.len() {
+            for i in 0..items.len() {
+                let item = items[i]
+                if c.ty[item].spread_element { fields.push(Prop { name: labels[i].clone(), ty: c.ty[item].xs[0], fl: REST }) }
+                else { fields.push(Prop { name: labels[i].clone(), ty: item }) }
+            }
+        }
+        return c.mk(Ty { kind: .Tuple, xs: move items, ps: move fields })
+    }
+    if n.kind == .UnionType || n.kind == .TupleType || n.kind == .IntersectionType {
+        let r: Vec<u64> = []
+        for y in n.xs { r.push(c.resolve(y)) }
+        if n.kind == .UnionType { return c.union(r) }
+        if n.kind == .TupleType {
+            let tail: u64 = 0
+            let optional = n.b
+            if n.a != 0 {
+                let rest = c.resolve(n.a)
+                if rest == ANY && c.n[n.a].s == "any" { rest = c.arr(ANY) }
+                if c.is_k(rest, .Tuple) {
+                    for item in c.ty[rest].xs { r.push(item) }
+                    tail = c.ty[rest].tuple_rest
+                    optional = c.ty[rest].tuple_optional + (if c.ty[rest].xs.len() == c.ty[rest].tuple_optional { optional } else { 0 })
+                } else if c.is_k(rest, .Array) {
+                    if r.is_empty() { return rest }
+                    tail = c.ty[rest].xs[0]
+                } else if c.is_k(rest, .TypeParameter) { r.push(c.tuple_spread(rest)) }
+                else { return ANY }
+            }
+            let fields: Vec<Prop> = []
+            if c.tuple_labels.lookup(n.t) is .Some(labels) && labels.len() == r.len() + (if tail != 0 { 1 } else { 0 }) {
+                for i in 0..r.len() {
+                    fields.push(Prop { name: labels[i].clone(), ty: r[i], fl: if i >= r.len()-optional { OPT } else { 0 } })
+                }
+                if tail != 0 { fields.push(Prop { name: labels[r.len()].clone(), ty: c.arr(tail), fl: REST }) }
+            }
+            return c.mk(Ty { kind: .Tuple, xs: move r, ps: move fields, tuple_rest: tail, tuple_optional: optional })
+        }
+        if r.len() == 2 && (c.is_k(r[0], .Library) || c.is_k(r[0], .Reference) &&
+            c.sc[0].types.lookup("Window") == .Some(c.ty[r[0]].sym)) && c.is_k(r[1], .Library) &&
+            c.ty[r[0]].name == "Window" && c.ty[r[1]].name == "typeof globalThis" {
+            return c.mk(Ty { kind: .Library, name: GLOBAL_WINDOW })
+        }
+        // No object can also be null or undefined under strict null checks.
+        if c.options.strict_nulls && (r.contains(NULL) || r.contains(UNDEF)) && !r.contains(ANY) &&
+            r.any({ t => t == OBJECT || (c.ty[t].kind is .Object | .Reference | .Array | .Tuple | .Function | .Constructor) }) { return NEVER }
+        // An object constraint adds no properties to an object context.
+        if r.contains(OBJECT) && r.any({ t => c.contextual_this(t) != 0 }) {
+            r = r.filter { t => t != OBJECT }
+        }
+        // `{}` says nothing that another object type does not.
+        if r.any({ t => (c.ty[t].kind is .Object | .Reference | .Mapped) && !c.empty_shape(t) }) {
+            r = r.filter { t => !c.empty_shape(t) || c.ty[t].this_ty != 0 }
+            if r.len() == 1 { return r[0] }
+        }
+        // Intersecting two branded primitives combines their brands while
+        // retaining a single copy of their common scalar constituent.
+        if r.len() > 1 && r.all({ x => c.scalar_intersection(x) }) {
+            let flat: Vec<u64> = []
+            for item in r {
+                for part in c.ty[item].xs { if !flat.contains(part) { flat.push(part) } }
+            }
+            r = move flat
+        }
+        if c.reduce_scalars(r) is .Some(reduced) { return reduced }
+        if r.any({ x => c.is_k(x, .Union) }) { return c.object_alternatives(r) }
+        // A structural brand adds properties without discarding the
+        // primitive operand used by arithmetic and member lookup.
+        if r.any({ x => x == NUM || x == STR || x == BIG }) &&
+            r.all({ x => x == NUM || x == STR || x == BIG || (c.ty[x].kind is .Object | .Reference) }) {
+            return c.mk(Ty { kind: .Object, xs: move r })
+        }
+        // Preserve the constituents of an intersection with a named type.
+        // Expanding every method return type here recurses through fluent APIs.
+        for i in 0..r.len() {
+            let item = r[i]
+            if c.ty[item].kind is .Function | .Overloads {
+                r[i] = c.mk(Ty { kind: .Object, ps: [Prop { name: "()", ty: item }] })
+            } else if !(c.ty[item].kind is .Array | .Object | .Reference | .TypeParameter | .Mapped | .Indexed | .Conditional | .ConditionalAlias | .SignatureUtility) { return ANY }
+        }
+        // Object types with nothing but properties stay apart as well, since
+        // errors name the one that is at fault.
+        let plain = r.len() > 1 && r.all({ y => c.is_k(y, .Object) && !c.ty[y].ps.is_empty() && c.ty[y].this_ty == 0 && c.ty[y].ps.all({ p => !one_of(p.name, "() new [] ?") }) })
+        if plain {
+            let prefix: Vec<u64> = []
+            for item in r {
+                if c.conflicting_tags(prefix, item) { return NEVER }
+                prefix.push(item)
+            }
+        }
+        if plain || r.any({ y => (c.ty[y].kind is .Reference | .TypeParameter | .Mapped | .Indexed | .Conditional | .ConditionalAlias | .SignatureUtility) || !c.ty[y].xs.is_empty() || c.ty[y].alias != 0 }) {
+            return c.mk(Ty { kind: .Object, xs: move r })
+        }
+        let ps: Vec<Prop> = []
+        let receiver: u64 = 0
+        for y in r {
+            if receiver == 0 { receiver = c.ty[y].this_ty }
+            for p in c.members_of(y) { c.intersect_member(mut ps, p) }
+        }
+        return c.mk(Ty { kind: .Object, ps: move ps, this_ty: receiver })
+    }
+    if n.kind == .ObjectType {
+        // A structural default can be formed before any of its members
+        // are read. Member resolution therefore starts a new cycle check.
+        c.default_boundary += 1
+        defer { c.default_boundary -= 1 }
+        c.check_keys(n.xs, "type")
+        c.check_member_names(n.xs, 0)
+        let ps = c.member_types(n.xs, 0, false)
+        if ps.len() == 1 && ps[0].name == "()" { return ps[0].ty }
+        if ps.len() == 1 && ps[0].name == "new" && c.is_k(ps[0].ty, .Function) {
+            return c.mk(Ty { kind: .Object, name: "new ${c.show(ps[0].ty)}", ps: move ps })
+        }
+        return c.mk(Ty { kind: .Object, ps: move ps })
+    }
+    if n.kind == .Function {
+        c.default_boundary += 1
+        defer { c.default_boundary -= 1 }
+        return c.fn_type(x)
+    }
+    if n.kind == .ConstructSignature {
+        c.default_boundary += 1
+        defer { c.default_boundary -= 1 }
+        let sig = c.fn_type(n.a)
+        let prefix = if has(n.fl, ABS) { "abstract new" } else { "new" }
+        return c.mk(Ty { kind: .Object, name: "$prefix ${c.show(sig)}", ps: [Prop { name: "new", ty: sig, fl: n.fl }] })
+    }
+    if n.kind == .ConditionalType { return c.conditional_type(x, n) }
+    if n.kind == .InferType {
+        if c.infer_clause == 0 { c.err(n.t, 1338, "'infer' declarations are only permitted in the 'extends' clause of a conditional type.") }
+        if c.quiet == 0 && n.a != 0 { c.resolve(n.a) }
+        if c.infer_mode == 2 { return c.mk(Ty { kind: .TypeParameter, name: "infer ${n.s}", sym: x }) }
+        let id = if c.infer_mode == 1 { c.find_type(n.s) } else { 0 }
+        return if id != 0 && c.syms[id].kind == .Infer { c.syms[id].ty } else { ANY }
+    }
+    if n.kind == .MappedType { c.check_mapped(n); return c.mapped_type(n) }
+    if n.kind == .KeyOf {
+        let owner = c.resolve(n.a)
+        // A library type without a model is `any`, but its keys are not known.
+        let operand = c.n[n.a]
+        if owner == ANY && operand.kind == .TypeName && operand.s != "any" && c.find_type(operand.s) == 0 { return ANY }
+        return c.named_keys(owner)
+    }
+    if n.kind == .TypeQuery { return c.query_type(n) }
+    if n.kind == .IndexedAccessType {
+        // An instantiated lookup table with a concrete key needs only the
+        // selected member. Checking the declaration still visits every arm.
+        if c.quiet > 0 && c.lookup_table(n) {
+            let key = c.resolve(n.b)
+            if c.ty[key].kind is .StringLiteral | .NumberLiteral {
+                for member in c.n[n.a].xs.clone() {
+                    if c.n[member].s == c.ty[key].name {
+                        // Only a resolved branch makes progress. Expanding
+                        // both sides of a deferred recursive lookup repeats
+                        // the same work with ever larger open arguments.
+                        let first = c.selected_lookups.insert(x)
+                        let result = c.resolve(c.n[member].a)
+                        if first { c.selected_lookups.remove(x) }
+                        return result
+                    }
+                }
+            }
+        }
+        let t = c.resolve(n.a)
+        let k = c.resolve(n.b)
+        let access = if k == ANY && !c.any_keyword(n.b) { ANY } else { c.written_index(t, k, c.n[n.b].t) }
+        if c.import_projections.contains(x) { return access }
+        if c.is_k(t, .Union) && !c.deferred(k) {
+            // Distribution over a union can reduce the resulting access to
+            // any. Check the visibility of each generic projection first.
+            for part in c.parts(t) {
+                if c.is_k(part, .TypeParameter) { c.check_index_access(n.t, c.index_type(part, k, 0)) }
+            }
+        }
+        c.check_index_access(n.t, access)
+        return access
+    }
+    ANY
+}
+priv fn Checker.lookup_table(c: Checker, n: Node) -> bool {
+    n.kind == .IndexedAccessType && c.n[n.a].kind == .ObjectType && (c.n[n.b].kind is .ConditionalType | .TypeName) &&
+        c.n[n.a].xs.all({ m => c.n[m].kind == .Property && c.n[m].c == 0 && !has(c.n[m].fl, OPT) })
+}
+
+/// A selected entry that immediately re-applies its alias with the
+/// same selector cannot reach a different entry. Other arguments may
+/// grow indefinitely without ever affecting that choice.
+priv fn Checker.circular_selection(c: Checker, d: Node, args: Vec<u64>) -> bool {
+    let table = c.n[d.a]
+    if !c.lookup_table(table) || c.n[table.b].kind != .TypeName { return false }
+    let selector = c.alias_parameter(d, args, table.b)
+    if selector == 0 { return false }
+    for field in c.n[table.a].xs {
+        let branch = c.n[c.n[field].a]
+        if branch.kind != .TypeName || branch.s != d.s { continue }
+        for i in 0..std.num.min(d.ys.len(), branch.xs.len()) {
+            if c.n[d.ys[i]].s != c.n[table.b].s || c.n[branch.xs[i]].kind != .TypeName || c.n[branch.xs[i]].s != c.n[table.b].s { continue }
+            for part in c.parts(selector) {
+                if (c.ty[part].kind is .StringLiteral | .NumberLiteral) && c.ty[part].name == c.n[field].s { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Defaults and constraints can come from different declarations of
+/// the same parameter, including a later interface augmentation.
+pub fn Checker.parameter_annotation(c: Checker, symbol: Sym, index: u64, fallback: bool) -> u64 {
+    for d in symbol.decls {
+        if index >= c.n[d].ys.len() { continue }
+        let y = c.n[d].ys[index]
+        let annotation = if fallback { c.n[y].b } else { c.n[y].a }
+        if annotation != 0 { return annotation }
+    }
+    0
+}
+
+pub fn Checker.type_name(mut c: Checker, move n: Node) -> u64 {
+    if n.s == "this" {
+        let scope = c.cur
+        while scope != 0 {
+            let owner = c.sc[scope].member_owner
+            if owner != 0 {
+                let sym = c.ty[owner].sym
+                if c.receiver_parameters.lookup(sym) is .Some(parameter) { return parameter }
+                let parameter = c.mk(Ty { kind: .TypeParameter, name: "this", sym: c.syms[sym].node })
+                c.receiver_parameters.insert(sym, parameter)
+                c.set_bound(c.syms[sym].node, owner)
+                return parameter
+            }
+            scope = c.sc[scope].parent
+        }
+    }
+    let id = c.find_type(n.s)
+    // A computed name is evaluated outside its containing type. Respect
+    // shadowing and exclude type references resolved lazily in other nodes.
+    if c.computed_key != 0 && id != 0 && c.syms[id].kind == .TypeParameter {
+        let key = c.n[c.computed_key]
+        if n.t >= key.t && n.t < key.e && c.sc[c.computed_scope].types.lookup(n.s) == .Some(id) {
+            c.err(n.t, 2467, "A computed property name cannot reference a type parameter from its containing type.")
+        }
+    }
+    // A namespace alone contributes no type meaning. It can qualify a
+    // member while a bare name still refers to an enclosing type.
+    if id != 0 && c.syms[id].kind == .Namespace {
+        let scope = c.cur
+        loop {
+            if c.sc[scope].types.lookup(n.s) is .Some(other) && c.syms[other].kind != .Namespace {
+                return c.named_type(move n, other, false)
+            }
+            if scope == 0 { break }
+            scope = c.sc[scope].parent
+        }
+        if c.global_type(n.s) { return c.named_type(move n, 0, false) }
+    }
+    c.named_type(move n, id, false)
+}
+
+/// Reports a type name that no scope and no library file declares.
+priv fn Checker.missing_type(mut c: Checker, n: Node) {
+    if n.s == "this" {
+        if c.js && c.cls == 0 && c.at(n.t) == "this" {
+            c.err(n.t, 2526, "A 'this' type is available only in a non-static member of a class or interface.")
+        }
+        return
+    }
+    if n.s == "const" { return }
+    if c.find_val(n.s) != 0 || c.global_value(n.s) || c.js && n.s == "exports" {
+        c.err(n.t, 2749, "'${n.s}' refers to a value, but is being used as a type here. Did you mean 'typeof ${n.s}'?")
+    } else { c.missing_name(n.t, n.s, .Type, false) }
+}
+
+/// Qualified names select their declaration in a namespace. Their type
+/// arguments are expressions in the original lexical scope.
+pub fn Checker.named_type(mut c: Checker, move n: Node, id: u64, qualified: bool) -> u64 {
+    let args: Vec<u64> = []
+    for y in n.xs {
+        // A Promise can carry a forward reference to the union currently
+        // being formed. Its fulfillment type is read after binding finishes.
+        if id == 0 && one_of(n.s, "Promise PromiseLike") && c.n[y].kind == .TypeName && c.n[y].xs.is_empty() {
+            let alias = c.find_type(c.n[y].s)
+            if alias != 0 && c.syms[alias].open != 0 && c.syms[alias].kind == .TypeAlias {
+                let decl = c.n[c.syms[alias].node]
+                if decl.ys.is_empty() && c.n[decl.a].kind == .UnionType {
+                    args.push(c.mk(Ty { kind: .Reference, name: c.n[y].s.clone(), sym: alias }))
+                    continue
+                }
+            }
+        }
+        args.push(c.resolve(y))
+    }
+    if hidden_import(n.s) {
+        // An import that supplies no type leaves the placeholder that bound it.
+        if id == 0 || c.syms[id].kind == .TypeParameter { return c.missing_import_type(n) }
+        n.s = c.syms[id].name.clone()
+    } else if !qualified { c.use_import(n.s, n.t) }
+    if id == 0 {
+        if c.js && n.s == "Object" && args.len() == 2 {
+            return c.mk(Ty { kind: .Object, name: "Record<${c.show(args[0])}, ${c.show(args[1])}>", ps: [Prop { name: "[]", ty: args[1], index_key: args[0], index_name: "x" }] })
+        }
+        let prim = one_of(n.s, "any unknown never void undefined null number string boolean bigint symbol object")
+        if prim { for i in 1..13 { if c.ty[i].name == n.s { return i } } }
+        if !c.global_type(n.s) { c.missing_type(n); return ANY }
+        if c.library.dom && n.s.ends_with("Element") && (n.s.starts_with("HTML") || n.s.starts_with("SVG") || n.s == "Element" || n.s == "MathMLElement") {
+            return c.element_shape(n.s)
+        }
+        if unboxed(n.s) != 0 || one_of(n.s, "Object Function Date Error RegExp SymbolConstructor RegExpExecArray RegExpMatchArray TemplateStringsArray IArguments CustomEvent Window Console CSSStyleDeclaration") {
+            return c.mk(Ty { kind: .Library, name: n.s.clone(), xs: move args })
+        }
+        if n.s == "AbstractModuleSource" && c.global_type(n.s) {
+            if !args.is_empty() { c.err(n.t, 2315, "Type '${n.s}' is not generic.") }
+            return c.mk(Ty { kind: .Library, name: n.s.clone() })
+        }
+        if n.s == "BuiltinIteratorReturn" { return if c.options.strict_iterator_return { UNDEF } else { ANY } }
+        if n.s == "Disposable" || n.s == "AsyncDisposable" {
+            let key = if n.s == "Disposable" { "[Symbol.dispose]" } else { "[Symbol.asyncDispose]" }
+            return c.mk(Ty { kind: .Object, name: n.s.clone(), ps: [Prop { name: key, ty: ANY }] })
+        }
+        if n.s == "Array" || n.s == "ReadonlyArray" {
+            if args.len() == 1 { return c.mk(Ty { kind: .Array, xs: [args[0]], readonly: n.s == "ReadonlyArray" }) }
+            if c.js && !c.options.implicit_any { return c.arr(if args.is_empty() { ANY } else { args[0] }) }
+            c.err(n.t, 2314, "Generic type '${n.s}<T>' requires 1 type argument(s).")
+            return if c.js { c.arr(ANY) } else { ANY }
+        }
+        if args.is_empty() && one_of(n.s, "Promise PromiseLike ArrayLike") && (!c.js || c.options.implicit_any) && c.global_type(n.s) {
+            c.err(n.t, 2314, "Generic type '${n.s}<T>' requires 1 type argument(s).")
+            return ANY
+        }
+        if one_of(n.s, "Promise PromiseLike ArrayLike Iterator IteratorObject Iterable IterableIterator Generator AsyncGenerator AsyncIterator AsyncIterable AsyncIterableIterator ArrayIterator MapIterator SetIterator StringIterator Map Set ReadonlyMap ReadonlySet") && !args.is_empty() {
+            return c.mk(Ty { kind: .Library, name: n.s.clone(), xs: move args })
+        }
+        if buffer_type(n.s) || n.s == "ArrayBufferLike" { return c.mk(Ty { kind: .Library, name: n.s.clone() }) }
+        if buffer_view(n.s) || n.s == "ArrayBufferView" {
+            if args.is_empty() { args.push(c.mk(Ty { kind: .Library, name: "ArrayBufferLike" })) }
+            return c.mk(Ty { kind: .Library, name: n.s.clone(), xs: move args })
+        }
+        if n.s == "IteratorResult" && !args.is_empty() {
+            let done = if args.len() > 1 { args[1] } else { ANY }
+            return c.aliased(c.iterator_result(args[0], done), n.s, args)
+        }
+        if n.s == "PropertyKey" { return c.union([STR, NUM, SYMB]) }
+        if n.s == "PropertyDescriptor" && c.global_type(n.s) { return c.property_descriptor(false) }
+        c.check_utility_keys(n, args)
+        c.check_utility_signature(n, args)
+        // ThisType has no members. Its receiver participates in the
+        // same substitutions as the rest of the contextual type.
+        if n.s == "ThisType" && args.len() == 1 { return c.mk(Ty { kind: .Object, this_ty: args[0] }) }
+        if string_mapping_name(n.s) && args.len() == 1 && n.xs.len() == 1 { c.check_bound(n.xs[0], args[0], STR) }
+        if n.s == "Awaited" && args.len() == 1 { return c.unwrap_await(args[0], n.t, .Utility) }
+        return c.utility(n.s, args)
+    }
+    c.mark_reference(id, n.t)
+    let s = c.syms[id].clone()
+    if s.kind == .Namespace && one_of(n.s, "any unknown never void undefined null number string boolean bigint symbol object") {
+        for i in 1..13 { if c.ty[i].name == n.s { return i } }
+    }
+    if s.kind == .Namespace { c.err(n.t, 2709, "Cannot use namespace '${n.s}' as a type."); return ANY }
+    if c.static_context && c.cls != 0 && s.kind == .TypeParameter && c.n[c.syms[c.cls].node].ys.contains(s.node) {
+        c.err(n.t, 2302, "Static members cannot reference class type parameters.")
+        return ANY
+    }
+    if c.default_type_parameter != 0 && s.kind == .TypeParameter && s.scope == c.default_type_scope && c.n[s.node].t >= c.n[c.default_type_parameter].t {
+        c.err(n.t, 2744, "Type parameter defaults can only reference previously declared type parameters.")
+        return ANY
+    }
+    if s.kind == .TypeParameter && has(c.n[s.node].fl, PURE_VALUE) {
+        c.err(n.t, 2749, "'${n.s}' refers to a value, but is being used as a type here. Did you mean 'typeof ${n.s}'?")
+        return ANY
+    }
+    if s.kind == .TypeParameter && s.ty == ANY && c.sc[s.scope].vals.lookup(s.name) is .Some(value) && c.syms[value].kind == .Import {
+        // The binder installs a placeholder until the import's type is
+        // linked. Do not retain signatures derived from that placeholder.
+        c.unlinked += 1
+    }
+    if s.kind == .TypeParameter || s.kind == .Infer || s.kind == .Enum { return s.ty }
+    let d = c.node(s.node)
+    if s.decls.len() > 1 {
+        for decl in s.decls {
+            if c.n[decl].ys.len() > d.ys.len() { d.ys = c.n[decl].ys.clone() }
+        }
+    }
+    let display = if (s.kind is .Class | .Interface) && !s.name.is_empty() && s.name != "default" { s.name.clone() } else { n.s.clone() }
+    let min: u64 = 0
+    for i in 0..d.ys.len() {
+        if c.parameter_annotation(s, i, true) == 0 { min = i + 1 }
+    }
+    // Without noImplicitAny, JavaScript can leave out type arguments.
+    if c.js && !c.options.implicit_any && !d.ys.is_empty() {
+        if args.len() < min {
+            args.reserve(min - args.len())
+            while args.len() < min { args.push(ANY) }
+        }
+        args.truncate(d.ys.len())
+    }
+    if args.len() < min || args.len() > d.ys.len() {
+        // Arity errors point at the whole qualified type reference.
+        let first = n.t
+        while qualified && first >= 2 && c.at(first-1) == "." && c.wordy(first-2) { first -= 2 }
+        if d.ys.is_empty() { c.err(first, 2315, "Type '${n.s}' is not generic.") } else {
+            let ns: Vec<str> = []
+            for y in d.ys { ns.push(c.n[y].s.clone()) }
+            // The message shows the declared type of a class or an interface, but only the name of an alias.
+            let g = if s.kind == .TypeAlias { n.s.clone() } else { "${display}<${std.text.join(ns, ", ")}>" }
+            if min == d.ys.len() { c.err(first, 2314, "Generic type '$g' requires $min type argument(s).") } else {
+                c.err(first, 2707, "Generic type '$g' requires between $min and ${d.ys.len()} type arguments.")
+            }
+        }
+        return ANY
+    }
+    // A recursive homomorphic mapping has already reached its result
+    // when the projected property is a primitive, even through a reference.
+    if s.open != 0 && s.kind == .TypeAlias && c.mapped_parameter(s.node) is .Some(slot) && slot < args.len() && c.unmapped(args[slot]) {
+        return args[slot]
+    }
+    let previous: (Vec<u64>, u64) = if s.open != 0 { c.alias_inputs.lookup(id) ?? ([], 0) } else { ([], 0) }
+    // A recursive projection can leave leading arguments unchanged. For
+    // example, nested records often keep the same key type but shrink the
+    // value. Only the first argument that differs may justify recursion.
+    let reduced: u64 = 0
+    if c.n[d.a].kind != .ObjectType {
+        for i in 0..std.num.min(previous.0.len(), args.len()) {
+            if previous.0[i] == args[i] { continue }
+            if c.smaller_input(previous.0[i], args[i], 0) { reduced = args[i] }
+            break
+        }
+    }
+    let lookup = !previous.0.is_empty() && c.selected_lookups.contains(d.a) && args != previous.0 && c.depth < 20
+    // A mapped projection T[K] can select an interface member interned
+    // later than its parent. Track active applications to break graph cycles.
+    let projected_member = if c.n[d.a].kind == .MappedType && !previous.0.is_empty() && !args.is_empty() &&
+        c.is_k(previous.0[0], .Reference) && c.is_k(args[0], .Reference) && previous.0[0] != args[0] &&
+        !n.xs.is_empty() { c.n[n.xs[0]].kind == .IndexedAccessType } else { false }
+    let nested = reduced != 0 || lookup || projected_member
+    // Reuse the projection depth for a strictly smaller input, independent of how many
+    // helper aliases were needed to project it from the parent.
+    let depth = c.depth
+    if nested && previous.1 <= 3 && c.is_k(reduced, .Object) && c.fixed[reduced] && !c.ty[reduced].ps.is_empty() {
+        if c.open >= 40 { c.provisional += 1 }
+        else { c.depth = std.num.min(depth, previous.1) }
+    }
+    defer { c.depth = depth }
+    if args.len() < d.ys.len() {
+        c.entered.push(id)
+        if s.open != 0 && !nested {
+            if c.resolving_defaults.lookup(id) is .Some(active) && active.1 == c.default_boundary && d.ys.slice(args.len(), d.ys.len()).contains(active.0) {
+                c.circular_defaults.insert(active.0)
+            }
+            c.depend_on(s.open, id)
+            return ANY
+        }
+        if nested { c.alias_inputs.remove(id) }
+        // Default arguments are independent projections of the smaller
+        // input. Do not spend the enclosing mapped body's depth on them.
+        let saved_depth = c.depth
+        if nested && previous.1 <= 3 && c.open < 12 && c.is_k(reduced, .Object) && !c.ty[reduced].ps.is_empty() {
+            c.depth = std.num.min(c.depth, previous.1)
+        }
+        let outer = c.begin()
+        c.syms[id].open = c.open
+        for i in args.len()..d.ys.len() {
+            let default_type = c.parameter_annotation(s, i, true)
+            // Only the first resolution owns the cycle. Instantiations
+            // of a previously resolved default cannot start another one.
+            let parameter = d.ys[i]
+            let fresh = !c.resolved_defaults.contains(parameter) && !c.resolving_defaults.contains(id)
+            if fresh { c.resolving_defaults.insert(id, (parameter, c.default_boundary)) }
+            // The first default has no earlier arguments in scope. Binding
+            // the whole list here would also evaluate later defaults and
+            // constraints, creating dependencies that the default lacks.
+            let fallback = if args.is_empty() { c.in_scope(s.scope, default_type) }
+                else { c.with_args(s.scope, d.ys, args, default_type) }
+            args.push(fallback)
+            if fresh {
+                c.resolving_defaults.remove(id)
+                c.resolved_defaults.insert(parameter)
+            }
+        }
+        c.syms[id].open = s.open
+        c.depth = saved_depth
+        if nested { c.alias_inputs.insert(id, previous.clone()) }
+        c.finish(outer)
+    }
+    if c.quiet == 0 && s.open == 0 {
+        for i in 0..std.num.min(n.xs.len(), d.ys.len()) {
+            let constraint = c.parameter_annotation(s, i, false)
+            if constraint != 0 {
+                let outer = c.begin()
+                c.syms[id].open = c.open
+                let bound = c.with_args(s.scope, d.ys, args, constraint)
+                c.syms[id].open = 0
+                c.finish(outer)
+                let errors = c.out.len()
+                c.check_bound(n.xs[i], args[i], bound)
+                if c.out.len() > errors { break }
+            }
+        }
+    }
+    if s.kind != .TypeAlias { return c.mk(Ty { kind: .Reference, name: display, xs: move args, sym: id }) }
+    if s.open == 0 && c.circular_selection(d, args) {
+        c.err(n.t, 5114, "Instantiations of type '${d.s}' appear infinitely circular.")
+        return ANY
+    }
+    let conditional = c.n[d.a].kind == .ConditionalType && args.any({ arg => c.deferred(arg) })
+    if conditional {
+        let condition = c.node(d.a)
+        let left = c.alias_parameter(d, args, condition.a)
+        let right = c.alias_parameter(d, args, condition.b)
+        if s.open == 0 && left != 0 && (left == right || right == NEVER && left != ANY) {
+            if left == NEVER { return NEVER }
+            return c.alias_part(id, args, if left == right { condition.c } else { condition.xs[0] })
+        }
+    }
+    // An alias that refers to itself can still be named.
+    if conditional && (s.open != 0 || c.depth > 20 || c.alias_waits(id, args)) {
+        return c.mk(Ty { kind: .ConditionalAlias, name: n.s.clone(), sym: id, xs: move args })
+    }
+    c.entered.push(id)
+    if s.open != 0 && !nested {
+        // A recursive property refers to another instantiation. Keep the
+        // arguments here and resolve its members only when they are read.
+        if c.n[d.a].kind == .ObjectType && args.len() == d.ys.len() {
+            if c.open == s.open { c.recursive_objects.insert(id) }
+            return c.mk(Ty { kind: .Reference, name: n.s.clone(), xs: move args, sym: id })
+        }
+        c.depend_on(s.open, id)
+        return ANY
+    }
+    if c.recursive_objects.contains(id) {
+        return c.mk(Ty { kind: .Reference, name: n.s.clone(), xs: move args, sym: id })
+    }
+    if c.depth > 20 { c.limited += 1; return ANY }
+    if args.is_empty() && s.ty != 0 { return s.ty }
+    let key = Application { symbol: id, args: args.clone(), depth: ANY_DEPTH }
+    if !args.is_empty() {
+        for depth in [ANY_DEPTH, c.depth] {
+            key.depth = depth
+            let .Some(results) = c.applications.get_view(key) else { continue }
+            let .Some(known) = results.find({ known => c.reaches(known.reach) }) else { continue }
+            c.reuse(known.reach)
+            return known.ty
+        }
+    }
+    let tracked = c.n[d.a].kind == .MappedType && !args.is_empty() && c.is_k(args[0], .Reference)
+    if tracked {
+        key.depth = ANY_DEPTH
+        if !c.mapped_path.insert(key.clone()) { c.depend_on(s.open, id); return ANY }
+    }
+    let outer = c.begin()
+    c.syms[id].open = c.open
+    if !args.is_empty() { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
+    let r = if c.n[d.a].kind == .ConditionalType && !args.is_empty() {
+        c.tail_conditional(id, s.scope, d, args, n.t)
+    } else { c.with_args(s.scope, d.ys, args, d.a) }
+    // A conditional type gives the type of its branch, under that type's own name.
+    let rhs = c.n[d.a].kind
+    let projected = rhs == .Template || rhs == .IndexedAccessType && c.is_k(r, .Function) || rhs == .IntersectionType && c.is_k(r, .Union) && c.parts(r).all({ part => c.ty[part].kind is .StringLiteral | .NumberLiteral })
+    let branch = rhs == .ConditionalType && !c.is_k(r, .Union) && !c.is_k(r, .Conditional)
+    let forwarded = c.ty[r].alias != 0 && (rhs == .TypeName && (c.n[d.a].xs.is_empty() || c.homomorphic_alias(c.ty[r].alias)) ||
+        rhs == .ConditionalType && c.is_k(c.ty[r].alias, .Keys))
+    // A reference with explicit arguments keeps the alias for diagnostics,
+    // but comparisons still use the referenced declaration and its arguments.
+    if rhs == .TypeName && !c.n[d.a].xs.is_empty() && c.is_k(r, .Reference) && c.ty[r].omitted == 0 {
+        let named = c.t(r)
+        named.alias = c.mk(Ty { kind: .Tuple, name: n.s.clone(), xs: args.clone(), sym: id })
+        r = c.mk(move named)
+    } else if !forwarded && (has(d.fl, DECLARED) || !branch && !projected && rhs != .KeyOf && (!(rhs is .TypeName | .ConditionalType) || c.ty[r].alias != 0 || c.ty[r].omitted != 0 || c.is_k(r, .Conditional))) {
+        r = c.named_alias(r, n.s, args, id)
+    }
+    if c.recursive_objects.contains(id) {
+        r = c.mk(Ty { kind: .Reference, name: n.s.clone(), xs: args.clone(), sym: id })
+    }
+    if tracked { c.mapped_path.remove(key) }
+    if !previous.0.is_empty() { c.alias_inputs.insert(id, previous) }
+    else if !args.is_empty() { c.alias_inputs.remove(id) }
+    c.syms[id].open = s.open
+    let reach = c.conclude(outer)
+    if args.is_empty() { c.syms[id].ty = r }
+    else if reach is .Some(known) {
+        key.depth = depth_key(known)
+        let results = c.applications.remove(key) ?? []
+        results.retain { other => !replaces(known, other.reach) }
+        results.push(Resolved { ty: r, reach: known })
+        c.applications.insert(move key, move results)
+    }
+    r
+}
+/// Evaluate a direct tail call without growing the native call stack.
+/// For a literal test whose next input depends only on the current input,
+/// repeating an input proves nontermination even if accumulators grow.
+priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, initial: Vec<u64>, tok: u64) -> u64 {
+    let condition = c.node(d.a)
+    let recursive = c.node(condition.xs[0])
+    let subject = c.node(condition.a)
+    if recursive.kind != .TypeName || recursive.s != d.s || recursive.xs.len() != d.ys.len() ||
+        c.n[condition.b].kind != .LiteralType || subject.kind != .TypeName || !subject.xs.is_empty() {
+        return c.with_args(scope, d.ys, initial, d.a)
+    }
+    let slot = for i in 0..d.ys.len() {
+        if c.n[d.ys[i]].s == subject.s { break i }
+    } else { return c.with_args(scope, d.ys, initial, d.a) }
+    let step = c.node(recursive.xs[slot])
+    for i in step.t..step.e {
+        if d.ys.any({ p => c.n[p].s != subject.s && c.n[p].s == c.at(i) }) { return c.with_args(scope, d.ys, initial, d.a) }
+    }
+    let stop = c.with_args(scope, d.ys, initial, condition.b)
+    let args = initial.clone()
+    let seen: Set<u64> = Set.new()
+    for _ in 0..1000 {
+        let value = args[slot]
+        if value == NEVER { return NEVER }
+        if value == BOOL || c.deferred(value) || c.is_k(value, .Union) { return c.with_args(scope, d.ys, args, d.a) }
+        if value != ANY && c.ok(value, stop) { return c.with_args(scope, d.ys, args, condition.c) }
+        if !seen.insert(value) { break }
+        if args.any({ arg => c.ty[arg].name.len() >= 100000 || c.ty[arg].xs.len() >= 10000 }) { break }
+        let next: Vec<u64> = []
+        for argument in recursive.xs { next.push(c.with_args(scope, d.ys, args, argument)) }
+        if value == ANY && next[slot] != ANY { return c.with_args(scope, d.ys, args, d.a) }
+        args = move next
+    }
+    // When the test reaches any, both branches contribute. The failed
+    // union is shared by identical instantiations across file scopes.
+    // A direct tail-call limit instead belongs to the individual use.
+    if args[slot] == ANY && (c.quiet == 0 || c.querying_types) {
+        if !c.failed_conditionals.insert(Application { symbol: id, args: initial.clone(), depth: ANY_DEPTH }) { return ANY }
+    } else { c.provisional += 1 }
+    let message = "Type instantiation is excessively deep and possibly infinite."
+    if c.querying_types {
+        c.out.push(Diagnostic { start: std.u64.MAX, code: 2589, message })
+    } else { c.err(tok, 2589, message) }
+    ANY
+}
+
+/// Resolves `x`, a part of the alias `id`, while the alias counts as unfinished.
+pub fn Checker.alias_part(mut c: Checker, id: u64, args: Vec<u64>, x: u64) -> u64 {
+    let s = c.syms[id].clone()
+    let ys = c.n[s.node].ys.clone()
+    let outer = c.begin()
+    c.syms[id].open = c.open
+    let r = c.with_args(s.scope, ys, args, x)
+    c.syms[id].open = 0
+    c.finish(outer)
+    r
+}
+priv fn Checker.in_scope(mut c: Checker, scope: u64, x: u64) -> u64 { c.with_args(scope, [], [], x) }
+pub fn Checker.with_args(mut c: Checker, scope: u64, ys: Vec<u64>, args: Vec<u64>, x: u64) -> u64 {
+    let old = c.cur
+    let mode = std.mem.replace(mut c.infer_mode, 0)
+    defer { c.infer_mode = mode }
+    c.cur = scope
+    c.quiet += 1
+    c.deepen()
+    let mark = c.enter_types(0)
+    c.bind_tparams(ys, args)
+    let r = c.resolve(x)
+    c.leave_types(mark)
+    c.depth -= 1
+    c.quiet -= 1
+    c.cur = old
+    r
+}
+
+/// Recursive type queries hold the declaration identity until its type is
+/// available. Keep the symbolic edge inside the shape, unfolding on reads.
+pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .Recursive) { return t }
+    let id = c.ty[t].sym
+    let ty = c.syms[id].ty
+    if ty == 0 || c.is_k(ty, .Recursive) { return ANY }
+    let captures = c.ty[t].captures
+    if captures == 0 { return ty }
+    let owner = c.sc[c.syms[id].scope].func
+    let params = c.n[owner].ys.clone()
+    let bindings: Map<u64,u64> = Map.new()
+    for i in 0..params.len() { bindings.insert(c.type_key(params[i]), c.ty[captures].xs[i]) }
+    c.subst(ty, bindings, false)
+}
+
+priv fn Checker.query_type(mut c: Checker, n: Node) -> u64 {
+    let id = c.find_val(n.s)
+    if id == 0 && c.js && c.commonjs_files.contains(c.file_start) && (n.s == "exports" || n.s == "module" && c.at(n.t + 3) == "exports") {
+        let ty = c.module_exports()
+        let i = n.t + (if n.s == "module" { 5 } else { 3 })
+        while i < n.e && c.at(i - 1) == "." && ty != ANY {
+            let .Some(p) = c.index_member(ty, c.at(i)) else { return ANY }
+            ty = p.ty
+            i += 2
+        }
+        return ty
+    }
+    if id == 0 {
+        for arg in n.ys { c.resolve(arg) }
+        if n.s == "undefined" { return UNDEF }
+        if n.s == "NaN" || n.s == "Infinity" { return NUM }
+        if !c.global_value(n.s) {
+            if n.s != "this" && n.s != "import" { c.missing_value(n.t + 1, n.s, false) }
+            return ANY
+        }
+        let value = c.global_value_type(n.s)
+        let token = n.t + 3
+        while token < n.e && c.at(token - 1) == "." {
+            if !c.is_k(value, .Library) { return ANY }
+            let key = c.at(token)
+            if c.ty[value].name == "typeof globalThis" {
+                value = c.global_member(key, token) ?? ANY
+            } else { value = c.library_member(value, key) }
+            token += 2
+        }
+        return value
+    }
+    c.mark_reference(id, n.t)
+    if c.type_only_namespace(id, n.s, n.t + 1) { return ANY }
+    if id == c.annotated_variable && c.at(n.t + 2) != "." {
+        return c.mk(Ty { kind: .Recursive, sym: id, name: "typeof ${n.s}" })
+    }
+    let path = "#$id"
+    let ty = c.narrowed(path) ?? c.sym_type(id)
+    let i = n.t + 3
+    // The node also spans any type arguments following the name.
+    while i < n.e && c.at(i - 1) == "." && ty != ANY {
+        let key = c.at(i)
+        path.push(".$key")
+        if c.narrowed(path) is .Some(value) { ty = value }
+        else if c.index_member(ty, key) is .Some(p) {
+            let member = c.receiver_member(ty, p)
+            ty = if has(p.fl, OPT) { c.union([member, UNDEF]) } else { member }
+        } else {
+            // A type-only re-export is visible to typeof without being
+            // a runtime property of the module namespace.
+            if i == n.t + 3 && c.namespace_scopes.lookup(id) is .Some(scope) && c.query_exports.lookup((scope, key.clone())) is .Some(value) {
+                ty = c.sym_type(value)
+                i += 2
+                continue
+            }
+            if c.is_k(ty, .Object) && c.ty[ty].name.starts_with("typeof import(") {
+                c.err(i, 2339, "Property '$key' does not exist on type '${c.show(ty)}'.")
+            }
+            return ANY
+        }
+        i += 2
+    }
+    if !n.ys.is_empty() {
+        if c.is_k(ty, .Constructor) { return c.instantiate_part(ty, n) }
+        return c.instantiate_query(ty, n)
+    }
+    ty
+}
+
+priv fn Checker.named_keys(mut c: Checker, owner: u64) -> u64 {
+    let keys = c.key_type(owner)
+    if c.is_k(keys, .Union) && ((c.ty[owner].kind is .Reference | .Array | .Tuple) || c.ty[owner].alias != 0) {
+        let named = c.t(keys)
+        named.alias = c.mk(Ty { kind: .Keys, xs: [owner] })
+        return c.mk(move named)
+    }
+    return keys
+}
+
+pub fn Checker.key_type(mut c: Checker, t: u64) -> u64 {
+    if t == ANY || t == NEVER { return c.union([STR, NUM, SYMB]) }
+    if (c.ty[t].kind is .TypeParameter | .Indexed) || c.is_k(t, .SignatureUtility) && one_of(c.ty[t].name, "Extract Exclude") { return c.mk(Ty { kind: .Keys, xs: [t] }) }
+    if c.is_k(t, .Mapped) { return c.remapped_keys(t) }
+    if c.is_k(t, .Library) { return ANY }
+    if c.is_k(t, .Union) {
+        let mut_keys: Vec<u64> = []
+        let parts = c.parts(t)
+        let sets: Vec<u64> = []
+        for part in parts { sets.push(c.key_type(part)) }
+        if sets.any({ x => c.deferred(x) }) { return c.reduce_scalars(sets) ?? ANY }
+        for key in c.parts(sets[0]) {
+            let present = for set in sets {
+                if !c.ok(key, set) { break false }
+            } else { true }
+            if present { mut_keys.push(key) }
+        }
+        return c.union(mut_keys)
+    }
+    if c.is_k(t, .Object) && c.ty[t].xs.any({ x => c.deferred(x) }) {
+        let keys: Vec<u64> = []
+        for part in c.ty[t].xs.clone() { keys.push(c.key_type(part)) }
+        return c.union(keys)
+    }
+    let .Some(keys) = c.listed_keys(t) else { return ANY }
+    c.union(keys)
+}
+
+/// The key of each member. `keyof` merges them, so that a `string` index hides
+/// the names beside it, but a mapped type goes through them one by one.
+pub fn Checker.listed_keys(mut c: Checker, t: u64) -> Option<Vec<u64>> {
+    let keys: Vec<u64> = []
+    if t == NUM || c.is_k(t, .NumberLiteral) {
+        for name in NUM_MEMBERS.split(" ") { keys.push(c.lit(.StringLiteral, name)) }
+    } else if c.is_k(t, .Array) || c.is_k(t, .Tuple) {
+        keys.push(NUM)
+        if c.is_k(t, .Tuple) {
+            for i in 0..c.ty[t].xs.len() { keys.push(c.lit(.StringLiteral, "$i")) }
+        }
+        for name in ARR_MEMBERS.split(" ") { keys.push(c.lit(.StringLiteral, name)) }
+        for name in ["[Symbol.iterator]", "[Symbol.unscopables]"] { keys.push(c.lit(.StringLiteral, name)) }
+    } else if c.is_k(t, .Object) || c.is_k(t, .Reference) || c.is_k(t, .Constructor) {
+        for p in c.member_names(t) {
+            if has(p.fl, PRIV | PROT) || p.name == "()" { continue }
+            if p.name == "[]" && (p.index_key == NUM || p.index_key == SYMB) { keys.push(p.index_key) }
+            else if p.name == "[]" { keys.push(STR); keys.push(NUM) }
+            else if p.name == "?" { return .None }
+            else if p.literal_key != 0 { keys.push(p.literal_key) }
+            else if p.name.starts_with("[Symbol.") && p.name.ends_with("]") {
+                keys.push(c.mk(Ty { kind: .UniqueSymbol, name: "typeof ${p.name[1..p.name.len()-1]}" }))
+            }
+            else if c.property_symbol(p.name) != 0 { keys.push(c.property_symbol(p.name)) }
+            else { keys.push(c.lit(.StringLiteral, p.name)) }
+        }
+    } else if t != UNKNOWN && t != NULL && t != UNDEF { return .None }
+    .Some(keys)
+}
+
+pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u64) -> u64 {
+    // Defer generic lookups until a call supplies the receiver and key.
+    if object_type == ANY || index == ANY { return ANY }
+    if object_type == NEVER || index == NEVER { return NEVER }
+    if c.deferred(object_type) && (!c.scalar_intersection(object_type) || c.generic(object_type)) || c.parts(index).any({ x => c.deferred(x) }) {
+        return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
+    }
+    let results: Vec<u64> = []
+    for t in c.parts(object_type) {
+        if t == ANY || c.is_k(t, .TypeParameter) { return ANY }
+        for k in c.parts(index) {
+            if k == ANY || c.is_k(k, .TypeParameter) { return ANY }
+            let key = c.t(k)
+            let numeric = k == NUM || key.kind == .NumberLiteral || key.kind == .StringLiteral && tsbl.numeric.numeric_name(key.name)
+            if numeric && (t == STR || c.is_k(t, .StringLiteral)) {
+                results.push(STR)
+            } else if numeric && c.is_k(t, .Array) {
+                results.push(c.ty[t].xs[0])
+            } else if k == NUM && c.is_k(t, .Tuple) {
+                results.push(c.element_type(t) ?? ANY)
+            } else if numeric && c.is_k(t, .Tuple) {
+                let i = std.num.parse_u64(key.name) ?? std.u64.MAX
+                if c.spread_at(t, i, false) is .Some(item) { results.push(item) }
+                else if i < c.ty[t].xs.len() { results.push(c.tuple_item(t, i)) }
+                else if c.ty[t].tuple_rest != 0 { results.push(c.ty[t].tuple_rest) }
+                else {
+                    if key.name.starts_with("-") { c.err(token, 2514, "A tuple type cannot be indexed with a negative value.") }
+                    else { c.err(token, 2493, "Tuple type '${c.show(t)}' of length '${c.ty[t].xs.len()}' has no element at index '${key.name}'.") }
+                    results.push(UNDEF)
+                }
+            } else if key.kind == .StringLiteral && key.name == "length" && (c.ty[t].kind is .Array | .Tuple) {
+                results.push(c.sequence_length(t))
+            } else if k == STR || k == NUM || k == SYMB {
+                let value: u64 = 0
+                for field in c.members_of(t) {
+                    if field.name != "[]" { continue }
+                    if field.index_key == k { value = field.ty; break }
+                    if k == NUM && field.index_key == STR { value = field.ty }
+                }
+                if value == 0 { return ANY }
+                results.push(value)
+            } else if key.kind is .StringLiteral | .NumberLiteral | .UniqueSymbol {
+                let name = if key.kind == .UniqueSymbol { c.symbol_property(k) } else { key.name.clone() }
+                if c.is_k(t, .Library) && c.ty[t].name == "typeof globalThis" && c.global_member(name, token) is .Some(value) {
+                    results.push(value)
+                } else if c.index_member(t, name) is .Some(p) {
+                    let value = c.receiver_member(t, p)
+                    results.push(if has(p.fl, OPT) { c.union([value, UNDEF]) } else { value })
+                } else if c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.deferred(part) }) && (c.quiet > 0 || c.implied_member(t, name)) {
+                    results.push(c.mk(Ty { kind: .Indexed, xs: [t, k], sym: token }))
+                } else if c.implied_member(t, name) { return ANY }
+                else {
+                    let owner = if t == STR || c.is_k(t, .StringLiteral) { "String" } else { c.show(t) }
+                    c.err(token, 2339, "Property '${key.name}' does not exist on type '$owner'.")
+                    results.push(ANY)
+                }
+            } else { return ANY }
+        }
+    }
+    c.union(results)
+}
+
+pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
+    if args.is_empty() || args[0] == ANY { return ANY }
+    let t = args[0]
+    if string_mapping_name(name) { return c.string_mapping(name, t) }
+    if name == "NonNullable" {
+        if (c.ty[t].kind is .Indexed | .SignatureUtility) || c.is_k(t, .TypeParameter) && c.nullable_parameter(t) { return c.mk(Ty { kind: .SignatureUtility, name: name.clone(), xs: [t] }) }
+        return c.without(t, [NULL, UNDEF])
+    }
+    if name == "NoInfer" { return if c.no_infer_target(t) { c.mk(Ty { kind: .SignatureUtility, name: name.clone(), xs: [t] }) } else { t } }
+    if name == "Awaited" { return c.unwrap_await(t, c.tok.len(), .Utility) }
+    if one_of(name, "ReturnType Parameters InstanceType ConstructorParameters") {
+        if c.deferred(t) { return c.mk(Ty { kind: .SignatureUtility, name: name.clone(), xs: [t] }) }
+        if c.is_k(t, .Union) {
+            let results: Vec<u64> = []
+            for part in c.parts(t) { results.push(c.utility(name, [part])) }
+            return c.union(results)
+        }
+        let f = if name == "InstanceType" || name == "ConstructorParameters" { c.construct_signature(t) } else { t }
+        if c.is_k(f, .Overloads) { f = c.ty[f].xs[c.ty[f].xs.len()-1] }
+        if !c.is_k(f, .Function) { return ANY }
+        // Utility types project a generic signature without a call site.
+        // Free parameters become their constraints, or unknown.
+        let params_to_bind = if c.is_k(t, .Constructor) { c.n[c.syms[c.ty[t].sym].node].ys.clone() } else { c.ty[f].xs.clone() }
+        if !params_to_bind.is_empty() {
+            let bindings: Map<u64,u64> = Map.new()
+            for param in params_to_bind {
+                let bound = c.bounds.lookup(param) ?? UNKNOWN
+                bindings.insert(c.type_key(param), c.subst(bound, bindings, false))
+            }
+            f = c.subst(f, bindings, false)
+        }
+        if name == "ReturnType" || name == "InstanceType" { return c.ty[f].ret }
+        return c.argument_tuple(c.t(f), 0)
+    }
+    if args.len() == 2 && (name == "Exclude" || name == "Extract") {
+        if args[1] == NEVER || t == args[1] { return if (args[1] == NEVER) == (name == "Exclude") { t } else { NEVER } }
+        if c.parts(t).any({ x => c.deferred_filter(x) }) || c.parts(args[1]).any({ x => c.deferred_filter(x) }) {
+            return c.mk(Ty { kind: .SignatureUtility, name: name.clone(), xs: args.clone() })
+        }
+        let parts: Vec<u64> = []
+        for member in c.parts(t) {
+            let alternatives = if member == BOOL || c.is_k(member, .Enum) { c.units(member) } else { [member].to_vec() }
+            for x in alternatives { if c.ok(x, args[1]) == (name == "Extract") { parts.push(x) } }
+        }
+        return c.union(parts)
+    }
+    if (c.ty[t].kind is .Array | .Tuple) && one_of(name, "Readonly Partial Required") {
+        let flags = if name == "Readonly" { RO } else if name == "Partial" { OPT } else { 8 }
+        let values = c.ty[t].xs.clone()
+        if c.ty[t].tuple_rest != 0 { values.push(c.ty[t].tuple_rest) }
+        return c.mapped_sequence(t, flags, move values)
+    }
+    if c.generic_utility(name, args) is .Some(generic) { return c.aliased(generic, name, args) }
+    let props: Vec<Prop> = []
+    if name == "Record" && args.len() == 2 {
+        let names = c.key_parts(t)
+        if t != NEVER && !c.enumerable_keys(names) { return ANY }
+        for key in names { if key != NEVER { c.mapped_property(mut props, 0, key, key, args[1], 0) } }
+        return c.aliased(c.mk(Ty { kind: .Object, ps: move props }), name, args)
+    }
+    if args.len() == 2 && c.is_k(t, .Union) && one_of(name, "Pick Omit") {
+        // Pick and Omit project the common keys of the whole union.
+        let keys = if name == "Pick" { args[1] } else { c.utility("Exclude", [c.key_type(t), args[1]]) }
+        if keys == ANY { return ANY }
+        for key in c.key_parts(keys) {
+            if key != NEVER { c.mapped_property(mut props, t, key, key, c.index_type(t, key, 0), 0) }
+        }
+        return c.aliased(c.mk(Ty { kind: .Object, ps: move props }), name, args)
+    }
+    if !one_of(name, "Partial Required Readonly Pick Omit") || !(c.is_k(t, .Object) || c.is_k(t, .Reference)) { return ANY }
+    // An interface can return Omit<Self, K> through any number of overloads.
+    // Keep the projection symbolic until the caller requests the members.
+    if name == "Omit" && args.len() == 2 && c.is_k(t, .Reference) {
+        let projected = c.t(t)
+        projected.omitted = if projected.omitted == 0 { args[1] } else { c.union([projected.omitted, args[1]]) }
+        return c.mk(move projected)
+    }
+    if name == "Pick" && args.len() == 2 && c.is_k(args[1], .StringLiteral) {
+        let key = c.ty[args[1]].name.clone()
+        if c.index_member(t, key) is .Some(field) && field.index_key == 0 && field.name == key {
+            return c.aliased(c.mk(Ty { kind: .Object, ps: [field] }), name, args)
+        }
+    }
+    for p in c.members_of(t) {
+        let q = p.clone()
+        if name == "Partial" { q.fl = q.fl | OPT; if !c.options.exact_optional { q.ty = c.union([q.ty, UNDEF]) } }
+        if name == "Required" && has(q.fl, OPT) { q.fl -= OPT; if !c.options.exact_optional { q.ty = c.without(q.ty, [UNDEF]) } }
+        if name == "Readonly" { q.fl = q.fl | RO }
+        if args.len() == 2 && (name == "Pick" || name == "Omit") {
+            let key = c.lit(.StringLiteral, q.name)
+            if c.ok(key, args[1]) != (name == "Pick") { continue }
+        }
+        props.push(move q)
+    }
+    c.aliased(c.mk(Ty { kind: .Object, ps: move props }), name, args)
+}
+
+// Collect inference candidates in a scope visible only in the true branch.
+// A rest followed by required elements is bounded from both ends.
+// The parser stores spreads separately, in source order.
+priv fn Checker.match_middle_rest(mut c: Checker, n: Node, v: Ty) -> bool {
+    if v.kind != .Tuple || v.tuple_rest != 0 || v.tuple_optional != 0 || v.xs.len() < n.xs.len() { return false }
+    let spread = n.ys[0]
+    let start: u64 = 0
+    while start < n.xs.len() && c.n[n.xs[start]].t < c.n[spread].t { start += 1 }
+    let width = v.xs.len() - n.xs.len()
+    let items: Vec<u64> = []
+    let labels: Vec<Prop> = []
+    for j in start..start+width {
+        items.push(v.xs[j])
+        if j < v.ps.len() { labels.push(v.ps[j].clone()) }
+    }
+    if !c.match_pattern(spread, c.mk(Ty { kind: .Tuple, xs: move items, ps: move labels })) { return false }
+    for i in 0..n.xs.len() {
+        let pattern = n.xs[i]
+        let item = v.xs[if i < start { i } else { i + width }]
+        if !c.ok(item, c.resolve(pattern)) || !c.match_pattern(pattern, item) { return false }
+    }
+    true
+}
+
+pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
+    if x == 0 { return true }
+    let n = c.node(x)
+    if n.kind == .InferType {
+        if n.a != 0 && !c.ok(value, c.resolve(n.a)) { return false }
+        let id = c.declare_type(n.s, .Infer, x, value)
+        let previous = c.syms[id].ty
+        if previous != value { c.syms[id].ty = c.reduced_union([previous, value]) }
+        return true
+    }
+    let v = c.t(value)
+    // A non-distributive check still infers from each alternative of a
+    // union inside the checked tuple. Combine the candidates by position.
+    if v.kind == .Union && (n.kind is .TypeName | .OtherType) && !n.xs.is_empty() {
+        for part in v.xs { if !c.match_pattern(x, part) { return false } }
+        return true
+    }
+    // In `infer U & Tag`, a matching constituent supplies Tag, and U
+    // receives the rest. A single structural object stays whole.
+    if n.kind == .IntersectionType && n.xs.len() == 2 {
+        for i in 0..2 {
+            let binder = n.xs[i]
+            if c.n[binder].kind != .InferType { continue }
+            let other = n.xs[1-i]
+            if c.n[other].kind == .InferType { break }
+            let target = c.resolve(other)
+            if target == ANY || target == UNKNOWN { return c.match_pattern(binder, value) }
+            let parts: Vec<u64> = if v.kind == .Object && !v.xs.is_empty() { v.xs.clone() } else { [value] }
+            let rest = parts.filter { t => t != target && !(c.ok(t, target) && c.ok(target, t)) }
+            let candidate = if rest.is_empty() { UNKNOWN } else if rest.len() == parts.len() { value } else { c.meet(rest) }
+            return c.match_pattern(binder, candidate)
+        }
+    }
+    if n.kind == .ConstructSignature {
+        let signature = c.construct_signature(value)
+        let f = c.t(signature)
+        let selected = if f.kind == .Overloads && !f.xs.is_empty() { f.xs[f.xs.len()-1] } else { signature }
+        return c.match_pattern(n.a, selected)
+    }
+    if n.kind == .Function {
+        for i in 0..n.xs.len() {
+            let p = c.node(n.xs[i])
+            let ty = if v.kind == .Function && i < v.ps.len() { v.ps[i].ty } else { ANY }
+            if v.kind == .Function && has(p.fl, REST) {
+                let rest: Vec<u64> = []
+                for j in i..v.ps.len() { rest.push(v.ps[j].ty) }
+                ty = c.mk(Ty { kind: .Tuple, xs: move rest })
+            }
+            if !c.match_pattern(p.a, ty) { return false }
+        }
+        return c.match_pattern(n.a, if v.kind == .Function { v.ret } else { ANY })
+    }
+    if n.kind == .TypeName && n.s == "Record" && n.xs.len() == 2 && c.find_type(n.s) == 0 {
+        // Infer the key set first. A broad index collects matching declared
+        // properties too, even when the source has no index signature.
+        let infer_keys = c.n[n.xs[0]].kind == .InferType
+        let keys = if infer_keys { c.named_keys(value) } else { c.resolve(n.xs[0]) }
+        if infer_keys && !c.match_pattern(n.xs[0], keys) { return false }
+        if value == ANY { return c.match_pattern(n.xs[1], UNKNOWN) }
+        let values: Vec<u64> = []
+        for key in c.key_parts(keys) {
+            if key == STR || key == NUM || key == SYMB {
+                for candidate in c.listed_keys(value) ?? [] {
+                    if c.ok(candidate, key) || key == STR && c.ok(candidate, NUM) ||
+                        key == NUM && c.is_k(candidate, .StringLiteral) && tsbl.numeric.numeric_name(c.ty[candidate].name) {
+                        values.push(c.index_type(value, candidate, n.t))
+                    }
+                }
+            } else { values.push(c.index_type(value, key, n.t)) }
+        }
+        return c.match_pattern(n.xs[1], c.union(values))
+    }
+    if n.kind == .ArrayType || n.kind == .TypeName && one_of(n.s, "Array ReadonlyArray") && n.xs.len() == 1 {
+        let el = if v.kind == .Array { v.xs[0] } else if v.kind == .Tuple { c.union(v.xs) } else { ANY }
+        return c.match_pattern(if n.kind == .ArrayType { n.a } else { n.xs[0] }, el)
+    }
+    if n.kind == .ReadonlyType { return c.match_pattern(n.a, value) }
+    if n.kind == .Template { return c.match_template(n, value) }
+    if n.kind == .ObjectType {
+        for member in n.xs {
+            let p = c.node(member)
+            let ty = if c.index_member(value, p.s) is .Some(q) { q.ty } else { ANY }
+            if !c.match_pattern(p.a, ty) { return false }
+        }
+    } else if (n.kind is .TypeName | .TupleType | .OtherType | .UnionType | .IntersectionType) {
+        if n.kind == .TupleType && n.a != 0 {
+            let tail = ANY
+            if v.kind == .Tuple {
+                if v.xs.len() < n.xs.len() && v.tuple_rest == 0 { return false }
+                let items: Vec<u64> = []
+                for i in n.xs.len()..v.xs.len() { items.push(v.xs[i]) }
+                tail = c.mk(Ty { kind: .Tuple, xs: move items, tuple_rest: v.tuple_rest })
+            } else if v.kind == .Array { tail = value }
+            if !c.match_pattern(n.a, tail) { return false }
+        } else if n.kind == .OtherType && c.at(n.t) == "[" {
+            if n.ys.len() == 1 && n.b == 0 && value != ANY {
+                return c.match_middle_rest(n, v)
+            }
+            for spread in n.ys {
+                if !c.match_pattern(spread, c.arr(UNKNOWN)) { return false }
+            }
+        }
+        // A type alias stores its arguments separately from the expanded
+        // object's members. Use them only for the same declaration.
+        let alias = v.alias
+        let matching = alias != 0 && c.is_k(alias, .Tuple) && n.kind == .TypeName &&
+            c.ty[alias].sym != 0 && c.ty[alias].sym == c.find_type(n.s)
+        for i in 0..n.xs.len() {
+            let ty = if matching && i < c.ty[alias].xs.len() { c.ty[alias].xs[i] }
+                else if (v.kind is .Reference | .Library | .Tuple) && i < v.xs.len() { v.xs[i] } else { ANY }
+            if !c.match_pattern(n.xs[i], ty) { return false }
+        }
+    }
+    true
+}
+priv fn Checker.mapped_type(mut c: Checker, n: Node) -> u64 {
+    if c.n[n.a].kind == .TypeName && c.n[n.a].s == n.s {
+        c.err(c.n[n.a].t, 2313, "Type parameter '${n.s}' has a circular constraint.")
+        return ANY
+    }
+    let source = if c.n[n.a].kind == .KeyOf { c.resolve(c.n[n.a].a) } else { 0 }
+    if c.unmapped(source) && c.homomorphic_operand(n.a) { return source }
+    if c.is_k(source, .Union) && c.homomorphic_operand(n.a) {
+        let results: Vec<u64> = []
+        for part in c.parts(source) {
+            let mark = c.enter_types(0)
+            c.declare_type(c.n[c.n[n.a].a].s, .TypeParameter, c.n[n.a].a, part)
+            results.push(c.mapped_type(n))
+            c.leave_types(mark)
+        }
+        return c.union(results)
+    }
+    if n.c == 0 && (c.ty[source].kind is .Array | .Tuple) && c.n[c.n[n.a].a].kind == .TypeName {
+        let values: Vec<u64> = []
+        for key in c.sequence_keys(source) {
+            let mark = c.enter_types(0)
+            c.declare_type(n.s, .TypeParameter, n.a, key)
+            values.push(c.resolve(n.b))
+            c.leave_types(mark)
+        }
+        return c.mapped_sequence(source, n.fl, move values)
+    }
+    let keys = if source != 0 { c.key_type(source) } else { c.resolve(n.a) }
+    if keys == ANY {
+        // An unresolved key domain still leaves a template to check.
+        if c.quiet == 0 {
+            let mark = c.enter_types(0)
+            c.declare_type(n.s, .TypeParameter, n.a, ANY)
+            if n.c != 0 { c.resolve(n.c) }
+            if n.b != 0 { c.resolve(n.b) }
+            c.leave_types(mark)
+        }
+        return ANY
+    }
+    let concrete = c.concrete_key
+    defer { c.concrete_key = concrete }
+    if source == 0 { source = c.modifiers_source(n.a, keys) }
+    // A concrete intersection such as string & {} already supplies
+    // an index domain. It needs no generic binder for a later substitution.
+    let deferred = c.parts(keys).any({ x => c.deferred(x) && !(c.valid_index_key(x) && !c.open_type(x, 0)) })
+    if !deferred && n.c != 0 {
+        // Even a finite set of input keys can produce names that depend on
+        // another type parameter. Keep its binder until that argument is known.
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, n.a, keys)
+        c.quiet += 1
+        let names = c.resolve(n.c)
+        c.quiet -= 1
+        c.leave_types(mark)
+        deferred = c.generic(names)
+    }
+    if deferred {
+        // Keep the key binder local to this template. Instantiation substitutes
+        // it once for each property of the inferred argument.
+        let mark = c.enter_types(0)
+        let key = c.mk(Ty { kind: .TypeParameter, name: n.s.clone(), sym: n.a })
+        let known = c.bounds.lookup(n.a)
+        c.set_bound(n.a, c.implied_key(source, keys))
+        c.declare_type(n.s, .TypeParameter, n.a, key)
+        let value = c.resolve(n.b)
+        let remap = if n.c == 0 { key } else { c.resolve(n.c) }
+        c.leave_types(mark)
+        // The template can instantiate this same type with other arguments.
+        if known is .Some(bound) { c.set_bound(n.a, bound) }
+        let parts: Vec<u64> = [source, key, value, remap]
+        if c.n[n.a].kind != .KeyOf && !c.is_k(keys, .Keys) { parts.push(keys) }
+        return c.mk(Ty { kind: .Mapped, sym: n.fl, xs: move parts })
+    }
+    let props: Vec<Prop> = []
+    c.concrete_key = true
+    let names = c.member_keys(source, keys, n.c != 0 && c.n[n.a].kind == .KeyOf)
+    if keys != NEVER && n.c == 0 && !c.enumerable_keys(names) { return ANY }
+    for key in c.merge_enum_keys(names) {
+        if key == NEVER { continue }
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, n.a, key)
+        let mapped = if n.c == 0 { key } else { c.resolve(n.c) }
+        let value = c.resolve(n.b)
+        c.leave_types(mark)
+        let body = c.n[n.b]
+        if c.options.exact_optional && body.kind == .IndexedAccessType && c.n[body.b].s == n.s &&
+            c.n[body.a].kind == .TypeName && c.n[n.a].kind == .KeyOf && c.n[body.a].s == c.n[c.n[n.a].a].s {
+            value = c.copied_value(source, key, value)
+        }
+        c.mapped_property(mut props, source, key, mapped, value, n.fl)
+    }
+    if props.any({ p => p.name == "?" }) { return ANY }
+    // A concrete table of callbacks or arrays needs its binder for selection
+    // by a type parameter. Keep it alongside the enumerated properties.
+    let mapped_origin: u64 = 0
+    if n.c == 0 && (c.n[n.b].kind == .ArrayType || c.n[n.b].kind == .Function && !has(n.fl, OPT)) {
+        let mark = c.enter_types(0)
+        let key = c.mk(Ty { kind: .TypeParameter, name: n.s.clone(), sym: n.a })
+        c.declare_type(n.s, .TypeParameter, n.a, key)
+        c.quiet += 1
+        let value = c.resolve(n.b)
+        c.quiet -= 1
+        c.leave_types(mark)
+        mapped_origin = c.mk(Ty { kind: .Mapped, sym: n.fl, xs: [source, key, value, key, keys] })
+    }
+    c.mk(Ty { kind: .Object, ps: move props, mapped_origin })
+}
+
+pub fn Checker.apparent_name(mut c: Checker, t: u64) -> str {
+    let a = c.widen(t)
+    if a == NUM { return "Number" }
+    if a == STR { return "String" }
+    if a == BOOL { return "Boolean" }
+    if a == BIG { return "BigInt" }
+    if a == SYMB { return "Symbol" }
+    c.show(a)
+}
+
+/// Retain literal types only where a contextual literal or type parameter
+/// needs the distinction. Ordinary mutable properties widen to primitives.
+pub fn Checker.contextual_widen(mut c: Checker, value: u64, context: u64) -> u64 {
+    if context != 0 && context != ANY {
+        for t in c.parts(context) { if c.keeps_literal(value, t) { return value } }
+    }
+    c.widen(value)
+}
+
+/// Whether `t` refers to any type parameter, looking a few levels deep.
+pub fn Checker.open_type(c: Checker, t: u64, depth: u64) -> bool {
+    if t == 0 || c.fixed[t] || depth > 6 { return false }
+    let x = c.ty[t]
+    // The `xs` of a function are the declarations of its type parameters.
+    x.kind == .TypeParameter || x.kind != .Function && x.xs.any({ part => c.open_type(part, depth + 1) }) || x.ps.any({ p => c.open_type(p.ty, depth + 1) }) ||
+        c.open_type(x.ret, depth + 1) || c.open_type(x.tuple_rest, depth + 1)
+}
+
+/// Whether a type is a parameter declared as `const T`.
+pub fn Checker.const_parameter(c: Checker, t: u64) -> bool {
+    if !c.is_k(t, .TypeParameter) || c.ty[t].sym == 0 { return false }
+    let token = c.n[c.ty[t].sym].t
+    token > 0 && c.at(token - 1) == "const"
+}
+
+/// Whether context `t` asks for a literal of the kind that `value` has.
+priv fn Checker.keeps_literal(mut c: Checker, value: u64, t: u64) -> bool {
+    let kind = c.ty[t].kind
+    if kind == .EnumLiteral { return true }
+    if kind == .Indexed { return c.const_parameter(c.ty[t].xs[0]) }
+    if kind == .Object && !c.ty[t].xs.is_empty() { return c.ty[t].xs.clone().any({ part => c.keeps_literal(value, part) }) }
+    if kind is .Conditional | .ConditionalAlias { return c.parts(c.conditional_constraint(t)).any({ limit => !c.is_conditional(limit) && c.keeps_literal(value, limit) }) }
+    if kind == .TypeParameter {
+        let bound = c.constraint_of(t)
+        return bound != 0 && c.parts(bound).any({ limit =>
+            limit != t && (c.keeps_literal(value, limit) || c.parts(value).any({ part => c.widen(part) != part && c.widen(part) == limit }))
+        })
+    }
+    c.parts(value).any({ part => match c.ty[part].kind {
+        .StringLiteral => kind is .StringLiteral | .TemplateLiteral | .StringMapping | .Keys,
+        .NumberLiteral => kind == .NumberLiteral,
+        .BigIntLiteral => kind == .BigIntLiteral,
+        .EnumLiteral => kind is .NumberLiteral | .StringLiteral,
+        .UniqueSymbol => kind == .UniqueSymbol,
+        _ => (part == TRUE || part == FALSE) && (t == BOOL || t == TRUE || t == FALSE),
+    } })
+}
+
+/// Whether an expression of literal type gives way to the general type in a
+/// place that can change. An assertion or a declared type settles it.
+pub fn Checker.widening(c: Checker, x: u64) -> bool {
+    let pending: Vec<u64> = [x]
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let expr = pending.pop() ?? 0
+        let n = c.n[expr]
+        // A conditional keeps regular literals only when neither arm
+        // widens. Visit shared const initializers once across both arms.
+        if n.kind == .Conditional {
+            pending.push(n.c)
+            pending.push(n.b)
+            continue
+        }
+        // Yield and unwrapped promise results come from the iterator or
+        // thenable signature. A synchronous await keeps its operand's freshness.
+        if n.kind == .Yield || n.kind == .Await && c.unwrapped_promises.contains(expr) { continue }
+        if n.kind is .Parenthesized | .NonNull | .Await { pending.push(n.a); continue }
+        if n.kind == .PropertyAccess && c.n[n.a].kind == .Identifier {
+            let owner = c.find_val(c.n[n.a].s)
+            if owner != 0 {
+                let alias = c.ty[c.syms[owner].ty].alias
+                if alias != 0 && c.ty[alias].name == "Readonly" { continue }
+            }
+        }
+        // The literals of a written type or type argument are not fresh.
+        if n.kind == .As || n.kind == .Call && !n.ys.is_empty() { continue }
+        if n.kind == .Call && c.n[n.a].kind == .Identifier {
+            let callee = c.find_val(c.n[n.a].s)
+            if callee != 0 && c.syms[callee].decls.len() <= 1 {
+                let declaration = c.n[c.syms[callee].node]
+                let f = c.n[if declaration.kind == .FunctionDeclaration { declaration.a } else { c.syms[callee].node }]
+                // An annotated return carries regular literal types. Generic
+                // inference can instead return a fresh argument literal.
+                if f.kind == .Function && f.a != 0 && f.ys.is_empty() { continue }
+            }
+        }
+        if n.kind != .Identifier { return true }
+        let id = c.find_val(n.s)
+        if id == 0 { return true }
+        if !seen.insert(id) { continue }
+        let symbol = c.syms[id]
+        let declaration = c.n[symbol.node]
+        if symbol.kind == .Const && declaration.kind == .Variable && declaration.a == 0 && declaration.b != 0 {
+            pending.push(declaration.b)
+            continue
+        }
+        if !(symbol.kind is .Const | .Let | .Var | .Parameter) || symbol.ty == 0 { return true }
+        if !c.parts(symbol.ty).any({ part => part == TRUE || part == FALSE || (c.ty[part].kind is .StringLiteral | .NumberLiteral) }) { return true }
+    }
+    return false
+}
+
+/// A deferred indexed access can expose the property of its object's
+/// constraint before the generic argument becomes concrete.
+pub fn Checker.index_bound(mut c: Checker, ty: u64) -> u64 {
+    let owner = c.ty[ty].xs[0]
+    let key = c.ty[ty].xs[1]
+    if !c.is_k(owner, .TypeParameter) { return ty }
+    let bound = c.bounds.lookup(c.ty[owner].sym) ?? 0
+    // The declaration of the parameter supplies its constraint later.
+    if bound == 0 { c.provisional += 1 }
+    if bound == 0 || bound == owner || c.is_k(bound, .TypeParameter) { return ty }
+    if c.is_k(key, .StringLiteral) && c.ty[key].name == "length" && (c.ty[bound].kind is .Tuple | .Array) { return NUM }
+    if key == NUM && (c.ty[bound].kind is .Tuple | .Array) { return c.element_type(bound) ?? ty }
+    if c.is_k(key, .StringLiteral) {
+        if c.prop(bound, c.ty[key].name.clone()) is .Some(field) { return field.ty }
+    }
+    ty
+}
+
+pub fn Checker.deferred(c: Checker, ty: u64) -> bool {
+    (c.ty[ty].kind is .TypeParameter | .Keys | .Indexed | .Mapped | .Conditional | .ConditionalAlias | .SignatureUtility) || c.scalar_intersection(ty)
+}
+
+priv fn Checker.alias_parameter(c: Checker, declaration: Node, arguments: Vec<u64>, node: u64) -> u64 {
+    let n = c.n[node]
+    if n.kind != .TypeName || !n.xs.is_empty() { return 0 }
+    if n.s == "never" { return NEVER }
+    for i in 0..declaration.ys.len() {
+        if i < arguments.len() && c.n[declaration.ys[i]].s == n.s { return arguments[i] }
+    }
+    0
+}
+
+/// An index in the variable portion can select a spread element or any
+/// trailing fixed element. The suffix still contributes to minimum length.
+pub fn Checker.spread_at(mut c: Checker, t: u64, i: u64, checked: bool) -> Option<u64> {
+    if i == std.u64.MAX || !c.ty[t].xs.any({ x => c.ty[x].spread_element }) { return .None }
+    let elements: Vec<u64> = []
+    let minimum: u64 = 0
+    for item in c.ty[t].xs.clone() {
+        if c.ty[item].spread_element {
+            if minimum > i { return .None }
+            elements.push(c.index_type(c.ty[item].xs[0], NUM, 0))
+        } else {
+            if !elements.is_empty() { elements.push(item) }
+            minimum += 1
+        }
+    }
+    if checked && i >= minimum { elements.push(UNDEF) }
+    .Some(c.union(elements))
+}
+
+pub fn Checker.tuple_item(mut c: Checker, t: u64, i: u64) -> u64 {
+    let element = c.ty[t].xs[i]
+    if i < c.ty[t].xs.len()-c.ty[t].tuple_optional { return element }
+    c.union([element, UNDEF])
+}
+pub fn Checker.sequence_length(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .Tuple) || c.ty[t].tuple_rest != 0 || c.ty[t].xs.any({ x => c.ty[x].spread_element }) { return NUM }
+    let length = c.ty[t].xs.len()
+    let sizes: Vec<u64> = []
+    for i in length-c.ty[t].tuple_optional..=length { sizes.push(c.lit(.NumberLiteral, "$i")) }
+    c.union(sizes)
+}
+
+/// A homomorphic mapped type transforms elements, not the array methods.
+pub fn Checker.sequence_keys(mut c: Checker, source: u64) -> Vec<u64> {
+    if c.is_k(source, .Array) { return [NUM] }
+    let keys: Vec<u64> = []
+    for i in 0..c.ty[source].xs.len() { keys.push(c.lit(.StringLiteral, "$i")) }
+    if c.ty[source].tuple_rest != 0 { keys.push(NUM) }
+    keys
+}
+pub fn Checker.mapped_sequence(mut c: Checker, source: u64, flags: u64, move values: Vec<u64>) -> u64 {
+    let shape = c.t(source)
+    if has(flags, RO) { shape.readonly = true }
+    if has(flags, 4) { shape.readonly = false }
+    if shape.tuple_rest != 0 { shape.tuple_rest = values.pop() ?? ANY }
+    if shape.kind == .Tuple {
+        if has(flags, OPT) { shape.tuple_optional = values.len() }
+        if has(flags, 8) {
+            if !c.options.exact_optional {
+                for i in values.len()-shape.tuple_optional..values.len() { values[i] = c.without(values[i], [UNDEF]) }
+            }
+            shape.tuple_optional = 0
+        }
+    } else if has(flags, OPT) { values[0] = c.union([values[0], UNDEF]) }
+    shape.xs = move values
+    c.mk(move shape)
+}
+
+/// Check each impossible key even on an any receiver. Boolean has its own
+/// diagnostic as a standalone key, but contributes two literals to a union.
+pub fn Checker.invalid_index(mut c: Checker, index: u64, token: u64, expression: bool) -> bool {
+    let bad = false
+    for part in c.parts(index) {
+        if part == ANY || part == NEVER || c.deferred(part) { continue }
+        let kind = c.ty[part].kind
+        if c.valid_index_key(part) || c.scalar_intersection(part) ||
+            (kind is .StringLiteral | .NumberLiteral | .Enum | .EnumLiteral | .UniqueSymbol | .TemplateLiteral | .StringMapping | .Recursive) { continue }
+        if part == BOOL && part != index {
+            c.err(token, 2538, "Type 'false' cannot be used as an index type.")
+            c.err(token, 2538, "Type 'true' cannot be used as an index type.")
+        } else {
+            let display = if expression && kind == .BigIntLiteral { BIG } else { part }
+            c.err(token, 2538, "Type '${c.show(display)}' cannot be used as an index type.")
+        }
+        bad = true
+    }
+    bad
+}
+
+/// A written indexed access or a computed binding must have a matching
+/// signature. Internal queries may probe absent signatures without an error.
+pub fn Checker.written_index(mut c: Checker, object: u64, index: u64, tok: u64) -> u64 {
+    let bad = !c.deferred(object) && c.invalid_index(index, tok, false)
+    for part in c.parts(index) {
+        let unique = c.is_k(part, .UniqueSymbol)
+        if part != ANY && part != STR && part != NUM && part != SYMB && !unique { continue }
+        let key = if unique { SYMB } else { part }
+        for owner in c.parts(object) {
+            if c.ty[owner].kind is .Array | .Tuple {
+                if key == NUM || key == ANY { continue }
+            } else if !(c.ty[owner].kind is .Object | .Reference | .Constructor) { continue }
+            let fields = c.members_of(owner)
+            if unique {
+                let name = c.symbol_property(part)
+                if fields.any({ p => p.name == name }) { continue }
+                if index == part && owner == object {
+                    for p in fields { if p.index_key == SYMB { return p.ty } }
+                }
+            }
+            if fields.any({ p => p.name == "[]" && (p.index_key == key || key == ANY || key == NUM && p.index_key == STR) }) { continue }
+            if part == STR || part == NUM {
+                c.err(tok, 2537, "Type '${c.show(object)}' has no matching index signature for type '${c.show(part)}'.")
+            } else {
+                let name = if unique { "unique symbol" } else { c.show(part) }
+                c.err(tok, 2538, "Type '$name' cannot be used as an index type.")
+            }
+            bad = true
+            break
+        }
+    }
+    if bad { return ANY }
+    c.index_type(object, index, tok)
+}
+
+/// Unconstrained and circular type parameters expose no call, construct or
+/// index signatures. With strict null checks off their apparent type is {}.
+pub fn Checker.parameter_view(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .TypeParameter) { return t }
+    let bound = c.base_constraint(t)
+    if bound != 0 && !has(c.n[c.ty[t].sym].fl, CIRCULAR_BOUND) { return bound }
+    if c.options.strict_nulls { UNKNOWN } else { c.mk(Ty { kind: .Object }) }
+}
+
+/// Keep the inference barrier around nonempty object types without
+/// resolving every member to search for unbound type parameters.
+priv fn Checker.no_infer_target(c: Checker, t: u64) -> bool {
+    let ty = c.ty[t]
+    if ty.kind == .Union || ty.kind == .Object && !ty.xs.is_empty() { return ty.xs.any({ part => c.no_infer_target(part) }) }
+    if ty.kind == .Object { return !ty.ps.is_empty() }
+    if ty.kind == .SignatureUtility { return ty.name != "NoInfer" }
+    ty.kind is .Reference | .Array | .Tuple | .Function | .Constructor | .Overloads | .Library | .Mapped | .TypeParameter | .Conditional | .ConditionalAlias | .Indexed | .Keys
+}
+
+/// Reapplying a projection to a nested field is not a cycle. Follow only
+/// existing type arguments and fields, never expand a declaration here.
+pub fn Checker.smaller_input(c: Checker, outer: u64, inner: u64, depth: u64) -> bool {
+    // A tuple slice may have been interned after its parent. A strict
+    // prefix or suffix still makes progress on every recursive step.
+    if depth == 0 && c.is_k(outer, .Tuple) && c.is_k(inner, .Tuple) &&
+        c.ty[outer].tuple_rest == 0 && c.ty[inner].tuple_rest == 0 &&
+        c.ty[inner].xs.len() < c.ty[outer].xs.len() {
+        let count = c.ty[inner].xs.len()
+        for offset in [0u64, c.ty[outer].xs.len() - count] {
+            let same = for i in 0..count {
+                if c.ty[inner].xs[i] != c.ty[outer].xs[i + offset] { break false }
+            } else { true }
+            if same { return true }
+        }
+    }
+    if inner >= outer || depth >= 8 { return false }
+    let t = c.ty[outer]
+    if t.kind is .Object | .Reference | .Array | .Tuple | .Union {
+        for arg in t.xs {
+            if arg == inner || c.smaller_input(arg, inner, depth + 1) { return true }
+        }
+        for field in t.ps {
+            if field.ty == inner || c.smaller_input(field.ty, inner, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+/// Resolve a contextual element from the nearer fixed end of the tuple.
+/// The middle positions share the index type of the spread.
+pub fn Checker.spread_context(mut c: Checker, t: u64, before: u64, after: u64) -> Option<u64> {
+    let xs = c.ty[t].xs.clone()
+    for i in 0..xs.len() {
+        if !c.ty[xs[i]].spread_element { continue }
+        if before < i { return .Some(xs[before]) }
+        if after < xs.len()-1-i { return .Some(xs[xs.len()-1-after]) }
+        return .Some(c.index_type(c.ty[xs[i]].xs[0], NUM, 0))
+    }
+    .None
+}
+
+priv fn Checker.check_tuple_elements(mut c: Checker, token: u64) {
+    if c.quiet != 0 { return }
+    let .Some(elements) = c.tuple_elements.lookup(token) else { return }
+    let optional = false
+    let rest = false
+    for part in elements {
+        if part.rest {
+            let item = c.resolve(part.node)
+            let bound = if c.is_k(item, .TypeParameter) { c.base_constraint(item) } else { item }
+            if bound != ANY && bound != NEVER && !(c.ty[bound].kind is .Array | .Tuple | .Mapped | .Indexed | .Conditional | .ConditionalAlias | .SignatureUtility | .Reference | .Union | .Object) {
+                c.err(part.token, 2574, "A rest element type must be an array type.")
+                return
+            }
+            if c.is_k(item, .Array) || c.is_k(item, .Tuple) && c.ty[item].tuple_rest != 0 {
+                if rest { c.grammar_error(part.token, 1265, "A rest element cannot follow another rest element."); return }
+                rest = true
+            }
+        } else if part.optional {
+            if rest { c.grammar_error(part.token, 1266, "An optional element cannot follow a rest element."); return }
+            optional = true
+        } else if optional {
+            c.grammar_error(part.token, 1257, "A required element cannot follow an optional element.")
+            return
+        }
+    }
+}
+
+
+pub fn Checker.tuple_spread(mut c: Checker, source: u64) -> u64 {
+    c.mk(Ty { kind: .Indexed, xs: [source, NUM], spread_element: true })
+}
+
+/// Array spreads absorb the intervening positions. Keep the fixed suffix
+/// separate, or use the compact trailing-rest representation at the end.
+pub fn Checker.concrete_tuple(mut c: Checker, row: Vec<u64>, readonly: bool, tail: u64) -> u64 {
+    let first = row.len()
+    let last = row.len()
+    for i in 0..row.len() {
+        if !c.ty[row[i]].spread_element { continue }
+        if first == row.len() { first = i }
+        last = i
+    }
+    if first == row.len() { return c.mk(Ty { kind: .Tuple, xs: row.clone(), readonly, tuple_rest: tail }) }
+    let items = row.slice(0, first)
+    let choices: Vec<u64> = []
+    if tail != 0 { last = row.len()-1; choices.push(tail) }
+    for i in first..=last {
+        let item = row[i]
+        choices.push(if c.ty[item].spread_element { c.ty[c.ty[item].xs[0]].xs[0] } else { item })
+    }
+    let element = c.union(choices)
+    if last+1 == row.len() {
+        if items.is_empty() { return c.mk(Ty { kind: .Array, xs: [element], readonly }) }
+        return c.mk(Ty { kind: .Tuple, xs: move items, readonly, tuple_rest: element })
+    }
+    items.push(c.tuple_spread(c.arr(element)))
+    for i in last+1..row.len() { items.push(row[i]) }
+    c.mk(Ty { kind: .Tuple, xs: move items, readonly })
+}
+
+/// A primitive with a concrete brand is already comparable. Only a
+/// generic constituent can change the result of the filter later.
+priv fn Checker.deferred_filter(c: Checker, t: u64) -> bool {
+    c.deferred(t) && (!c.scalar_intersection(t) || c.open_type(t, 0))
+}
+
+pub fn Checker.missing_namespace(mut c: Checker, token: u64, name: str) {
+    let candidate = c.similar_name(name, .Namespace)
+    if candidate.is_empty() { c.err(token, 2503, "Cannot find namespace '$name'.") }
+    else { c.err(token, 2833, "Cannot find namespace '$name'. Did you mean '$candidate'?") }
+}
+
+/// NoInfer blocks inference, but its operand still determines the shape
+/// used for property and call checks.
+pub fn Checker.inference_target(c: Checker, t: u64) -> u64 {
+    if c.is_k(t, .SignatureUtility) && c.ty[t].name == "NoInfer" { c.ty[t].xs[0] } else { t }
+}
+
+/// Only fresh nullish literals widen implicitly. A written type assertion
+/// or an explicit any element should not trigger noImplicitAny.
+pub fn Checker.implicit_widening(c: Checker, expr: u64, ty: u64) -> bool {
+    let n = c.n[expr]
+    if n.kind == .Parenthesized { return c.implicit_widening(n.a, ty) }
+    if n.kind == .Assignment && n.s == "=" { return c.implicit_widening(n.b, ty) }
+    if n.kind == .ArrayLiteral {
+        if c.is_k(ty, .Array) {
+            let item = c.ty[ty].xs[0]
+            return if n.xs.is_empty() { item == ANY } else { n.xs.all({ e => c.implicit_widening(e, item) }) }
+        }
+        if c.is_k(ty, .Tuple) {
+            for i in 0..std.num.min(n.xs.len(), c.ty[ty].xs.len()) {
+                if c.implicit_widening(n.xs[i], c.ty[ty].xs[i]) { return true }
+            }
+        }
+        return false
+    }
+    (ty == ANY || ty == NULL || ty == UNDEF) && ((n.kind is .Null | .Undefined | .Elision) ||
+        n.kind == .Identifier && n.s == "undefined" && c.find_val(n.s) == 0)
+}

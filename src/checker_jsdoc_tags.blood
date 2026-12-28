@@ -1,0 +1,423 @@
+namespace tsbl.checker
+
+/// The type of a tag, with the markers that JSDoc writes around it.
+@derive(Copy)
+priv struct DocType { ty: u64 = 0, optional: bool = false, variadic: bool = false }
+
+/// A @param or @property tag. The path has several parts if it describes a
+/// property of an earlier entry, as in `options.name`.
+priv struct DocParam {
+    path: Vec<str> = []
+    token: u64 = 0
+    /// The at sign of the tag.
+    start: u64 = 0
+    /// The position of the tag in its comment.
+    index: u64 = 0
+    found: DocType
+    optional: bool = false
+    name_first: bool = false
+    /// Describes a property of the parameter before it.
+    child: bool = false
+}
+
+/// Append the tokens of a tag, with its at sign, and stand after its name.
+pub fn Checker.doc_tokens(mut c: Checker, tag: DocTag) {
+    c.doc_token("@", tag.start-1, tag.start, .Punctuation)
+    c.p = c.tok.len()
+    for token in tsbl.scan.scan(tag.text) { c.doc_token(token_text(tag.text, token), tag.start + token.start, tag.start + token.end, token.kind) }
+    c.p += 1
+}
+
+priv fn Checker.doc_token(mut c: Checker, text: str, start: u64, end: u64, kind: tsbl.scan.TokenKind) {
+    let word = c.spell(text)
+    c.tok.push(Lexeme { start, end, text: word, kind, line: false })
+}
+
+/// The offset after the last word of a tag.
+priv fn doc_end(tag: DocTag) -> u64 {
+    let end = tag.text.len()
+    while end > tag.name.len() && is_space(tag.text.byte(end-1)) { end -= 1 }
+    tag.start + end
+}
+
+/// Report the syntax errors in a comment. Those in the names that it declares
+/// do not depend on `checkJs`.
+pub fn Checker.check_doc_syntax(mut c: Checker, doc: DocComment) {
+    if doc.tags.is_empty() { return }
+    let starts: Vec<u64> = []
+    for tag in doc.tags { starts.push(tag.start - doc.start) }
+    let errors = tsbl.syntax.doc_errors(doc.text, starts)
+    for d in errors.comment { c.err_at(doc.start + d.start, d.code, d.message) }
+    if errors.declared.is_empty() { return }
+    let quiet = std.mem.replace(mut c.quiet, 0)
+    let plain = std.mem.replace(mut c.plain, false)
+    for d in errors.declared { c.err_at(doc.start + d.start, d.code, d.message) }
+    c.quiet = quiet
+    c.plain = plain
+}
+
+/// Parse `{T}`. The braces are optional for @type and @this.
+pub fn Checker.doc_type(mut c: Checker, bare: bool) -> DocType {
+    if !c.eat("{") {
+        if !bare || c.eof() { return DocType {} }
+        return DocType { ty: c.type_expr() }
+    }
+    // An inline link starts the description.
+    if c.cur_is("@") {
+        c.p = c.skip_group(c.p-1)
+        return DocType {}
+    }
+    let close = c.skip_group(c.p-1)
+    let variadic = c.eat("...")
+    let ty = if c.cur_is("}") { c.add(Node { kind: .TypeName, s: "any", t: c.p-1 }) } else { c.type_expr() }
+    let optional = c.eat("=")
+    // What follows a type that ends early is not a description.
+    if c.p+1 == close || !(c.at(close-1) == "}") { c.eat("}") }
+    DocType { ty, optional, variadic }
+}
+
+priv fn Checker.doc_param(mut c: Checker, tag: DocTag) -> DocParam {
+    c.doc_tokens(tag)
+    let start = c.p-2
+    let found = c.doc_type(false)
+    let name_first = found.ty == 0
+    let bracketed = c.eat("[")
+    // A name quoted as Markdown is a single template token.
+    let quoted = c.at(c.p)
+    let token = c.p
+    let path: Vec<str> = []
+    if quoted.len() > 2 && quoted.starts_with("`") && quoted.ends_with("`") {
+        path = [unquote(quoted)]
+        c.p += 1
+    }
+    while path.is_empty() && c.wordy(c.p) && !quoted.starts_with("#") || !path.is_empty() && c.cur_is(".") && c.wordy(c.p+1) {
+        c.eat(".")
+        path.push(c.take_txt())
+        if c.cur_is("[") && c.at(c.p+1) == "]" { c.p += 2 }
+    }
+    if bracketed {
+        while !c.eof() && !c.cur_is("]") { c.p = if one_of(c.at(c.p), "( [ {") { c.skip_group(c.p) } else { c.p+1 } }
+        c.eat("]")
+    }
+    if name_first && c.cur_is("{") { found = c.doc_type(false) }
+    DocParam { path, token, start, found, optional: bracketed || found.optional, name_first }
+}
+
+priv fn Checker.object_type(c: Checker, ty: u64) -> bool {
+    if c.n[ty].kind == .ArrayType { return c.object_type(c.n[ty].a) }
+    c.n[ty].kind == .TypeName && one_of(c.n[ty].s, "Object object") && c.n[ty].xs.is_empty()
+}
+
+priv fn starts_path(path: Vec<str>, prefix: Vec<str>) -> bool {
+    if path.len() <= prefix.len() { return false }
+    for i in 0..prefix.len() { if path[i] != prefix[i] { return false } }
+    true
+}
+
+/// The parameters of a function, with the entries for the properties of an
+/// object folded into its type.
+pub fn Checker.doc_params(mut c: Checker, doc: DocComment) -> Vec<DocParam> {
+    let params: Vec<DocParam> = []
+    for i in 0..doc.tags.len() {
+        let tag = doc.tags[i]
+        if tag.nested || !one_of(tag.name, "param arg argument") { continue }
+        let param = c.doc_param(tag)
+        param.index = i
+        params.push(move param)
+    }
+    c.fold_params(mut params)
+    params.filter { p => !p.child }
+}
+
+/// Turn `Object` followed by dotted entries into an object type.
+priv fn Checker.fold_params(mut c: Checker, mut params: Vec<DocParam>) {
+    let i = params.len()
+    while i > 0 {
+        i -= 1
+        let parent = params[i].clone()
+        if parent.child || parent.found.ty == 0 || !c.object_type(parent.found.ty) { continue }
+        let members: Vec<u64> = []
+        for j in i+1..params.len() {
+            if params[j].child { continue }
+            if !starts_path(params[j].path, parent.path) || params[j].path.len() != parent.path.len()+1 { break }
+            params[j].child = true
+            members.push(c.doc_member(params[j], .Property))
+        }
+        if members.is_empty() { continue }
+        params[i].name_first = true
+        params[i].found.ty = c.doc_object(parent.found.ty, move members)
+    }
+}
+
+priv fn Checker.doc_object(mut c: Checker, written: u64, move members: Vec<u64>) -> u64 {
+    let t = c.n[written].t
+    let object = c.add(Node { kind: .ObjectType, t, xs: move members })
+    if c.n[written].kind == .ArrayType { c.add(Node { kind: .ArrayType, t, a: object }) } else { object }
+}
+
+priv fn Checker.doc_member(mut c: Checker, param: DocParam, kind: NodeKind) -> u64 {
+    let ty = param.found.ty
+    if ty == 0 { ty = c.add(Node { kind: .TypeName, s: "any", t: param.token }) }
+    let fl: u64 = if param.optional { OPT } else { 0 }
+    if param.found.variadic {
+        // The type of a rest parameter is written as it is, unlike in @param.
+        if kind == .Parameter { fl = REST } else { ty = c.add(Node { kind: .ArrayType, t: c.n[ty].t, a: ty }) }
+    }
+    let name = if param.path.is_empty() { "" } else { param.path[param.path.len()-1].clone() }
+    if kind != .Parameter { return c.add(Node { kind, t: param.token, s: name, a: ty, fl }) }
+    let binding = c.add(Node { kind: .BindingIdentifier, t: param.token, s: name.clone() })
+    if param.optional { c.doc_optional.insert(param.token, param.start) }
+    c.add(Node { kind, t: param.token, s: name, a: ty, c: binding, xs: [param.start], fl })
+}
+
+pub fn Checker.apply_param(mut c: Checker, function: u64, param: DocParam, index: u64) {
+    if param.path.len() > 1 { return }
+    let position: u64 = 0
+    for id in c.n[function].xs.clone() {
+        let target = c.node(id)
+        if target.s == "this" { continue }
+        let matches = if target.s.is_empty() { position == index }
+            else { !param.path.is_empty() && param.path[0] == target.s || param.path.is_empty() && position == index }
+        position += 1
+        if !matches { continue }
+        if target.a == 0 && param.found.ty != 0 {
+            let ty = param.found.ty
+            if param.found.variadic { ty = c.add(Node { kind: .ArrayType, t: c.n[ty].t, a: ty }) }
+            c.n[id].a = ty
+        }
+        if param.optional && target.b == 0 {
+            if !has(target.fl, OPT) { c.doc_optional.insert(target.t, param.start) }
+            c.n[id].fl = target.fl | OPT
+        }
+        return
+    }
+}
+
+/// Report @param tags that name no parameter of the function.
+pub fn Checker.check_doc_params(mut c: Checker, function: u64, tags: Vec<DocParam>) {
+    let f = c.node(function)
+    let names: Vec<str> = []
+    let patterns: Vec<u64> = []
+    for i in 0..f.xs.len() {
+        if c.n[f.xs[i]].s.is_empty() { patterns.push(i) } else { names.push(c.n[f.xs[i]].s.clone()) }
+    }
+    let params = tags.filter { p => !p.path.is_empty() }
+    if params.is_empty() { return }
+    let body = c.node(f.b)
+    let variadic = for i in body.t..body.e { if c.at(i) == "arguments" { break true } } else { false }
+    if variadic {
+        let last = params[params.len()-1].clone()
+        if last.path.len() != 1 || patterns.contains(params.len()-1) || names.contains(last.path[0]) { return }
+        let ty = c.node(last.found.ty)
+        if last.found.ty == 0 || last.found.variadic || ty.kind == .ArrayType || ty.kind == .TypeName && ty.s == "Array" { return }
+        c.err(last.token, 8029, "JSDoc '@param' tag has name '${last.path[0]}', but there is no parameter with that name. It would match 'arguments' if it had an array type.")
+        return
+    }
+    for i in 0..params.len() {
+        let p = params[i]
+        if patterns.contains(i) || p.path.len() == 1 && names.contains(p.path[0]) { continue }
+        if p.path.len() > 1 {
+            let whole = std.text.join(p.path, ".")
+            let parent = std.text.join(p.path.slice(0, p.path.len()-1), ".")
+            c.err(p.token, 8032, "Qualified name '$whole' is not allowed without a leading '@param {object} $parent'.")
+        } else if !p.name_first {
+            c.err(p.token, 8024, "JSDoc '@param' tag has name '${p.path[0]}', but there is no parameter with that name.")
+        }
+    }
+}
+
+/// What the type parameters in a comment belong to.
+@derive(Copy, Eq)
+enum DocOwner { Alias, Class, Function }
+
+const TEMPLATE_MODIFIERS: str = "const in out private public protected static readonly override abstract declare async export default accessor"
+
+/// Report the first modifier that a type parameter cannot have.
+priv fn Checker.check_template_modifiers(mut c: Checker, first: u64, end: u64, owner: DocOwner) {
+    for t in first..end {
+        let word = c.at(t)
+        if word == "const" {
+            if owner != .Alias { continue }
+            c.err(t, 1277, "'const' modifier can only appear on a type parameter of a function, method or class")
+        } else if word == "in" || word == "out" {
+            if owner != .Function { continue }
+            c.err(t, 1274, "'$word' modifier can only appear on a type parameter of a class, interface or type alias")
+        } else { c.err(t, 1273, "'$word' modifier cannot appear on a type parameter") }
+        return
+    }
+}
+
+/// All type parameters that a comment declares for `owner`.
+pub fn Checker.doc_templates(mut c: Checker, doc: DocComment, owner: DocOwner) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for tag in doc.tags {
+        if tag.name != "template" || tag.nested { continue }
+        c.doc_tokens(tag)
+        let constraint = c.doc_type(false).ty
+        loop {
+            let bracketed = c.eat("[")
+            let first = c.p
+            while one_of(c.at(c.p), TEMPLATE_MODIFIERS) && c.wordy(c.p+1) { c.p += 1 }
+            let t = c.p
+            c.check_template_modifiers(first, t, owner)
+            if !c.wordy(t) { break }
+            let s = c.take_txt()
+            let fallback: u64 = 0
+            if bracketed {
+                if c.eat("=") && !c.cur_is("]") { fallback = c.type_expr() }
+                c.eat("]")
+            }
+            let parameter = c.add(Node { kind: .TypeParameter, t, s, a: constraint, b: fallback })
+            if result.is_empty() { c.template_starts.insert(parameter, tag.start-2) }
+            result.push(parameter)
+            constraint = 0
+            if !c.eat(",") { break }
+        }
+    }
+    result
+}
+
+/// Declarations that a comment makes independently of the syntax after it.
+pub fn Checker.doc_declarations(mut c: Checker, mut doc: DocComment) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for i in 0..doc.tags.len() {
+        let tag = doc.tags[i].clone()
+        if tag.nested { continue }
+        if tag.name == "typedef" || tag.name == "callback" {
+            let x = c.doc_alias(mut doc, i)
+            if x != 0 { result.push(x) }
+        } else if tag.name == "import" {
+            let x = c.doc_import(tag)
+            if x != 0 { result.push(x) }
+        } else if tag.name == "overload" {
+            c.doc_tokens(tag)
+            let at = c.p-1
+            let signature = c.doc_signature(mut doc, i+1, at)
+            let alias = has_tag(doc, "typedef") || has_tag(doc, "callback")
+            if !alias { c.n[signature].ys = c.doc_templates(doc, .Function) }
+            doc.overloads.push(c.add(Node { kind: .FunctionDeclaration, t: at, a: signature }))
+        }
+    }
+    result
+}
+
+priv fn Checker.nested_template(mut c: Checker, tag: DocTag) {
+    c.err_at(tag.start, 8039, "A JSDoc '@template' tag may not follow a '@typedef', '@callback', or '@overload' tag")
+}
+
+/// The signature described by the tags that follow @callback or @overload.
+priv fn Checker.doc_signature(mut c: Checker, mut doc: DocComment, from: u64, t: u64) -> u64 {
+    let params: Vec<DocParam> = []
+    let xs: Vec<u64> = []
+    let i = from
+    while i < doc.tags.len() {
+        let tag = doc.tags[i].clone()
+        if tag.name == "template" { c.nested_template(tag) }
+        else if tag.name == "this" {
+            c.doc_tokens(tag)
+            let at = c.p-1
+            let ty = c.doc_type(true).ty
+            xs.push(c.add(Node { kind: .Parameter, s: "this", t: at, a: ty }))
+        } else if one_of(tag.name, "param arg argument") { params.push(c.doc_param(tag)) }
+        else { break }
+        doc.tags[i].nested = true
+        i += 1
+    }
+    let ret: u64 = 0
+    if i < doc.tags.len() && one_of(doc.tags[i].name, "return returns") {
+        c.doc_tokens(doc.tags[i])
+        ret = c.doc_annotation(false)
+        doc.tags[i].nested = true
+    }
+    c.fold_params(mut params)
+    for p in params { if !p.child && p.path.len() < 2 { xs.push(c.doc_member(p, .Parameter)) } }
+    c.add(Node { kind: .Function, t, xs: move xs, a: ret, fl: AMBIENT })
+}
+
+priv fn Checker.doc_alias(mut c: Checker, mut doc: DocComment, i: u64) -> u64 {
+    let tag = doc.tags[i].clone()
+    let callback = tag.name == "callback"
+    c.doc_tokens(tag)
+    let written = if callback { 0 } else { c.doc_type(false).ty }
+    let at = c.p
+    let path: Vec<u64> = []
+    if c.wordy(at) {
+        path.push(at)
+        c.p += 1
+        while c.cur_is(".") && c.wordy(c.p+1) { path.push(c.p+1); c.p += 2 }
+    }
+    let ty = written
+    if callback { ty = c.doc_signature(mut doc, i+1, at) }
+    else if written == 0 || c.object_type(written) {
+        let params: Vec<DocParam> = []
+        let direct: u64 = 0
+        let children = false
+        for j in i+1..doc.tags.len() {
+            let child = doc.tags[j].clone()
+            if child.name == "template" { c.nested_template(child) }
+            else if child.name == "type" {
+                c.doc_tokens(child)
+                let found = c.doc_type(true).ty
+                if direct == 0 { direct = found }
+                else { c.err_at(doc_end(child), 8033, "A JSDoc '@typedef' comment may not contain multiple '@type' tags.") }
+            } else if one_of(child.name, "prop property") {
+                let param = c.doc_param(child)
+                if !param.path.is_empty() { params.push(move param) }
+            } else { break }
+            children = true
+            doc.tags[j].nested = true
+        }
+        if direct != 0 && !c.object_type(direct) { ty = direct }
+        else if children {
+            c.fold_params(mut params)
+            let members: Vec<u64> = []
+            for p in params { if !p.child && p.path.len() == 1 { members.push(c.doc_member(p, .Property)) } }
+            if ty == 0 { ty = c.add(Node { kind: .TypeName, s: "object", t: at }) }
+            ty = c.doc_object(ty, move members)
+        }
+    }
+    if ty == 0 { return 0 }
+    let ys = c.doc_templates(doc, .Alias)
+    if path.is_empty() { return c.add(Node { kind: .TypeAlias, s: "(Missing)", t: at, a: ty, ys: move ys, fl: DECLARED }) }
+    let name = path[path.len()-1]
+    let x = c.add(Node { kind: .TypeAlias, s: c.at(name), t: name, a: ty, ys: move ys, fl: DECLARED })
+    let k = path.len()-1
+    while k > 0 {
+        k -= 1
+        c.n[x].fl = c.n[x].fl | EXPORTED
+        let body = c.add(Node { kind: .Block, t: path[k], xs: [x] })
+        x = c.add(Node { kind: .Namespace, s: c.at(path[k]), t: path[k], a: body, fl: AMBIENT })
+    }
+    x
+}
+
+/// Parse @import as a type-only import declaration. The name of the tag
+/// supplies the position of the keywords that the syntax leaves out.
+priv fn Checker.doc_import(mut c: Checker, tag: DocTag) -> u64 {
+    let first = c.tok.len()
+    let end = tag.start + tag.name.len()
+    c.doc_tokens(tag)
+    let words = ["import", "type"]
+    for i in 0..words.len() {
+        let text = c.spell(words[i])
+        c.tok[first+i] = Lexeme { start: tag.start, end, text, kind: .Keyword, line: false }
+    }
+    // A name must be followed by the module, or by the rest of the clause.
+    let next = first+3
+    if c.wordy(first+2) && next < c.tok.len() && !one_of(c.at(next), "from ,") {
+        c.err(next, 1141, "String literal expected.")
+        return 0
+    }
+    c.p = first
+    let x = c.stmt()
+    if c.n[x].kind != .Import || c.n[x].a == 0 {
+        return 0
+    }
+    if c.at(first+3) == "," {
+        // Unlike a type-only declaration, the tag can combine a default
+        // import with named ones. Describe it without the comma.
+        c.n[x].t = c.tok.len()
+        for word in ["import", "type", "default"] { c.doc_token(word, tag.start, end, .Keyword) }
+    }
+    x
+}

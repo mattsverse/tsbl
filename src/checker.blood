@@ -1,0 +1,855 @@
+namespace tsbl.checker
+
+/// A semantic error: byte offset, TypeScript error code and message text.
+pub struct Diagnostic {
+    pub suggestion: bool = false
+    pub grammar: bool = false
+    pub start: u64
+    pub code: u64
+    pub message: str
+    /// The content mapper that wrote this, as a prefix of the code. `start` then counts in the original text.
+    pub source: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum NodeKind {
+    Missing, TypeAlias, Unknown, ArrayLiteral, Elision, As, Assignment,
+    AmbientModule, Augmentation, Await, ArrayBinding, BindingElement, BindingIdentifier, Binary,
+    Block, ObjectBinding, Break, Call, Case, Class,
+    Conditional, ConstructSignature, Continue, Debugger, Variable, DoWhile,
+    EnumMember, Empty, Enum, ExportAssignment, ExpressionStatement, False,
+    Function, For, ForOf, ReExport, FunctionDeclaration, Heritage,
+    Identifier, ElementAccess, If, Import, IndexSignature, Interface, Instantiation,
+    Jsx, Label, LocalExport, PropertyAccess, Method, Namespace,
+    New, NonNull, Null, NumberLiteral, ObjectLiteral, PropertyAssignment,
+    Parameter, Parenthesized, Property, Return, Satisfies, Spread,
+    StaticBlock, StringLiteral, RegexLiteral, Super, Switch, ArrayType, ConditionalType,
+    TemplateStrings, This, Throw, IndexedAccessType, InferType, IntersectionType, KeyOf,
+    LiteralType, MappedType, Template, TypeName, ObjectType, OtherType,
+    TypeParameter, TypePredicate, TypeQuery, ReadonlyType, True, Try,
+    TupleType, UnionType, Unary, Undefined, VariableStatement, While, With,
+    UniqueType, Yield, Decorator, NamespaceExport,
+}
+
+/// A token of the program. Offsets include the offset of its file.
+@derive(Copy)
+priv struct Lexeme {
+    start: u64
+    end: u64
+    text: u32
+    kind: tsbl.scan.TokenKind
+    /// Whether a line break separates it from the token before.
+    line: bool
+}
+
+priv struct Node {
+    kind: NodeKind = .Missing
+    s: str = ""
+    t: u64 = 0
+    e: u64 = 0
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    xs: Vec<u64> = []
+    ys: Vec<u64> = []
+    fl: u64 = 0
+}
+
+@derive(Eq, Hash)
+priv struct Prop {
+    literal_key: u64 = 0
+    index_key: u64 = 0
+    index_name: str = ""
+    write_ty: u64 = 0
+    setter_access: u64 = 0
+    name: str
+    ty: u64
+    fl: u64 = 0
+    owner: u64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TypeKind {
+    Array, BigIntLiteral, Callback, Conditional, ConditionalAlias, Constructor, Enum, EnumLiteral, EnumObject, Function, Indexed, Keys, Library, Mapped, Missing, NumberLiteral, Object, Overloads, Primitive, Recursive, Reference, StringLiteral, StringMapping, TemplateLiteral, TypeParameter, Tuple, Union, UniqueSymbol, SignatureUtility,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Relation {
+    source: u64
+    target: u64
+}
+
+@derive(Eq, Hash)
+priv struct Ty {
+    /// An expression read can miss a key covered only by an index signature.
+    checked_read: bool = false
+    /// A deferred T[number] that expands into the elements of ...T in a tuple.
+    spread_element: bool = false
+    mapped_origin: u64 = 0
+    object_literal: bool = false
+    /// Computed properties as written, before grouping them into index signatures.
+    computed_keys: u64 = 0
+    js_literal: bool = false
+    captures: u64 = 0
+    /// The alias that names this type: a tuple of its arguments with its name.
+    /// Unions of named unions have the `origin` that they were made from.
+    alias: u64 = 0
+    origin: bool = false
+    bivariant: bool = false
+    /// Each signature is a separate interface declaration. Later groups take precedence.
+    merged_overloads: bool = false
+    /// Whether a conditional type goes through the members of a union.
+    distributes: bool = false
+    readonly: bool = false
+    omitted: u64 = 0
+    tuple_rest: u64 = 0
+    tuple_optional: u64 = 0
+    statics: u64 = 0
+    guard: u64 = 0
+    guarded: u64 = 0
+    kind: TypeKind
+    name: str = ""
+    xs: Vec<u64> = []
+    ps: Vec<Prop> = []
+    sym: u64 = 0
+    returns_this: bool = false
+    accepts_this: bool = false
+    ret: u64 = 0
+    /// The declared type of a function's `this` parameter.
+    this_ty: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum SymbolKind {
+    Missing, Var, Let, Const, Parameter, SignatureParameter,
+    Function, FunctionName, Class, Enum, EnumMember, Namespace,
+    Import, Export, Interface, TypeAlias, TypeParameter, Infer,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MemberParameter {
+    receiver: u64
+    declaration: u64
+}
+
+priv struct Sym {
+    name: str
+    kind: SymbolKind
+    ty: u64 = 0
+    node: u64 = 0
+    scope: u64 = 0
+    func: u64 = 0
+    pos: u64 = 0
+    decls: Vec<u64> = []
+    /// The symbol an import stands for, or 0.
+    origin: u64 = 0
+    /// The level of the unfinished resolution of this symbol, or 0.
+    open: u64 = 0
+}
+
+priv struct Scope {
+    namespace_owner: u64 = 0
+    member_owner: u64 = 0
+    parent: u64
+    func: u64
+    vals: Map<str, u64>
+    types: Map<str, u64>
+}
+
+/// Marks the arena lengths on entry to a scope used only to resolve types.
+@derive(Copy)
+priv struct TypeScope {
+    parent: u64
+    scopes: u64
+    symbols: u64
+    pinned: u64
+    narrowings: u64
+    assignments: u64
+    temporary: u64
+}
+
+/// A type alias applied to arguments.
+@derive(Eq, Hash)
+priv struct Application {
+    symbol: u64
+    args: Vec<u64>
+    /// The exact depth of a result that met a recursion limit, else `ANY_DEPTH`.
+    depth: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MembersAt {
+    ty: u64
+    depth: u64
+}
+
+/// One member of a type, looked up without resolving its siblings.
+@derive(Eq, Hash)
+priv struct FieldAt {
+    ty: u64
+    name: str
+    depth: u64
+}
+
+priv struct Field {
+    prop: Option<Prop>
+    reach: Reach
+}
+const ANY_DEPTH: u64 = 18446744073709551615
+
+/// The state around an unfinished resolution. Recursion back into it gives a
+/// placeholder. Its own result is final all the same, unless it also depended
+/// on a resolution further out.
+priv struct Resolution {
+    level: u64
+    lowest: u64
+    deepest: u64
+    provisional: u64
+    limited: u64
+    entered: u64
+    stops: u64
+    unlinked: u64
+    links: u64
+}
+
+/// How deep a reusable result was computed, and how many levels it needed.
+/// Deeper use must not reach a recursion limit that the first use did not.
+@derive(Copy)
+priv struct Reach {
+    depth: u64
+    levels: u64
+    limited: bool
+    /// Index in `entries` of what the computation entered. While one of those
+    /// is unfinished, a repeated computation would stop there and differ.
+    entries: u64 = 0
+    /// Index in `entries` of the unfinished resolutions where the computation
+    /// stopped. A repeated computation agrees only while all of them, and no
+    /// others that it entered, are still unfinished.
+    stops: u64 = 0
+    /// The state of the import links if the result used an unlinked name, or 0.
+    links: u64 = 0
+}
+
+/// Marks an entry that is a type whose members were resolved, not a symbol.
+const MEMBERS: u64 = 9223372036854775808
+/// Marks an entry that is an index in `assumptions`.
+const ASSUMED: u64 = 4611686018427387904
+
+/// Whether a new result makes one for the same key and context redundant.
+priv fn replaces(known: Reach, other: Reach) -> bool {
+    other.stops == known.stops && other.entries == known.entries || other.links != 0 && other.links < known.links
+}
+
+priv fn depth_key(reach: Reach) -> u64 { if reach.limited { reach.depth } else { ANY_DEPTH } }
+
+/// The outcome of comparing two types. An unfinished comparison counts as true.
+priv struct Answer {
+    related: bool
+    open: u64 = 0
+    /// Where the answer holds, or nothing if it depends on unknown types.
+    reach: Option<Reach> = .None
+    /// The value of `rebound` for the answer.
+    rebound: u64 = 0
+    /// What the comparison did to marker types, which its reuse repeats.
+    reliability: u64 = 0
+}
+
+/// A comparison, by the rules it follows and as in `Application.depth`.
+@derive(Copy, Eq, Hash)
+priv struct Comparison {
+    pair: Relation
+    comparable: bool
+    depth: u64
+}
+
+@derive(Copy)
+priv struct Resolved {
+    ty: u64
+    reach: Reach
+}
+
+priv struct Members {
+    props: Vec<Prop>
+    reach: Reach
+}
+
+priv struct ChainBranch {
+    unassigned: Set<u64>
+    narrowing: u64
+    assignments: u64
+}
+
+priv struct Narrow {
+    evolving: u64 = 0
+    symbol: u64 = 0
+    previous: u64 = 0
+    previous_any: u64 = 0
+    key: str
+    ty: u64
+}
+
+@derive(Copy, Eq)
+pub enum CheckOrder { Default, Reverse, Isolated, EditorFirst, TypesFirst }
+
+pub struct Options {
+    pub check_order: CheckOrder = .Default
+    pub strict_iterator_return: bool = true
+    pub import_helpers: bool = false
+    pub target: u64 = 9999
+    pub top_level_await: bool = true
+    pub always_strict: bool = true
+    pub strict_functions: bool = true
+    pub bind_call_apply: bool = true
+    pub no_lib: bool = false
+    /// The library files to start from: those of `lib`, or the default one of `target`.
+    pub library: Vec<str> = ["esnext.full"]
+    /// Whether `types` includes every package, so that a hint about a missing one leaves it out.
+    pub wildcard_types: bool = false
+    pub define_fields: bool = true
+    pub unreachable: bool = false
+    pub allow_umd: bool = false
+    pub allow_unreachable: bool = false
+    pub unused_labels: bool = false
+    pub preserve_const_enums: bool = false
+    pub legacy_decorators: bool = false
+    /// Note what names in the types of classes with decorators stand for.
+    pub metadata: bool = false
+    pub unknown_catch: bool = true
+    pub no_fallthrough: bool = false
+    pub implicit_this: bool = true
+    pub exact_optional: bool = false
+    pub unchecked_index: bool = false
+    pub index_access: bool = false
+    pub implicit_any: bool = true
+    pub strict_nulls: bool = true
+    pub property_init: bool = true
+    pub node_resolution: bool = false
+    pub node_version: u64 = 0
+    pub force_modules: bool = false
+    pub legacy_modules: bool = false
+    pub erasable: bool = false
+    pub verbatim: bool = false
+    pub capture_suggestions: bool = false
+    pub isolated_declarations: bool = false
+    pub isolated: bool = false
+    pub commonjs: bool = false
+    pub no_emit: bool = false
+    pub es_module: bool = false
+    pub dynamic_imports: bool = true
+    pub deferred_imports: bool = true
+    pub source_imports: bool = true
+    pub import_meta: bool = true
+    pub import_attributes: bool = true
+    pub preserve_jsx: bool = false
+    pub jsx_enabled: bool = false
+    pub react_jsx: bool = false
+    /// Whether an element makes its file a module.
+    pub jsx_modules: bool = false
+    pub jsx_factory: str = ""
+    pub jsx_fragment: str = ""
+    pub jsx_namespace: str = "React"
+    pub jsx_source: str = ""
+    pub jsx_runtime: str = ""
+    pub check_side_effects: bool = true
+    pub check_js: bool = false
+    /// Report the errors that JavaScript files have without `checkJs`.
+    pub plain_js: bool = false
+    pub no_unused_locals: bool = false
+    pub no_unused_parameters: bool = false
+    pub no_implicit_override: bool = false
+    pub no_error_truncation: bool = false
+    pub no_implicit_returns: bool = false
+    pub skip_lib_check: bool = false
+    pub skip_default_lib_check: bool = false
+    pub rewrite_extensions: bool = false
+    /// What the output does to imports without a literal path. None are rewritten if it is absent.
+    pub dynamic_rewrite: Option<tsbl.mappers.Dynamic> = .None
+    pub allow_ts_extensions: bool = false
+}
+
+pub struct Checker {
+    condition_body: u64 = 0
+    options: Options
+    used_parameter_properties: Set<u64> = Set.new()
+    used: Set<u64>
+    exported: Set<u64>
+    ambient_helpers: Set<str>
+    untyped_helpers: bool = false
+    augmentation_scopes: Map<u64,u64> = Map.new()
+    augmentation_imports: Map<u64,Vec<str>> = Map.new()
+    augmentation_names: Set<str>
+    ambient_patterns: Vec<str> = []
+    attributed_patterns: Vec<AttributePattern> = []
+    import_attributes: Map<u64,u64> = Map.new()
+    pattern_scopes: Map<u64,u64> = Map.new()
+    ambient_units: Map<str,Vec<u64>> = Map.new()
+    web_shapes: Map<str,u64> = Map.new()
+    ambient_private: Set<u64> = Set.new()
+    ambient_scopes: Map<str,u64> = Map.new()
+    ambient_augmentations: Map<str,Vec<u64>> = Map.new()
+    /// Variables without a declared type that are `any` and not unknown.
+    known_any: Set<u64> = Set.new()
+    /// The context of an overload of the current component that did not apply.
+    jsx_fallback: u64 = 0
+    ambient_modules: Set<str>
+    export_conflicts: Set<u64> = Set.new()
+    ambient_scope: bool = false
+    declaration_file: bool = false
+    strict_mode: bool = false
+    external: bool = false
+    cjs: bool = false
+    file_boundaries: Vec<u64> = []
+    file_start: u64 = 0
+    file_end: u64 = 0
+    explicit_module: bool = false
+    closing_tag: bool = false
+    /// Every name that some file gives a value, once it's needed.
+    valued_names: Set<str> = Set.new()
+    /// The number of nodes behind `valued_names`.
+    valued_nodes: u64 = 0
+    js: bool = false
+    /// Whether the syntax being parsed is in a documentation comment.
+    in_comment: bool = false
+    receiver_type_allowed: bool = false
+    tuple_labels: Map<u64, Vec<str>> = Map.new()
+    tuple_elements: Map<u64, Vec<TupleElement>> = Map.new()
+    tuple_item_start: u64 = std.u64.MAX
+    typeof_result: u64 = 0
+    /// The current file is JavaScript that no option or comment asks to check.
+    plain: bool = false
+    unique_types: Vec<u64> = []
+    predicates: Vec<u64> = []
+    /// The decorators of each class, member and parameter that has any.
+    decorators: Map<u64, Vec<u64>> = Map.new()
+    pending_decorators: Vec<u64> = []
+    /// For decorator metadata: what each name stands for, by where it starts, and the classes to look at again.
+    references: Map<u64, Reference> = Map.new()
+    top_classes: Vec<TopClass> = []
+    /// The values that `import A = N.B` gives another name.
+    renamed: Map<u64, u64> = Map.new()
+    /// The enum and the member that `import A = N.E.M` gives another name.
+    renamed_members: Map<u64, (u64, str)> = Map.new()
+    decorating: bool = false
+    /// The class whose decorators are being checked, and what the current one decorates.
+    decorated_class: u64 = 0
+    decorator_site: DecoratorSite = .None
+    library: tsbl.libindex.Library = tsbl.libindex.Library {}
+    /// The assignments that add members to a value of a JavaScript file, and
+    /// the value that each of them extends.
+    expandos: Map<u64, Vec<u64>> = Map.new()
+    expando_writes: Map<u64, u64> = Map.new()
+    /// The annotations of the variables that hold values with expandos.
+    expando_annotations: Map<u64, u64> = Map.new()
+    open_expandos: Vec<u64> = []
+    class_calls: Map<u64, Vec<u64>> = Map.new()
+    class_expandos: Map<u64, Vec<Prop>> = Map.new()
+    /// Names of anonymous class expressions, from the properties that hold them.
+    class_names: Map<u64, str> = Map.new()
+    class_symbols: Map<u64, u64> = Map.new()
+    /// CommonJS modules by first token, and the exports that nodes declare.
+    commonjs_files: Map<u64, CommonJs> = Map.new()
+    commonjs_exports: Map<u64, str> = Map.new()
+    export_values: Map<u64, u64> = Map.new()
+    /// The types of the modules that the current file loads, by specifier.
+    required: Map<u64, u64> = Map.new()
+    pending_overloads: Map<u64, Vec<u64>> = Map.new()
+    /// The namespaces declared with each name, by symbol.
+    function_namespaces: Map<u64, Vec<u64>> = Map.new()
+    /// The key of each assigned member among the unassigned variables, and
+    /// those that start out unassigned in each function or file.
+    member_slots: Map<str, u64> = Map.new()
+    unassigned_members: Map<u64, Vec<u64>> = Map.new()
+    member_parameters: Map<MemberParameter, u64> = Map.new()
+    receiver_parameters: Map<u64,u64> = Map.new()
+    resolving_members: Map<u64, u64>
+    index_queries: Map<u64, IndexQuery> = Map.new()
+    field_path: Vec<FieldAt> = []
+    condition_depth: u64 = 0
+    condition_nodes: u64 = 0
+    condition_writes: Map<str,Vec<u64>> = Map.new()
+    binding_owners: Map<u64,(u64,str)> = Map.new()
+    binding_sources: Map<u64, BindingSource> = Map.new()
+    invocation_returns: Option<Set<u64>> = .None
+    early_binding_reads: Vec<(u64, u64)> = []
+    captured_reads: Vec<(u64, u64)> = []
+    dependencies: Dependencies = Dependencies {}
+    initialized_locals: Set<u64> = Set.new()
+    unassigned: Set<u64>
+    tok: Vec<Lexeme>
+    /// Each distinct token text once. A `Lexeme` holds an index into it.
+    spellings: Vec<str> = []
+    spelling_ids: Map<str, u32>
+    p: u64 = 0
+    yield_context: bool = false
+    sync_function: bool = false
+    default_parameter: u64 = 0
+    default_function: u64 = 0
+    default_edges: Vec<(u64, u64)> = []
+    immediate_function: u64 = 0
+    invocation_scopes: Vec<(u64, u64)> = []
+    initializing_bindings: Vec<u64> = []
+    jsx: bool = false
+    runtime_checked: bool = false
+    runtime_path: str = ""
+    /// Whether the module at `runtime_path` exists, and the symbol of the
+    /// `JSX` namespace that it exports.
+    runtime_found: bool = false
+    runtime_namespace: u64 = 0
+    /// The JSX pragmas of the file, the dotted name of its element factory,
+    /// and the name in scope that supplies its fragments.
+    jsx_pragmas: Map<str, str> = Map.new()
+    factory: Vec<str> = ["React", "createElement"]
+    fragment: str = "React"
+    n: Vec<Node> = []
+    ty: Vec<Ty> = []
+    /// Whether each type is the same under any substitution, by index in `ty`.
+    fixed: Vec<bool> = []
+    intern: Map<u64, u64>
+    previous_type: Vec<u64> = [0]
+    syms: Vec<Sym> = []
+    namespace_scopes: Map<u64, u64>
+    query_exports: Map<(u64,str),u64> = Map.new()
+    /// Exported functions by namespace scope, file and name.
+    reopened_functions: Map<str, ReopenedFunction> = Map.new()
+    import_aliases: Map<u64,AliasLink> = Map.new()
+    direct_type_aliases: Vec<u64> = []
+    alias_exports: Map<u64,AliasSite> = Map.new()
+    pending_bases: Vec<(u64,u64)> = []
+    inheritance: Map<u64,Vec<u64>> = Map.new()
+    visited_bases: Set<u64> = Set.new()
+    circular_roots: Set<u64> = Set.new()
+    apparent_bounds: Map<u64, (u64, u64)> = Map.new()
+    unwrapped_promises: Set<u64> = Set.new()
+    base_expressions: Map<u64,u64> = Map.new()
+    /// Base expressions of type `any`, which `base_expressions` leaves out.
+    any_bases: Set<u64> = Set.new()
+    declare_modifiers: Map<u64,u64> = Map.new()
+    inline_namespaces: Map<u64,u64> = Map.new()
+    inline_types: Map<u64,InlineImport> = Map.new()
+    import_projections: Set<u64> = Set.new()
+    pending_namespace_reads: Vec<(u64, u64)> = []
+    pending_static_reads: Vec<(u64, u64)> = []
+    pending_namespace_aliases: Vec<(u64, u64)> = []
+    qualified_annotations: Vec<u64> = []
+    namespace_declarations: Set<u64> = Set.new()
+    value_namespaces: Set<u64> = Set.new()
+    deprecated: Set<u64> = Set.new()
+    umd_globals: Set<u64> = Set.new()
+    module_names: Map<u64, str> = Map.new()
+    namespace_paths: Map<u64, str> = Map.new()
+    sc: Vec<Scope> = []
+    cur: u64 = 0
+    /// Counts scopes that must outlive the type scopes around them.
+    pinned: u64 = 0
+    /// Names of `infer` declarations by token, kept for the unused check.
+    infer_names: Map<u64, str>
+    computed_depth: u64 = 0
+    computed_key: u64 = 0
+    computed_scope: u64 = 0
+    type_context: u64 = 0
+    unreachable_parents: Set<u64>
+    last_narrow: Map<str, u64>
+    last_any: Map<str, u64>
+    nar: Vec<Narrow> = []
+    asg: Vec<Narrow> = []
+    rets: Vec<u64> = []
+    widen_return: bool = false
+    implicit_return: bool = false
+    empty_returns: Vec<u64> = []
+    union_origins: Map<u64,u64> = Map.new()
+    explicit_iterators: Set<u64> = Set.new()
+    chain_operand: u64 = 0
+    chain_skips: bool = false
+    chain_branch: Option<ChainBranch> = .None
+    chain_writes: Map<u64,Vec<u64>> = Map.new()
+    statement_target: u64 = 0
+    terminating_targets: Set<u64> = Set.new()
+    partial_switches: Set<u64> = Set.new()
+    yields: Vec<u64> = []
+    constructor_body: bool = false
+    return_context: u64 = 0
+    generator_context: u64 = 0
+    jump_stack: Vec<u64> = []
+    break_unassigned: Map<u64, Set<u64>> = Map.new()
+    increment_inputs: Map<u64, Vec<Narrow>> = Map.new()
+    this_ty: u64 = 0
+    this_function: u64 = 0
+    /// Whether a namespace is what `this` would refer to outside functions.
+    namespace_this: bool = false
+    cls: u64 = 0
+    enclosing_classes: Vec<u64> = []
+    static_context: bool = false
+    constructor_locals: Set<str> = Set.new()
+    initializing: u64 = 0
+    circular_field: u64 = 0
+    recursive_objects: Set<u64> = Set.new()
+    awaited_unions: Map<u64, u64> = Map.new()
+    initializing_variable: u64 = 0
+    annotated_variable: u64 = 0
+    default_boundary: u64 = 0
+    resolving_defaults: Map<u64,(u64,u64)> = Map.new()
+    resolved_defaults: Set<u64> = Set.new()
+    circular_defaults: Set<u64> = Set.new()
+    default_type_parameter: u64 = 0
+    default_type_scope: u64 = 0
+    init_scope: u64 = 0
+    quiet: u64 = 0
+    depth: u64 = 0
+    comparing: u64 = 0
+    comparable: bool = false
+    relations: Map<Relation, Answer>
+    relation_path: Vec<Relation> = []
+    detail_path: Vec<Relation> = []
+    tentative: Vec<Relation> = []
+    confirmed: Map<Comparison, u64> = Map.new()
+    /// Answers that outlast the comparison that needed them.
+    compared: Map<Comparison, Vec<Answer>> = Map.new()
+    /// How each generic declaration uses its type parameters, by symbol, and the
+    /// declarations being measured now.
+    variances: Map<u64, Measured> = Map.new()
+    variance_stack: Vec<u64> = []
+    /// The unfinished resolutions that kept a declaration from being measured.
+    postponed_variances: Map<u64, Vec<u64>> = Map.new()
+    markers: Option<Markers> = .None
+    check_markers: Option<Relation> = .None
+    /// The markers that have taken the place of each type parameter.
+    marked: Set<Relation> = Set.new()
+    /// The number of unfinished measurements, including those set aside.
+    measurements: u64 = 0
+    /// What the current comparison did to marker types, as in `Variance`.
+    reliability: u64 = 0
+    /// Counts answers that depended on a value whose type can still change.
+    /// None is reusable.
+    provisional: u64 = 0
+    /// Counts answers cut short by a recursion limit. The same resolution is
+    /// cut short in the same way whenever it starts at the same depth.
+    limited: u64 = 0
+    /// The number of unfinished resolutions, and the outermost one that an
+    /// answer has depended on since the innermost one began.
+    open: u64 = 0
+    lowest: u64 = 18446744073709551615
+    /// The greatest `depth` since the innermost unfinished resolution began.
+    deepest: u64 = 0
+    failed_conditionals: Set<Application> = Set.new()
+    querying_types: bool = false
+    applications: Map<Application, Vec<Resolved>>
+    numeric_loop_keys: Set<u64> = Set.new()
+    selected_lookups: Set<u64> = Set.new()
+    mapped_path: Set<Application> = Set.new()
+    alias_inputs: Map<u64, (Vec<u64>, u64)> = Map.new()
+    entered: Vec<u64> = []
+    /// The unfinished resolutions that answers stopped at, as in `entered`.
+    stops: Vec<u64> = []
+    /// Unfinished comparisons that an answer relied on.
+    assumptions: Vec<Relation> = []
+    assumption_ids: Map<Relation, u64> = Map.new()
+    /// Counts answers that used an import before it was linked. They hold
+    /// until `links` changes.
+    unlinked: u64 = 0
+    links: u64 = 1
+    entries: Vec<Vec<u64>> = [[]]
+    entry_ids: Map<Vec<u64>, u64>
+    members: Map<MembersAt, Vec<Members>>
+    fields: Map<FieldAt, Vec<Field>> = Map.new()
+    inferred_guards: Map<u64, u64>
+    guard_positions: Map<u64, u64>
+    every_guards: Map<u64, u64>
+    // The conditional aliases that an inference in progress compares.
+    paired_aliases: Vec<(u64, u64)> = []
+    // The type that each call of a generic type guard tests for.
+    call_guards: Map<u64, u64>
+    template_starts: Map<u64,u64> = Map.new()
+    parameter_groups: Map<u64, Vec<u64>>
+    /// Type parameter lists handled by `use_constraints`, by first parameter.
+    constraints_used: Set<u64>
+    bounds: Map<u64, u64>
+    /// Counts changes of `bounds`. A comparison can use any of them.
+    rebound: u64 = 0
+    /// The scopes from this index on are gone once the types in progress are resolved.
+    temporary: u64 = 18446744073709551615
+    conditional_sites: Map<u64, ConditionalSite> = Map.new()
+    /// Whether the key of the mapped type around the current type is one of its property names.
+    concrete_key: bool = false
+    /// The tokens of the literals that are types.
+    type_literals: Set<u64> = Set.new()
+    /// Whether type arguments are being inferred from the current expression.
+    inferring: bool = false
+    /// Whether `extends` after a type being parsed does not start a condition.
+    plain_extends: bool = false
+    /// The number of `extends` clauses of conditional types around the current type.
+    infer_clause: u64 = 0
+    /// What `infer T` resolves to: 0 for `any`, 1 for `T`, 2 for a name to compare and show.
+    infer_mode: u64 = 0
+    /// Whether the next conditional type is asked for the constraint of its checked type.
+    widened_check: bool = false
+    /// The checked types whose conditions hold where errors are being reported.
+    implied: Vec<Relation> = []
+    defaults: Map<u64, u64>
+    rcache: Map<u64, u64>
+    /// The objects that supply `this` to JavaScript functions, their types and
+    /// the contextual types of those that are literals.
+    receivers: Map<u64, u64>
+    /// The tokens and types of the @extends tags of each heritage node.
+    doc_extends: Map<u64, Vec<u64>>
+    /// The tags that make parameters optional, by the name of the parameter.
+    doc_optional: Map<u64, u64>
+    receiver_types: Map<u64, u64>
+    literal_contexts: Map<u64, u64>
+    literal_this: Map<u64, u64> = Map.new()
+    seen: Set<str>
+    out: Vec<Diagnostic> = []
+    /// What the next arguments are compared for, and how many trials enclose them.
+    overload_step: OverloadStep = .None
+    overload_depth: u64 = 0
+    /// The context that the first candidate gave each callback.
+    overload_hints: Map<u64, u64> = Map.new()
+    /// Counts the type errors that `quiet` has hidden.
+    denied: u64 = 0
+}
+
+// Interned primitive type ids, in the order `check` creates them.
+const ANY: u64 = 1
+const UNKNOWN: u64 = 2
+const NEVER: u64 = 3
+const VOID: u64 = 4
+const UNDEF: u64 = 5
+const NULL: u64 = 6
+const NUM: u64 = 7
+const STR: u64 = 8
+const BOOL: u64 = 9
+const BIG: u64 = 10
+const SYMB: u64 = 11
+const OBJECT: u64 = 12
+const TRUE: u64 = 13
+const FALSE: u64 = 14
+
+// Declaration flags.
+const OPT: u64 = 1
+const RECEIVER_GUARD: u64 = std.u64.MAX
+const ASSERTS: u64 = 70368744177664
+/// Namespace bindings reject writes without a readonly modifier in their type.
+const MODULE_BINDING: u64 = 140737488355328
+const RO: u64 = 2
+const STATIC: u64 = 4
+const PRIV: u64 = 8
+const PROT: u64 = 16
+const ABS: u64 = 32
+const ASYNC: u64 = 64
+const REST: u64 = 128
+const ACC: u64 = 256
+const GEN: u64 = 512
+const CIRCULAR_BOUND: u64 = 34359738368
+const DEFINITE: u64 = 68719476736
+const DECORATED: u64 = 137438953472
+/// On a class member with decorators that it cannot have. Its other grammar is not checked.
+const MISPLACED: u64 = 2199023255552
+/// On a class whose base is an expression of type `null`.
+const NULL_BASE: u64 = 274877906944
+/// On an enum member whose initializer is visibly a string.
+const STRING_SYNTAX: u64 = 549755813888
+/// On an enum member whose value comes from another file.
+const FOREIGN_VALUE: u64 = 1099511627776
+const OVERRIDE: u64 = 131072
+const TYPE_IMPORT: u64 = 262144
+const JS_ASSIGNMENT: u64 = 4294967296
+/// An initializer makes an argument optional without changing its printed type.
+const PARAM_DEFAULT: u64 = 35184372088832
+/// A key added only to describe an alternate object literal in a union.
+const ABSENT_PROPERTY: u64 = 70368744177664
+const JS_PARAM: u64 = 2147483648
+const PURE_TYPE: u64 = 1073741824
+/// On an import binding whose target declares no type.
+const PURE_VALUE: u64 = 4398046511104
+/// On the value that a shorthand property names.
+const SHORTHAND: u64 = 8796093022208
+const TYPE_EXPORT: u64 = 2097152
+const AUTO_ACCESSOR: u64 = 4194304
+const TYPE_SIGNATURE: u64 = 17592186044416
+const CLASS_METHOD: u64 = 524288
+const METHOD: u64 = 65536
+const SKIP_UNUSED: u64 = 1048576
+const FUNCTION_EXPRESSION: u64 = 8589934592
+const ARROW: u64 = 1024
+const GET: u64 = 2048
+const AMBIENT: u64 = 4096
+const EXPORTED: u64 = 32768
+const RESOURCE: u64 = 8192
+const AWAIT_RESOURCE: u64 = 16384
+
+priv fn has(f: u64, b: u64) -> bool { f & b != 0 }
+
+priv fn one_of(s: str, list: str) -> bool {
+    if s.is_empty() || s.contains(" ") { return false }
+    let from: u64 = 0
+    loop {
+        let at = list.find_from(s, from) ?? return false
+        let end = at + s.len()
+        if (at == 0 || list.byte(at-1) == ' ') && (end == list.len() || list.byte(end) == ' ') { return true }
+        from = at + 1
+        // Continue on the boundary of a character.
+        while from < list.len() && list.byte(from) >= 128 && list.byte(from) < 192 { from += 1 }
+    }
+}
+
+/// Escapes affect identifier spelling, while diagnostics use source byte offsets.
+priv fn token_text(source: str, token: tsbl.scan.Token) -> str {
+    if token.kind is .Identifier | .PrivateIdentifier | .Keyword {
+        return tsbl.scan.name_value(source, token.start, token.end)
+    }
+    source[token.start..token.end].clone()
+}
+
+/// Type-checks one module and returns its semantic errors in source order.
+///
+/// Constructs the checker does not model evaluate to `any`, so they stay silent.
+priv fn check_with_options(source: str, tokens: Vec<tsbl.scan.Token>, jsx: bool, options: Options) -> Vec<Diagnostic> {
+    let c = new_checker(options, jsx)
+    c.load_decorator_library(uses_decorators(source, tokens))
+    let start = c.tok.len()
+    c.p = start
+    c.add_tokens(source, tokens, 0)
+    let xs: Vec<u64> = []
+    while !c.eof() {
+        let before = c.p
+        let x = c.statement_item(true)
+        if one_of(c.at(c.after_decorators(x, before)), "export import") { c.external = true }
+        xs.push(x)
+        if c.p == before { c.p += 1 }
+    }
+    if c.external { c.push_scope(0) }
+    c.check_type_positions()
+    c.check_ambient_syntax(xs, false)
+    c.bind_assigned_receivers(0)
+    c.bind_expandos(0, c.n.len(), start, tokens.len(), xs)
+    for x in xs { c.hoist_vars(x) }
+    c.hoist(xs)
+    c.check_reachability(xs)
+    c.enter_member_slots(start)
+    for x in xs { c.st(x) }
+    c.check_emitted_names(xs, if options.commonjs { .CommonJs } else { .EsModule })
+    c.check_exports(xs)
+    c.report_cycles([CycleRoots { statements: xs.clone(), script: !c.external }])
+    c.report_alias_cycles()
+    c.report_inheritance_cycles()
+    c.report_captures()
+    c.report_unused()
+    let out = std.mem.take(mut c.out)
+    out.sort_by { a, b => std.Ord.cmp(a.start, b.start) }
+    out
+}
+
+priv fn new_checker(options: Options, jsx: bool) -> Checker {
+    let none: Set<str> = Set.new()
+    checker_for(options, jsx, tsbl.libindex.new_library(options.library, none))
+}
+
+fn checker_for(options: Options, jsx: bool, move library: tsbl.libindex.Library) -> Checker {
+    let c = Checker { options: options.clone(), library: move library, infer_names: Map.new(), unreachable_parents: Set.new(), last_narrow: Map.new(), last_any: Map.new(), strict_mode: options.always_strict, used: Set.new(), exported: Set.new(), ambient_helpers: Set.new(), augmentation_names: Set.new(), ambient_modules: Set.new(), resolving_members: Map.new(), unassigned: Set.new(), jsx, tok: [], spelling_ids: Map.new(), namespace_scopes: Map.new(), intern: Map.new(), relations: Map.new(), applications: Map.new(), entry_ids: Map.new(), members: Map.new(), inferred_guards: Map.new(), guard_positions: Map.new(), every_guards: Map.new(), call_guards: Map.new(), parameter_groups: Map.new(), constraints_used: Set.new(), bounds: Map.new(), defaults: Map.new(), rcache: Map.new(), receivers: Map.new(), doc_extends: Map.new(), doc_optional: Map.new(), receiver_types: Map.new(), literal_contexts: Map.new(), seen: Set.new() }
+    c.n.push(Node {})
+    c.ty.push(Ty { kind: .Missing })
+    c.fixed.push(true)
+    c.syms.push(Sym { name: "", kind: .Missing })
+    c.sc.push(Scope { parent: 0, func: 0, vals: Map.new(), types: Map.new() })
+    for s in "any unknown never void undefined null number string boolean bigint symbol object true false".split(" ") { c.mk(Ty { kind: .Primitive, name: s.clone() }) }
+    c
+}

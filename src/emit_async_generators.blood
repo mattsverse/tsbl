@@ -1,0 +1,301 @@
+/// Async generators and `for await` for targets before ES2018, ported from upstream's `estransforms/forawait.go`.
+namespace tsbl.emit
+
+const H_AWAIT: u32 = 4096
+const H_ASYNC_GENERATOR: u32 = 8192
+const H_ASYNC_DELEGATOR: u32 = 16384
+const H_ASYNC_VALUES: u32 = 32768
+
+/// The pass over the file. Except for `facts`, this is what the code around the visited node says.
+struct Generators {
+    /// Whether nodes contain what the pass looks at.
+    facts: Map<u32, bool>
+    /// What the function is.
+    is_async: bool = false
+    is_generator: bool = false
+    looped: bool = false
+    supers: Supers = Supers {}
+}
+fn Generators.both(w: Generators) -> bool { w.is_async && w.is_generator }
+
+fn Tx.rewrite_generators(mut x: Tx, mut s: Down, l: u32) {
+    let w = Generators { facts: Map.new() }
+    x.generator_list(mut s, mut w, 0, l)
+    x.declare_temps(mut s, l)
+}
+fn Tx.is_async_generator(x: Tx, n: u32) -> bool {
+    x.t.kind(n) is .FunctionDecl | .FunctionExpr | .Method && x.t.at(n).b != 0 && x.t.modified(n, .KwAsync)
+}
+
+// Visiting
+
+fn Tx.contains_generator(x: Tx, mut w: Generators, n: u32) -> bool {
+    if w.facts.lookup(n) is .Some(known) { return known }
+    let kind = x.t.kind(n)
+    let r = kind is .Await | .Yield | .Return || (kind == .ForOf && x.t.at(n).d != 0) || x.is_async_generator(n)
+    if !r && kind != .NotEmitted { for p in x.parts(n) { if x.contains_generator(mut w, x.part_at(n, p)) { r = true; break } } }
+    w.facts.insert(n, r)
+    r
+}
+fn Tx.generator_list(mut x: Tx, mut s: Down, mut w: Generators, n: u32, l: u32) {
+    for p in x.list_parts(l) {
+        let new = x.generator_node(mut s, mut w, x.part_at(n, p))
+        x.put_part(n, p, new)
+    }
+}
+fn Tx.generator_part(mut x: Tx, mut s: Down, mut w: Generators, n: u32, p: Part) {
+    let new = x.generator_node(mut s, mut w, x.part_at(n, p))
+    x.put_part(n, p, new)
+}
+fn Tx.generator_children(mut x: Tx, mut s: Down, mut w: Generators, n: u32) {
+    for p in x.parts(n) { x.generator_part(mut s, mut w, n, p) }
+}
+/// Visits `n`, and returns what replaces it.
+fn Tx.generator_node(mut x: Tx, mut s: Down, mut w: Generators, n: u32) -> u32 {
+    if n == 0 || x.t.kind(n) == .NotEmitted { return n }
+    let kind = x.t.kind(n)
+    let function = kind is .FunctionDecl | .FunctionExpr | .Method | .Constructor | .GetAccessor | .SetAccessor
+    if !x.contains_generator(mut w, n) {
+        if !w.supers.on || function { return n }
+        w.supers.track(x.t, n)
+        x.generator_children(mut s, mut w, n)
+        return n
+    }
+    w.supers.track(x.t, n)
+    let looped = w.looped
+    match kind {
+        .Await | .Yield | .Return => if w.both() { return x.generator_step(mut s, mut w, n) } else { x.generator_children(mut s, mut w, n) },
+        .Labeled => {
+            let inner = x.t.at(n).b
+            while x.t.kind(inner) == .Labeled { inner = x.t.at(inner).b }
+            if w.is_async && x.t.kind(inner) == .ForOf && x.t.at(inner).d != 0 { return x.for_await(mut s, mut w, inner, n) }
+            x.generator_children(mut s, mut w, n)
+        }
+        .ForOf => {
+            if x.t.at(n).d != 0 { return x.for_await(mut s, mut w, n, 0) }
+            w.looped = true
+            x.generator_children(mut s, mut w, n)
+        }
+        .For | .ForIn | .While | .Do => { w.looped = true; x.generator_children(mut s, mut w, n) }
+        .ClassDecl | .ClassExpr => { w.looped = false; x.generator_children(mut s, mut w, n) }
+        _ => if function || kind == .ArrowFn { w.looped = false; x.generator_function(mut s, mut w, n) } else { x.generator_children(mut s, mut w, n) },
+    }
+    w.looped = looped
+    n
+}
+/// Visits an `await`, `yield` or `return` of an async generator.
+fn Tx.generator_step(mut x: Tx, mut s: Down, mut w: Generators, n: u32) -> u32 {
+    let (kind, b, old) = (x.t.kind(n), x.t.at(n).b, x.t.at(n).a)
+    let a = if old != 0 { x.generator_node(mut s, mut w, old) } else { x.nothing() }
+    if kind == .Await { let value = x.helper(H_AWAIT, "__await", [a]); return x.placed(Node { kind: .Yield, a: value }, n) }
+    if kind == .Yield && b != 0 {
+        let values = x.settle(x.helper(H_ASYNC_VALUES, "__asyncValues", [a]), a)
+        x.ask_await()
+        let delegate = x.settle(x.helper(H_ASYNC_DELEGATOR, "__asyncDelegator", [values]), a)
+        x.t.nodes[n.to_u64()].a = delegate
+        x.t.flag(n, UPDATED)
+        let value = x.helper(H_AWAIT, "__await", [n])
+        return x.placed(Node { kind: .Yield, a: value, flags: STANDS_IN }, n)
+    }
+    let value = x.awaited(w, a)
+    if kind == .Yield { return x.placed(Node { kind: .Yield, a: value, flags: STANDS_IN }, n) }
+    x.t.nodes[n.to_u64()].a = value
+    x.t.flag(n, UPDATED)
+    n
+}
+/// `await a`, or `yield __await(a)` in a generator.
+fn Tx.awaited(mut x: Tx, w: Generators, a: u32) -> u32 {
+    if !w.is_generator { return x.make(Node { kind: .Await, a }, 0) }
+    let value = x.helper(H_AWAIT, "__await", [a])
+    x.make(Node { kind: .Yield, a: value }, 0)
+}
+/// The other helpers call `__await`, so the file needs it with them.
+fn Tx.ask_await(mut x: Tx) {
+    x.t.need(H_AWAIT)
+    if x.import_helpers { let _ = x.helper_ref("__await") }
+}
+
+// Functions
+
+fn Tx.generator_function(mut x: Tx, mut s: Down, mut w: Generators, n: u32) {
+    let outer = (w.is_async, w.is_generator)
+    let both = x.is_async_generator(n)
+    w.is_async = x.is_async(n)
+    w.is_generator = x.t.kind(n) != .ArrowFn && x.t.at(n).b != 0
+    let vars = std.mem.replace(mut s.vars, [])
+    if both { x.wrap_generator(mut s, mut w, n) }
+    else {
+        x.generator_list(mut s, mut w, n, x.t.at(n).params)
+        x.generator_part(mut s, mut w, n, Part { at: 2 })
+        x.finish_body(mut s, n)
+    }
+    s.vars = move vars
+    x.generator_part(mut s, mut w, n, Part { at: 0 })
+    w.is_async = outer.0
+    w.is_generator = outer.1
+}
+/// Moves the body of an async generator into a generator function for `__asyncGenerator`.
+fn Tx.wrap_generator(mut x: Tx, mut s: Down, mut w: Generators, n: u32) {
+    let i = n.to_u64()
+    let (name, params, body) = (x.t.at(n).a, x.t.at(n).params, x.t.at(n).c)
+    let simple = x.has_simple_params(params)
+    let outer = if simple { params } else { x.outer_params(mut s, params, false) }
+    x.generator_list(mut s, mut w, n, params)
+    let supers = std.mem.replace(mut w.supers, Supers { on: true })
+    let multiline = x.t.at(body).flags & MULTILINE
+    x.generator_list(mut s, mut w, body, x.t.at(body).list)
+    x.declare_temps(mut s, x.t.at(body).list)
+    let own = if w.supers.any() { x.replace_supers(w.supers, body) } else { body }
+    let a = if name != 0 { x.ident(x.name_after(mut s, name, false)) } else { 0 }
+    let inner = if simple { x.make_list([]) } else { params }
+    let f = x.generator(a, inner, own)
+    x.ask_await()
+    let this = x.this_node()
+    let arguments = x.ident("arguments")
+    let call = x.helper(H_ASYNC_GENERATOR, "__asyncGenerator", [this, arguments, f])
+    let back = x.make(Node { kind: .Return, a: call }, 0)
+    let list = x.make_list([back])
+    let block = x.placed(Node { kind: .Block, list, flags: multiline }, body)
+    let start: Vec<u32> = []
+    x.declare_supers(w.supers, block, mut start)
+    x.start_with(mut s, list, move start)
+    w.supers = move supers
+    let kept: Vec<u32> = []
+    for m in x.t.items(x.t.at(n).mods) { if x.t.kind(m) != .KwAsync { kept.push(m) } }
+    x.set_items(x.t.at(n).mods, move kept)
+    x.t.nodes[i].b = 0
+    x.t.nodes[i].params = outer
+    x.t.nodes[i].c = block
+    x.t.flag(n, UPDATED | WAS_ASYNC_GENERATOR)
+}
+
+// Loops
+
+/// The names that a rewritten `for await` uses.
+struct Iteration {
+    /// Whether the body didn't finish, so that the iterator has to be closed.
+    open: str
+    iterator: str
+    result: str
+    done: str
+    error: str
+    caught: str
+    close: str
+}
+fn Tx.not(mut x: Tx, name: str) -> u32 { let a = x.ident(name); x.make(Node { kind: .Prefix, op: .Bang, a }, 0) }
+fn Tx.flag_value(mut x: Tx, value: bool) -> u32 { x.make(Node { kind: if value { .KwTrue } else { .KwFalse } }, 0) }
+fn Tx.member_of(mut x: Tx, object: str, name: str) -> u32 { let a = x.ident(object); x.access(a, name, 0) }
+
+/// Turns the `for await` loop `n` into a `for` loop inside of a `try`. `label` is the outermost label on it, or 0.
+fn Tx.for_await(mut x: Tx, mut s: Down, mut w: Generators, n: u32, label: u32) -> u32 {
+    let looped = std.mem.replace(mut w.looped, true)
+    let place = x.t.at(n).b
+    let from = x.generator_node(mut s, mut w, place)
+    let named = x.t.kind(from) == .Identifier
+    let iterator = if named { x.name_after(mut s, from, false) } else { mint(mut s, false) }
+    let result = if named { mint_numbered(mut s, iterator, false) } else { mint(mut s, false) }
+    let error = mint_numbered(mut s, "e", false)
+    let caught = mint_numbered(mut s, error, false)
+    let names = Iteration { open: mint(mut s, false), iterator, result, done: mint(mut s, false), error, caught, close: mint(mut s, false) }
+    for name in [names.done.clone(), names.error.clone(), names.close.clone()] { x.declare_var(mut s, name) }
+
+    let values = x.settle(x.helper(H_ASYNC_VALUES, "__asyncValues", [from]), place)
+    if looped {
+        let nothing = x.nothing()
+        values = x.inline([x.assign(names.error, nothing), values])
+    }
+    let yes = x.flag_value(true)
+    let open = x.var_named(names.open, yes)
+    let source = x.settle(x.var_named(names.iterator, values), place)
+    let list = x.make_list([open, source, x.var_named(names.result, 0)])
+    let a = x.placed(Node { kind: .VarDeclList, op: .KwVar, list }, place)
+
+    let next = x.member_of(names.iterator, "next")
+    let step = x.awaited(w, x.call(next, []))
+    let is_done = x.member_of(names.result, "done")
+    let b = x.inline([x.assign(names.result, step), x.assign(names.done, is_done), x.not(names.done)])
+    let again = x.flag_value(true)
+    let c = x.assign(names.open, again)
+    let d = x.iteration_body(mut s, mut w, n, names)
+    let each = x.placed(Node { kind: .For, a, b, c, d }, n)
+    w.looped = looped
+    x.closing_try(w, x.relabel(label, each), names)
+}
+fn Tx.var_named(mut x: Tx, name: str, c: u32) -> u32 { let a = x.ident(name); x.make(Node { kind: .VarDecl, a, c }, 0) }
+/// Puts the innermost statement behind the label `n`, or returns it if there's none.
+fn Tx.relabel(mut x: Tx, n: u32, inner: u32) -> u32 {
+    if n == 0 { return inner }
+    let b = x.t.at(n).b
+    let new = if x.t.kind(b) == .Labeled { x.relabel(b, inner) } else { inner }
+    x.t.nodes[n.to_u64()].b = new
+    x.t.flag(n, UPDATED)
+    n
+}
+/// `{ _c = arr_1_1.value; _d = false; const x = _c; ... }`
+fn Tx.iteration_body(mut x: Tx, mut s: Down, mut w: Generators, n: u32, names: Iteration) -> u32 {
+    let (target, place, body) = (x.t.at(n).a, x.t.at(n).b, x.t.at(n).c)
+    let value = x.new_var(mut s)
+    let current = x.member_of(names.result, "value")
+    let take = x.expr_stmt(x.assign(value, current), 0)
+    x.place_like(take, place)
+    let no = x.flag_value(false)
+    let enter = x.expr_stmt(x.assign(names.open, no), 0)
+    x.place_like(enter, place)
+    let held = x.ident(value)
+    let bind: u32 = 0
+    if x.t.kind(target) == .VarDeclList {
+        let v = x.t.items(x.t.at(target).list)[0]
+        x.t.nodes[v.to_u64()].c = held
+        x.t.flag(v, UPDATED)
+        let list = x.make_list([v])
+        x.t.nodes[target.to_u64()].list = list
+        x.t.flag(target, UPDATED)
+        bind = x.placed(Node { kind: .VariableStmt, a: target }, target)
+    } else {
+        let eq = x.make(Node { kind: .Eq }, 0)
+        let e = x.placed(Node { kind: .Binary, op: .Eq, a: target, b: eq, c: held }, target)
+        bind = x.placed(Node { kind: .ExprStmt, a: e }, target)
+    }
+    let out: Vec<u32> = [take, enter, x.generator_node(mut s, mut w, bind)]
+    let inner = x.generator_node(mut s, mut w, body)
+    // Upstream leaves the block around a single statement at the start of the file.
+    let at = List { pos: 0, end: 0 }
+    let (pos, end) = if x.t.kind(inner) == .Block { (x.t.at(inner).pos, x.t.at(inner).end) } else { (0i64, 0i64) }
+    if x.t.kind(inner) == .Block {
+        let l = x.t.at(inner).list
+        for m in x.t.items(l) { out.push(m) }
+        at.pos = x.t.lists[l.to_u64()].pos
+        at.end = x.t.lists[l.to_u64()].end
+    } else { out.push(inner) }
+    at.nodes = move out
+    let list = x.t.add_list(move at)
+    x.t.add(Node { kind: .Block, pos, end, list, flags: FRESH | UPDATED | MULTILINE })
+}
+/// `try { ... } catch (e_1_1) { e_1 = { error: e_1_1 }; } finally { ... }`, which closes the iterator.
+fn Tx.closing_try(mut x: Tx, w: Generators, body: u32, names: Iteration) -> u32 {
+    let a = x.block_of([body], MULTILINE)
+    let caught = x.ident(names.caught)
+    let record = x.object([x.prop("error", caught)])
+    let keep = x.expr_stmt(x.assign(names.error, record), 0)
+    let handler = x.block_of([keep], SINGLE_LINE)
+    let binding = x.var_named(names.caught, 0)
+    let b = x.make(Node { kind: .CatchClause, a: binding, b: handler }, 0)
+
+    let left = x.not(names.open)
+    let right = x.not(names.done)
+    let unfinished = x.binary(left, .AmpAmp, right, 0)
+    let method = x.member_of(names.iterator, "return")
+    let find = x.assign(names.close, method)
+    let check = x.binary(unfinished, .AmpAmp, find, 0)
+    let close = x.ident(names.close)
+    let object = x.ident(names.iterator)
+    let call = x.method_call(close, "call", [object])
+    let wait = x.expr_stmt(x.awaited(w, call), 0)
+    let closing = x.block_of([x.make(Node { kind: .If, a: check, b: wait, flags: SINGLE_LINE }, 0)], 0)
+    let failed = x.ident(names.error)
+    let throw = x.make(Node { kind: .Throw, a: x.member_of(names.error, "error") }, 0)
+    let rethrow = x.block_of([x.make(Node { kind: .If, a: failed, b: throw, flags: SINGLE_LINE }, 0)], SINGLE_LINE)
+    let inner = x.make(Node { kind: .Try, a: closing, c: rethrow }, 0)
+    let c = x.block_of([inner], MULTILINE)
+    x.make(Node { kind: .Try, a, b, c }, 0)
+}

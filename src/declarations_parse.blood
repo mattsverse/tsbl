@@ -1,0 +1,1845 @@
+/// The syntax tree behind declaration output. JSX arrives as
+/// single `jsx` tokens. The parser never stops: unknown input turns into `Nil` nodes, and every list
+/// makes progress.
+namespace tsbl.declarations
+
+@derive(Copy, Eq)
+enum ArrowShape { No, Maybe, Yes }
+
+@derive(Copy, Eq)
+enum MemberContext { Class, Object, Type }
+
+@derive(Copy, Eq)
+enum NodeKind {
+    Nil, File, Identifier, Private, String, Number, BigInt, Regex, PlainTemplate, Template, True, False, Null, This, Super,
+    Array, Object, FunctionExpression, Arrow, ClassExpression, Paren, As, Satisfies, NonNull, Prefix, Postfix, Binary, Conditional,
+    Call, New, Member, Index, Tagged, Spread, Await, Yield, TypeOf, Void, Delete, Omitted, MetaProperty, Instantiation,
+    Computed, PropertyAssignment, ShorthandProperty,
+    KeywordType, TypeReference, LiteralType, ArrayType, TupleType, NamedMember, RestType, OptionalType, NullableType, UnionType, IntersectionType, FunctionType, ConstructorType, ObjectType, MappedType,
+    Jsx, ConditionalType, InferType, TypeOperator, IndexedAccess, TypeQuery, ImportType, TypePredicate, ParenthesizedType, TemplateType,
+    PropertyDeclaration, Method, Constructor, Get, Set, CallSignature, ConstructSignature, IndexSignature, StaticBlock, Param, ObjectPattern, ArrayPattern,
+    BindingElement, TypeParameter, Extends, Implements,
+    Var, Declarator, FunctionDeclaration, Class, Interface, Alias, Enum, EnumMember, Module, Import, ImportEq, ExportDecl,
+    ExportAssign, ExportAs, Specifier, Block, Return, If, For, ForIn, While, Switch, Case, Try, Throw,
+    Label, Jump, ExpressionStatement, Empty,
+}
+
+const EXPORT: u64 = 1
+const DEFAULT: u64 = 2
+const DECLARE: u64 = 4
+const CONST: u64 = 8
+const ABSTRACT: u64 = 16
+const PUBLIC: u64 = 32
+const PRIVATE: u64 = 64
+const PROTECTED: u64 = 128
+const STATIC: u64 = 256
+const READONLY: u64 = 512
+const ASYNC: u64 = 1024
+const OVERRIDE: u64 = 2048
+const ACCESSOR: u64 = 4096
+const IN: u64 = 8192
+const OUT: u64 = 16384
+const OPTIONAL: u64 = 32768
+const REST: u64 = 65536
+const STAR: u64 = 131072
+const LET: u64 = 262144
+const USING: u64 = 524288
+const TYPE_ONLY: u64 = 1048576
+const HAS_BODY: u64 = 2097152
+/// Of a binding pattern: something is behind its last element.
+const TRAILING: u64 = 1 << 45
+const AMBIENT: u64 = 4194304
+const REMOVE_READONLY: u64 = 8388608
+const ADD_READONLY: u64 = 16777216
+const REMOVE_OPTIONAL: u64 = 33554432
+const ADD_OPTIONAL: u64 = 67108864
+const METHOD: u64 = 134217728
+const TYPEOF: u64 = 268435456
+const DEFER: u64 = 536870912
+/// `import source`, which binds the module as compiled source.
+const SOURCE: u64 = 1073741824
+/// Import attributes behind `assert` instead of `with`.
+const ASSERT: u64 = 2147483648
+
+/// `a..b` are token indexes. What the children mean depends on `k`: usually a name, a type,
+/// expressions `x y z`, a list `xs`, parameters `ps` and type parameters or arguments `ts`.
+struct Node {
+    kind: NodeKind = .Nil
+    first_token: u64 = 0
+    end_token: u64 = 0
+    name: u64 = 0
+    type_node: u64 = 0
+    first: u64 = 0
+    second: u64 = 0
+    third: u64 = 0
+    items: Vec<u64> = []
+    params: Vec<u64> = []
+    type_params: Vec<u64> = []
+    flags: u64 = 0
+    parent: u64 = 0
+    scope: u64 = 0
+    symbol: u64 = 0
+    operator: str = ""
+}
+
+fn has(fl: u64, bit: u64) -> bool { fl & bit != 0 }
+
+fn among(s: str, words: str) -> bool {
+    if s.is_empty() { return false }
+    let key = " $s "
+    words.contains(key)
+}
+
+const MODIFIERS: str = " export default declare abstract public private protected static readonly async override accessor const in out "
+
+/// Words that can never name a variable.
+fn is_reserved(word: str) -> bool {
+    among(word, " break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with ")
+}
+
+fn modifier_flag(s: str) -> u64 {
+    match s {
+        "export" => EXPORT, "default" => DEFAULT, "declare" => DECLARE, "const" => CONST,
+        "abstract" => ABSTRACT, "public" => PUBLIC, "private" => PRIVATE, "protected" => PROTECTED,
+        "static" => STATIC, "readonly" => READONLY, "async" => ASYNC, "override" => OVERRIDE,
+        "accessor" => ACCESSOR, "in" => IN, "out" => OUT, _ => 0,
+    }
+}
+
+fn Checker.is(c: Checker, s: str) -> bool { c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].text == s && !c.is_literal_token(c.parser.cursor) }
+fn Checker.is_at(c: Checker, i: u64, s: str) -> bool { i < c.tokens.len() && c.tokens[i].text == s && !c.is_literal_token(i) }
+fn Checker.is_literal_token(c: Checker, i: u64) -> bool { i < c.tokens.len() && (c.tokens[i].kind == .String || c.tokens[i].kind == .Template || c.tokens[i].kind == .Jsx) }
+fn Checker.is_word_token(c: Checker, i: u64) -> bool { i < c.tokens.len() && c.tokens[i].kind == .Word }
+fn Checker.on_new_line(c: Checker, i: u64) -> bool { i >= c.tokens.len() || c.tokens[i].new_line }
+fn Checker.eat(mut c: Checker, s: str) -> bool {
+    if c.is(s) { c.parser.cursor += 1; return true }
+    false
+}
+
+fn Checker.require_token(mut c: Checker, s: str) { if !c.eat(s) { c.parser.syntax_failed = true } }
+fn Checker.eat_semicolon(mut c: Checker) { let _ = c.eat(";") }
+
+fn Checker.add_node(mut c: Checker, move n: Node) -> u64 {
+    n.end_token = if c.parser.cursor > n.first_token { c.parser.cursor } else { n.first_token }
+    c.nodes.push(move n)
+    c.nodes.len() - 1
+}
+
+fn Checker.add_leaf(mut c: Checker, k: NodeKind) -> u64 {
+    let a = c.parser.cursor
+    c.parser.cursor += 1
+    c.add_node(Node { kind: k, first_token: a })
+}
+
+fn Checker.kind(c: Checker, i: u64) -> NodeKind { c.nodes[i].kind }
+fn Checker.text_of(c: Checker, i: u64) -> str {
+    if i == 0 || c.nodes[i].kind == .Nil { return "" }
+    let a = c.nodes[i].first_token
+    if a < c.tokens.len() { c.tokens[a].text.clone() } else { "" }
+}
+
+/// The index after the bracket that closes the one at `i`.
+fn Checker.skip(c: Checker, i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < c.tokens.len() {
+        if c.tokens[j].kind == .Punctuation {
+            let s: view str = c.tokens[j].text
+            if s == "(" || s == "[" || s == "{" { depth += 1 }
+            else if s == ")" || s == "]" || s == "}" {
+                if depth <= 1 { return j + 1 }
+                depth -= 1
+            }
+        }
+        j += 1
+    }
+    j
+}
+
+/// Reads modifiers and decorators, and returns the flags of the modifiers.
+fn Checker.modifiers(mut c: Checker) -> u64 { c.modifiers_of(false) }
+
+/// `member` is for those of a class member, where `const` can stand too.
+fn Checker.modifiers_of(mut c: Checker, member: bool) -> u64 {
+    let fl: u64 = 0
+    let start = c.parser.cursor
+    let words: Vec<str> = []
+    let places: Vec<u64> = []
+    let decorators: Vec<u64> = []
+    while c.parser.cursor + 1 < c.tokens.len() {
+        if c.is("@") {
+            c.parser.cursor += 1
+            c.parser.in_decorator = true
+            let x = c.unary_lhs()
+            decorators.push(x)
+            c.parser.in_decorator = false
+            continue
+        }
+        if !c.is_word_token(c.parser.cursor) || !among(c.tokens[c.parser.cursor].text, MODIFIERS) { break }
+        let j = c.parser.cursor + 1
+        if c.is("const") { if member { if c.on_new_line(j) || !c.is_key_at(j) && !c.is_at(j, "[") && !c.is_at(j, "*") { break } } else if !c.is_at(j, "enum") { break } }
+        else {
+            let named = c.is_word_token(j) || c.is_literal_token(j) || c.tokens[j].kind == .Number || c.tokens[j].kind == .BigInt || c.tokens[j].kind == .Private || c.is_at(j, "[") || c.is_at(j, "*") || c.is_at(j, "{") || c.is_at(j, "@") && (c.is("export") || c.is("default")) || c.is_at(j, "...")
+            if !named { break }
+            if c.is_at(j, "{") && !c.is("export") && !c.is("default") && !c.is("static") && !among(c.tokens[c.parser.cursor].text, " public private protected readonly override ") { break }
+            if c.is_at(j, "*") && !c.is("async") && !c.is("static") && !c.is("public") && !c.is("private") && !c.is("protected") && !c.is("override") { break }
+            if c.on_new_line(j) && !c.is("export") && !c.is("default") && !c.is("static") { break }
+            if c.is("static") && c.is_at(j, "{") { break }
+            if !member && c.is_at(j, "in") && !c.is("out") && !c.is("in") && !c.is("const") { break }
+        }
+        // `static static` is a property called `static`.
+        if c.is("static") && has(fl, STATIC) { break }
+        fl = fl | modifier_flag(c.tokens[c.parser.cursor].text)
+        words.push(c.tokens[c.parser.cursor].text.clone())
+        places.push(c.parser.cursor)
+        c.parser.cursor += 1
+    }
+    if words.len() > 1 { c.written_modifiers.insert(start, words) }
+    if places.len() > 0 { c.modifier_tokens.insert(start, places) }
+    if decorators.len() > 0 { c.decorators.insert(start, decorators) }
+    fl
+}
+
+// ---- Types ----
+
+fn Checker.annotation(mut c: Checker) -> u64 { if c.eat(":") { c.parse_type() } else { 0 } }
+/// What a function returns, which can be a type predicate.
+fn Checker.return_annotation(mut c: Checker) -> u64 { if c.eat(":") { c.signature_node_return() } else { 0 } }
+
+fn Checker.signature_node_return(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if c.is_word_token(a) && c.is("asserts") && c.is_word_token(a + 1) && !c.on_new_line(a + 1) && !c.is_at(a + 1, "is") {
+        c.parser.cursor += 1
+        let n = c.add_leaf(.Identifier)
+        let t = if c.eat("is") { c.parse_type() } else { 0 }
+        return c.add_node(Node { kind: .TypePredicate, first_token: a, name: n, type_node: t, flags: DECLARE })
+    }
+    if c.is_word_token(a) && c.is_at(a + 1, "is") && !c.on_new_line(a + 1) {
+        let n = c.add_leaf(.Identifier)
+        c.parser.cursor += 1
+        let t = c.parse_type()
+        return c.add_node(Node { kind: .TypePredicate, first_token: a, name: n, type_node: t })
+    }
+    c.parse_type()
+}
+
+fn Checker.fn_type_start(c: Checker) -> bool {
+    if c.is("<") { return true }
+    if !c.is("(") { return false }
+    // `(() => T)` is a type in parentheses, not a list of parameters.
+    if c.is_at(c.parser.cursor + 1, "(") || c.is_at(c.parser.cursor + 1, "<") { return false }
+    let i = c.parser.cursor + 1
+    if c.is_at(i, ")") || c.is_at(i, "...") { return true }
+    // A name with something of a parameter behind it settles it, whatever is missing later.
+    if c.is_name_at(i) && (c.is_at(i + 1, ":") || c.is_at(i + 1, ",") || c.is_at(i + 1, "=")) { return true }
+    c.is_at(c.skip(c.parser.cursor), "=>")
+}
+
+fn Checker.parse_type(mut c: Checker) -> u64 {
+    c.parser.depth += 1
+    if c.parser.depth > 300 { c.parser.cursor = c.tokens.len(); c.parser.depth -= 1; return 0 }
+    let r = c.parse_type_inner()
+    c.parser.depth -= 1
+    r
+}
+
+fn Checker.parse_type_inner(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if c.fn_type_start() {
+        let ts = c.type_parameters()
+        let ps = c.params()
+        c.require_token("=>")
+        let old = c.parser.no_conditional
+        c.parser.no_conditional = false
+        let t = c.signature_node_return()
+        c.parser.no_conditional = old
+        return c.add_node(Node { kind: .FunctionType, first_token: a, type_params: ts, params: ps, type_node: t })
+    }
+    if c.is("new") || (c.is("abstract") && c.is_at(a + 1, "new")) {
+        let fl = if c.eat("abstract") { ABSTRACT } else { 0 }
+        c.parser.cursor += 1
+        let ts = c.type_parameters()
+        let ps = c.params()
+        c.require_token("=>")
+        let t = c.signature_node_return()
+        return c.add_node(Node { kind: .ConstructorType, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl })
+    }
+    let x = c.parse_union()
+    if !c.parser.no_conditional && c.is("extends") && !c.on_new_line(c.parser.cursor) {
+        c.parser.cursor += 1
+        c.parser.no_conditional = true
+        let y = c.parse_type()
+        c.parser.no_conditional = false
+        c.require_token("?")
+        let z = c.parse_type()
+        c.require_token(":")
+        let t = c.parse_type()
+        return c.add_node(Node { kind: .ConditionalType, first_token: a, first: x, second: y, third: z, type_node: t })
+    }
+    x
+}
+
+fn Checker.parse_union(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let lead = c.eat("|")
+    let first = c.parse_intersection()
+    // A function type is an error here; it stays in a union, which puts it in parentheses.
+    if !c.is("|") && !(lead && c.kind(first) is .FunctionType | .ConstructorType) { return first }
+    let xs: Vec<u64> = [first]
+    while c.eat("|") { let x = c.parse_intersection(); xs.push(x) }
+    c.add_node(Node { kind: .UnionType, first_token: a, items: xs })
+}
+
+fn Checker.parse_intersection(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let lead = c.eat("&")
+    let first = c.parse_type_operator()
+    if !c.is("&") && !(lead && c.kind(first) is .FunctionType | .ConstructorType) { return first }
+    let xs: Vec<u64> = [first]
+    while c.eat("&") { let x = c.parse_type_operator(); xs.push(x) }
+    c.add_node(Node { kind: .IntersectionType, first_token: a, items: xs })
+}
+
+fn Checker.parse_type_operator(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if c.fn_type_start() || c.is("new") || c.is("abstract") && c.is_at(a + 1, "new") {
+        let old = c.parser.no_conditional
+        let x = c.parse_type()
+        c.parser.no_conditional = old
+        return x
+    }
+    let next = c.is_word_token(a + 1) || c.is_literal_token(a + 1) || c.is_at(a + 1, "(") || c.is_at(a + 1, "[") || c.is_at(a + 1, "{") || (a + 1 < c.tokens.len() && c.tokens[a + 1].kind == .Number)
+    if next && (c.is("keyof") || c.is("unique") || c.is("readonly")) {
+        let s = c.tokens[a].text.clone()
+        c.parser.cursor += 1
+        let x = c.parse_type_operator()
+        return c.add_node(Node { kind: .TypeOperator, first_token: a, first: x, operator: s })
+    }
+    if c.is("infer") && c.is_word_token(a + 1) {
+        c.parser.cursor += 1
+        let n = c.add_leaf(.Identifier)
+        let x: u64 = 0
+        if c.is("extends") {
+            let back = c.parser.cursor
+            c.parser.cursor += 1
+            let old = c.parser.no_conditional
+            c.parser.no_conditional = true
+            x = c.parse_type()
+            c.parser.no_conditional = old
+            if !old && c.is("?") { c.parser.cursor = back; x = 0 }
+        }
+        return c.add_node(Node { kind: .InferType, first_token: a, name: n, first: x })
+    }
+    if c.is("?") || c.is("!") {
+        // `?T` and `!T` from JSDoc are errors that keep their meaning.
+        c.parser.cursor += 1
+        let x = if c.starts_type(c.parser.cursor, false) { c.parse_type_operator() } else { c.missing_name() }
+        if c.is_at(a, "?") { return c.add_node(Node { kind: .NullableType, first_token: a, first: x }) }
+        return x
+    }
+    let x = c.parse_primary_type()
+    while !c.on_new_line(c.parser.cursor) && (c.is("[") || c.is("!") || c.is("?") && !c.starts_type(c.parser.cursor + 1, false) && !c.parser.in_tuple) {
+        if c.eat("!") { continue }
+        if c.eat("?") { x = c.add_node(Node { kind: .NullableType, first_token: a, first: x }); continue }
+        c.parser.cursor += 1
+        if c.eat("]") { x = c.add_node(Node { kind: .ArrayType, first_token: a, first: x }) }
+        else {
+            let old = c.parser.no_conditional
+            c.parser.no_conditional = false
+            let y = c.parse_type()
+            c.parser.no_conditional = old
+            c.require_token("]")
+            x = c.add_node(Node { kind: .IndexedAccess, first_token: a, first: x, second: y })
+        }
+    }
+    x
+}
+
+fn Checker.type_args(mut c: Checker) -> Vec<u64> {
+    let ts: Vec<u64> = []
+    if c.is("<<") { c.split_token() }
+    if !c.eat("<") { return ts }
+    let old = c.parser.no_conditional
+    c.parser.no_conditional = false
+    while c.parser.cursor < c.tokens.len() && !c.is(">") {
+        let x = c.parse_type()
+        ts.push(x)
+        if !c.eat(",") { break }
+    }
+    c.parser.no_conditional = old
+    c.require_token(">")
+    ts
+}
+
+/// `<<` before type arguments that start with a generic function type is two brackets.
+fn Checker.split_token(mut c: Checker) {
+    let i = c.parser.cursor
+    let t = c.tokens[i].clone()
+    c.tokens[i].text = "<"
+    c.tokens[i].end = t.start + 1
+    let rest = c.tokens[i + 1..c.tokens.len()].to_vec()
+    c.tokens.truncate(i + 1)
+    c.tokens.push(Token { text: "<", kind: .Punctuation, start: t.start + 1, end: t.end, new_line: false })
+    for one in rest { c.tokens.push(one.clone()) }
+    if i < c.user_tokens { c.user_tokens += 1 }
+    if i < c.file.source_end { c.file.source_end += 1 }
+}
+
+/// A dotted name in a type.
+fn Checker.entity(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if !c.is_word_token(a) { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    let x = c.add_leaf(.Identifier)
+    while c.eat(".") {
+        // `Array.<T>`
+        if c.is("<") { break }
+        // A word on the next line that is followed by another one starts a statement instead.
+        let i = c.parser.cursor
+        let gone = !c.is_word_token(i) && !c.is_private_at(i) || c.on_new_line(i) && c.is_word_token(i) && c.is_word_token(i + 1) && !c.on_new_line(i + 1)
+        if gone { c.parser.syntax_failed = true }
+        let n = if gone { c.missing_name() } else { c.add_leaf(if c.is_private_at(i) { .Private } else { .Identifier }) }
+        x = c.add_node(Node { kind: .Member, first_token: a, first: x, name: n })
+    }
+    x
+}
+
+fn Checker.parse_primary_type(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if a >= c.tokens.len() { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    if c.tokens[a].kind == .String { let x = c.add_leaf(.String); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+    if c.tokens[a].kind == .Number { let x = c.add_leaf(.Number); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+    if c.tokens[a].kind == .BigInt { let x = c.add_leaf(.BigInt); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+    if c.tokens[a].kind == .Template {
+        if c.tokens[a].text.ends_with("`") && c.tokens[a].text.len() > 1 { let x = c.add_leaf(.PlainTemplate); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+        let xs: Vec<u64> = []
+        let old = c.parser.no_conditional
+        c.parser.no_conditional = false
+        while c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Template && c.tokens[c.parser.cursor].text.ends_with("$${") {
+            c.parser.cursor += 1
+            let x = c.parse_type()
+            xs.push(x)
+        }
+        c.parser.no_conditional = old
+        if c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Template { c.parser.cursor += 1 }
+        return c.add_node(Node { kind: .TemplateType, first_token: a, items: xs })
+    }
+    if c.is("-") {
+        c.parser.cursor += 1
+        let x = c.add_leaf(.Number)
+        let y = c.add_node(Node { kind: .Prefix, first_token: a, first: x, operator: "-" })
+        return c.add_node(Node { kind: .LiteralType, first_token: a, first: y })
+    }
+    if c.is("(") {
+        c.parser.cursor += 1
+        let old = c.parser.no_conditional
+        c.parser.no_conditional = false
+        let x = c.parse_type()
+        c.parser.no_conditional = old
+        c.require_token(")")
+        return c.add_node(Node { kind: .ParenthesizedType, first_token: a, first: x })
+    }
+    if c.is("[") {
+        c.parser.cursor += 1
+        let old = c.parser.no_conditional
+        c.parser.no_conditional = false
+        let xs: Vec<u64> = []
+        let outer = c.enter(IN_TUPLE)
+        let tuple = c.parser.in_tuple
+        c.parser.in_tuple = true
+        while c.more(IN_TUPLE) {
+            let e = c.parser.cursor
+            let fl = if c.eat("...") { REST } else { 0 }
+            if c.is_word_token(c.parser.cursor) && (c.is_at(c.parser.cursor + 1, ":") || (c.is_at(c.parser.cursor + 1, "?") && c.is_at(c.parser.cursor + 2, ":"))) {
+                let n = c.add_leaf(.Identifier)
+                if c.eat("?") { fl = fl | OPTIONAL }
+                c.parser.cursor += 1
+                // The `...` and `?` of the type are errors that stay.
+                let inner = c.parser.cursor
+                let spread = c.eat("...")
+                let t = c.parse_type()
+                if spread { let none = if c.eat("?") { OPTIONAL } else { 0 }; t = c.add_node(Node { kind: .RestType, first_token: inner, first: t, flags: none }) }
+                else if c.eat("?") { t = c.add_node(Node { kind: .OptionalType, first_token: inner, first: t }) }
+                let x = c.add_node(Node { kind: .NamedMember, first_token: e, name: n, type_node: t, flags: fl })
+                xs.push(x)
+            } else {
+                let x = c.parse_type()
+                if fl != 0 { let none = if c.eat("?") { OPTIONAL } else { 0 }; x = c.add_node(Node { kind: .RestType, first_token: e, first: x, flags: none }) }
+                else if c.eat("?") { x = c.add_node(Node { kind: .OptionalType, first_token: e, first: x }) }
+                xs.push(x)
+            }
+            if !c.comma(IN_TUPLE, e) { break }
+        }
+        c.leave(outer)
+        c.parser.in_tuple = tuple
+        c.parser.no_conditional = old
+        c.require_token("]")
+        return c.add_node(Node { kind: .TupleType, first_token: a, items: xs })
+    }
+    if c.is("{") {
+        let old = c.parser.no_conditional
+        c.parser.no_conditional = false
+        let r = c.parse_type_braces()
+        c.parser.no_conditional = old
+        return r
+    }
+    if c.is("*") { c.parser.cursor += 1; return c.add_node(Node { kind: .KeywordType, first_token: a, operator: "any" }) }
+    if !c.is_word_token(a) { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    if c.is("typeof") {
+        c.parser.cursor += 1
+        if c.is("import") {
+            let x = c.import_type()
+            c.nodes[x].flags = c.nodes[x].flags | TYPEOF
+            c.nodes[x].first_token = a
+            return x
+        }
+        let x = c.entity()
+        let ts: Vec<u64> = if c.on_new_line(c.parser.cursor) { [] } else { c.type_args() }
+        return c.add_node(Node { kind: .TypeQuery, first_token: a, first: x, type_params: ts })
+    }
+    if c.is("import") { return c.import_type() }
+    if c.is("asserts") && c.is_word_token(a + 1) && !c.on_new_line(a + 1) { return c.signature_node_return() }
+    if !c.is_at(a + 1, ".") || c.is("this") || c.is("void") || c.is("null") || c.is("true") || c.is("false") {
+        if among(c.tokens[a].text, " any unknown string number bigint symbol object never void undefined boolean this intrinsic ") {
+            if c.is("this") && c.is_at(a + 1, "is") { return c.signature_node_return() }
+            return c.add_leaf(.KeywordType)
+        }
+        if c.is("null") { let x = c.add_leaf(.Null); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+        if c.is("true") { let x = c.add_leaf(.True); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+        if c.is("false") { let x = c.add_leaf(.False); return c.add_node(Node { kind: .LiteralType, first_token: a, first: x }) }
+    }
+    let n = c.entity()
+    let ts: Vec<u64> = if c.on_new_line(c.parser.cursor) { [] } else { c.type_args() }
+    c.add_node(Node { kind: .TypeReference, first_token: a, name: n, type_params: ts })
+}
+
+fn Checker.import_type(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    c.parser.cursor += 1
+    c.require_token("(")
+    let x = c.parse_type()
+    let y: u64 = 0
+    let fl: u64 = 0
+    if c.eat(",") {
+        // Whatever is missing here is skipped, and the attributes are empty then.
+        c.require_token("{")
+        if c.is("assert") { fl = ASSERT }
+        if c.is("with") || c.is("assert") { c.parser.cursor += 1 } else { c.parser.syntax_failed = true }
+        c.require_token(":")
+        y = c.type_attributes()
+        let _ = c.eat(",")
+        c.require_token("}")
+    }
+    c.require_token(")")
+    let n: u64 = 0
+    if c.eat(".") { n = c.entity() }
+    let ts: Vec<u64> = if c.on_new_line(c.parser.cursor) { [] } else { c.type_args() }
+    c.add_node(Node { kind: .ImportType, first_token: a, first: x, second: y, name: n, type_params: ts, flags: fl })
+}
+/// The attributes in an `import()` type. They end at the first thing that can't name one.
+fn Checker.type_attributes(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let xs: Vec<u64> = []
+    if c.eat("{") {
+        while c.is_word_token(c.parser.cursor) || c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .String {
+            let e = c.parser.cursor
+            let n = c.prop_name()
+            c.require_token(":")
+            let x = c.assign()
+            let p = c.add_node(Node { kind: .PropertyAssignment, first_token: e, name: n, first: x })
+            xs.push(p)
+            if !c.eat(",") { break }
+        }
+        c.require_token("}")
+    } else { c.parser.syntax_failed = true }
+    c.add_node(Node { kind: .Object, first_token: a, items: xs })
+}
+
+fn Checker.parse_type_braces(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let j = a + 1
+    if c.is_at(j, "+") || c.is_at(j, "-") { j += 1 }
+    if c.is_at(j, "readonly") { j += 1 }
+    if c.is_at(j, "[") && c.is_word_token(j + 1) && c.is_at(j + 2, "in") {
+        c.parser.cursor += 1
+        let fl: u64 = 0
+        if c.eat("+") { fl = ADD_READONLY } else if c.eat("-") { fl = REMOVE_READONLY }
+        if c.eat("readonly") { if fl == 0 { fl = READONLY } }
+        c.parser.cursor += 1
+        let pa = c.parser.cursor
+        let n = c.add_leaf(.Identifier)
+        c.parser.cursor += 1
+        let x = c.parse_type()
+        let param = c.add_node(Node { kind: .TypeParameter, first_token: pa, name: n, first: x })
+        let y: u64 = if c.eat("as") { c.parse_type() } else { 0 }
+        c.require_token("]")
+        if c.eat("+") { c.require_token("?"); fl = fl | ADD_OPTIONAL }
+        else if c.eat("-") { c.require_token("?"); fl = fl | REMOVE_OPTIONAL }
+        else if c.eat("?") { fl = fl | OPTIONAL }
+        let t: u64 = if c.eat(":") { c.parse_type() } else { 0 }
+        let _ = c.eat(";") || c.eat(",")
+        c.require_token("}")
+        return c.add_node(Node { kind: .MappedType, first_token: a, first: param, second: y, type_node: t, flags: fl })
+    }
+    let xs = c.member_list(false)
+    c.add_node(Node { kind: .ObjectType, first_token: a, items: xs })
+}
+
+fn Checker.type_parameters(mut c: Checker) -> Vec<u64> {
+    let ts: Vec<u64> = []
+    if !c.eat("<") { return ts }
+    let old = c.parser.no_conditional
+    c.parser.no_conditional = false
+    while c.parser.cursor < c.tokens.len() && !c.is(">") {
+        let a = c.parser.cursor
+        let fl: u64 = 0
+        while c.is_word_token(c.parser.cursor) && c.is_word_token(c.parser.cursor + 1) && !c.is_at(c.parser.cursor + 1, "extends") && among(c.tokens[c.parser.cursor].text, " const in out public private readonly ") {
+            fl = fl | modifier_flag(c.tokens[c.parser.cursor].text)
+            c.parser.cursor += 1
+        }
+        if !c.is_word_token(c.parser.cursor) { c.parser.syntax_failed = true; break }
+        let n = c.add_leaf(.Identifier)
+        let x: u64 = if c.eat("extends") { c.parse_type() } else { 0 }
+        let y: u64 = if c.eat("=") { if c.is(">") || c.is(",") { c.missing_name() } else { c.parse_type() } } else { 0 }
+        let t = c.add_node(Node { kind: .TypeParameter, first_token: a, name: n, first: x, second: y, flags: fl })
+        ts.push(t)
+        if !c.eat(",") { break }
+    }
+    c.parser.no_conditional = old
+    c.require_token(">")
+    ts
+}
+
+fn Checker.params(mut c: Checker) -> Vec<u64> {
+    let ps: Vec<u64> = []
+    if !c.eat("(") { c.parser.syntax_failed = true; return ps }
+    c.params_until(")")
+}
+
+fn Checker.params_until(mut c: Checker, close: str) -> Vec<u64> {
+    let ps: Vec<u64> = []
+    let old = c.parser.no_conditional
+    c.parser.no_conditional = false
+    let outer = c.enter(IN_PARAMETERS)
+    while c.more(IN_PARAMETERS) {
+        let from = c.parser.cursor
+        let fl = c.modifiers()
+        let a = c.parser.cursor
+        if c.is("this") {
+            let n = c.add_leaf(.Identifier)
+            let t = c.annotation()
+            let p = c.add_node(Node { kind: .Param, first_token: if fl == 0 { a } else { from }, name: n, type_node: t, flags: fl })
+            ps.push(p)
+            if !c.comma(IN_PARAMETERS, from) { break }
+            continue
+        }
+        if c.eat("...") { fl = fl | REST }
+        let n = c.binding_name()
+        // A modifier that is a reserved word can't name a parameter.
+        if c.kind(n) == .Nil && fl == 0 && c.is_word_token(c.parser.cursor) && modifier_flag(c.tokens[c.parser.cursor].text) != 0 { c.parser.cursor += 1 }
+        if c.eat("?") { fl = fl | OPTIONAL }
+        let t = c.annotation()
+        let x: u64 = if c.eat("=") { c.assign() } else { 0 }
+        let p = c.add_node(Node { kind: .Param, first_token: if fl == 0 { a } else { from }, name: n, type_node: t, first: x, flags: fl })
+        ps.push(p)
+        if !c.comma(IN_PARAMETERS, from) { break }
+    }
+    c.leave(outer)
+    c.parser.no_conditional = old
+    c.require_token(close)
+    ps
+}
+
+/// A name that should stand here but does not; it prints as nothing.
+fn Checker.missing_name(mut c: Checker) -> u64 { c.add_node(Node { kind: .Nil, first_token: c.parser.cursor }) }
+
+fn Checker.binding_name(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if !c.is("{") && !c.is("[") { return c.declared_name() }
+    let object = c.is("{")
+    let list = if object { IN_OBJECT_PATTERN } else { IN_ARRAY_PATTERN }
+    c.parser.cursor += 1
+    let xs: Vec<u64> = []
+    let outer = c.enter(list)
+    while c.more(list) {
+        let e = c.parser.cursor
+        if !object && c.is(",") { let o = c.add_node(Node { kind: .Omitted, first_token: e }); xs.push(o); c.parser.cursor += 1; continue }
+        let fl = if c.eat("...") { REST } else { 0 }
+        let y: u64 = 0
+        let n: u64 = 0
+        if object {
+            let named = c.is_name_at(c.parser.cursor)
+            n = c.prop_name()
+            if !named || c.is(":") { y = n; c.require_token(":"); n = c.binding_name() }
+        } else { n = c.binding_name() }
+        let x: u64 = if c.eat("=") { c.assign() } else { 0 }
+        let el = c.add_node(Node { kind: .BindingElement, first_token: e, name: n, second: y, first: x, flags: fl })
+        xs.push(el)
+        if !c.comma(list, e) { break }
+    }
+    c.leave(outer)
+    let more = !xs.is_empty() && c.parser.cursor > c.nodes[xs[xs.len() - 1]].end_token
+    c.require_token(if object { "}" } else { "]" })
+    c.add_node(Node { kind: if object { .ObjectPattern } else { .ArrayPattern }, first_token: a, items: xs, flags: if more { TRAILING } else { 0 } })
+}
+
+fn Checker.prop_name(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if a >= c.tokens.len() { c.parser.syntax_failed = true; return 0 }
+    if c.tokens[a].kind == .String { return c.add_leaf(.String) }
+    if c.tokens[a].kind == .Number { return c.add_leaf(.Number) }
+    if c.tokens[a].kind == .BigInt { return c.add_leaf(.BigInt) }
+    if c.tokens[a].kind == .Private { return c.add_leaf(.Private) }
+    if c.eat("[") {
+        let x = c.parse_expression()
+        c.require_token("]")
+        return c.add_node(Node { kind: .Computed, first_token: a, first: x })
+    }
+    if c.is_word_token(a) { return c.add_leaf(.Identifier) }
+    c.parser.syntax_failed = true
+    c.add_node(Node { kind: .Nil, first_token: a })
+}
+
+fn Checker.member_list(mut c: Checker, class: bool) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    if !c.eat("{") { return xs }
+    let list = if class { IN_CLASS_MEMBERS } else { IN_TYPE_MEMBERS }
+    let outer = c.enter(list)
+    while c.more(list) {
+        let before = c.parser.cursor
+        if c.eat(";") || c.eat(",") { continue }
+        let m = c.member(if class { .Class } else { .Type })
+        xs.push(m)
+        if c.parser.cursor == before { c.parser.cursor += 1 }
+    }
+    c.leave(outer)
+    c.require_token("}")
+    xs
+}
+
+/// Whether what follows the bracket before `i` are the parameters of an index signature, valid or not.
+fn Checker.starts_index_signature(c: Checker, i: u64) -> bool {
+    if c.is_at(i, "...") || c.is_at(i, "]") { return true }
+    if !c.is_word_token(i) { return false }
+    if c.is_word_token(i + 1) { return modifier_flag(c.tokens[i].text) != 0 }
+    let j = if c.is_at(i + 1, "?") { i + 2 } else { i + 1 }
+    c.is_at(j, ":") || c.is_at(j, ",") || j == i + 2 && c.is_at(j, "]")
+}
+
+/// A member of a class, an interface, an object type or (a method or accessor of) an object literal.
+fn Checker.member(mut c: Checker, context: MemberContext) -> u64 {
+    let class = context == .Class
+    let allow_body = context != .Type
+    let a = c.parser.cursor
+    let fl = c.modifiers_of(class)
+    let start = c.parser.cursor
+    if class && c.is("static") && c.is_at(start + 1, "{") {
+        c.parser.cursor += 1
+        let x = c.block()
+        return c.add_node(Node { kind: .StaticBlock, first_token: a, first: x })
+    }
+    if !class && start == a && (c.is("(") || c.is("<")) {
+        let ts = c.type_parameters()
+        let ps = c.params()
+        let t = c.return_annotation()
+        return c.finish_member(Node { kind: .CallSignature, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl }, allow_body)
+    }
+    if !class && c.is("new") && (c.is_at(start + 1, "(") || c.is_at(start + 1, "<")) {
+        c.parser.cursor += 1
+        let ts = c.type_parameters()
+        let ps = c.params()
+        let t = c.return_annotation()
+        return c.finish_member(Node { kind: .ConstructSignature, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl }, allow_body)
+    }
+    if c.is("[") && c.starts_index_signature(start + 1) {
+        c.parser.cursor += 1
+        let ps = c.params_until("]")
+        let t = c.annotation()
+        return c.finish_member(Node { kind: .IndexSignature, first_token: a, params: ps, type_node: t, flags: fl }, allow_body)
+    }
+    let kind: NodeKind = .PropertyDeclaration
+    if (c.is("get") || c.is("set")) && (c.is_key_at(start + 1) || c.is_at(start + 1, "[")) {
+        kind = if c.is("get") { .Get } else { .Set }
+        c.parser.cursor += 1
+    }
+    if c.eat("*") { fl = fl | STAR }
+    let ctor = class && c.parser.cursor < c.tokens.len() && kind == .PropertyDeclaration && !has(fl, STAR) && (c.is("constructor") || c.tokens[c.parser.cursor].kind == .String && c.is_at(c.parser.cursor + 1, "(") && unquote(c.tokens[c.parser.cursor].text) == "constructor")
+    let n = c.prop_name()
+    if c.eat("?") { fl = fl | OPTIONAL }
+    let _ = c.eat("!")
+    if c.is("(") || c.is("<") || ctor || kind is .Get | .Set || has(fl, STAR) {
+        if ctor { kind = .Constructor } else if kind == .PropertyDeclaration { kind = .Method }
+        let ts = c.type_parameters()
+        let ps = c.params()
+        let t = c.return_annotation()
+        return c.finish_member(Node { kind: kind, first_token: a, name: n, type_params: ts, params: ps, type_node: t, flags: fl }, allow_body)
+    }
+    let t = c.annotation()
+    let x: u64 = if c.eat("=") { c.assign() } else { 0 }
+    if class && c.is("(") { c.parser.cursor += 1 }
+    c.finish_member(Node { kind: .PropertyDeclaration, first_token: a, name: n, type_node: t, first: x, flags: fl }, allow_body)
+}
+
+fn Checker.finish_member(mut c: Checker, move n: Node, allow_body: bool) -> u64 {
+    if (allow_body || n.kind is .Get | .Set) && c.is("{") && n.kind != .PropertyDeclaration && n.kind != .IndexSignature {
+        n.first = c.block()
+        n.flags = n.flags | HAS_BODY
+        return c.add_node(move n)
+    }
+    let i = c.add_node(move n)
+    let _ = c.eat(";") || c.eat(",")
+    i
+}
+
+// ---- Statements ----
+
+fn Checker.block(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if !c.eat("{") { return c.add_node(Node { kind: .Block, first_token: a }) }
+    c.block_contents(a)
+}
+
+fn Checker.block_contents(mut c: Checker, a: u64) -> u64 {
+    let xs = c.statements(IN_BLOCK)
+    c.require_token("}")
+    let block = c.add_node(Node { kind: .Block, first_token: a, items: xs })
+    // An unparenthesized destructuring assignment after a block is invalid.
+    if c.eat("=") { c.parser.syntax_failed = true }
+    block
+}
+
+fn Checker.statements(mut c: Checker, list: u64) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    let old = c.parser.no_in
+    let cond = c.parser.in_cond
+    c.parser.no_in = false
+    c.parser.in_cond = false
+    let outer = c.enter(list)
+    while c.more(list) {
+        let before = c.parser.cursor
+        let s = c.statement()
+        xs.push(s)
+        if c.parser.cursor == before { c.parser.cursor += 1 }
+    }
+    c.leave(outer)
+    c.parser.no_in = old
+    c.parser.in_cond = cond
+    xs
+}
+
+fn Checker.statement(mut c: Checker) -> u64 {
+    c.parser.depth += 1
+    if c.parser.depth > 300 { c.parser.cursor = c.tokens.len(); c.parser.depth -= 1; return 0 }
+    let r = c.statement_inner()
+    c.parser.depth -= 1
+    r
+}
+
+fn Checker.statement_inner(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if c.eat(";") { return c.add_node(Node { kind: .Empty, first_token: a }) }
+    if c.is("{") { return c.block() }
+    if c.is("declare") && c.is_at(a + 1, "export") && c.is_at(a + 2, "=") { c.parser.cursor += 1 }
+    if c.is("export") {
+        let j = c.parser.cursor + 1
+        let type_only = c.is_at(j, "type") && (c.is_at(j + 1, "{") || c.is_at(j + 1, "*"))
+        if type_only { j += 1 }
+        if c.is_at(j, "{") || c.is_at(j, "*") {
+            c.parser.cursor = j
+            return c.export_decl(a, if type_only { TYPE_ONLY } else { 0 })
+        }
+        let k = j
+        while c.is_at(k, "export") || c.is_at(k, "declare") { k += 1 }
+        if c.is_at(k, "=") { j = k }
+        if c.is_at(j, "=") {
+            c.parser.cursor = j + 1
+            let x = c.parse_expression()
+            c.eat_semicolon()
+            return c.add_node(Node { kind: .ExportAssign, first_token: a, first: x })
+        }
+        if c.is_at(j, "as") && c.is_at(j + 1, "namespace") {
+            c.parser.cursor = j + 2
+            let n = c.add_leaf(.Identifier)
+            c.eat_semicolon()
+            return c.add_node(Node { kind: .ExportAs, first_token: a, name: n })
+        }
+        if c.is_at(j, "default") {
+            let k = j + 1
+            let decl = c.is_at(k, "class") || c.is_at(k, "function") || (c.is_at(k, "abstract") && c.is_at(k + 1, "class"))
+                || (c.is_at(k, "async") && c.is_at(k + 1, "function") && !c.on_new_line(k + 1)) || c.is_at(k, "@")
+                || (c.is_at(k, "interface") && c.is_word_token(k + 1) && !c.on_new_line(k + 1))
+            if !decl {
+                c.parser.cursor = k
+                let x = c.assign()
+                c.eat_semicolon()
+                return c.add_node(Node { kind: .ExportAssign, first_token: a, first: x, flags: DEFAULT })
+            }
+        }
+    }
+    // `out[0] = 1` is an expression, whatever `out` means elsewhere.
+    let fl: u64 = if c.is_word_token(a) && (c.is_at(a + 1, "[") || c.is_at(a + 1, "...")) { 0 } else { c.modifiers() }
+    let s = c.parser.cursor
+    if s >= c.tokens.len() || !c.is_word_token(s) {
+        if fl != 0 { c.parser.cursor = s }
+        let x = c.parse_expression()
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .ExpressionStatement, first_token: a, first: x })
+    }
+    let named = c.is_name_at(s + 1) && !c.on_new_line(s + 1)
+    if c.is("var") || (c.is("const") && !c.is_at(s + 1, "enum")) || (c.is("let") && (c.is_name_at(s + 1) || c.is_at(s + 1, "{") || c.is_at(s + 1, "[")))
+        || (c.is("using") && named && !c.is_at(s + 1, "of") && !c.is_at(s + 1, "in") && !c.is_at(s + 1, "as")) || (c.is("await") && c.is_at(s + 1, "using") && c.is_word_token(s + 2) && !c.on_new_line(s + 2)) {
+        let v = c.var_list(a, fl)
+        c.eat_semicolon()
+        c.nodes[v].end_token = c.parser.cursor
+        return v
+    }
+    if c.is("function") {
+        c.parser.cursor += 1
+        if c.eat("*") { fl = fl | STAR }
+        let n: u64 = if c.is_name_at(c.parser.cursor) { c.add_leaf(.Identifier) } else { 0 }
+        return c.function_rest(Node { kind: .FunctionDeclaration, first_token: a, name: n, flags: fl })
+    }
+    if c.is("class") { return c.class_like(.Class, a, fl) }
+    if c.is("interface") && named {
+        c.parser.cursor += 1
+        let n = c.add_leaf(.Identifier)
+        let ts = c.type_parameters()
+        let ps = c.heritage()
+        let xs = c.member_list(false)
+        return c.add_node(Node { kind: .Interface, first_token: a, name: n, type_params: ts, params: ps, items: xs, flags: fl })
+    }
+    // A comment in JavaScript can call a type `default`.
+    if c.is("type") && (named || has(fl, DECLARE) && c.is_name_at(s + 1) || s >= c.file.source_end && c.is_word_token(s + 1)) {
+        c.parser.cursor += 1
+        let n = c.add_leaf(.Identifier)
+        let ts = c.type_parameters()
+        c.require_token("=")
+        let t = c.parse_type()
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .Alias, first_token: a, name: n, type_params: ts, type_node: t, flags: fl })
+    }
+    if c.is("enum") || c.is("const") && c.is_at(s + 1, "enum") {
+        if c.eat("const") { fl = fl | CONST }
+        c.parser.cursor += 1
+        let n = c.declared_name()
+        // Recovery leaves the next statement to the enclosing list.
+        // Without an opening brace it cannot start an enum member.
+        if !c.eat("{") {
+            c.parser.syntax_failed = true
+            return c.add_node(Node { kind: .Enum, first_token: a, name: n, flags: fl })
+        }
+        let xs: Vec<u64> = []
+        let outer = c.enter(IN_ENUM)
+        while c.more(IN_ENUM) {
+            let e = c.parser.cursor
+            let name = c.prop_name()
+            let x: u64 = if c.eat("=") { c.assign() } else { 0 }
+            let m = c.add_node(Node { kind: .EnumMember, first_token: e, name: name, first: x })
+            xs.push(m)
+            if !c.comma(IN_ENUM, e) { break }
+        }
+        c.leave(outer)
+        c.require_token("}")
+        return c.add_node(Node { kind: .Enum, first_token: a, name: n, items: xs, flags: fl })
+    }
+    if (c.is("namespace") && named) || (c.is("module") && !c.on_new_line(s + 1) && (c.is_name_at(s + 1) || s + 1 < c.tokens.len() && c.tokens[s + 1].kind == .String)) || (c.is("global") && c.is_at(s + 1, "{")) {
+        if !c.is("global") { c.parser.cursor += 1 }
+        return c.module_rest(a, fl)
+    }
+    if c.is("import") && !c.is_at(s + 1, "(") && !c.is_at(s + 1, "<") && !c.is_at(s + 1, ".") { return c.import_decl(a, fl) }
+    if c.is("return") || c.is("throw") {
+        let k: NodeKind = if c.is("return") { .Return } else { .Throw }
+        c.parser.cursor += 1
+        let x: u64 = if c.parser.cursor < c.tokens.len() && !c.on_new_line(c.parser.cursor) && !c.is(";") && !c.is("}") { c.parse_expression() } else { 0 }
+        c.eat_semicolon()
+        return c.add_node(Node { kind: k, first_token: a, first: x })
+    }
+    if c.is("if") {
+        c.parser.cursor += 1
+        let x = c.paren_expr()
+        let y = c.statement()
+        let z: u64 = if c.eat("else") { c.statement() } else { 0 }
+        return c.add_node(Node { kind: .If, first_token: a, first: x, second: y, third: z })
+    }
+    if c.is("while") || c.is("with") {
+        c.parser.cursor += 1
+        let x = c.paren_expr()
+        let y = c.statement()
+        return c.add_node(Node { kind: .While, first_token: a, first: x, second: y })
+    }
+    if c.is("do") {
+        c.parser.cursor += 1
+        let y = c.statement()
+        let x: u64 = if c.eat("while") { c.paren_expr() } else { 0 }
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .While, first_token: a, first: x, second: y, operator: "do" })
+    }
+    if c.is("for") { return c.for_statement() }
+    if c.is("switch") {
+        c.parser.cursor += 1
+        let x = c.paren_expr()
+        c.require_token("{")
+        let xs: Vec<u64> = []
+        let outer = c.enter(IN_SWITCH)
+        while c.more(IN_SWITCH) {
+            let e = c.parser.cursor
+            let fl: u64 = 0
+            let cond: u64 = 0
+            if c.eat("case") { cond = c.parse_expression() } else { c.require_token("default"); fl = DEFAULT }
+            c.require_token(":")
+            let body = c.statements(IN_CLAUSE)
+            let one = c.add_node(Node { kind: .Case, first_token: e, first: cond, items: body, flags: fl })
+            xs.push(one)
+        }
+        c.leave(outer)
+        c.require_token("}")
+        return c.add_node(Node { kind: .Switch, first_token: a, first: x, items: xs })
+    }
+    if c.is("try") {
+        c.parser.cursor += 1
+        let x = c.block()
+        let y: u64 = 0
+        let n: u64 = 0
+        if c.eat("catch") {
+            if c.eat("(") {
+                let e = c.parser.cursor
+                let name = c.binding_name()
+                let t = c.annotation()
+                n = c.add_node(Node { kind: .Declarator, first_token: e, name: name, type_node: t, flags: LET })
+                c.require_token(")")
+            }
+            y = c.block()
+        }
+        let z: u64 = if c.eat("finally") { c.block() } else { 0 }
+        return c.add_node(Node { kind: .Try, first_token: a, first: x, second: y, third: z, name: n })
+    }
+    if c.is("break") || c.is("continue") || c.is("debugger") {
+        let word = c.tokens[s].text.clone()
+        c.parser.cursor += 1
+        if c.is_word_token(c.parser.cursor) && !c.on_new_line(c.parser.cursor) { c.parser.cursor += 1 }
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .Jump, first_token: a, operator: word })
+    }
+    if c.is_at(s + 1, ":") && c.is_word_token(s) {
+        c.parser.cursor += 2
+        let x = c.statement()
+        return c.add_node(Node { kind: .Label, first_token: a, first: x })
+    }
+    let x = c.parse_expression()
+    c.eat_semicolon()
+    c.add_node(Node { kind: .ExpressionStatement, first_token: a, first: x })
+}
+
+fn Checker.paren_expr(mut c: Checker) -> u64 {
+    c.require_token("(")
+    let x = c.parse_expression()
+    c.require_token(")")
+    x
+}
+
+fn Checker.var_list(mut c: Checker, a: u64, flags: u64) -> u64 {
+    let fl = flags
+    if c.eat("await") { c.parser.cursor += 1; fl = fl | USING | ASYNC | CONST }
+    else if c.eat("using") { fl = fl | USING | CONST }
+    else if c.eat("const") { fl = fl | CONST }
+    else if c.eat("let") { fl = fl | LET }
+    else { c.parser.cursor += 1 }
+    let xs: Vec<u64> = []
+    let outer = c.enter(IN_VARIABLES)
+    // `for (let of x)` declares nothing.
+    let none = c.is("of") && c.is_name_at(c.parser.cursor + 1) && c.is_at(c.parser.cursor + 2, ")")
+    while !none && c.more(IN_VARIABLES) {
+        let e = c.parser.cursor
+        let n = c.binding_name()
+        let _ = c.eat("!")
+        let t = c.annotation()
+        let x: u64 = if c.eat("=") { c.assign() } else { 0 }
+        let d = c.add_node(Node { kind: .Declarator, first_token: e, name: n, type_node: t, first: x, flags: fl & (CONST | LET | USING) })
+        xs.push(d)
+        if !c.comma(IN_VARIABLES, e) { break }
+    }
+    c.leave(outer)
+    c.add_node(Node { kind: .Var, first_token: a, items: xs, flags: fl })
+}
+
+fn Checker.function_rest(mut c: Checker, move n: Node) -> u64 {
+    n.type_params = c.type_parameters()
+    let words = (c.parser.await_word, c.parser.yield_word)
+    c.parser.await_word = has(n.flags, ASYNC)
+    c.parser.yield_word = has(n.flags, STAR)
+    n.params = c.params()
+    c.parser.await_word = words.0
+    c.parser.yield_word = words.1
+    n.type_node = c.return_annotation()
+    if c.is("{") {
+        n.first = c.block()
+        n.flags = n.flags | HAS_BODY
+    } else { c.eat_semicolon() }
+    c.add_node(move n)
+}
+
+fn Checker.heritage(mut c: Checker) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    while c.is("extends") || c.is("implements") {
+        let k: NodeKind = if c.is("extends") { .Extends } else { .Implements }
+        c.parser.cursor += 1
+        let outer = c.enter(IN_HERITAGE)
+        while c.more(IN_HERITAGE) {
+            let a = c.parser.cursor
+            let x = c.unary_lhs()
+            let ts: Vec<u64> = c.type_args()
+            if c.kind(x) == .Instantiation { ts = c.nodes[x].type_params.clone(); x = c.nodes[x].first }
+            let h = c.add_node(Node { kind: k, first_token: a, first: x, type_params: ts })
+            xs.push(h)
+            if !c.comma(IN_HERITAGE, a) { break }
+        }
+        c.leave(outer)
+    }
+    xs
+}
+
+fn Checker.class_like(mut c: Checker, k: NodeKind, a: u64, fl: u64) -> u64 {
+    c.parser.cursor += 1
+    let n: u64 = if c.is_name_at(c.parser.cursor) && !(c.is("implements") && c.is_word_token(c.parser.cursor + 1)) { c.add_leaf(.Identifier) } else { 0 }
+    let ts = c.type_parameters()
+    let ps = c.heritage()
+    let xs = c.member_list(true)
+    c.add_node(Node { kind: k, first_token: a, name: n, type_params: ts, params: ps, items: xs, flags: fl })
+}
+
+fn Checker.module_rest(mut c: Checker, a: u64, fl: u64) -> u64 {
+    let n: u64 = if c.is_literal_token(c.parser.cursor) { c.add_leaf(.String) } else { c.add_leaf(.Identifier) }
+    if c.is(".") {
+        c.parser.cursor += 1
+        let e = c.parser.cursor
+        let x = c.module_rest(e, EXPORT)
+        return c.add_node(Node { kind: .Module, first_token: a, name: n, first: x, flags: fl })
+    }
+    // Those of an ambient module are types.
+    let y: u64 = if c.eat("with") { c.parse_type() } else { 0 }
+    if c.eat("{") {
+        let xs = c.statements(IN_BLOCK)
+        c.require_token("}")
+        return c.add_node(Node { kind: .Module, first_token: a, name: n, second: y, items: xs, flags: fl | HAS_BODY })
+    }
+    c.eat_semicolon()
+    c.add_node(Node { kind: .Module, first_token: a, name: n, second: y, flags: fl })
+}
+
+fn Checker.attributes(mut c: Checker) -> u64 {
+    if (c.is("with") || c.is("assert")) && c.is_at(c.parser.cursor + 1, "{") {
+        let a = c.parser.cursor
+        c.parser.cursor += 1
+        let x = c.object_literal_type()
+        return c.add_node(Node { kind: .Paren, first_token: a, first: x })
+    }
+    0
+}
+
+fn Checker.specifier_name(mut c: Checker) -> u64 {
+    if c.is_literal_token(c.parser.cursor) { return c.add_leaf(.String) }
+    if c.is_word_token(c.parser.cursor) { return c.add_leaf(.Identifier) }
+    c.parser.syntax_failed = true
+    0
+}
+
+/// `{ a, type b as c }`
+fn Checker.import_specifiers(mut c: Checker) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    c.require_token("{")
+    while c.parser.cursor < c.tokens.len() && !c.is("}") {
+        let a = c.parser.cursor
+        // The closing brace is missing.
+        if c.is("from") && c.is_literal_token(a + 1) { break }
+        let fl: u64 = 0
+        // `type as as b` and `type as` are read as TypeScript does.
+        if c.is("type") && (c.is_word_token(a + 1) || c.is_literal_token(a + 1)) && !(c.is_at(a + 1, "as") && !c.is_at(a + 2, "as") && !c.is_at(a + 2, ",") && !c.is_at(a + 2, "}")) {
+            fl = TYPE_ONLY
+            c.parser.cursor += 1
+        }
+        let x = c.specifier_name()
+        let n = x
+        // Something else than a name ends the list.
+        if x == 0 { break }
+        if c.eat("as") { n = c.specifier_name() } else { x = 0 }
+        let s = c.add_node(Node { kind: .Specifier, first_token: a, first: x, name: n, flags: fl })
+        xs.push(s)
+        if !c.eat(",") { break }
+    }
+    c.require_token("}")
+    xs
+}
+
+fn Checker.export_decl(mut c: Checker, a: u64, fl: u64) -> u64 {
+    let flags = fl
+    let xs: Vec<u64> = []
+    let n: u64 = 0
+    if c.eat("*") {
+        flags = flags | STAR
+        if c.eat("as") { n = c.specifier_name() }
+    } else { xs = c.import_specifiers(); flags = flags | HAS_BODY }
+    let from = c.eat("from")
+    let x: u64 = if from && c.is_literal_token(c.parser.cursor) { c.add_leaf(.String) } else { 0 }
+    let wrong: u64 = if from && x == 0 && c.is_word_token(c.parser.cursor) && !c.on_new_line(c.parser.cursor) { c.add_leaf(.Identifier) } else { 0 }
+    let y = c.attributes()
+    c.eat_semicolon()
+    c.add_node(Node { kind: .ExportDecl, first_token: a, name: n, first: x, second: y, third: wrong, items: xs, flags: flags })
+}
+
+fn Checker.import_decl(mut c: Checker, a: u64, fl: u64) -> u64 {
+    let flags = fl
+    c.parser.cursor += 1
+    if c.is_literal_token(c.parser.cursor) {
+        let x = c.add_leaf(.String)
+        let y = c.attributes()
+        c.eat_semicolon()
+        return c.add_node(Node { kind: .Import, first_token: a, first: x, second: y, flags: flags })
+    }
+    let s = c.parser.cursor
+    if c.is("type") && (c.is_at(s + 1, "{") || c.is_at(s + 1, "*") || (c.is_word_token(s + 1) && (!c.is_at(s + 1, "from") || c.is_at(s + 2, "from") || c.is_at(s + 2, "=")))) {
+        flags = flags | TYPE_ONLY
+        c.parser.cursor += 1
+    } else if c.is("source") && c.is_word_token(s + 1) && (!c.is_at(s + 1, "from") || c.is_at(s + 2, "from")) { flags = flags | SOURCE; c.parser.cursor += 1 }
+    else if c.is("defer") && !c.is_at(s + 1, ",") && !c.is_at(s + 1, "=") && (!c.is_at(s + 1, "from") || c.is_at(s + 2, "from")) { flags = flags | DEFER; c.parser.cursor += 1 }
+    let n: u64 = 0
+    if !c.is_name_at(c.parser.cursor) && !c.is("*") && !c.is("{") {
+        // Without a clause a module should be here. Behind `defer` it lacks one.
+        let deferred = has(flags, DEFER) && c.is_literal_token(c.parser.cursor)
+        let x = if deferred { c.add_leaf(.String) } else { c.missing_name() }
+        let y = if deferred { c.attributes() } else { 0 }
+        if deferred { c.eat_semicolon(); flags = flags | HAS_BODY }
+        return c.add_node(Node { kind: .Import, first_token: a, first: x, second: y, flags })
+    }
+    if c.is_word_token(c.parser.cursor) {
+        n = c.add_leaf(.Identifier)
+        // Preserve the module indicator during recovery from an invalid
+        // source-phase import. A real equals sign still introduces an alias.
+        let phase = has(flags, SOURCE) || c.is_at(s, "source") && !c.is("=")
+        if !c.is(",") && !c.is("from") && !has(flags, DEFER) && !phase {
+            c.require_token("=")
+            if c.is("require") && c.is_at(c.parser.cursor + 1, "(") {
+                c.parser.cursor += 2
+                let y: u64 = if c.is_literal_token(c.parser.cursor) { c.add_leaf(.String) } else { c.parse_expression() }
+                c.require_token(")")
+                c.eat_semicolon()
+                return c.add_node(Node { kind: .ImportEq, first_token: a, name: n, second: y, flags: flags })
+            }
+            let x = if c.is_name_at(c.parser.cursor) { c.entity() } else { c.declared_name() }
+            c.eat_semicolon()
+            return c.add_node(Node { kind: .ImportEq, first_token: a, name: n, first: x, flags: flags })
+        }
+        let _ = c.eat(",")
+    }
+    let z: u64 = 0
+    let xs: Vec<u64> = []
+    let e = c.parser.cursor
+    if c.eat("*") {
+        c.require_token("as")
+        let name = c.specifier_name()
+        z = c.add_node(Node { kind: .Specifier, first_token: e, name: name, flags: STAR })
+    } else if c.is("{") { xs = c.import_specifiers(); flags = flags | HAS_BODY }
+    c.require_token("from")
+    let x: u64 = if c.is_literal_token(c.parser.cursor) { c.add_leaf(.String) } else { 0 }
+    let y = c.attributes()
+    c.eat_semicolon()
+    let d: u64 = if n != 0 { let at = c.nodes[n].first_token; c.add_node(Node { kind: .Specifier, first_token: at, name: n, flags: DEFAULT }) } else { 0 }
+    c.add_node(Node { kind: .Import, first_token: a, name: d, third: z, items: xs, first: x, second: y, flags: flags })
+}
+
+fn Checker.for_statement(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    c.parser.cursor += 1
+    let _ = c.eat("await")
+    c.require_token("(")
+    let x: u64 = 0
+    c.parser.no_in = true
+    let s = c.parser.cursor
+    if c.is("var") || c.is("const") || (c.is("let") && !c.is_at(s + 1, "of") && !c.is_at(s + 1, "in")) || (c.is("using") && c.is_word_token(s + 1) && !c.is_at(s + 1, "of")) || (c.is("await") && c.is_at(s + 1, "using")) { x = c.var_list(s, 0) }
+    else if !c.is(";") { x = c.parse_expression() }
+    c.parser.no_in = false
+    if c.is("of") || c.is("in") {
+        let word = c.tokens[c.parser.cursor].text.clone()
+        c.parser.cursor += 1
+        let y = c.parse_expression()
+        c.require_token(")")
+        let z = c.statement()
+        return c.add_node(Node { kind: .ForIn, first_token: a, first: x, second: y, third: z, operator: word })
+    }
+    let xs: Vec<u64> = []
+    c.require_token(";")
+    let y: u64 = if c.is(";") { 0 } else { c.parse_expression() }
+    c.require_token(";")
+    if !c.is(")") { let e = c.parse_expression(); xs.push(e) }
+    c.require_token(")")
+    let z = c.statement()
+    c.add_node(Node { kind: .For, first_token: a, first: x, second: y, third: z, items: xs })
+}
+
+// ---- Expressions ----
+
+fn Checker.parse_expression(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let x = c.assign()
+    while c.eat(",") {
+        let y = c.assign()
+        x = c.add_node(Node { kind: .Binary, first_token: a, first: x, second: y, operator: "," })
+    }
+    x
+}
+
+/// Parses an arrow function if one starts here.
+fn Checker.try_arrow(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let j = a
+    let fl: u64 = 0
+    if c.is("async") && !c.on_new_line(a + 1) && (c.is_word_token(a + 1) || c.is_at(a + 1, "(") || c.is_at(a + 1, "<")) { fl = ASYNC; j += 1 }
+    let operator = c.is_at(j, "await") && c.parser.await_word || c.is_at(j, "yield") && c.parser.yield_word
+    if c.is_word_token(j) && c.is_at(j + 1, "=>") && !operator {
+        c.parser.cursor = j
+        let n = c.add_leaf(.Identifier)
+        let p = c.add_node(Node { kind: .Param, first_token: j, name: n })
+        return c.arrow_body(Node { kind: .Arrow, first_token: a, params: [p], flags: fl })
+    }
+    let shape = c.arrow_shape(j)
+    if shape == .No { return 0 }
+    if shape == .Maybe && c.is_at(j, "(") {
+        let e = c.skip(j)
+        if !c.is_at(e, "=>") && !c.is_at(e, ":") && !c.is_at(e, "{") { return 0 }
+    }
+    if shape == .Yes {
+        // Missing parts are only errors here.
+        c.parser.cursor = j
+        let ts = c.type_parameters()
+        let ps = c.params()
+        let t = c.return_annotation()
+        return c.arrow_body(Node { kind: .Arrow, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl })
+    }
+    let old = c.parser.syntax_failed
+    let nodes = c.nodes.len()
+    c.parser.syntax_failed = false
+    c.parser.cursor = j
+    let ts = c.type_parameters()
+    // Among the parameters of an async function `await` is an operator.
+    let outer = c.parser.await_word
+    if fl == ASYNC { c.parser.await_word = true }
+    let ps: Vec<u64> = if c.parser.syntax_failed { [] } else { c.params() }
+    c.parser.await_word = outer
+    let t: u64 = if c.parser.syntax_failed { 0 } else { c.return_annotation() }
+    if c.parser.syntax_failed || !c.is("=>") && !c.is("{") {
+        c.parser.syntax_failed = old
+        c.parser.cursor = a
+        c.nodes.truncate(nodes)
+        return 0
+    }
+    c.parser.syntax_failed = old
+    let cond = c.parser.in_cond
+    let typed = t != 0
+    let r = c.arrow_body(Node { kind: .Arrow, first_token: a, type_params: ts, params: ps, type_node: t, flags: fl })
+    if cond && typed && !c.is(":") {
+        // `x ? (a) : b => c`: the colon belonged to the conditional.
+        c.parser.cursor = a
+        c.nodes.truncate(nodes)
+        return 0
+    }
+    r
+}
+
+/// What the first tokens of a parenthesis or a list of type parameters say about being an arrow function.
+fn Checker.arrow_shape(c: Checker, j: u64) -> ArrowShape {
+    if c.is_at(j, "<") { return if c.is_name_at(j + 1) || c.is_at(j + 1, "const") { .Maybe } else { .No } }
+    if !c.is_at(j, "(") { return .No }
+    let i = j + 1
+    if c.is_at(i, ")") { return if c.is_at(i + 1, "=>") || c.is_at(i + 1, ":") || c.is_at(i + 1, "{") { .Yes } else { .No } }
+    if c.is_at(i, "[") || c.is_at(i, "{") || c.is_at(i, "@") { return .Maybe }
+    if c.is_at(i, "...") { return .Yes }
+    if !c.is_word_token(i) { return .No }
+    if modifier_flag(c.tokens[i].text) != 0 && !c.is_at(i, "async") && c.is_name_at(i + 1) { return if c.is_at(i + 1, "as") { .No } else { .Yes } }
+    if !c.is_name_at(i) && !c.is_at(i, "this") { return .No }
+    if c.is_at(i + 1, ":") { return .Yes }
+    if c.is_at(i + 1, "?") { return if c.is_at(i + 2, ":") || c.is_at(i + 2, ",") || c.is_at(i + 2, "=") || c.is_at(i + 2, ")") { .Yes } else { .No } }
+    if c.is_at(i + 1, ",") || c.is_at(i + 1, "=") || c.is_at(i + 1, ")") { .Maybe } else { .No }
+}
+
+fn Checker.arrow_body(mut c: Checker, move n: Node) -> u64 {
+    let arrow = c.eat("=>")
+    let cond = c.parser.in_cond
+    let i = c.parser.cursor
+    if c.is("{") { n.first = c.block() }
+    else if arrow && !c.is(";") && c.starts_statement(i) && !c.starts_expression(i) {
+        // A statement after the arrow recovers as a block missing its opening brace.
+        c.parser.syntax_failed = true
+        n.first = c.block_contents(i)
+    } else if arrow { n.first = c.assign() } else { n.first = c.declared_name() }
+    c.parser.in_cond = cond
+    n.flags = n.flags | HAS_BODY
+    c.add_node(move n)
+}
+
+fn Checker.assign(mut c: Checker) -> u64 {
+    let decorator = c.parser.in_decorator
+    c.parser.in_decorator = false
+    let x = c.assign_nested()
+    c.parser.in_decorator = decorator
+    x
+}
+
+fn Checker.assign_nested(mut c: Checker) -> u64 {
+    c.parser.depth += 1
+    if c.parser.depth > 300 { c.parser.cursor = c.tokens.len(); c.parser.depth -= 1; return 0 }
+    let r = c.assign_inner()
+    c.parser.depth -= 1
+    r
+}
+
+fn Checker.assign_inner(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let arrow = c.try_arrow()
+    if arrow != 0 { return arrow }
+    if c.is("yield") && (c.parser.yield_word || !c.is_at(a + 1, "=>")) {
+        c.parser.cursor += 1
+        let fl = if c.eat("*") { STAR } else { 0 }
+        let stop = c.parser.cursor >= c.tokens.len() || c.on_new_line(c.parser.cursor) || c.is(")") || c.is("]") || c.is("}") || c.is(",") || c.is(";") || c.is(":") || c.is("=>")
+        let x: u64 = if stop { 0 } else { c.assign() }
+        return c.add_node(Node { kind: .Yield, first_token: a, first: x, flags: fl })
+    }
+    let x = c.binary(1)
+    if c.is("?") {
+        c.parser.cursor += 1
+        let old = c.parser.in_cond
+        let no_in = c.parser.no_in
+        c.parser.in_cond = true
+        c.parser.no_in = false
+        let y = c.assign()
+        c.parser.in_cond = old
+        c.parser.no_in = no_in
+        c.require_token(":")
+        let z = c.assign()
+        return c.add_node(Node { kind: .Conditional, first_token: a, first: x, second: y, third: z })
+    }
+    let (op, count) = c.operator()
+    if op.ends_with("=") && !among(op, " == === != !== <= >= ") {
+        c.parser.cursor += count
+        let y = c.assign()
+        return c.add_node(Node { kind: .Binary, first_token: a, first: x, second: y, operator: op })
+    }
+    x
+}
+
+/// The operator here, joining `>` with what touches it, and its token count.
+fn Checker.operator(c: Checker) -> (str, u64) {
+    let p = c.parser.cursor
+    if p >= c.tokens.len() || (c.tokens[p].kind != .Punctuation && c.tokens[p].kind != .Word) { return ("", 0) }
+    if c.tokens[p].text != ">" { return (c.tokens[p].text.clone(), 1) }
+    let s = ">"
+    let j = p + 1
+    while j < c.tokens.len() && c.tokens[j].kind == .Punctuation && c.tokens[j].start == c.tokens[j - 1].end && (c.tokens[j].text == ">" || c.tokens[j].text == "=" || c.tokens[j].text == ">=") && j < p + 4 {
+        s.push(c.tokens[j].text)
+        j += 1
+        if s.ends_with("=") { break }
+    }
+    (s, j - p)
+}
+
+fn precedence(s: str) -> u64 {
+    match s {
+        "??" => 1, "||" => 2, "&&" => 3, "|" => 4, "^" => 5, "&" => 6,
+        "==" | "!=" | "===" | "!==" => 7,
+        "<" | ">" | "<=" | ">=" | "instanceof" | "in" | "as" | "satisfies" => 8,
+        "<<" | ">>" | ">>>" => 9, "+" | "-" => 10, "*" | "/" | "%" => 11, "**" => 12, _ => 0,
+    }
+}
+
+fn Checker.binary(mut c: Checker, min: u64) -> u64 {
+    let a = c.parser.cursor
+    let x = c.unary()
+    // The last operand that is not an assertion.
+    let bare = x
+    while c.parser.cursor < c.tokens.len() {
+        let (op, count) = c.operator()
+        let q = precedence(op)
+        if q < min || q == 0 { break }
+        if op == "in" && c.parser.no_in { break }
+        if op == "as" || op == "satisfies" {
+            if c.on_new_line(c.parser.cursor) { break }
+            c.parser.cursor += 1
+            if op == "as" && c.is("const") {
+                let at = c.parser.cursor
+                c.parser.cursor += 1
+                let t = c.add_node(Node { kind: .KeywordType, first_token: at })
+                x = c.add_node(Node { kind: .As, first_token: a, first: x, type_node: t, flags: CONST })
+            } else {
+                let t = c.parse_type()
+                x = c.add_node(Node { kind: if op == "as" { .As } else { .Satisfies }, first_token: a, first: x, type_node: t })
+            }
+            // An operator that would bind before the last one without the assertion ends the expression.
+            if c.kind(bare) == .Binary {
+                let last = precedence(c.nodes[bare].operator)
+                let (next, _) = c.operator()
+                if precedence(next) > last || next == "**" && c.nodes[bare].operator == "**" { break }
+            }
+            continue
+        }
+        c.parser.cursor += count
+        let y = c.binary(if op == "**" { q } else { q + 1 })
+        x = c.add_node(Node { kind: .Binary, first_token: a, first: x, second: y, operator: op })
+        bare = x
+    }
+    x
+}
+
+fn Checker.unary(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if a >= c.tokens.len() { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    if c.tokens[a].kind == .Punctuation && among(c.tokens[a].text, " + - ! ~ ++ -- ") {
+        let s = c.tokens[a].text.clone()
+        c.parser.cursor += 1
+        let x = c.unary()
+        return c.add_node(Node { kind: .Prefix, first_token: a, first: x, operator: s })
+    }
+    if c.is("typeof") || c.is("void") || c.is("delete") {
+        let k: NodeKind = if c.is("typeof") { .TypeOf } else if c.is("void") { .Void } else { .Delete }
+        c.parser.cursor += 1
+        let x = c.unary()
+        return c.add_node(Node { kind: k, first_token: a, first: x })
+    }
+    if c.is("await") && (c.parser.await_word || !c.is_at(a + 1, "=>")) && !c.on_new_line(a + 1) && !c.is_at(a + 1, ")") && !c.is_at(a + 1, ",") && !c.is_at(a + 1, ";") && !c.is_at(a + 1, ".") && !c.is_at(a + 1, "=") {
+        c.parser.cursor += 1
+        let x = c.unary()
+        return c.add_node(Node { kind: .Await, first_token: a, first: x })
+    }
+    if c.is("<") {
+        c.parser.cursor += 1
+        let is_const = c.is("const") && c.is_at(c.parser.cursor + 1, ">")
+        let t: u64 = if is_const { c.add_leaf(.KeywordType) } else { c.parse_type() }
+        c.require_token(">")
+        let x = c.unary()
+        return c.add_node(Node { kind: .As, first_token: a, first: x, type_node: t, flags: if is_const { CONST | STAR } else { STAR } })
+    }
+    let x = c.unary_lhs()
+    if (c.is("++") || c.is("--")) && !c.on_new_line(c.parser.cursor) {
+        let s = c.tokens[c.parser.cursor].text.clone()
+        c.parser.cursor += 1
+        return c.add_node(Node { kind: .Postfix, first_token: a, first: x, operator: s })
+    }
+    x
+}
+
+fn Checker.args(mut c: Checker) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    if !c.eat("(") { return xs }
+    let cond = c.parser.in_cond
+    let no_in = c.parser.no_in
+    c.parser.in_cond = false
+    c.parser.no_in = false
+    let outer = c.enter(IN_ARGUMENTS)
+    while c.more(IN_ARGUMENTS) {
+        let from = c.parser.cursor
+        let x = c.element()
+        xs.push(x)
+        if !c.comma(IN_ARGUMENTS, from) { break }
+    }
+    c.leave(outer)
+    c.parser.in_cond = cond
+    c.parser.no_in = no_in
+    c.require_token(")")
+    xs
+}
+
+fn Checker.element(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if c.eat("...") {
+        let x = c.assign()
+        return c.add_node(Node { kind: .Spread, first_token: a, first: x })
+    }
+    c.assign()
+}
+
+/// Type arguments in an expression, if they really are some.
+/// `x<T>(…)`, or `x<T>` where no call can follow.
+fn Checker.typed_call(mut c: Checker, a: u64, x: u64, ts: Vec<u64>, calls: bool, fl: u64) -> u64 {
+    if !calls || !c.is("(") { return c.add_node(Node { kind: .Instantiation, first_token: a, first: x, type_params: ts.clone() }) }
+    let xs = c.args()
+    c.add_node(Node { kind: .Call, first_token: a, first: x, items: xs, type_params: ts.clone(), flags: fl })
+}
+
+fn Checker.try_type_args(mut c: Checker) -> Option<Vec<u64>> {
+    let p = c.parser.cursor
+    let old = c.parser.syntax_failed
+    let nodes = c.nodes.len()
+    c.parser.syntax_failed = false
+    let ts = c.type_args()
+    let next = c.parser.cursor >= c.tokens.len() || c.on_new_line(c.parser.cursor) || c.tokens[c.parser.cursor].kind == .Template || among(c.tokens[c.parser.cursor].text, " ( ) ] : ; , . ? == === != !== && || ?? ^ & | } = { ?. implements extends as satisfies ")
+    if c.parser.syntax_failed || !next || ts.is_empty() {
+        c.parser.syntax_failed = old
+        c.parser.cursor = p
+        c.nodes.truncate(nodes)
+        return .None
+    }
+    c.parser.syntax_failed = old
+    .Some(ts)
+}
+
+fn Checker.template(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if c.tokens[a].text.ends_with("`") && c.tokens[a].text.len() > 1 { return c.add_leaf(.PlainTemplate) }
+    let xs: Vec<u64> = []
+    while c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Template && c.tokens[c.parser.cursor].text.ends_with("$${") {
+        c.parser.cursor += 1
+        let x = c.parse_expression()
+        xs.push(x)
+    }
+    if c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Template { c.parser.cursor += 1 }
+    c.add_node(Node { kind: .Template, first_token: a, items: xs })
+}
+
+fn Checker.unary_lhs(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    let x: u64 = 0
+    if c.is("new") && !c.is_at(a + 1, ".") {
+        c.parser.cursor += 1
+        let callee = c.member_chain(false)
+        let ts: Vec<u64> = []
+        if c.kind(callee) == .Instantiation { ts = c.nodes[callee].type_params.clone(); callee = c.nodes[callee].first }
+        let xs = c.args()
+        x = c.add_node(Node { kind: .New, first_token: a, first: callee, items: xs, type_params: ts })
+        return c.chain(a, x, true)
+    }
+    c.member_chain(true)
+}
+
+fn Checker.member_chain(mut c: Checker, calls: bool) -> u64 {
+    let a = c.parser.cursor
+    let x: u64 = if !calls && c.is("new") { c.unary_lhs() } else { c.primary() }
+    c.chain(a, x, calls)
+}
+
+fn Checker.chain(mut c: Checker, a: u64, start: u64, calls: bool) -> u64 {
+    let x = start
+    while c.parser.cursor < c.tokens.len() {
+        let p = c.parser.cursor
+        let fl: u64 = 0
+        if c.tokens[p].kind == .Template {
+            if !c.tokens[p].text.starts_with("`") { break }
+            let y = c.template()
+            x = c.add_node(Node { kind: .Tagged, first_token: a, first: x, second: y })
+            continue
+        }
+        if c.eat("?.") {
+            fl = OPTIONAL
+            if c.is_word_token(c.parser.cursor) || (c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Private) {
+                let n = c.add_leaf(if c.tokens[c.parser.cursor].kind == .Private { .Private } else { .Identifier })
+                x = c.add_node(Node { kind: .Member, first_token: a, first: x, name: n, flags: fl })
+                continue
+            }
+        }
+        if fl == 0 && c.is(".") {
+            c.parser.cursor += 1
+            // A word on the next line that is followed by another one starts a statement instead.
+            let next = c.parser.cursor
+            if c.on_new_line(next) && c.is_word_token(next) && c.is_word_token(next + 1) && !c.on_new_line(next + 1) { c.parser.syntax_failed = true; continue }
+            if c.is_word_token(c.parser.cursor) || (c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Private) {
+                let n = c.add_leaf(if c.tokens[c.parser.cursor].kind == .Private { .Private } else { .Identifier })
+                x = c.add_node(Node { kind: .Member, first_token: a, first: x, name: n })
+            } else { c.parser.syntax_failed = true }
+            continue
+        }
+        // After a decorator, a bracket starts the name of what it decorates.
+        if c.is("[") && !c.parser.in_decorator {
+            c.parser.cursor += 1
+            let no_in = c.parser.no_in
+            c.parser.no_in = false
+            let y = c.parse_expression()
+            c.parser.no_in = no_in
+            c.require_token("]")
+            x = c.add_node(Node { kind: .Index, first_token: a, first: x, second: y, flags: fl })
+            continue
+        }
+        if c.is("!") && !c.on_new_line(p) {
+            c.parser.cursor += 1
+            x = c.add_node(Node { kind: .NonNull, first_token: a, first: x })
+            continue
+        }
+        if c.is("<") && c.is_at(p + 1, ">") && c.is_at(p + 2, "(") && c.kind(x) == .Identifier && c.text_of(x) == "import" {
+            // `import<>("m")` is an error that still loads the module.
+            c.parser.cursor += 2
+            continue
+        }
+        if c.is("<<") && c.is_name_at(p + 1) && (c.is_at(p + 2, ">") || c.is_at(p + 2, ",") || c.is_at(p + 2, "extends")) {
+            let whole = c.tokens.clone()
+            let ends = (c.user_tokens, c.file.source_end)
+            if c.try_type_args() is .Some(ts) { x = c.typed_call(a, x, ts, calls, fl); continue }
+            c.tokens = move whole
+            c.user_tokens = ends.0
+            c.file.source_end = ends.1
+        }
+        if c.is("<") {
+            let got = c.try_type_args()
+            if got is .Some(ts) { x = c.typed_call(a, x, ts, calls, fl); continue }
+            break
+        }
+        if calls && c.is("(") {
+            let xs = c.args()
+            x = c.add_node(Node { kind: .Call, first_token: a, first: x, items: xs, flags: fl })
+            continue
+        }
+        break
+    }
+    x
+}
+
+fn Checker.object_literal_type(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    c.require_token("{")
+    let cond = c.parser.in_cond
+    let no_in = c.parser.no_in
+    c.parser.in_cond = false
+    c.parser.no_in = false
+    let xs: Vec<u64> = []
+    let outer = c.enter(IN_OBJECT)
+    while c.more(IN_OBJECT) {
+        let e = c.parser.cursor
+        if c.eat("...") {
+            let x = c.assign()
+            let s = c.add_node(Node { kind: .Spread, first_token: e, first: x })
+            xs.push(s)
+            if !c.comma(IN_OBJECT, e) { break }
+            continue
+        }
+        // Modifiers are errors here.
+        while c.is_word_token(e) && !c.is("async") && modifier_flag(c.tokens[e].text) != 0 && (c.is_key_at(e + 1) || c.is_at(e + 1, "[")) && !c.on_new_line(e + 1) { c.parser.cursor += 1; e += 1 }
+        if c.is_name_at(e) && (c.is_at(e + 1, ",") || c.is_at(e + 1, "}") || c.is_at(e + 1, "=") || c.is_at(e + 1, "!")) {
+            let n = c.add_leaf(.Identifier)
+            let _ = c.eat("!")
+            let x: u64 = if c.eat("=") { c.assign() } else { 0 }
+            let s = c.add_node(Node { kind: .ShorthandProperty, first_token: e, name: n, first: x })
+            xs.push(s)
+        } else {
+            let nodes = c.nodes.len()
+            let name = c.prop_name()
+            let marked = c.eat("?") || c.eat("!")
+            let next = c.tokens[e].kind == .Word && modifier_flag(c.tokens[e].text) != 0 || c.is_at(e, "get") || c.is_at(e, "set") || c.is_at(e, "*") || c.is_at(e, "@")
+            let member = c.is("(") || c.is("<") || next && !marked && (c.is_key_at(c.parser.cursor) || c.is("[") || c.is("*") && !c.is_at(e, "get") && !c.is_at(e, "set") || c.is("{")) || c.is_at(e, "*") || c.is_at(e, "@")
+            if !c.is(":") && !member {
+                // A name without a value, or with a mark that doesn't belong there.
+                let s = if c.kind(name) == .Identifier { c.add_node(Node { kind: .ShorthandProperty, first_token: e, name: name }) } else { let gone = c.missing_name(); c.add_node(Node { kind: .PropertyAssignment, first_token: e, name: name, first: gone }) }
+                xs.push(s)
+            } else if c.is(":") {
+                c.parser.cursor += 1
+                let x = c.assign()
+                let s = c.add_node(Node { kind: .PropertyAssignment, first_token: e, name: name, first: x })
+                xs.push(s)
+            } else {
+                c.parser.cursor = e
+                c.nodes.truncate(nodes)
+                let m = c.member(.Object)
+                // `new() {}` is a method here.
+                if c.kind(m) == .ConstructSignature { let at = c.nodes[m].first_token; let n = c.add_node(Node { kind: .Identifier, first_token: at }); c.nodes[n].end_token = at + 1; c.nodes[m].kind = .Method; c.nodes[m].name = n }
+                xs.push(m)
+            }
+        }
+        if !c.comma(IN_OBJECT, e) { break }
+    }
+    c.leave(outer)
+    c.parser.in_cond = cond
+    c.parser.no_in = no_in
+    c.require_token("}")
+    c.add_node(Node { kind: .Object, first_token: a, items: xs })
+}
+
+fn Checker.primary(mut c: Checker) -> u64 {
+    let a = c.parser.cursor
+    if a >= c.tokens.len() { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    match c.tokens[a].kind {
+        .Number => return c.add_leaf(.Number),
+        .String => return c.add_leaf(.String),
+        .BigInt => return c.add_leaf(.BigInt),
+        .Template => return c.template(),
+        .Regex => return c.add_leaf(.Regex),
+        .Private => return c.add_leaf(.Private),
+        .Jsx => {
+            let a = c.parser.cursor
+            let x = c.add_leaf(.Jsx)
+            // Elements side by side are an error that reads as if a comma was between them.
+            while c.parser.cursor < c.tokens.len() && c.tokens[c.parser.cursor].kind == .Jsx {
+                let y = c.add_leaf(.Jsx)
+                x = c.add_node(Node { kind: .Binary, first_token: a, first: x, second: y, operator: "," })
+            }
+            return x
+        }
+        .Punctuation | .Word | .Unknown => {}
+    }
+    if c.is("(") {
+        c.parser.cursor += 1
+        let cond = c.parser.in_cond
+        let no_in = c.parser.no_in
+        c.parser.in_cond = false
+        c.parser.no_in = false
+        let x = c.parse_expression()
+        c.parser.in_cond = cond
+        c.parser.no_in = no_in
+        c.require_token(")")
+        return c.add_node(Node { kind: .Paren, first_token: a, first: x })
+    }
+    if c.is("[") {
+        c.parser.cursor += 1
+        let cond = c.parser.in_cond
+        let no_in = c.parser.no_in
+        c.parser.in_cond = false
+        c.parser.no_in = false
+        let xs: Vec<u64> = []
+        let outer = c.enter(IN_ARRAY)
+        while c.more(IN_ARRAY) {
+            let from = c.parser.cursor
+            if c.is(",") { let o = c.add_node(Node { kind: .Omitted, first_token: from }); xs.push(o); c.parser.cursor += 1; continue }
+            let x = c.element()
+            xs.push(x)
+            if !c.comma(IN_ARRAY, from) { break }
+        }
+        c.leave(outer)
+        c.parser.in_cond = cond
+        c.parser.no_in = no_in
+        c.require_token("]")
+        return c.add_node(Node { kind: .Array, first_token: a, items: xs })
+    }
+    if c.is("{") { return c.object_literal_type() }
+    if c.is("@") {
+        // An invalid decorator expression ends at the bad token. Leave
+        // postfix operators for the enclosing expression to recover.
+        if a + 1 < c.tokens.len() && c.tokens[a + 1].kind == .Unknown {
+            c.parser.syntax_failed = true
+            c.parser.cursor += 2
+            return c.add_node(Node { kind: .Nil, first_token: a })
+        }
+        let _ = c.modifiers()
+        let x = c.primary()
+        // The class itself starts behind its decorators.
+        if c.decorators.lookup(a) is .Some(list) { c.decorators.insert(c.nodes[x].first_token, list) }
+        return x
+    }
+    if !c.is_word_token(a) { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    if c.is("function") || (c.is("async") && c.is_at(a + 1, "function") && !c.on_new_line(a + 1)) {
+        let fl = if c.eat("async") { ASYNC } else { 0 }
+        c.parser.cursor += 1
+        if c.eat("*") { fl = fl | STAR }
+        let n: u64 = if c.is_word_token(c.parser.cursor) { c.add_leaf(.Identifier) } else { 0 }
+        let cond = c.parser.in_cond
+        let ts = c.type_parameters()
+        let ps = c.params()
+        let t = c.return_annotation()
+        let x = c.block()
+        c.parser.in_cond = cond
+        return c.add_node(Node { kind: .FunctionExpression, first_token: a, name: n, type_params: ts, params: ps, type_node: t, first: x, flags: fl | HAS_BODY })
+    }
+    if c.is("class") { return c.class_like(.ClassExpression, a, 0) }
+    if c.is("this") { return c.add_leaf(.This) }
+    if c.is("super") { return c.add_leaf(.Super) }
+    if c.is("null") { return c.add_leaf(.Null) }
+    if c.is("true") { return c.add_leaf(.True) }
+    if c.is("false") { return c.add_leaf(.False) }
+    if (c.is("import") || c.is("new")) && c.is_at(a + 1, ".") {
+        c.parser.cursor += 2
+        let n: u64 = if c.is_word_token(c.parser.cursor) { c.add_leaf(.Identifier) } else { 0 }
+        return c.add_node(Node { kind: .MetaProperty, first_token: a, name: n })
+    }
+    if among(c.tokens[a].text, " case default else catch finally extends instanceof in return var const ") { c.parser.syntax_failed = true; return c.add_node(Node { kind: .Nil, first_token: a }) }
+    c.add_leaf(.Identifier)
+}

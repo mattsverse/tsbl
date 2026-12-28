@@ -1,0 +1,446 @@
+/// Async functions for targets before ES2017, ported from upstream's `estransforms/async.go`: a function that calls
+/// `__awaiter` with a generator function, whose `yield` stands for `await`.
+namespace tsbl.emit
+
+/// A generator function that a function wraps. Its temporary variables share the names of the function around it.
+const REUSES_NAMES: u32 = 268435456
+/// Code of a class that moved out of it, where `this` isn't the one of the function around it.
+const NO_THIS: u32 = 134217728
+/// The arrow function for a static block, where `arguments` is an error and stays.
+const NO_ARGUMENTS: u32 = 67108864
+/// Was an async generator, which has its `_super` already.
+const WAS_ASYNC_GENERATOR: u32 = 536870912
+
+const H_AWAITER: u32 = 2048
+
+/// The pass over the file. Except for `facts`, this is what the code around the visited node says.
+struct Async {
+    /// Whether nodes contain async functions or `await`.
+    facts: Map<u32, bool>
+    /// Inside of a function or class. An `await` outside belongs to the module.
+    nested: bool = false
+    lexical_this: bool = false
+    /// The names of the parameters of the async function.
+    params: Set<str>
+    /// The variable that holds `arguments`, or "".
+    arguments: str = ""
+    arguments_used: bool = false
+    supers: Supers = Supers {}
+}
+/// How to visit a node: as usual, as a statement of an async function, or for its `super` and `arguments` only.
+@derive(Copy, Eq)
+enum Visit { All, Body, Rest }
+
+fn Tx.rewrite_async(mut x: Tx, mut s: Down, l: u32) {
+    let w = Async { facts: Map.new(), params: Set.new() }
+    x.async_list(mut s, mut w, 0, l, .All)
+    x.declare_temps(mut s, l)
+}
+
+// Parts of nodes
+
+/// Where a node has a child: in one of its five fields, or in the list `list`.
+@derive(Copy)
+struct Part { list: u32 = 0, at: u64 }
+
+/// The parts of `n`, in the order of the source.
+fn Tx.parts(x: Tx, n: u32) -> Vec<Part> {
+    let node = x.t.at(n)
+    let out = x.list_parts(node.mods)
+    let order: Vec<u64> = if node.kind == .BindingElement { [3, 0, 1, 2, 4] } else { [0, 1, 2, 3, 4] }
+    for at in order {
+        if x.part_at(n, Part { at }) != 0 { out.push(Part { at }) }
+        if at == 0 { for p in x.list_parts(node.params) { out.push(p) } }
+    }
+    for p in x.list_parts(node.list) { out.push(p) }
+    out
+}
+fn Tx.list_parts(x: Tx, l: u32) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if l != 0 { for at in 0..x.t.count(l) { out.push(Part { list: l, at }) } }
+    out
+}
+fn Tx.part_at(x: Tx, n: u32, p: Part) -> u32 {
+    if p.list != 0 { return x.t.items(p.list)[p.at] }
+    let node = x.t.at(n)
+    match p.at { 0 => node.a, 1 => node.b, 2 => node.c, 3 => node.d, _ => node.e }
+}
+/// Replaces a part. Without its only statement, an `if` or loop gets an empty one.
+fn Tx.put_part(mut x: Tx, n: u32, p: Part, new: u32) {
+    let old = x.part_at(n, p)
+    if new == 0 && old != 0 && p.list == 0 { x.put_part(n, p, x.placed(Node { kind: .EmptyStmt }, old)); return }
+    if new != old {
+        if p.list != 0 { x.keep_last(p.list); x.t.lists[p.list.to_u64()].nodes[p.at] = new }
+        else {
+            let i = n.to_u64()
+            match p.at { 0 => x.t.nodes[i].a = new, 1 => x.t.nodes[i].b = new, 2 => x.t.nodes[i].c = new, 3 => x.t.nodes[i].d = new, _ => x.t.nodes[i].e = new }
+        }
+    }
+    if n != 0 { x.note(n, old, new) }
+}
+/// Drops the items of a list that were replaced with nothing.
+fn Tx.close_gaps(mut x: Tx, l: u32) {
+    if l == 0 { return }
+    let out: Vec<u32> = []
+    for n in x.t.items(l) { if n != 0 { out.push(n) } }
+    if out.len() != x.t.count(l) { x.set_items(l, move out) }
+}
+/// Whether the identifier `p` of `n` is the name of a property, tag or label.
+fn Tx.is_plain_name(x: Tx, n: u32, p: Part) -> bool {
+    if p.list != 0 || x.t.kind(x.part_at(n, p)) != .Identifier { return false }
+    match x.t.kind(n) {
+        .PropAccess => p.at == 2,
+        .BindingElement => p.at == 3,
+        .PropAssign | .Property | .Method | .GetAccessor | .SetAccessor | .MetaProperty | .Labeled | .Break | .Continue => p.at == 0,
+        .JsxAttribute | .JsxOpening | .JsxClosing | .JsxSelfClosing | .JsxNamespacedName | .ImportSpecifier | .ExportSpecifier => true,
+        _ => false,
+    }
+}
+
+// Visiting
+
+fn Tx.contains_await(x: Tx, mut w: Async, n: u32) -> bool {
+    if w.facts.lookup(n) is .Some(known) { return known }
+    let kind = x.t.kind(n)
+    let r = kind is .KwAsync | .Await
+    if !r && kind != .NotEmitted { for p in x.parts(n) { if x.contains_await(mut w, x.part_at(n, p)) { r = true; break } } }
+    w.facts.insert(n, r)
+    r
+}
+fn Tx.async_list(mut x: Tx, mut s: Down, mut w: Async, n: u32, l: u32, how: Visit) {
+    for p in x.list_parts(l) {
+        let new = x.async_node(mut s, mut w, x.part_at(n, p), how)
+        x.put_part(n, p, new)
+    }
+    x.close_gaps(l)
+}
+fn Tx.async_children(mut x: Tx, mut s: Down, mut w: Async, n: u32, how: Visit) {
+    for p in x.parts(n) { x.async_part(mut s, mut w, n, p, how) }
+    x.close_gaps(x.t.at(n).list)
+    x.close_gaps(x.t.at(n).mods)
+}
+fn Tx.async_part(mut x: Tx, mut s: Down, mut w: Async, n: u32, p: Part, how: Visit) {
+    let old = x.part_at(n, p)
+    if old == 0 || x.is_plain_name(n, p) { return }
+    let new = x.async_node(mut s, mut w, old, how)
+    x.put_part(n, p, new)
+}
+/// Visits `n`, and returns what replaces it, or 0.
+fn Tx.async_node(mut x: Tx, mut s: Down, mut w: Async, n: u32, how: Visit) -> u32 {
+    if n == 0 || x.t.kind(n) == .NotEmitted { return n }
+    if how == .Rest { return x.async_rest(mut s, mut w, n) }
+    if how == .Body && x.t.kind(n) is .VariableStmt | .For | .ForIn | .ForOf | .CatchClause | .Block | .Switch | .CaseBlock | .CaseClause | .DefaultClause | .Try | .Do | .While | .If | .With | .Labeled {
+        return x.async_statement(mut s, mut w, n)
+    }
+    let this = w.lexical_this
+    if x.t.has(n, NO_THIS) { w.lexical_this = false }
+    let r = if x.contains_await(mut w, n) { x.async_all(mut s, mut w, n) } else { x.async_rest(mut s, mut w, n) }
+    w.lexical_this = this
+    r
+}
+fn Tx.async_all(mut x: Tx, mut s: Down, mut w: Async, n: u32) -> u32 {
+    w.supers.track(x.t, n)
+    match x.t.kind(n) {
+        .KwAsync => return 0,
+        .Await => {
+            x.async_children(mut s, mut w, n, .All)
+            if w.nested { return x.placed(Node { kind: .Yield, a: x.t.at(n).a }, n) }
+        }
+        .FunctionDecl | .FunctionExpr | .ArrowFn | .Method | .Constructor | .GetAccessor | .SetAccessor => x.async_function(mut s, mut w, n),
+        .ClassDecl | .ClassExpr => {
+            let (nested, this) = (w.nested, w.lexical_this)
+            w.nested = true
+            w.lexical_this = true
+            x.async_children(mut s, mut w, n, .All)
+            w.nested = nested
+            w.lexical_this = this
+        }
+        _ => x.async_children(mut s, mut w, n, .All),
+    }
+    n
+}
+/// Visits code without `await` and async functions.
+fn Tx.async_rest(mut x: Tx, mut s: Down, mut w: Async, n: u32) -> u32 {
+    if !w.supers.on && w.arguments.is_empty() { return n }
+    w.supers.track(x.t, n)
+    match x.t.kind(n) {
+        .FunctionDecl | .FunctionExpr | .Method | .Constructor | .GetAccessor | .SetAccessor => return n,
+        .Identifier => {
+            if w.arguments.is_empty() || name_of(x.t, n) != "arguments" { return n }
+            w.arguments_used = true
+            return x.ident(w.arguments)
+        }
+        _ => x.async_children(mut s, mut w, n, .Rest),
+    }
+    n
+}
+
+// Statements of an async function
+
+/// Visits a statement that can declare variables of the function.
+fn Tx.async_statement(mut x: Tx, mut s: Down, mut w: Async, n: u32) -> u32 {
+    match x.t.kind(n) {
+        .VariableStmt => {
+            if !x.hides_parameter(w, x.t.at(n).a) { return x.async_node(mut s, mut w, n, .All) }
+            let e = x.assign_variables(mut s, mut w, x.t.at(n).a, false)
+            return if e == 0 { 0 } else { x.expr_stmt(e, 0) }
+        }
+        .For | .ForIn | .ForOf => {
+            let i = n.to_u64()
+            let a = x.t.at(n).a
+            if x.hides_parameter(w, a) {
+                let new = x.assign_variables(mut s, mut w, a, x.t.kind(n) != .For)
+                x.t.nodes[i].a = new
+                x.note(n, a, new)
+            } else { x.async_part(mut s, mut w, n, Part { at: 0 }, .All) }
+            let body: u64 = if x.t.kind(n) == .For { 3 } else { 2 }
+            for at in 1..body { x.async_part(mut s, mut w, n, Part { at }, .All) }
+            x.async_part(mut s, mut w, n, Part { at: body }, .Body)
+        }
+        .CatchClause => {
+            let outer = w.params.clone()
+            for name in x.names_in_pattern(x.t.at(x.t.at(n).a).a) { w.params.remove(plain_name(x.t, name)) }
+            x.async_children(mut s, mut w, n, .Body)
+            w.params = move outer
+        }
+        _ => x.async_children(mut s, mut w, n, .Body),
+    }
+    n
+}
+/// The identifiers that the name or pattern `n` declares.
+fn Tx.names_in_pattern(x: Tx, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match x.t.kind(n) {
+        .Identifier => out.push(n),
+        .ObjectPattern | .ArrayPattern => for e in x.t.items(x.t.at(n).list) { for name in x.names_in_pattern(x.t.at(e).a) { out.push(name) } },
+        _ => {}
+    }
+    out
+}
+/// Whether a `var` declares a parameter again. In the generator function, it would be another variable.
+fn Tx.hides_parameter(x: Tx, w: Async, n: u32) -> bool {
+    if x.t.kind(n) != .VarDeclList || x.t.at(n).op is .KwLet | .KwConst | .KwUsing | .KwAwait { return false }
+    for v in x.t.items(x.t.at(n).list) { for name in x.names_in_pattern(x.t.at(v).a) { if w.params.contains(plain_name(x.t, name)) { return true } } }
+    false
+}
+/// Declares the variables of the list `n` at the start of the function, and returns their assignments. `target` asks
+/// for what a loop assigns to.
+fn Tx.assign_variables(mut x: Tx, mut s: Down, mut w: Async, n: u32, target: bool) -> u32 {
+    let list = x.t.items(x.t.at(n).list).to_vec()
+    for v in list {
+        for name in x.names_in_pattern(x.t.at(v).a) { s.vars.push(x.t.add(x.t.nodes[name.to_u64()].clone())) }
+    }
+    let out: Vec<u32> = []
+    for v in list {
+        let (a, c) = (x.t.at(v).a, x.t.at(v).c)
+        if c == 0 { continue }
+        let left = x.assignment_target(a)
+        let e = x.binary(left, .Eq, c, 0)
+        x.place_like(e, v)
+        out.push(x.async_node(mut s, mut w, e, .All))
+    }
+    if !out.is_empty() { return x.inline(out) }
+    if !target || list.is_empty() { return 0 }
+    let left = x.assignment_target(x.t.at(list[0]).a)
+    x.async_node(mut s, mut w, left, .All)
+}
+/// A declared name or pattern as the target of an assignment.
+fn Tx.assignment_target(mut x: Tx, n: u32) -> u32 {
+    let kind = x.t.kind(n)
+    if !(kind is .ObjectPattern | .ArrayPattern) { return n }
+    let array = kind == .ArrayPattern
+    let out: Vec<u32> = []
+    for e in x.t.items(x.t.at(n).list).to_vec() {
+        let (a, c, d) = (x.t.at(e).a, x.t.at(e).c, x.t.at(e).d)
+        if a == 0 { out.push(x.stand_in(Node { kind: .Omitted }, e)); continue }
+        if x.t.at(e).b != 0 {
+            let to = x.assignment_target(a)
+            out.push(x.stand_in(Node { kind: if array { .Spread } else { .SpreadAssign }, a: to }, e))
+        } else if !array && d == 0 { out.push(x.stand_in(Node { kind: .ShorthandAssign, a, c }, e)) }
+        else {
+            let to = x.assignment_target(a)
+            if c != 0 { to = x.binary(to, .Eq, c, 0) }
+            if !array { to = x.stand_in(Node { kind: .PropAssign, a: d, c: to }, e) }
+            else if c != 0 { to = x.settle_quietly(to, e) }
+            out.push(to)
+        }
+    }
+    let list = x.make_list(move out)
+    x.stand_in(Node { kind: if array { .ArrayLit } else { .ObjectLit }, list }, n)
+}
+/// A made node with the comments and the mapping of `like`.
+fn Tx.stand_in(mut x: Tx, move n: Node, like: u32) -> u32 { let r = x.make(move n, 0); x.settle_quietly(r, like) }
+fn Tx.settle_quietly(mut x: Tx, n: u32, like: u32) -> u32 {
+    x.t.nodes[n.to_u64()].pos = x.t.at(like).pos
+    x.t.nodes[n.to_u64()].end = x.t.at(like).end
+    x.place_like(n, like)
+    n
+}
+
+// Functions
+
+/// Whether `n` is an async function. On an accessor or constructor, `async` is an error and has no effect.
+fn Tx.is_async(x: Tx, n: u32) -> bool { x.t.kind(n) is .FunctionDecl | .FunctionExpr | .ArrowFn | .Method && x.t.modified(n, .KwAsync) }
+fn Tx.async_function(mut x: Tx, mut s: Down, mut w: Async, n: u32) {
+    let kind = x.t.kind(n)
+    let (nested, this) = (w.nested, w.lexical_this)
+    w.nested = true
+    if kind != .ArrowFn { w.lexical_this = true }
+    let own = kind != .ArrowFn || x.t.has(n, NO_ARGUMENTS)
+    let (arguments, used) = (w.arguments.clone(), w.arguments_used)
+    if own { w.arguments = ""; w.arguments_used = false }
+    if x.is_async(n) { x.async_body(mut s, mut w, n) }
+    else {
+        x.async_list(mut s, mut w, n, x.t.at(n).params, .All)
+        let method = kind is .Method | .Constructor | .GetAccessor | .SetAccessor
+        let supers = if method { std.mem.replace(mut w.supers, Supers { on: true }) } else { Supers {} }
+        x.async_part(mut s, mut w, n, Part { at: 2 }, .All)
+        if method {
+            let c = x.t.at(n).c
+            let start: Vec<u32> = []
+            if c != 0 && !x.t.has(n, WAS_ASYNC_GENERATOR) { x.declare_supers(w.supers, c, mut start) }
+            if !start.is_empty() { x.start_with(mut s, x.t.at(c).list, move start) }
+            w.supers = move supers
+        }
+    }
+    let mods = x.t.at(n).mods
+    if mods != 0 { x.async_list(mut s, mut w, n, mods, .All) }
+    if own { w.arguments = move arguments; w.arguments_used = used }
+    w.nested = nested
+    w.lexical_this = this
+}
+/// Puts `start` at the start of a function's statements, without its variables.
+fn Tx.start_with(mut x: Tx, mut s: Down, l: u32, move start: Vec<u32>) {
+    let vars = std.mem.replace(mut s.vars, [])
+    let old = std.mem.replace(mut s.start, move start)
+    x.declare_temps(mut s, l)
+    s.vars = move vars
+    s.start = move old
+}
+/// Moves the body of an async function into a generator function.
+fn Tx.async_body(mut x: Tx, mut s: Down, mut w: Async, n: u32) {
+    let is_arrow = x.t.kind(n) == .ArrowFn
+    let params = x.t.at(n).params
+    let simple = x.has_simple_params(params)
+    let vars = std.mem.replace(mut s.vars, [])
+    let names: Set<str> = Set.new()
+    for q in x.t.items(params) { for name in x.names_in_pattern(x.t.at(q).a) { names.insert(plain_name(x.t, name)) } }
+    let outer = if simple { params } else { x.outer_params(mut s, params, is_arrow) }
+    let supers = if is_arrow { Supers {} } else { std.mem.replace(mut w.supers, Supers { on: true }) }
+    x.async_list(mut s, mut w, n, params, .All)
+    let captures = w.arguments.is_empty()
+    if captures { w.arguments = mint_numbered(mut s, "arguments", false); w.arguments_used = false }
+    let args = if simple { x.nothing() } else if is_arrow { x.forwarded(outer) } else { x.ident("arguments") }
+    let known = std.mem.replace(mut w.params, move names)
+    let old = x.t.at(n).c
+    let body = x.async_block(mut s, mut w, old)
+    x.declare_temps(mut s, x.t.at(body).list)
+    s.vars = move vars
+    if w.supers.any() {
+        if !simple { x.replace_listed_supers(w.supers, params) }
+        body = x.replace_supers(w.supers, body)
+    }
+    let inner = if simple { x.make_list([]) } else { params }
+    let f = x.generator(0, inner, body)
+    let this = if w.lexical_this { x.this_node() } else { x.nothing() }
+    let promise = x.nothing()
+    let result = x.helper(H_AWAITER, "__awaiter", [this, args, promise, f])
+    let start: Vec<u32> = []
+    let captured = captures && w.arguments_used
+    if !is_arrow || captured {
+        let back = x.make(Node { kind: .Return, a: result }, 0)
+        let list = x.make_list([back])
+        let block = Node { kind: .Block, list, flags: MULTILINE }
+        result = if is_arrow { x.make(move block, 0) } else { x.placed(move block, old) }
+        if !is_arrow { x.declare_supers(w.supers, result, mut start) }
+        if captured {
+            let c = x.ident("arguments")
+            let a = x.ident(w.arguments)
+            let v = x.make(Node { kind: .VarDecl, a, c }, 0)
+            start.push(x.var_stmt([v], .KwVar, 0))
+        }
+        x.start_with(mut s, list, move start)
+    }
+    x.t.nodes[n.to_u64()].params = outer
+    x.t.nodes[n.to_u64()].c = result
+    x.t.flag(n, UPDATED)
+    w.params = move known
+    if !is_arrow { w.supers = move supers }
+    // The next arrow functions of the same function use the variable too.
+    if captures {
+        if !w.arguments_used { w.arguments = "" }
+        w.arguments_used = false
+    }
+}
+/// Visits the body of an async function, and returns it as a block.
+fn Tx.async_block(mut x: Tx, mut s: Down, mut w: Async, n: u32) -> u32 {
+    if x.t.kind(n) == .Block { x.async_list(mut s, mut w, n, x.t.at(n).list, .Body); return n }
+    let a = x.async_node(mut s, mut w, n, .Body)
+    let back = x.placed(Node { kind: .Return, a }, n)
+    let list = x.t.add_list(List { pos: x.t.at(n).pos, end: x.t.at(n).end, nodes: [back] })
+    x.placed(Node { kind: .Block, list }, n)
+}
+/// `function* name(params) { ... }`
+fn Tx.generator(mut x: Tx, a: u32, params: u32, c: u32) -> u32 {
+    let b = x.make(Node { kind: .Star }, 0)
+    x.make(Node { kind: .FunctionExpr, a, b, params, c, flags: REUSES_NAMES }, 0)
+}
+/// Whether all parameters are names without a default value.
+fn Tx.has_simple_params(x: Tx, l: u32) -> bool {
+    for q in x.t.items(l) { if x.t.at(q).c != 0 || x.t.kind(x.t.at(q).a) != .Identifier { return false } }
+    true
+}
+/// Parameters for the function around the generator function: as many as count for its `length`. If it `forwards`
+/// them, because it has no `arguments`, there's one for the rest.
+fn Tx.outer_params(mut x: Tx, mut s: Down, l: u32, forwards: bool) -> u32 {
+    let out: Vec<u32> = []
+    for q in x.t.items(l).to_vec() {
+        let rest = x.t.at(q).c != 0 || x.t.at(q).b != 0
+        if rest && !forwards { break }
+        let name = if rest { mint_numbered(mut s, "args", true) } else { x.name_after(mut s, x.t.at(q).a, true) }
+        let a = x.ident(name)
+        let b = if rest { x.make(Node { kind: .DotDotDot }, 0) } else { 0 }
+        out.push(x.make(Node { kind: .Param, a, b }, 0))
+        if rest { break }
+    }
+    let (pos, end) = (x.t.lists[l.to_u64()].pos, x.t.lists[l.to_u64()].end)
+    x.t.add_list(List { pos, end, nodes: move out })
+}
+/// `[a_1, ...args_1]`
+fn Tx.forwarded(mut x: Tx, l: u32) -> u32 {
+    let out: Vec<u32> = []
+    for q in x.t.items(l).to_vec() {
+        let name = x.t.at(x.t.at(q).a).text.clone()
+        let a = x.ident(name)
+        out.push(if x.t.at(q).b != 0 { x.make(Node { kind: .Spread, a }, 0) } else { a })
+    }
+    let list = x.make_list(move out)
+    x.make(Node { kind: .ArrayLit, list }, 0)
+}
+
+// Names
+
+/// A name like `base` and a number. `base` can be another name that isn't known yet. Inner functions don't get the
+/// name if it's `reserved`, else nothing else in the file does.
+fn mint_numbered(mut s: Down, base: str, reserved: bool) -> str {
+    s.made += 1
+    "\u{1}${s.made}\u{2}${if reserved { "s" } else { "n" }}\u{2}$base"
+}
+/// The text of a name, or what a numbered one was made from: upstream takes a new `xs_1` for a variable `xs` here.
+fn plain_name(t: Tree, n: u32) -> str {
+    let s = name_of(t, n)
+    while s.starts_with("\u{1}") {
+        let parts = s.split("\u{2}")
+        if parts.len() < 3 || !(parts[1] is "n" | "s") { break }
+        s = s[parts[0].len() + 3..].clone()
+    }
+    s
+}
+/// What upstream generates for the name, pattern or other expression `n`.
+fn Tx.name_after(mut x: Tx, mut s: Down, n: u32, reserved: bool) -> str {
+    match x.t.kind(n) {
+        .Identifier | .PrivateIdentifier => mint_numbered(mut s, name_of(x.t, n), reserved),
+        .ComputedName => mint(mut s, true),
+        _ => mint(mut s, false),
+    }
+}

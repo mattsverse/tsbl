@@ -1,0 +1,108 @@
+namespace tsbl.checker
+
+/// Names the binding that stands for an import type. Source text cannot
+/// contain a colon in an identifier.
+const HIDDEN: str = "import:"
+
+/// Give each `import("module").Name` in a comment a hidden type-only import,
+/// so that it is linked, checked and resolved like a written one.
+pub fn Checker.doc_import_types(mut c: Checker, first: u64, mut statements: Vec<u64>) {
+    for x in first..c.n.len() {
+        let n = c.node(x)
+        if n.kind != .OtherType || n.s.starts_with("@") || c.at(n.t) != "import" || c.at(n.t+1) != "(" { continue }
+        if c.kind(n.t+2) != "string" || c.at(n.t+3) != ")" { continue }
+        let member = c.at(n.t+4) == "."
+        // Members of a namespace inside the module are not modeled.
+        if member && c.at(n.t+6) == "." { continue }
+        let name = "$HIDDEN$x"
+        let from = c.tok.len()
+        for word in ["import", "type"] { c.copy_token(n.t, word) }
+        let remote = c.tok.len()
+        if member { c.copy_token(n.t+5, c.at(n.t+5)) } else { c.copy_token(n.t, "*") }
+        let module = c.tok.len()
+        c.copy_token(n.t+2, c.at(n.t+2))
+        let binding = c.add(Node { kind: .BindingIdentifier, s: name.clone(), t: remote, a: remote, fl: AMBIENT | TYPE_IMPORT })
+        statements.push(c.add(Node { kind: .Import, t: from, a: module, xs: [binding] }))
+        c.n[x].kind = .TypeName
+        c.n[x].s = name
+        if member { c.n[x].t = n.t+5 }
+    }
+}
+
+priv fn Checker.copy_token(mut c: Checker, from: u64, text: str) {
+    let word = c.spell(text)
+    c.tok.push(Lexeme { text: word, line: false, ..c.tok[from] })
+}
+
+priv fn hidden_import(name: str) -> bool { name.starts_with(HIDDEN) }
+
+/// An import type that names no type. The module itself resolves to a value.
+pub fn Checker.missing_import_type(mut c: Checker, n: Node) -> u64 {
+    let id = c.find_val(n.s)
+    if id == 0 { return ANY }
+    let value = c.t(c.syms[id].ty)
+    if !(value.kind is .Object | .Function | .Overloads | .Constructor | .Primitive | .StringLiteral | .NumberLiteral | .Array) || c.syms[id].ty == ANY { return ANY }
+    // A module can be a class, which is the value of `module.exports`.
+    if value.ps.any({ p => p.name == "default" && (p.ty == ANY || c.is_k(p.ty, .Constructor)) }) { return ANY }
+    let binding = c.node(c.syms[id].node)
+    if c.at(binding.a) == "*" {
+        let spec = unquote(c.at(n.t+2))
+        c.err(n.t, 1340, "Module '$spec' does not refer to a type, but is used as a type here. Did you mean 'typeof import('$spec')'?")
+    } else { c.missing_import(n.t, c.at(n.t-3), c.at(n.t), false) }
+    ANY
+}
+
+pub fn Checker.missing_import(mut c: Checker, t: u64, spec: str, name: str, assigned: bool) {
+    let path = std.path.normalize(unquote(spec))
+    let module = path.clone()
+    for suffix in [".js", ".jsx", ".mjs", ".cjs", tsbl.modules.extension(path)] {
+        if module == path && path.ends_with(suffix) { module = path[0..path.len()-suffix.len()].clone() }
+    }
+    let owner = if assigned { "\"$module\".export=" } else { "\"$module\"" }
+    c.err(t, 2694, "Namespace '$owner' has no exported member '$name'.")
+}
+
+/// `{@link Name}` counts as a use of an import. TypeScript files have no other
+/// need for their comments.
+pub fn Checker.mark_links(mut c: Checker, file: tsbl.modules.File) {
+    let previous: u64 = 0
+    for i in 0..=file.tokens.len() {
+        let stop = if i == file.tokens.len() { file.text.len() } else { file.tokens[i].start }
+        let gap = file.text[previous..stop]
+        if i < file.tokens.len() { previous = file.tokens[i].end }
+        if !gap.contains("/**") { continue }
+        let from: u64 = 0
+        loop {
+            let open = gap.find_from("{@link", from) ?? break
+            from = open+6
+            // Skip the rest of the tag name, as in `linkcode`.
+            while from < gap.len() && is_letter(gap.byte(from)) { from += 1 }
+            while from < gap.len() && is_space(gap.byte(from)) { from += 1 }
+            let end = from
+            while end < gap.len() && (is_letter(gap.byte(end)) || gap.byte(end) >= '0' && gap.byte(end) <= '9') { end += 1 }
+            c.use_import(gap[from..end], c.file_start)
+        }
+    }
+}
+
+/// A type name resolves to the declaration in another file. Mark the local
+/// binding that supplied it, unless the reference at `t` is in another file.
+pub fn Checker.use_import(mut c: Checker, name: str, t: u64) {
+    if !c.options.no_unused_locals { return }
+    let id = c.find_val(name)
+    if id == 0 || c.syms[id].kind != .Import { return }
+    let pos = c.syms[id].pos
+    let first = std.num.min(pos, t)
+    let last = std.num.max(pos, t)
+    if c.crosses_file(first, last) { return }
+    let _ = c.used.insert(pos)
+}
+
+/// Properties assigned to a JavaScript value do not make it a namespace. The
+/// result of `require` is an alias, whose members are not modeled.
+pub fn Checker.check_doc_namespace(mut c: Checker, n: Node, value: u64) {
+    if value == 0 || !(c.syms[value].kind is .Var | .Let | .Const | .Function) { return }
+    let declaration = c.node(c.syms[value].node)
+    if declaration.kind != .FunctionDeclaration && (declaration.kind != .Variable || declaration.b == 0 || c.at(c.n[declaration.b].t) == "require") { return }
+    c.err(n.t, 2503, "Cannot find namespace '${n.s}'.")
+}

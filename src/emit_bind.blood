@@ -1,0 +1,749 @@
+/// Names, scopes and enum constants of one file: the part of upstream's binder and checker that decides
+/// what the emitter keeps. Names from other files are unknown, and unknown names count as values.
+namespace tsbl.emit
+
+const S_VALUE: u32 = 1
+const S_VAR: u32 = 2
+const S_CONST_ENUM: u32 = 4
+const S_ENUM: u32 = 8
+const S_MEMBER: u32 = 16
+const S_ALIAS: u32 = 32
+const S_TYPE: u32 = 64
+const S_NAMESPACE: u32 = 128
+/// A namespace that has run-time content besides const enums.
+const S_FULL: u32 = 256
+const S_TYPE_ONLY: u32 = 512
+const S_CONST: u32 = 1024
+/// A variable or `import =` that is exported itself, so CommonJS code reads it from `exports`.
+const S_EXPORTED: u32 = 2048
+/// A value declared with `export` in a module, which doesn't hide an import of the same name.
+const S_SHARED: u32 = 4096
+
+struct Symbol {
+    name: str
+    flags: u32
+    /// The first declaration that is a value, or else the first one.
+    decl: u32
+    /// The import, which may share the symbol with other declarations.
+    alias: u32 = 0
+    /// The namespace or enum that exports it.
+    owner: u32 = 0
+    members: Map<str, u32>
+    used: bool = false
+    /// The fact an import stands for, or that a namespace or enum shares with other files. 0 if there's none.
+    ext: u32 = 0
+}
+
+@derive(Copy, Eq)
+enum ScopeKind { File, Function, Block, Module, Enum }
+
+struct Scope {
+    parent: u32
+    kind: ScopeKind
+    names: Map<str, u32>
+    /// The namespace or enum symbol whose body this is.
+    owner: u32 = 0
+    /// The last scope nested in this one.
+    last: u32 = 0
+    /// What the emitted function's parameter is called.
+    param: str = ""
+}
+
+@derive(Copy)
+struct Hit { sym: u32, local: bool, scope: u32 = 0 }
+
+/// A constant: `kind` is 0 for unknown, 1 for a number and 2 for text.
+struct Const { kind: u8 = 0, num: f64 = 0.0, text: str = "", stringy: bool = false }
+
+@derive(Copy, Eq)
+enum Place { File, Block, Module, Cases }
+
+@derive(Copy)
+struct Pending { list: u32, node: u32, sym: u32, keep: bool }
+
+struct Tx {
+    t: Tree
+    syms: Vec<Symbol>
+    scopes: Vec<Scope>
+    /// By node: the scope it opens, and the symbol or enum it belongs to.
+    scope_of: Vec<u32>
+    sym_of: Vec<u32>
+    up: Vec<u32>
+    cur: u32 = 0
+    ambient: bool = false
+    module: bool = false
+    /// JavaScript input keeps all its imports.
+    js: bool = false
+    values: Map<u32, Const>
+    names: Set<str>
+    place: Place = .File
+    first: Map<str, u32>
+    /// Scope of the namespace being emitted, or 0.
+    space: u32 = 0
+    list: u32 = 0
+    pending: Vec<Pending> = []
+    flat: Vec<u32> = []
+    temps: Vec<str> = []
+    temp_count: u64 = 0
+    facts: Facts
+    fact_of: Map<u32, u32>
+    /// Which file of the program each specifier leads to.
+    links: Map<str, u64>
+    overrides: Vec<tsbl.modules.Override> = []
+    /// The names `<a/>` and `<></>` need in scope.
+    jsx_name: str = "React"
+    jsx_fragment: str = "React"
+    /// Names here don't keep their imports.
+    unmarked: bool = false
+    /// Inside the value of an enum member.
+    in_enum: bool = false
+    cjs: bool = false
+    /// Under `--module commonjs`, even a file that stays an ES module gets `"use strict"`.
+    strict: bool = false
+    /// How the file writes `import x = require()` and `export =` if it stays an ES module.
+    interop: Interop = .Drop
+    /// What the file calls the function that loads its `import x = require()`, once it needs one.
+    loader: str = ""
+    target: u64 = 9999
+    define_fields: bool = true
+    rewriting: Option<Rewrite> = .None
+    legacy_decorators: bool = false
+    /// `emitDecoratorMetadata`, and what the names in types stand for, by where they start.
+    writes_metadata: bool = false
+    strict_nulls: bool = true
+    /// `verbatimModuleSyntax`: imports and exports stay unless they say `type`.
+    verbatim: bool = false
+    /// Code reads const enums at run time instead of having their values written in.
+    isolated: bool = false
+    /// Const enums, and namespaces that hold only those, exist at run time.
+    preserves: bool = false
+    /// Names mean what this file alone says about them, though constants still come from other files.
+    alone: bool = false
+    /// Inside the name that an `export =` or `export default` exports.
+    exporting: bool = false
+    references: Map<u64, tsbl.checker.Reference>
+    /// The parameter behind each field and assignment made for a parameter property.
+    param_of: Map<u32, u32>
+    /// Fields that only their legacy decorators keep.
+    ambient_parts: Set<u32>
+    /// By decorator that holds metadata: the temporary variables it needs.
+    metadata: Map<u32, Vec<str>>
+    import_helpers: bool = false
+    helper_module: str = ""
+    /// A `.cts` file that stays an ES module gets its helpers with `require`.
+    requires_helpers: bool = false
+    /// What an ES module calls each helper that it imports.
+    helper_names: Map<str, str>
+    /// For CommonJS: the symbols of the names used as values.
+    refs: Map<u32, u32>
+    out: Exports
+}
+
+fn name_of(t: Tree, n: u32) -> str {
+    let s = source_of(t, n)
+    if s.contains("\\") { cooked("'$s'") } else { s }
+}
+
+fn Tx.open(mut x: Tx, kind: ScopeKind, n: u32) -> u32 {
+    let old = x.cur
+    x.scopes.push(Scope { parent: old, kind, names: Map.new() })
+    x.cur = (x.scopes.len() - 1).to_u32()
+    x.scope_of[n.to_u64()] = x.cur
+    old
+}
+fn Tx.close(mut x: Tx, old: u32) {
+    let last = (x.scopes.len() - 1).to_u32()
+    x.scopes[x.cur.to_u64()].last = last
+    x.cur = old
+}
+
+/// Adds a name to scope `at`, and to the namespace's exports if `exported`.
+fn Tx.declare(mut x: Tx, name: str, flags: u32, n: u32, at: u32, exported: bool) -> u32 {
+    let owner = if exported { x.scopes[at.to_u64()].owner } else { 0 }
+    let id: u32 = 0
+    if owner != 0 { id = x.syms[owner.to_u64()].members.lookup(name) ?? 0 }
+    else { id = x.scopes[at.to_u64()].names.lookup(name) ?? 0 }
+    // Two imports of one name don't merge: the first keeps it.
+    let taken = id != 0 && flags & x.syms[id.to_u64()].flags & S_ALIAS != 0
+    if id == 0 || taken {
+        x.syms.push(Symbol { name: name.clone(), flags, decl: n, owner, members: Map.new(), alias: if flags & S_ALIAS != 0 { n } else { 0 } })
+        id = (x.syms.len() - 1).to_u32()
+        if taken { x.sym_of[n.to_u64()] = id; return id }
+        if owner != 0 { x.syms[owner.to_u64()].members.insert(name.clone(), id) }
+    } else {
+        let s = x.syms[id.to_u64()].flags
+        if s & S_VALUE == 0 && flags & S_VALUE != 0 { x.syms[id.to_u64()].decl = n }
+        x.syms[id.to_u64()].flags = s | flags
+        if flags & S_ALIAS != 0 { x.syms[id.to_u64()].alias = n }
+    }
+    // Exported aliases are only reachable through the namespace, like upstream.
+    if owner == 0 || flags & S_ALIAS == 0 { x.scopes[at.to_u64()].names.insert(name.clone(), id) }
+    x.sym_of[n.to_u64()] = id
+    id
+}
+fn Tx.exported(x: Tx, n: u32) -> bool {
+    x.scopes[x.cur.to_u64()].kind == .Module && (x.ambient || x.t.modified(n, .KwExport))
+}
+fn Tx.bind_name(mut x: Tx, n: u32, flags: u32, at: u32, exported: bool, decl: u32) {
+    let k = x.t.kind(n)
+    if k == .Identifier { x.declare(name_of(x.t, n), flags, decl, at, exported); return }
+    if !(k is .ObjectPattern | .ArrayPattern) { return }
+    for i in 0..x.t.count(x.t.at(n).list) {
+        let e = x.t.items(x.t.at(n).list)[i]
+        if x.t.kind(e) != .BindingElement { continue }
+        x.bind_name(x.t.at(e).a, flags & (0xFFFFFFFF ^ S_CONST), at, exported, e)
+        x.bind(x.t.at(e).d)
+        x.bind(x.t.at(e).c)
+    }
+}
+fn Tx.bind_list(mut x: Tx, l: u32) { for i in 0..x.t.count(l) { x.bind(x.t.items(l)[i]) } }
+
+fn Tx.bind_function(mut x: Tx, n: u32) {
+    x.bind_list(x.t.at(n).mods)
+    let kind = x.t.kind(n)
+    let a = x.t.at(n).a
+    if x.t.kind(a) == .ComputedName { x.bind(a) }
+    // A decorator can't use the parameters around it.
+    let params = x.t.at(n).params
+    for i in 0..x.t.count(params) { x.bind_list(x.t.at(x.t.items(params)[i]).mods) }
+    let old = x.open(.Function, n)
+    x.bind_list(params)
+    let c = x.t.at(n).c
+    if x.t.kind(c) == .Block { x.bind_list(x.t.at(c).list) } else { x.bind(c) }
+    if kind == .FunctionExpr && a != 0 {
+        let name = name_of(x.t, a)
+        if !x.scopes[x.cur.to_u64()].names.contains(name) { x.declare(name, S_VALUE, n, x.cur, false) }
+    }
+    x.close(old)
+}
+
+fn Tx.bind(mut x: Tx, n: u32) {
+    if n == 0 { return }
+    let node = x.t.at(n)
+    let kind = node.kind
+    let a = node.a
+    let b = node.b
+    let c = node.c
+    let d = node.d
+    let e = node.e
+    let list = node.list
+    let params = node.params
+    let op = node.op
+    let shared = if x.cur == 0 && x.module && node.mods != 0 && x.t.modified(n, .KwExport) { S_SHARED } else { 0 }
+    match kind {
+        .FunctionDecl => {
+            if a != 0 { x.declare(name_of(x.t, a), S_VALUE | S_FULL | shared, n, x.cur, x.exported(n)) }
+            x.bind_function(n)
+            return
+        }
+        .FunctionExpr | .ArrowFn | .Method | .Constructor | .GetAccessor | .SetAccessor | .StaticBlock => { x.bind_function(n); return }
+        .ClassDecl | .ClassExpr => {
+            if kind == .ClassDecl && a != 0 { x.declare(name_of(x.t, a), S_VALUE | S_TYPE | S_FULL | shared, n, x.cur, x.exported(n)) }
+            x.bind_list(x.t.at(n).mods)
+            let old = x.open(.Block, n)
+            if kind == .ClassExpr && a != 0 { x.declare(name_of(x.t, a), S_VALUE | S_TYPE, n, x.cur, false) }
+            x.bind_list(params)
+            x.bind_list(list)
+            x.close(old)
+            return
+        }
+        .Block | .CaseBlock => {
+            let old = x.open(.Block, n)
+            x.bind_list(list)
+            x.close(old)
+            return
+        }
+        .CatchClause => {
+            let old = x.open(.Block, n)
+            if a != 0 { x.bind_name(x.t.at(a).a, S_VALUE | S_VAR, x.cur, false, a) }
+            x.bind(b)
+            x.close(old)
+            return
+        }
+        .For | .ForIn | .ForOf => {
+            let old = x.open(.Block, n)
+            x.bind(a)
+            x.bind(b)
+            x.bind(c)
+            x.bind(d)
+            x.close(old)
+            return
+        }
+        .VariableStmt => {
+            x.bind_vars(a, x.exported(n))
+            if x.cur == 0 && x.t.modified(n, .KwExport) { for v in x.t.items(x.t.at(a).list).to_vec() { x.mark_exported(v) } }
+            return
+        }
+        .VarDeclList => { x.bind_vars(n, false); return }
+        .Param => {
+            x.bind_name(a, S_VALUE | S_VAR, x.cur, false, n)
+            x.bind(c)
+            return
+        }
+        .InterfaceDecl | .TypeAliasDecl => { if a != 0 { x.declare(name_of(x.t, a), S_TYPE, n, x.cur, x.exported(n)) }; return }
+        .EnumDecl => { x.bind_enum(n); return }
+        .ModuleDecl => { x.bind_module(n, x.exported(n)); return }
+        .ImportEquals => {
+            let flags = S_ALIAS | if x.t.has(n, TYPE_ONLY) { S_TYPE_ONLY } else { 0 }
+            if x.cur == 0 && x.t.modified(n, .KwExport) && x.t.kind(b) == .ExternalModuleRef { flags = flags | S_EXPORTED }
+            x.declare(name_of(x.t, a), flags, n, x.cur, x.exported(n))
+            x.up[n.to_u64()] = x.cur
+            // Keep the leftmost name for `mark`, which runs after the transform rewrites `b`.
+            let root = b
+            while x.t.kind(root) == .QualifiedName { root = x.t.at(root).a }
+            x.t.nodes[n.to_u64()].d = if x.t.kind(root) == .Identifier { root } else { 0 }
+            return
+        }
+        .ImportDecl => {
+            if a == 0 { return }
+            let only = if x.t.has(a, TYPE_ONLY) { S_TYPE_ONLY } else { 0 }
+            x.up[a.to_u64()] = n
+            x.up[x.t.at(a).b.to_u64()] = n
+            let name = x.t.at(a).a
+            let names = x.t.at(a).b
+            if name != 0 { x.declare(name_of(x.t, name), S_ALIAS | only, a, x.cur, false) }
+            if x.t.kind(names) == .NamespaceImport { x.declare(name_of(x.t, x.t.at(names).a), S_ALIAS | only, names, x.cur, false) }
+            else if names != 0 {
+                for i in 0..x.t.count(x.t.at(names).list) {
+                    let s = x.t.items(x.t.at(names).list)[i]
+                    x.up[s.to_u64()] = n
+                    let more = if x.t.has(s, TYPE_ONLY) { S_TYPE_ONLY } else { 0 }
+                    x.declare(name_of(x.t, x.t.at(s).a), S_ALIAS | only | more, s, x.cur, false)
+                }
+            }
+            return
+        }
+        .ExportDecl => return,
+        .TypeNode | .TypeRef | .Identifier | .String | .Number => return,
+        _ => {}
+    }
+    let _ = op
+    x.bind(a)
+    x.bind(b)
+    x.bind(c)
+    x.bind(d)
+    x.bind(e)
+    if x.t.at(n).mods != 0 { x.bind_list(x.t.at(n).mods) }
+    x.bind_list(list)
+    x.bind_list(params)
+}
+fn Tx.mark_exported(mut x: Tx, v: u32) {
+    let a = x.t.at(v).a
+    if x.t.kind(a) is .ObjectPattern | .ArrayPattern { for e in x.t.items(x.t.at(a).list).to_vec() { x.mark_exported(e) }; return }
+    let s = x.sym_of[v.to_u64()].to_u64()
+    if s != 0 { x.syms[s].flags = x.syms[s].flags | S_EXPORTED | S_SHARED }
+}
+fn Tx.bind_vars(mut x: Tx, l: u32, exported: bool) {
+    let op = x.t.at(l).op
+    let at = x.cur
+    let flags = S_VALUE | S_VAR
+    if op == .KwConst { flags = flags | S_CONST }
+    if !(op is .KwLet | .KwConst | .KwUsing | .KwAwait) {
+        while x.scopes[at.to_u64()].kind == .Block { at = x.scopes[at.to_u64()].parent }
+    }
+    for i in 0..x.t.count(x.t.at(l).list) {
+        let v = x.t.items(x.t.at(l).list)[i]
+        x.bind_name(x.t.at(v).a, flags, at, exported, v)
+        x.up[v.to_u64()] = x.cur
+        x.bind(x.t.at(v).c)
+    }
+}
+fn Tx.bind_enum(mut x: Tx, n: u32) {
+    let a = x.t.at(n).a
+    let list = x.t.at(n).list
+    let is_const = x.t.modified(n, .KwConst)
+    let id = x.declare(name_of(x.t, a), S_VALUE | S_ENUM | (if is_const { S_CONST_ENUM } else { S_FULL }), n, x.cur, x.exported(n))
+    let old = x.open(.Enum, n)
+    x.scopes[x.cur.to_u64()].owner = id
+    for i in 0..x.t.count(list) {
+        let m = x.t.items(list)[i]
+        x.up[m.to_u64()] = n
+        let name = x.prop_name(x.t.at(m).a)
+        if !x.syms[id.to_u64()].members.contains(name) {
+            x.syms.push(Symbol { name: name.clone(), flags: S_VALUE | S_MEMBER, decl: m, owner: id, members: Map.new() })
+            let s = (x.syms.len() - 1).to_u32()
+            x.syms[id.to_u64()].members.insert(move name, s)
+        }
+        x.bind(x.t.at(m).c)
+    }
+    x.close(old)
+}
+fn Tx.bind_module(mut x: Tx, n: u32, exported: bool) {
+    let a = x.t.at(n).a
+    let body = x.t.at(n).b
+    let was = x.ambient
+    if x.t.modified(n, .KwDeclare) { x.ambient = true }
+    let id: u32 = 0
+    if x.t.kind(a) == .Identifier && x.t.at(n).op != .KwGlobal {
+        let flags = match module_state(x.t, n) { 0 => S_NAMESPACE, 1 => S_NAMESPACE | S_VALUE, _ => S_NAMESPACE | S_VALUE | S_FULL }
+        id = x.declare(name_of(x.t, a), flags, n, x.cur, exported)
+    }
+    let old = x.open(.Module, n)
+    x.scopes[x.cur.to_u64()].owner = id
+    if x.t.kind(body) == .ModuleDecl { x.bind_module(body, true) }
+    else if body != 0 { x.bind_list(x.t.at(body).list) }
+    x.close(old)
+    x.ambient = was
+}
+/// The text a property name stands for.
+fn Tx.prop_name(x: Tx, n: u32) -> str {
+    match x.t.kind(n) {
+        .String | .NoSubst => cooked(source_of(x.t, n)),
+        .Number => tsbl.numeric.show_number(tsbl.numeric.read_number(source_of(x.t, n))),
+        .ComputedName => if x.t.kind(x.t.at(n).a) is .String | .NoSubst | .Number { x.prop_name(x.t.at(n).a) } else { "" },
+        _ => name_of(x.t, n),
+    }
+}
+
+/// 0: only types, 1: also const enums, 2: something that runs.
+fn module_state(t: Tree, n: u32) -> u8 {
+    let body = t.at(n).b
+    if body == 0 { return 2 }
+    if t.kind(body) == .ModuleDecl { return module_state(t, body) }
+    let r: u8 = 0
+    for s in t.items(t.at(body).list) {
+        let v = statement_state(t, s, body, 0)
+        if v == 2 { return 2 }
+        r = std.num.max(r, v)
+    }
+    r
+}
+fn statement_state(t: Tree, s: u32, body: u32, depth: u64) -> u8 {
+    match t.kind(s) {
+        .InterfaceDecl | .TypeAliasDecl => 0,
+        .EnumDecl => if t.modified(s, .KwConst) { 1 } else { 2 },
+        .ImportDecl | .ImportEquals => if t.modified(s, .KwExport) { 2 } else { 0 },
+        .ModuleDecl => module_state(t, s),
+        .ExportDecl => {
+            let names = t.at(s).a
+            if t.at(s).b != 0 || t.kind(names) != .NamedExports { return 2 }
+            let r: u8 = 0
+            for e in t.items(t.at(names).list) {
+                let x = if t.at(e).b != 0 { t.at(e).b } else { t.at(e).a }
+                if t.kind(x) != .Identifier || depth > 8 { return 2 }
+                let name = name_of(t, x)
+                let found: i64 = -1
+                for o in t.items(t.at(body).list) {
+                    if !declares(t, o, name) { continue }
+                    found = std.num.max(found, statement_state(t, o, body, depth + 1).to_i64())
+                    if t.kind(o) == .ImportEquals { found = 2 }
+                }
+                if found < 0 || found == 2 { return 2 }
+                r = std.num.max(r, found.to_u8())
+            }
+            r
+        }
+        _ => 2,
+    }
+}
+fn declares(t: Tree, s: u32, name: str) -> bool {
+    let k = t.kind(s)
+    if k == .VariableStmt {
+        for v in t.items(t.at(t.at(s).a).list) { if declares(t, v, name) { return true } }
+        return false
+    }
+    if !(k is .VarDecl | .FunctionDecl | .ClassDecl | .InterfaceDecl | .TypeAliasDecl | .EnumDecl | .ModuleDecl | .ImportEquals) { return false }
+    let a = t.at(s).a
+    t.kind(a) == .Identifier && name_of(t, a) == name
+}
+
+// Lookup
+
+fn Tx.flags(x: Tx, s: u32) -> u32 { if s & FOREIGN != 0 { x.facts.list[(s ^ FOREIGN).to_u64()].flags } else { x.syms[s.to_u64()].flags } }
+/// What `name` means as a value from scope `at`, or with `any` also as a type or namespace.
+fn Tx.lookup(x: Tx, name: str, at: u32, any: bool) -> Hit {
+    let s = at
+    while true {
+        let scope = x.scopes[s.to_u64()]
+        let id = scope.names.lookup(name) ?? 0
+        if id != 0 && (any || x.is_value(id, 0)) { return Hit { sym: id, local: true } }
+        if scope.owner != 0 {
+            let m = x.syms[scope.owner.to_u64()].members.lookup(name) ?? 0
+            if m != 0 && (any || x.is_value(m, 0)) && ((scope.kind == .Module) == (x.flags(m) & S_MEMBER == 0)) { return Hit { sym: m, local: false, scope: s } }
+            let ext = x.syms[scope.owner.to_u64()].ext
+            if ext != 0 && x.flags(scope.owner) & S_ALIAS == 0 {
+                let f = x.facts.member(ext, name) | FOREIGN
+                if f != FOREIGN && (any || x.is_value(f, 0)) && (scope.kind == .Module) == (x.flags(f) & S_MEMBER == 0) { return Hit { sym: f, local: false, scope: s } }
+            }
+        }
+        if s == 0 { break }
+        s = scope.parent
+    }
+    let id = x.facts.globals.lookup(name) ?? 0
+    if id != 0 {
+        let g = x.facts.follow(id, 0)
+        if g != 0 && (any || x.is_value(g | FOREIGN, 0)) { return Hit { sym: g | FOREIGN, local: true } }
+    }
+    Hit { sym: 0, local: false }
+}
+fn Tx.is_value(x: Tx, s: u32, depth: u64) -> bool {
+    let f = x.flags(s)
+    if f & S_VALUE != 0 { return true }
+    if f & S_ALIAS == 0 || f & S_TYPE_ONLY != 0 || s & FOREIGN != 0 { return false }
+    // The import stays, so its name counts even if it's a type.
+    if x.verbatim { return true }
+    let t = x.target(s, depth)
+    t == 0 || x.is_value(t, depth + 1)
+}
+/// Whether it exists at run time: types don't, and const enums only if the options preserve them.
+fn Tx.is_kept(x: Tx, s: u32) -> bool { x.is_real(s, x.preserves) }
+/// Whether using it needs its import. The values of const enums get written in, except in what the file exports.
+fn Tx.is_needed(x: Tx, s: u32) -> bool { x.is_real(s, x.isolated || (x.preserves && x.exporting)) }
+fn Tx.is_real(x: Tx, s: u32, const_enums: bool) -> bool {
+    let f = x.flags(s)
+    if f & S_TYPE_ONLY != 0 && f & S_VALUE == 0 { return false }
+    let t = if f & S_ALIAS != 0 && f & S_VALUE == 0 { x.target(s, 0) } else { s }
+    if t == 0 { return true }
+    let g = x.flags(t)
+    if !x.is_value(t, 0) { return false }
+    if const_enums { return true }
+    if g & S_CONST_ENUM != 0 && g & S_FULL == 0 { return false }
+    g & S_NAMESPACE == 0 || g & (S_FULL | S_VAR) != 0
+}
+/// What an alias stands for, or 0 if it's in another file or missing.
+fn Tx.target(x: Tx, s: u32, depth: u64) -> u32 {
+    if s & FOREIGN != 0 || x.flags(s) & S_ALIAS == 0 || x.flags(s) & S_VALUE != 0 { s } else { x.imported(s, depth) }
+}
+/// Whether an import on its own, without other declarations of the name, is needed at run time.
+fn Tx.import_kept(x: Tx, s: u32) -> bool { x.import_real(s, x.preserves) }
+fn Tx.import_real(x: Tx, s: u32, const_enums: bool) -> bool {
+    if x.flags(s) & S_TYPE_ONLY != 0 { return false }
+    let t = x.imported(s, 0)
+    t == 0 || x.is_real(t, const_enums)
+}
+fn Tx.imported(x: Tx, s: u32, depth: u64) -> u32 {
+    let ext = x.syms[s.to_u64()].ext
+    if ext != 0 { return ext | FOREIGN }
+    let n = x.syms[s.to_u64()].alias
+    if depth > 16 || x.t.kind(n) != .ImportEquals || x.t.kind(x.t.at(n).b) == .ExternalModuleRef { return 0 }
+    let b = x.t.at(n).b
+    // A single name has to be a namespace or enum: anything else is an error, which keeps the import.
+    let r = if x.t.kind(b) == .Identifier { x.space_named(name_of(x.t, b), x.up[n.to_u64()], S_NAMESPACE | S_ENUM | S_ALIAS) } else { x.entity(b, x.up[n.to_u64()], true, depth + 1) }
+    if r == 0 { 0 } else { x.target(r, depth + 1) }
+}
+/// Resolves `A.B.C`.
+fn Tx.entity(x: Tx, n: u32, at: u32, any: bool, depth: u64) -> u32 {
+    if depth > 16 { return 0 }
+    let k = x.t.kind(n)
+    if k == .Identifier {
+        let h = x.lookup(name_of(x.t, n), at, any)
+        return h.sym
+    }
+    let left: u32 = 0
+    let name = ""
+    if k is .QualifiedName | .PropAccess {
+        let right = if k == .PropAccess { x.t.at(n).c } else { x.t.at(n).b }
+        left = x.container(x.t.at(n).a, at, depth)
+        name = name_of(x.t, right)
+    } else if k == .ElemAccess && x.t.kind(x.t.at(n).c) is .String | .NoSubst {
+        left = x.container(x.t.at(n).a, at, depth)
+        if left != 0 && x.flags(left) & S_ENUM == 0 { return 0 }
+        name = x.prop_name(x.t.at(n).c)
+    }
+    if left == 0 { return 0 }
+    if left & FOREIGN != 0 {
+        let m = x.facts.member(left ^ FOREIGN, name)
+        return if m == 0 { 0 } else { m | FOREIGN }
+    }
+    let m = x.syms[left.to_u64()].members.lookup(name) ?? 0
+    let ext = x.syms[left.to_u64()].ext
+    if m == 0 && ext != 0 { m = x.facts.member(ext, name); if m != 0 { m = m | FOREIGN } }
+    m
+}
+/// The nearest `name` from scope `at` with one of the `wanted` meanings.
+fn Tx.space_named(x: Tx, name: str, at: u32, wanted: u32) -> u32 {
+    let from = at
+    while true {
+        let h = x.lookup(name, from, true)
+        if h.sym == 0 { return 0 }
+        if x.flags(h.sym) & wanted != 0 { return h.sym }
+        if from == 0 { return 0 }
+        from = x.scopes[from.to_u64()].parent
+    }
+    0
+}
+fn Tx.container(x: Tx, n: u32, at: u32, depth: u64) -> u32 {
+    let s: u32 = 0
+    if x.t.kind(n) == .Identifier {
+        // The nearest one that can have members, unless a plain value hides it.
+        s = x.space_named(name_of(x.t, n), at, S_NAMESPACE | S_ENUM | S_ALIAS | S_VAR)
+    } else { s = x.entity(n, at, true, depth + 1) }
+    if s == 0 { 0 } else { x.target(s, depth + 1) }
+}
+
+/// Notes that an import is needed at run time.
+fn Tx.mark(mut x: Tx, s: u32) {
+    if s == 0 || x.unmarked || x.flags(s) & S_ALIAS == 0 || x.flags(s) & (S_VALUE | S_SHARED) == S_VALUE || x.syms[s.to_u64()].used || !x.is_needed(s) { return }
+    x.syms[s.to_u64()].used = true
+    let n = x.syms[s.to_u64()].alias
+    if x.t.kind(n) != .ImportEquals { return }
+    let r = x.t.at(n).d
+    if r != 0 { x.mark(x.lookup(name_of(x.t, r), x.up[n.to_u64()], true).sym) }
+}
+
+// Constants
+
+fn number(v: f64) -> Const { Const { kind: 1, num: v } }
+fn Tx.member_value(mut x: Tx, m: u32) -> Const {
+    if !x.values.contains(m) { x.enum_values(x.up[m.to_u64()]) }
+    let v = x.values.lookup(m) ?? Const {}
+    v
+}
+fn Tx.enum_values(mut x: Tx, n: u32) {
+    let next = number(0.0)
+    let at = x.scope_of[n.to_u64()]
+    let plain = x.t.modified(n, .KwDeclare) && !x.t.modified(n, .KwConst)
+    for i in 0..x.t.count(x.t.at(n).list) {
+        let m = x.t.items(x.t.at(n).list)[i]
+        // A member that needs itself is unknown.
+        x.values.insert(m, Const {})
+        let c = x.t.at(m).c
+        let v = if c != 0 { x.eval(c, at, x.t.at(m).pos) } else if plain { Const {} } else { next.clone() }
+        next = if v.kind == 1 { number(v.num + 1.0) } else { Const {} }
+        x.values.insert(m, move v)
+    }
+}
+/// Evaluates a constant expression used at `pos`.
+fn Tx.eval(mut x: Tx, n: u32, at: u32, pos: i64) -> Const {
+    let a = x.t.at(n).a
+    let b = x.t.at(n).b
+    let c = x.t.at(n).c
+    let op = x.t.at(n).op
+    match x.t.kind(n) {
+        .Paren => x.eval(a, at, pos),
+        .Number => number(tsbl.numeric.read_number(source_of(x.t, n))),
+        .String | .NoSubst => Const { kind: 2, text: cooked(source_of(x.t, n)), stringy: true },
+        .Prefix => {
+            let v = x.eval(a, at, pos)
+            if v.kind != 1 { return Const {} }
+            match op { .Plus => v, .Minus => number(-v.num), .Tilde => number(-(tsbl.numeric.to_int32(v.num).to_f64()) - 1.0), _ => Const {} }
+        }
+        .Binary => {
+            let l = x.eval(a, at, pos)
+            let r = x.eval(c, at, pos)
+            let stringy = op == .Plus && (l.stringy || r.stringy)
+            if l.kind == 1 && r.kind == 1 {
+                let operator: tsbl.numeric.Operator = match op {
+                    .Plus => .Plus,
+                    .Minus => .Minus,
+                    .Star => .Star,
+                    .Slash => .Slash,
+                    .Percent => .Percent,
+                    .StarStar => .StarStar,
+                    .Bar => .Bar,
+                    .Amp => .Amp,
+                    .Caret => .Caret,
+                    .Shl => .Shl,
+                    .Ushr => .Ushr,
+                    .Shr => .Shr,
+                    _ => return Const { stringy },
+                }
+                return Const { stringy, ..number(tsbl.numeric.fold(operator, l.num, r.num)) }
+            }
+            if l.kind != 0 && r.kind != 0 && op == .Plus { return Const { kind: 2, text: "${l.show()}${r.show()}", stringy } }
+            Const { stringy }
+        }
+        .Template => {
+            let s = cooked(source_of(x.t, a))
+            for i in 0..x.t.count(x.t.at(n).list) {
+                let span = x.t.items(x.t.at(n).list)[i]
+                let v = x.eval(x.t.at(span).a, at, pos)
+                if v.kind == 0 { return Const { stringy: true } }
+                s = "$s${v.show()}${cooked(source_of(x.t, x.t.at(span).b))}"
+            }
+            Const { kind: 2, text: s, stringy: true }
+        }
+        .Identifier | .PropAccess | .ElemAccess => {
+            let _ = b
+            let s = x.entity(n, at, false, 0)
+            if s == 0 {
+                if x.t.kind(n) == .Identifier {
+                    let name = name_of(x.t, n)
+                    let zero: f64 = 0.0
+                    if name == "Infinity" { return number(1.0 / zero) }
+                    if name == "NaN" { return number(zero / zero) }
+                }
+                return Const {}
+            }
+            s = x.target(s, 0)
+            if s == 0 { return Const {} }
+            if s & FOREIGN != 0 { return x.facts.list[(s ^ FOREIGN).to_u64()].value.clone() }
+            let decl = x.syms[s.to_u64()].decl
+            let f = x.flags(s)
+            if f & S_MEMBER != 0 {
+                if pos >= 0 && x.t.at(decl).pos > pos { return number(0.0) }
+                return x.member_value(decl)
+            }
+            if f & S_CONST != 0 && x.t.kind(decl) == .VarDecl && x.t.at(decl).d == 0 && x.t.at(decl).c != 0 && (pos < 0 || x.t.at(decl).pos < pos) {
+                return x.eval(x.t.at(decl).c, x.up[decl.to_u64()], x.t.at(decl).pos)
+            }
+            Const {}
+        }
+        _ => Const {},
+    }
+}
+fn Const.show(c: Const) -> str { if c.kind == 1 { tsbl.numeric.show_number(c.num) } else { c.text.clone() } }
+
+/// Rewrites numbers the way upstream prints them: `012` as `10`, `0b101n` as `5n`.
+fn plain_number(s: str) -> str {
+    if !s.ends_with("n") { return tsbl.numeric.show_number(tsbl.numeric.read_number(s)) }
+    let t = s.replace("_", "")
+    if t.len() < 3 || !(t.byte(1) is 'b' | 'B' | 'o' | 'O') { return if t.lower() == "0xn" { "0x0n" } else { t.lower() } }
+    let base: u32 = if t.byte(1) is 'b' | 'B' { 2 } else { 8 }
+    // Decimal digits, lowest first.
+    let digits: Vec<u32> = [0]
+    for i in 2..t.len() - 1 {
+        let carry = tsbl.scan.emit_hex_digit(t.byte(i))
+        for j in 0..digits.len() {
+            let v = digits[j] * base + carry
+            digits[j] = v % 10
+            carry = v / 10
+        }
+        if carry > 0 { digits.push(carry) }
+    }
+    let out = "n"
+    for d in digits { out = "$d$out" }
+    out
+}
+/// Whether a number has a `_` that isn't between two digits. Upstream then prints the value instead of the source.
+fn has_bad_separator(s: str) -> bool {
+    if !s.contains("_") || (s.len() > 1 && s.byte(0) == '0' && s.byte(1) is 'x' | 'X' | 'b' | 'B' | 'o' | 'O') { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != '_' { continue }
+        if i == 0 || i + 1 == s.len() { return true }
+        for c in [s.byte(i - 1), s.byte(i + 1)] { if c < '0' || c > '9' { return true } }
+    }
+    s.byte(0) == '0' && s.byte(1) == '_'
+}
+fn separated_number(s: str) -> str {
+    let t = s.replace("_", "")
+    while t.len() > 1 && t.byte(t.len() - 1) is 'e' | 'E' | '+' | '-' { t = t[0..t.len() - 1].clone() }
+    tsbl.numeric.show_number(tsbl.numeric.read_number(t))
+}
+
+
+fn cooked(s: str) -> str { tsbl.scan.cooked(s) }
+
+/// A double-quoted literal, with everything outside ASCII escaped.
+fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    out.push_byte('"')
+    for c in s.chars() {
+        let code: u32 = c
+        if code == '"' || code == '\\' { out.push_byte('\\'); out.push_byte(code.to_u8()) }
+        else if code == '\n' { out.push_str("\\n") } else if code == '\r' { out.push_str("\\r") } else if code == '\t' { out.push_str("\\t") }
+        else if code == 8 { out.push_str("\\b") } else if code == 11 { out.push_str("\\v") } else if code == 12 { out.push_str("\\f") }
+        else if code == 0 { out.push_str("\\0") }
+        else if code >= 32 && code < 127 { out.push_byte(code.to_u8()) }
+        else {
+            let units: Vec<u32> = if code >= 0x10000 { [0xD800 + (code - 0x10000) / 1024, 0xDC00 + (code - 0x10000) % 1024] } else { [code] }
+            for u in units {
+                out.push_str("\\u")
+                for shift in [12u32, 8u32, 4u32, 0u32] { out.push_byte(hex.byte(((u >> shift) & 15).to_u64())) }
+            }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}

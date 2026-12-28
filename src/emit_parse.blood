@@ -1,0 +1,1620 @@
+/// The syntax tree and parser behind the emitter, ported from TypeScript 7.1.2's `internal/parser`.
+/// It recovers from errors like upstream. Types are read and mostly dropped, because nothing prints them.
+namespace tsbl.emit
+
+const OPTIONAL_CHAIN: u32 = 1
+const MULTILINE: u32 = 2
+const MISSING: u32 = 4
+const TYPE_ONLY: u32 = 8
+const EXPORT_EQUALS: u32 = 16
+const UNTERMINATED: u32 = 32
+/// Set by the transform: see `emit_print.blood`.
+const NO_LEADING: u32 = 64
+const NO_TRAILING: u32 = 128
+const NO_NESTED: u32 = 256
+const NEW_LINE: u32 = 512
+/// Made by the transform: `pos` and `end` only say whose comments to print.
+const GENERATED: u32 = 1024
+/// Has a place in the source, but isn't a node that was parsed there.
+const FRESH: u32 = 2048
+const SINGLE_LINE: u32 = 4096
+/// Written directly inside parentheses.
+const IN_PAREN: u32 = 8192
+/// The transform changed it or something in it. The parser sets it where it drops types.
+const UPDATED: u32 = 16384
+/// Its neighbor in a list comes from elsewhere in the source, so their lines don't compare.
+const APART: u32 = 32768
+/// A class behind other expressions on lines of their own, which is indented once more.
+const INDENTED: u32 = 524288
+
+/// One node. `pos` includes leading trivia, as upstream, and is -1 for nodes the transform makes.
+/// Child 0 means none. What the children mean depends on `kind`:
+/// - functions: `a` name, `b` `*` or `=>`, `c` body, `d` return type, `e` `?`, `params`, `mods`
+/// - parameters, variables, properties, binding elements: `a` name, `b` `...`, `c` initializer,
+///   `d` type (the property name in a binding element), `e` `?` or `!`
+/// - classes: `a` name, `params` heritage clauses, `list` members
+/// - `a ? c : e`: `b` and `d` are the tokens; binary: `a op c` with token `b`
+/// - `a.c`, `a[c]`, `a()`: `b` is the `?.` token
+/// - statements: children in source order
+/// - types: only what `emit_metadata.blood` reads. In a `TypeRef`, `a` is the name and `list` the type arguments.
+///   In a `TypeNode`, `op` is the first token or the operator, `a` the operand, and `list` the parts of `|` and `&`.
+///   `A extends B ? C : D` has `KwExtends` with `a` for `C` and `b` for `D`, and `A[]` has `OpenBracket`
+struct Node {
+    kind: K
+    op: K = .Unknown
+    flags: u32 = 0
+    pos: i64 = -1
+    end: i64 = -1
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    d: u32 = 0
+    e: u32 = 0
+    list: u32 = 0
+    params: u32 = 0
+    mods: u32 = 0
+    /// A comment printed after the node.
+    note: str = ""
+    text: str = ""
+}
+
+/// `last` is where the last parsed item ends, once the transform changes the list.
+struct List { pos: i64 = -1, end: i64 = -1, nodes: Vec<u32> = [], missing: bool = false, last: i64 = -1 }
+
+/// Nodes and lists by index. Index 0 of each is the absent one.
+struct Tree { crlf: bool = false, src: str, nodes: Vec<Node>, lists: Vec<List>, helpers: Vec<u32> = [] }
+
+fn Tree.add(mut t: Tree, move n: Node) -> u32 { t.nodes.push(move n); (t.nodes.len() - 1).to_u32() }
+fn Tree.add_list(mut t: Tree, move l: List) -> u32 { t.lists.push(move l); (t.lists.len() - 1).to_u32() }
+@inline fn Tree.kind(t: Tree, n: u32) -> K { t.nodes[n.to_u64()].kind }
+@inline fn Tree.at(t: Tree, n: u32) -> view Node { t.nodes[n.to_u64()] }
+@inline fn Tree.items(t: Tree, l: u32) -> [u32] { t.lists[l.to_u64()].nodes.view_of() }
+fn Tree.count(t: Tree, l: u32) -> u64 { t.lists[l.to_u64()].nodes.len() }
+fn Tree.has(t: Tree, n: u32, flag: u32) -> bool { t.nodes[n.to_u64()].flags & flag != 0 }
+fn Tree.flag(mut t: Tree, n: u32, flag: u32) { t.nodes[n.to_u64()].flags = t.nodes[n.to_u64()].flags | flag }
+/// Whether the modifier list has `k`.
+fn Tree.modified(t: Tree, n: u32, k: K) -> bool {
+    for m in t.items(t.at(n).mods) { if t.kind(m) == k { return true } }
+    false
+}
+
+@derive(Copy, Eq)
+enum Ctx {
+    SourceElements, BlockStatements, SwitchClauses, SwitchStatements, TypeMembers, ClassMembers, EnumMembers,
+    HeritageElement, Variables, ObjectBinding, ArrayBinding, Arguments, ObjectMembers, JsxAttributes, JsxChildren,
+    ArrayMembers, Parameters, TypeParameters, TypeArguments, TupleTypes, HeritageClauses, ImportOrExport, Attributes,
+}
+
+const NO_IN: u32 = 1
+const YIELD: u32 = 2
+const DECORATOR: u32 = 4
+const AWAIT: u32 = 8
+const NO_COND: u32 = 16
+/// Not a context flag: the arrow body's `{` can be missing.
+const NO_BRACE: u32 = 32
+const TYPE_SIG: u32 = 64
+
+struct Parser {
+    t: Tree
+    c: tsbl.scan.EmitCursor = tsbl.scan.EmitCursor {}
+    jsx: bool
+    /// JavaScript has no type arguments: `a < b > (c)` compares.
+    js: bool = false
+    ctx: u32 = 0
+    stack: Vec<Ctx> = []
+    /// Positions where a parenthesized arrow function was tried and ruled out.
+    not_arrow: Set<u64>
+    saw_await: bool = false
+    import_meta: bool = false
+    /// Where the last dropped type arguments or parameters start.
+    typed_at: i64 = -1
+}
+
+struct Parsed { tree: Tree, root: u32, errors: u64, module: bool }
+
+fn parse(source: str, jsx: bool) -> Parsed { parse_as(source, Reading { jsx }) }
+/// What a file is read as.
+@derive(Copy)
+struct Reading {
+    jsx: bool = false
+    js: bool = false
+    /// A JSX tag makes the file a module, as it does if the JSX runtime gets imported.
+    tags: bool = false
+}
+fn parse_as(source: str, how: Reading) -> Parsed {
+    let t = Tree { src: source.clone(), nodes: [], lists: [] }
+    t.nodes.push(Node { kind: .Unknown })
+    t.lists.push(List {})
+    let p = Parser { t: move t, jsx: how.jsx, js: how.js, not_arrow: Set.new() }
+    p.next()
+    let pos = p.pos()
+    let awaits: Vec<bool> = []
+    let nodes: Vec<u32> = []
+    p.stack.push(.SourceElements)
+    while !p.list_end(.SourceElements) {
+        if p.list_element(.SourceElements, false) {
+            p.saw_await = false
+            nodes.push(p.statement())
+            awaits.push(p.saw_await)
+            continue
+        }
+        if p.abort_list(.SourceElements) { break }
+    }
+    p.stack.clear()
+    let end = p.pos()
+    let module = p.import_meta
+    for s in nodes { if module_indicator(p.t, s) || (how.tags && !module && has_jsx(p.t, s)) { module = true } }
+    let reparse = false
+    for w in awaits { if w { reparse = true } }
+    let errors = p.c.errors
+    if module && reparse { nodes = p.reparse_awaits(nodes, awaits) }
+    let eof = p.t.add(Node { kind: .Eof, pos: end, end: p.t.src.len().to_i64() })
+    let list = p.t.add_list(List { pos, end, nodes: move nodes })
+    let root = p.t.add(Node { kind: .SourceFile, pos, end: p.t.src.len().to_i64(), a: eof, list })
+    let Parser { t: tree, .. } = move p
+    Parsed { tree: move tree, root, errors, module }
+}
+
+fn module_indicator(t: Tree, s: u32) -> bool {
+    let n = t.at(s)
+    if t.modified(s, .KwExport) { return true }
+    if n.kind == .ImportEquals { return t.kind(n.b) == .ExternalModuleRef }
+    n.kind is .ImportDecl | .ExportAssign | .ExportDecl
+}
+
+/// Parses the statements with a top-level `await` name again, now as an `await` expression.
+fn Parser.reparse_awaits(mut p: Parser, old: Vec<u32>, awaits: Vec<bool>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < old.len() {
+        if !awaits[i] { out.push(old[i]); i += 1; continue }
+        // A run of such statements ends where the old and new statements next line up.
+        let last = i
+        while last + 1 < old.len() && awaits[last + 1] { last += 1 }
+        p.ctx = p.ctx | AWAIT
+        p.c = tsbl.scan.EmitCursor { pos: p.t.at(old[i]).pos.to_u64() }
+        p.next()
+        // The second pass parses individual statements outside the source
+        // list. Its recovery set consists only of lists entered below.
+        while p.c.kind != .Eof {
+            let start = p.pos()
+            let s = p.statement()
+            out.push(s)
+            if start == p.pos() { p.next() }
+            let e = p.t.at(s).end
+            if last + 1 < old.len() {
+                if e == p.t.at(old[last]).end { break }
+                if e > p.t.at(old[last]).end {
+                    // Once recovery crosses the previous boundary, consume
+                    // through the next await span, or EOF if it was the last.
+                    while last + 1 < old.len() && !awaits[last + 1] { last += 1 }
+                    while last + 1 < old.len() && awaits[last + 1] { last += 1 }
+                }
+            }
+        }
+        p.stack.clear()
+        p.ctx = 0
+        i = last + 1
+    }
+    out
+}
+
+// Tokens
+
+fn Parser.next(mut p: Parser) -> K { p.c = tsbl.scan.emit_next(p.t.src, p.c, p.jsx); p.c.kind }
+fn Parser.pos(p: Parser) -> i64 { p.c.full.to_i64() }
+fn Parser.text(p: Parser) -> str { tsbl.scan.emit_token_text(p.t.src, p.c) }
+fn Parser.error(mut p: Parser) { p.c.errors += 1 }
+fn Parser.look(mut p: Parser, f: (mut Parser) -> bool) -> bool {
+    let c = p.c
+    let r = f(mut p)
+    p.c = c
+    r
+}
+fn Parser.in_ctx(p: Parser, flag: u32) -> bool { p.ctx & flag != 0 }
+/// Changes context flags and returns the old ones, to restore.
+fn Parser.set(mut p: Parser, flags: u32, on: bool) -> u32 {
+    let old = p.ctx
+    p.ctx = if on { old | flags } else { old & (0xFFFFFFFF ^ flags) }
+    old
+}
+fn Parser.within(mut p: Parser, flags: u32, on: bool, f: (mut Parser) -> u32) -> u32 {
+    let old = p.set(flags, on)
+    let r = f(mut p)
+    p.ctx = old
+    r
+}
+fn Parser.eat(mut p: Parser, k: K) -> bool {
+    if p.c.kind != k { return false }
+    p.next()
+    true
+}
+fn Parser.expect(mut p: Parser, k: K) -> bool {
+    if p.eat(k) { return true }
+    p.error()
+    false
+}
+fn Parser.token(mut p: Parser) -> u32 {
+    let kind = p.c.kind
+    let pos = p.pos()
+    p.next()
+    p.fin(Node { kind, pos })
+}
+fn Parser.opt_token(mut p: Parser, k: K) -> u32 { if p.c.kind == k { p.token() } else { 0 } }
+fn Parser.expect_token(mut p: Parser, k: K) -> u32 {
+    if p.c.kind == k { return p.token() }
+    p.error()
+    let pos = p.pos()
+    p.fin(Node { kind: k, pos })
+}
+/// Adds a node that ends where the last token did.
+fn Parser.fin(mut p: Parser, move n: Node) -> u32 {
+    n.end = p.pos()
+    if p.typed_at >= n.pos && n.pos >= 0 { n.flags = n.flags | UPDATED }
+    p.t.add(move n)
+}
+fn Parser.can_semi(p: Parser) -> bool { p.c.kind is .Semi | .CloseBrace | .Eof || p.c.newline }
+fn Parser.try_semi(mut p: Parser) -> bool {
+    if !p.can_semi() { return false }
+    p.eat(.Semi)
+    true
+}
+fn Parser.semi(mut p: Parser) { if !p.try_semi() { p.error() } }
+
+// Lists
+
+fn Parser.elements(mut p: Parser, kind: Ctx, f: (mut Parser) -> u32) -> u32 {
+    let pos = p.pos()
+    let nodes: Vec<u32> = []
+    p.stack.push(kind)
+    while !p.list_end(kind) {
+        if p.list_element(kind, false) { nodes.push(f(mut p)); continue }
+        if p.abort_list(kind) { break }
+    }
+    p.stack.truncate(p.stack.len() - 1)
+    p.t.add_list(List { pos, end: p.pos(), nodes: move nodes })
+}
+
+/// A comma-separated list, or 0 if `f` gives up on an element.
+fn Parser.delimited(mut p: Parser, kind: Ctx, f: (mut Parser) -> u32) -> u32 {
+    let pos = p.pos()
+    let nodes: Vec<u32> = []
+    p.stack.push(kind)
+    while true {
+        if p.list_element(kind, false) {
+            let start = p.pos()
+            let n = f(mut p)
+            if n == 0 { p.stack.truncate(p.stack.len() - 1); return 0 }
+            nodes.push(n)
+            if p.eat(.Comma) { continue }
+            if p.list_end(kind) { break }
+            p.expect(.Comma)
+            if kind is .ObjectMembers | .Attributes && p.c.kind == .Semi && !p.c.newline { p.next() }
+            if start == p.pos() { p.next() }
+            continue
+        }
+        if p.list_end(kind) { break }
+        if p.abort_list(kind) { break }
+    }
+    p.stack.truncate(p.stack.len() - 1)
+    p.t.add_list(List { pos, end: p.pos(), nodes: move nodes })
+}
+fn Parser.bracketed(mut p: Parser, kind: Ctx, f: (mut Parser) -> u32, open: K, close: K) -> u32 {
+    if !p.expect(open) { return p.missing_list() }
+    let l = p.delimited(kind, f)
+    p.expect(close)
+    l
+}
+fn Parser.missing_list(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.t.add_list(List { pos, end: pos, missing: true })
+}
+fn Parser.one(mut p: Parser, n: u32) -> u32 {
+    let pos = p.t.at(n).pos
+    let end = p.t.at(n).end
+    p.t.add_list(List { pos, end, nodes: [n] })
+}
+fn Parser.abort_list(mut p: Parser, kind: Ctx) -> bool {
+    p.error()
+    let i: u64 = 0
+    while i < p.stack.len() {
+        let k = p.stack[i]
+        if p.list_element(k, true) || p.list_end(k) { return true }
+        i += 1
+    }
+    p.next()
+    false
+}
+fn Parser.list_element(mut p: Parser, kind: Ctx, recovering: bool) -> bool {
+    let k = p.c.kind
+    match kind {
+        .SourceElements | .BlockStatements | .SwitchStatements => !(k == .Semi && recovering) && p.starts_statement(),
+        .SwitchClauses => k is .KwCase | .KwDefault,
+        .TypeMembers => p.look(Parser.type_member_start),
+        .ClassMembers => p.look(Parser.class_member_start) || (k == .Semi && !recovering),
+        .EnumMembers => k == .OpenBracket || p.literal_name(),
+        .ObjectMembers => k is .OpenBracket | .Star | .DotDotDot | .Dot || p.literal_name(),
+        .ObjectBinding => k is .OpenBracket | .DotDotDot || p.literal_name(),
+        .Attributes => k.is_name() || k == .String,
+        .HeritageElement => {
+            if k == .OpenBrace { return p.look(Parser.heritage_object) }
+            if recovering { return p.is_id() && !p.heritage_keyword() }
+            p.starts_lhs() && !p.heritage_keyword()
+        }
+        .Variables => p.starts_binding(),
+        .ArrayBinding => k is .Comma | .DotDotDot || p.starts_binding(),
+        .TypeParameters => k is .KwIn | .KwConst || p.is_id(),
+        .ArrayMembers => k is .Comma | .Dot | .DotDotDot || p.starts_expr(),
+        .Arguments => k == .DotDotDot || p.starts_expr(),
+        .Parameters => p.starts_param(),
+        .TypeArguments | .TupleTypes => k == .Comma || p.starts_type(false),
+        .HeritageClauses => k is .KwExtends | .KwImplements,
+        .ImportOrExport => {
+            if k == .KwFrom && p.look(Parser.next_string) { return false }
+            k == .String || k.is_name()
+        }
+        .JsxAttributes => k.is_name() || k == .OpenBrace,
+        .JsxChildren => true,
+    }
+}
+fn Parser.list_end(mut p: Parser, kind: Ctx) -> bool {
+    let k = p.c.kind
+    if k == .Eof { return true }
+    match kind {
+        .SourceElements => false,
+        .BlockStatements | .SwitchClauses | .TypeMembers | .ClassMembers | .EnumMembers | .ObjectMembers
+            | .ObjectBinding | .ImportOrExport | .Attributes => k == .CloseBrace,
+        .SwitchStatements => k is .CloseBrace | .KwCase | .KwDefault,
+        .HeritageElement => k is .OpenBrace | .KwExtends | .KwImplements,
+        .Variables => p.can_semi() || k is .KwIn | .KwOf | .Arrow,
+        .TypeParameters => k is .Gt | .OpenParen | .OpenBrace | .KwExtends | .KwImplements,
+        .Arguments => k is .CloseParen | .Semi,
+        .ArrayMembers | .TupleTypes | .ArrayBinding => k == .CloseBracket,
+        .Parameters => k is .CloseParen | .CloseBracket,
+        .TypeArguments => k != .Comma,
+        .HeritageClauses => k is .OpenBrace | .CloseBrace,
+        .JsxAttributes => k is .Gt | .Slash,
+        .JsxChildren => k == .Lt && p.look(Parser.next_slash),
+    }
+}
+
+// Lookahead. Each `next_*` moves, so call it through `look`.
+
+fn Parser.next_string(mut p: Parser) -> bool { p.next() == .String }
+fn Parser.next_slash(mut p: Parser) -> bool { p.next() == .Slash }
+fn Parser.next_dot(mut p: Parser) -> bool { p.next() == .Dot }
+fn Parser.next_not_dot(mut p: Parser) -> bool { p.next() != .Dot }
+fn Parser.next_new(mut p: Parser) -> bool { p.next() == .KwNew }
+fn Parser.next_open_brace(mut p: Parser) -> bool { p.next() == .OpenBrace }
+fn Parser.next_open_paren(mut p: Parser) -> bool { p.next() == .OpenParen }
+fn Parser.next_paren_or_lt(mut p: Parser) -> bool { p.next() is .OpenParen | .Lt }
+fn Parser.next_paren_lt_dot(mut p: Parser) -> bool { p.next() is .OpenParen | .Lt | .Dot }
+fn Parser.next_name(mut p: Parser) -> bool { p.next().is_name() }
+fn Parser.next_name_or_gt(mut p: Parser) -> bool { let k = p.next(); k.is_name() || k == .Gt }
+fn Parser.next_name_same_line(mut p: Parser) -> bool { p.next().is_name() && !p.c.newline }
+fn Parser.next_operand_same_line(mut p: Parser) -> bool {
+    let k = p.next()
+    (k.is_name() || k is .Number | .BigInt | .String) && !p.c.newline
+}
+fn Parser.next_class_same_line(mut p: Parser) -> bool { p.next() == .KwClass && !p.c.newline }
+fn Parser.next_function_same_line(mut p: Parser) -> bool { p.next() == .KwFunction && !p.c.newline }
+fn Parser.next_id(mut p: Parser) -> bool { p.next(); p.is_id() }
+fn Parser.next_id_same_line(mut p: Parser) -> bool { p.next(); p.is_id() && !p.c.newline }
+fn Parser.next_id_or_string_same_line(mut p: Parser) -> bool { p.next(); (p.is_id() || p.c.kind == .String) && !p.c.newline }
+fn Parser.next_starts_expr(mut p: Parser) -> bool { p.next(); p.starts_expr() }
+fn Parser.next_starts_type(mut p: Parser) -> bool { p.next(); p.starts_type(false) }
+fn Parser.next_number(mut p: Parser) -> bool { p.next() is .Number | .BigInt }
+fn Parser.next_binding(mut p: Parser) -> bool { p.next(); p.is_binding_id() || p.c.kind is .OpenBrace | .OpenBracket }
+fn Parser.next_eq_semi_colon(mut p: Parser) -> bool { p.next() is .Eq | .Semi | .Colon }
+fn Parser.next_using_binding(mut p: Parser) -> bool {
+    p.next()
+    (p.is_binding_id() || p.c.kind == .OpenBrace) && !p.c.newline
+}
+fn Parser.next_using_binding_not_of(mut p: Parser) -> bool {
+    p.next()
+    if p.c.kind == .KwOf { return p.look(Parser.next_eq_semi_colon) }
+    (p.is_binding_id() || p.c.kind == .OpenBrace) && !p.c.newline
+}
+fn Parser.next_await_using(mut p: Parser) -> bool { p.next() == .KwUsing && p.next_using_binding() }
+fn Parser.next_id_close_paren(mut p: Parser) -> bool { p.next_id() && p.next() == .CloseParen }
+fn Parser.next_from_or_eq(mut p: Parser) -> bool { p.next() is .KwFrom | .Eq }
+fn Parser.next_optional_chain(mut p: Parser) -> bool {
+    let k = p.next()
+    k.is_name() || k is .OpenBracket | .NoSubst | .TemplateHead
+}
+fn Parser.heritage_object(mut p: Parser) -> bool {
+    if p.next() == .CloseBrace { return p.next() is .Comma | .OpenBrace | .KwExtends | .KwImplements }
+    true
+}
+fn Parser.heritage_keyword(mut p: Parser) -> bool { p.c.kind is .KwExtends | .KwImplements && p.look(Parser.next_starts_expr) }
+
+fn Parser.is_id(p: Parser) -> bool {
+    let k = p.c.kind
+    if k == .Identifier { return true }
+    if (k == .KwYield && p.in_ctx(YIELD)) || (k == .KwAwait && p.in_ctx(AWAIT)) { return false }
+    k.is_soft()
+}
+fn Parser.is_binding_id(p: Parser) -> bool { p.c.kind == .Identifier || p.c.kind.is_soft() }
+fn Parser.literal_name(p: Parser) -> bool { p.c.kind.is_name() || p.c.kind is .String | .Number | .BigInt }
+fn Parser.starts_binding(p: Parser) -> bool { p.c.kind is .OpenBrace | .OpenBracket | .PrivateIdentifier || p.is_binding_id() }
+fn Parser.starts_param(mut p: Parser) -> bool {
+    p.c.kind == .DotDotDot || p.starts_binding() || p.c.kind.is_modifier() || p.c.kind == .At || p.starts_type(true)
+}
+fn Parser.starts_lhs(mut p: Parser) -> bool {
+    let k = p.c.kind
+    if k is .KwThis | .KwSuper | .KwNull | .KwTrue | .KwFalse | .Number | .BigInt | .String | .NoSubst | .TemplateHead
+        | .OpenParen | .OpenBracket | .OpenBrace | .KwFunction | .KwClass | .KwNew | .Slash | .SlashEq | .Identifier { return true }
+    if k == .KwImport { return p.look(Parser.next_paren_lt_dot) }
+    p.is_id()
+}
+fn Parser.starts_expr(mut p: Parser) -> bool {
+    if p.starts_lhs() { return true }
+    if p.c.kind is .Plus | .Minus | .Tilde | .Bang | .KwDelete | .KwTypeof | .KwVoid | .PlusPlus | .MinusMinus | .Lt
+        | .KwAwait | .KwYield | .PrivateIdentifier | .At { return true }
+    p.is_binary_op() || p.is_id()
+}
+fn Parser.is_binary_op(p: Parser) -> bool {
+    if p.in_ctx(NO_IN) && p.c.kind == .KwIn { return false }
+    binary_prec(p.c.kind) >= 0
+}
+fn Parser.starts_type(mut p: Parser, in_param: bool) -> bool {
+    let k = p.c.kind
+    if k is .KwAny | .KwUnknown | .KwString | .KwNumber | .KwBigint | .KwBoolean | .KwReadonly | .KwSymbol | .KwUnique
+        | .KwVoid | .KwUndefined | .KwNull | .KwThis | .KwTypeof | .KwNever | .OpenBrace | .OpenBracket | .Lt | .Bar
+        | .Amp | .KwNew | .String | .Number | .BigInt | .KwTrue | .KwFalse | .KwObject | .Star | .Question | .Bang
+        | .DotDotDot | .KwInfer | .KwImport | .KwAsserts | .NoSubst | .TemplateHead { return true }
+    if k == .KwFunction { return !in_param }
+    if k == .Minus { return !in_param && p.look(Parser.next_number) }
+    if k == .OpenParen { return !in_param && p.look(Parser.next_paren_type) }
+    p.is_id()
+}
+fn Parser.next_paren_type(mut p: Parser) -> bool { p.next() == .CloseParen || p.starts_param() || p.starts_type(false) }
+fn Parser.starts_statement(mut p: Parser) -> bool {
+    let k = p.c.kind
+    if k is .At | .Semi | .OpenBrace | .KwVar | .KwLet | .KwUsing | .KwFunction | .KwClass | .KwEnum | .KwIf | .KwDo
+        | .KwWhile | .KwFor | .KwContinue | .KwBreak | .KwReturn | .KwWith | .KwSwitch | .KwThrow | .KwTry
+        | .KwDebugger | .KwCatch | .KwFinally | .KwAsync | .KwDeclare | .KwInterface | .KwModule | .KwNamespace
+        | .KwType | .KwGlobal | .KwDefer | .KwSource { return true }
+    if k == .KwImport { return p.look(Parser.declaration_start) || p.look(Parser.next_paren_lt_dot) }
+    if k is .KwConst | .KwExport { return p.look(Parser.declaration_start) }
+    if k is .KwAccessor | .KwPublic | .KwPrivate | .KwProtected | .KwStatic | .KwReadonly {
+        return p.look(Parser.declaration_start) || !p.look(Parser.next_name_same_line)
+    }
+    p.starts_expr()
+}
+fn Parser.declaration_start(mut p: Parser) -> bool {
+    while true {
+        let k = p.c.kind
+        if k is .KwVar | .KwLet | .KwConst | .KwFunction | .KwClass | .KwEnum { return true }
+        if k == .KwUsing { return p.look(Parser.next_using_binding) }
+        if k == .KwAwait { return p.look(Parser.next_await_using) }
+        if k is .KwInterface | .KwType | .KwDefer | .KwSource { return p.next_id_same_line() }
+        if k is .KwModule | .KwNamespace { return p.next_id_or_string_same_line() }
+        if k is .KwAbstract | .KwAccessor | .KwAsync | .KwDeclare | .KwPrivate | .KwProtected | .KwPublic | .KwReadonly {
+            p.next()
+            if p.c.newline { return false }
+            if k == .KwDeclare && p.c.kind == .KwType { return true }
+            continue
+        }
+        if k == .KwGlobal { return p.next() is .OpenBrace | .Identifier | .KwExport }
+        if k == .KwImport { return p.next() is .String | .Star | .OpenBrace || p.c.kind.is_name() }
+        if k == .KwExport {
+            p.next()
+            if p.c.kind is .Eq | .Star | .OpenBrace | .KwDefault | .KwAs | .At { return true }
+            if p.c.kind == .KwType {
+                p.next()
+                return p.c.kind is .Star | .OpenBrace || (p.is_id() && !p.c.newline)
+            }
+            continue
+        }
+        if k == .KwStatic { p.next(); continue }
+        return false
+    }
+    false
+}
+fn Parser.type_member_start(mut p: Parser) -> bool {
+    if p.c.kind is .OpenParen | .Lt | .KwGet | .KwSet { return true }
+    let name = false
+    while p.c.kind.is_modifier() { name = true; p.next() }
+    if p.c.kind == .OpenBracket { return true }
+    if p.literal_name() { name = true; p.next() }
+    name && (p.c.kind is .OpenParen | .Lt | .Question | .Colon | .Comma || p.can_semi())
+}
+fn Parser.class_member_start(mut p: Parser) -> bool {
+    if p.c.kind == .At { return true }
+    let name: K = .Unknown
+    while p.c.kind.is_modifier() {
+        name = p.c.kind
+        if name is .KwPublic | .KwPrivate | .KwProtected | .KwReadonly | .KwStatic | .KwOverride | .KwAccessor { return true }
+        p.next()
+    }
+    if p.c.kind == .Star { return true }
+    if p.literal_name() || p.c.kind == .PrivateIdentifier { name = p.c.kind; p.next() }
+    if p.c.kind == .OpenBracket { return true }
+    if name == .Unknown { return false }
+    if !name.is_keyword() || name is .KwSet | .KwGet { return true }
+    p.c.kind is .OpenParen | .Lt | .Bang | .Colon | .Eq | .Question || p.can_semi()
+}
+
+// Names
+
+fn Parser.missing_id(mut p: Parser) -> u32 { let pos = p.pos(); p.missing_id_at(pos) }
+fn Parser.missing_id_at(mut p: Parser, pos: i64) -> u32 { p.t.add(Node { kind: .Identifier, pos, end: pos, flags: MISSING }) }
+fn Parser.make_id(mut p: Parser, ok: bool) -> u32 {
+    if !ok && p.c.kind != .PrivateIdentifier { p.error(); return p.missing_id() }
+    if !ok { p.error() }
+    let pos = p.pos()
+    let text = p.text()
+    if text == "await" { p.saw_await = true }
+    p.next()
+    p.fin(Node { kind: .Identifier, pos, text: move text })
+}
+fn Parser.id(mut p: Parser) -> u32 { let ok = p.is_id(); p.make_id(ok) }
+/// A name whose `await` doesn't ask for the statement to be parsed again.
+fn Parser.quiet_id(mut p: Parser) -> u32 { let old = p.saw_await; let n = p.id(); p.saw_await = old; n }
+fn Parser.binding_id(mut p: Parser) -> u32 {
+    let old = p.saw_await
+    let ok = p.is_binding_id()
+    let n = p.make_id(ok)
+    p.saw_await = old
+    n
+}
+fn Parser.name(mut p: Parser) -> u32 { let ok = p.c.kind.is_name(); p.make_id(ok) }
+fn Parser.private_id(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let text = p.text()
+    p.next()
+    p.fin(Node { kind: .PrivateIdentifier, pos, text: move text })
+}
+fn Parser.literal(mut p: Parser) -> u32 {
+    let kind = p.c.kind
+    let pos = p.pos()
+    let flags = if p.c.unterminated { UNTERMINATED } else { 0 }
+    p.next()
+    p.fin(Node { kind, pos, flags })
+}
+fn Parser.property_name(mut p: Parser) -> u32 {
+    let old = p.saw_await
+    let k = p.c.kind
+    let pos = p.pos()
+    let n = if k is .String | .Number | .BigInt { p.literal() }
+    else if k == .OpenBracket {
+        p.next()
+        let a = p.expr_in()
+        p.expect(.CloseBracket)
+        p.fin(Node { kind: .ComputedName, pos, a })
+    }
+    else if k == .PrivateIdentifier { p.private_id() }
+    else { p.name() }
+    p.saw_await = old
+    n
+}
+
+// Statements
+
+fn Parser.statement(mut p: Parser) -> u32 {
+    let k = p.c.kind
+    let pos = p.pos()
+    match k {
+        .Semi => { p.next(); return p.fin(Node { kind: .EmptyStmt, pos }) }
+        .OpenBrace => return p.block(false),
+        .KwVar => return p.variable_statement(pos, 0),
+        .KwLet => if p.look(Parser.next_binding) { return p.variable_statement(pos, 0) },
+        .KwAwait => if p.look(Parser.next_await_using) { return p.variable_statement(pos, 0) },
+        .KwUsing => if p.look(Parser.next_using_binding) { return p.variable_statement(pos, 0) },
+        .KwFunction => return p.function_decl(pos, 0),
+        .KwClass => return p.class(pos, 0, .ClassDecl),
+        .KwIf => {
+            p.next()
+            let a = p.paren_expr()
+            let b = p.statement()
+            let c = if p.eat(.KwElse) { p.statement() } else { 0 }
+            return p.fin(Node { kind: .If, pos, a, b, c })
+        }
+        .KwDo => {
+            p.next()
+            let a = p.statement()
+            p.expect(.KwWhile)
+            let b = p.paren_expr()
+            p.eat(.Semi)
+            return p.fin(Node { kind: .Do, pos, a, b })
+        }
+        .KwWhile | .KwWith => {
+            p.next()
+            let a = p.paren_expr()
+            let b = p.statement()
+            return p.fin(Node { kind: if k == .KwWhile { .While } else { .With }, pos, a, b })
+        }
+        .KwFor => return p.for_statement(),
+        .KwContinue | .KwBreak => {
+            p.next()
+            let a = if p.can_semi() { 0 } else { p.id() }
+            p.semi()
+            return p.fin(Node { kind: if k == .KwBreak { .Break } else { .Continue }, pos, a })
+        }
+        .KwReturn => {
+            p.next()
+            let a = if p.can_semi() { 0 } else { p.expr_in() }
+            p.semi()
+            return p.fin(Node { kind: .Return, pos, a })
+        }
+        .KwSwitch => {
+            p.next()
+            let a = p.paren_expr()
+            let start = p.pos()
+            p.expect(.OpenBrace)
+            let list = p.elements(.SwitchClauses, Parser.clause)
+            p.expect(.CloseBrace)
+            let b = p.fin(Node { kind: .CaseBlock, pos: start, list })
+            return p.fin(Node { kind: .Switch, pos, a, b })
+        }
+        .KwThrow => {
+            p.next()
+            let a = if p.c.newline { p.missing_id() } else { p.expr_in() }
+            p.semi()
+            return p.fin(Node { kind: .Throw, pos, a })
+        }
+        .KwTry | .KwCatch | .KwFinally => return p.try_statement(),
+        .KwDebugger => { p.next(); p.semi(); return p.fin(Node { kind: .Debugger, pos }) }
+        .At => return p.declaration(),
+        .KwAsync | .KwInterface | .KwType | .KwModule | .KwNamespace | .KwDeclare | .KwConst | .KwEnum | .KwExport
+            | .KwImport | .KwPrivate | .KwProtected | .KwPublic | .KwAbstract | .KwAccessor | .KwStatic | .KwReadonly
+            | .KwGlobal => if p.look(Parser.declaration_start) { return p.declaration() },
+        _ => {}
+    }
+    let a = p.expr()
+    if p.t.kind(a) == .Identifier && p.eat(.Colon) {
+        let b = p.statement()
+        return p.fin(Node { kind: .Labeled, pos, a, b })
+    }
+    p.semi()
+    p.fin(Node { kind: .ExprStmt, pos, a })
+}
+fn Parser.paren_expr(mut p: Parser) -> u32 {
+    p.expect(.OpenParen)
+    let a = p.expr_in()
+    p.expect(.CloseParen)
+    a
+}
+fn Parser.clause(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let case = p.c.kind == .KwCase
+    p.next()
+    let a = if case { p.expr_in() } else { 0 }
+    p.expect(.Colon)
+    let list = p.elements(.SwitchStatements, Parser.statement)
+    p.fin(Node { kind: if case { .CaseClause } else { .DefaultClause }, pos, a, list })
+}
+fn Parser.try_statement(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.expect(.KwTry)
+    let a = p.block(false)
+    let b: u32 = 0
+    if p.c.kind == .KwCatch {
+        let start = p.pos()
+        p.next()
+        let v: u32 = 0
+        if p.eat(.OpenParen) { v = p.variable(false); p.expect(.CloseParen) }
+        let body = p.block(false)
+        b = p.fin(Node { kind: .CatchClause, pos: start, a: v, b: body })
+    }
+    let c: u32 = 0
+    if b == 0 || p.c.kind == .KwFinally { p.expect(.KwFinally); c = p.block(false) }
+    p.fin(Node { kind: .Try, pos, a, b, c })
+}
+fn Parser.for_statement(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.next()
+    let wait = p.opt_token(.KwAwait)
+    p.expect(.OpenParen)
+    let a: u32 = 0
+    let k = p.c.kind
+    if k != .Semi {
+        if k is .KwVar | .KwLet | .KwConst || (k == .KwUsing && p.look(Parser.next_using_binding_not_of))
+            || (k == .KwAwait && p.look(Parser.next_await_using)) { a = p.variable_list(true) }
+        else { a = p.within(NO_IN, true, Parser.expr) }
+    }
+    if if wait != 0 { p.expect(.KwOf) } else { p.eat(.KwOf) } {
+        let b = p.within(NO_IN, false, Parser.assign)
+        p.expect(.CloseParen)
+        let c = p.statement()
+        return p.fin(Node { kind: .ForOf, pos, a, b, c, d: wait })
+    }
+    if p.eat(.KwIn) {
+        let b = p.expr_in()
+        p.expect(.CloseParen)
+        let c = p.statement()
+        return p.fin(Node { kind: .ForIn, pos, a, b, c })
+    }
+    p.expect(.Semi)
+    let b = if p.c.kind is .Semi | .CloseParen { 0 } else { p.expr_in() }
+    p.expect(.Semi)
+    let c = if p.c.kind == .CloseParen { 0 } else { p.expr_in() }
+    p.expect(.CloseParen)
+    let d = p.statement()
+    p.fin(Node { kind: .For, pos, a, b, c, d })
+}
+fn Parser.block(mut p: Parser, ignore_missing: bool) -> u32 {
+    let pos = p.pos()
+    let open = p.expect(.OpenBrace)
+    if !open && !ignore_missing {
+        let list = p.missing_list()
+        return p.fin(Node { kind: .Block, pos, list })
+    }
+    let flags = if p.c.newline { MULTILINE } else { 0 }
+    let list = p.elements(.BlockStatements, Parser.statement)
+    p.expect(.CloseBrace)
+    let n = p.fin(Node { kind: .Block, pos, list, flags })
+    if p.c.kind == .Eq { p.error(); p.next() }
+    n
+}
+/// `flags` says whether the body is a generator's or an async function's.
+fn Parser.function_body(mut p: Parser, flags: u32) -> u32 {
+    let old = p.ctx
+    let seen = p.saw_await
+    p.set(YIELD, flags & YIELD != 0)
+    p.set(AWAIT, flags & AWAIT != 0)
+    p.set(DECORATOR, false)
+    let b = p.block(flags & NO_BRACE != 0)
+    p.ctx = old
+    p.saw_await = seen
+    b
+}
+fn Parser.body_or_semi(mut p: Parser, flags: u32) -> u32 {
+    if p.c.kind != .OpenBrace {
+        if flags & TYPE_SIG != 0 { p.member_semi(); return 0 }
+        if p.can_semi() { p.semi(); return 0 }
+    }
+    p.function_body(flags)
+}
+fn Parser.member_semi(mut p: Parser) { if !p.eat(.Comma) { p.semi() } }
+
+// Declarations
+
+fn Parser.declaration(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let mods = p.modifiers(.Decorated)
+    let k = p.c.kind
+    if k is .KwVar | .KwLet | .KwConst | .KwUsing || (k == .KwAwait && p.look(Parser.next_await_using)) { return p.variable_statement(pos, mods) }
+    if k == .KwFunction { return p.function_decl(pos, mods) }
+    if k == .KwClass { return p.class(pos, mods, .ClassDecl) }
+    if k == .KwInterface {
+        p.next()
+        let a = p.quiet_id()
+        p.type_params()
+        if p.c.kind is .KwExtends | .KwImplements { p.elements(.HeritageClauses, Parser.interface_heritage) }
+        p.type_members()
+        return p.fin(Node { kind: .InterfaceDecl, pos, mods, a })
+    }
+    if k == .KwType {
+        p.next()
+        if p.c.newline { p.error() }
+        let a = p.quiet_id()
+        p.type_params()
+        p.expect(.Eq)
+        if p.c.kind == .KwIntrinsic && p.look(Parser.next_not_dot) { p.next() } else { p.type_() }
+        p.semi()
+        return p.fin(Node { kind: .TypeAliasDecl, pos, mods, a })
+    }
+    if k == .KwEnum {
+        p.next()
+        let a = p.quiet_id()
+        let list = if p.expect(.OpenBrace) {
+            let old = p.set(YIELD | AWAIT, false)
+            let l = p.delimited(.EnumMembers, Parser.enum_member)
+            p.ctx = old
+            p.expect(.CloseBrace)
+            l
+        } else { p.missing_list() }
+        return p.fin(Node { kind: .EnumDecl, pos, mods, a, list })
+    }
+    if k is .KwGlobal | .KwModule | .KwNamespace { return p.module(pos, mods) }
+    if k == .KwImport { return p.import(pos, mods) }
+    if k == .KwExport {
+        p.next()
+        if p.c.kind is .KwDefault | .Eq {
+            let old = p.set(AWAIT, true)
+            let seen = p.saw_await
+            let flags = if p.eat(.Eq) { EXPORT_EQUALS } else { p.expect(.KwDefault); 0 }
+            let a = p.assign()
+            p.semi()
+            p.ctx = old
+            p.saw_await = seen
+            return p.fin(Node { kind: .ExportAssign, pos, mods, a, flags })
+        }
+        if p.eat(.KwAs) {
+            p.expect(.KwNamespace)
+            let a = p.quiet_id()
+            p.semi()
+            return p.fin(Node { kind: .NamespaceExportDecl, pos, mods, a })
+        }
+        return p.export(pos, mods)
+    }
+    p.error()
+    p.fin(Node { kind: .MissingDecl, pos, mods })
+}
+fn Parser.enum_member(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let a = p.property_name()
+    let c = p.within(NO_IN, false, Parser.initializer)
+    p.fin(Node { kind: .EnumMember, pos, a, c })
+}
+fn Parser.module(mut p: Parser, pos: i64, mods: u32) -> u32 {
+    let k = p.c.kind
+    let seen = p.saw_await
+    if k != .KwGlobal { p.next() }
+    if k == .KwGlobal || (k == .KwModule && p.c.kind == .String) {
+        let a = if k == .KwGlobal { p.id() } else { p.literal() }
+        if k == .KwModule && p.eat(.KwWith) { p.type_members() }
+        let b = if p.c.kind == .OpenBrace { p.module_block() } else { p.semi(); 0 }
+        p.saw_await = seen
+        return p.fin(Node { kind: .ModuleDecl, pos, mods, op: k, a, b })
+    }
+    let n = p.namespace_rest(pos, mods, false, k)
+    p.saw_await = seen
+    n
+}
+fn Parser.namespace_rest(mut p: Parser, pos: i64, mods: u32, nested: bool, op: K) -> u32 {
+    let a = if nested { p.name() } else { p.id() }
+    let b: u32 = 0
+    if p.eat(.Dot) {
+        let start = p.pos()
+        let export = p.t.add(Node { kind: .KwExport, pos: start, end: start })
+        let implied = p.one(export)
+        b = p.namespace_rest(start, implied, true, op)
+    } else { b = p.module_block() }
+    p.fin(Node { kind: .ModuleDecl, pos, mods, op, a, b })
+}
+fn Parser.module_block(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let list = if p.expect(.OpenBrace) {
+        let l = p.elements(.BlockStatements, Parser.statement)
+        p.expect(.CloseBrace)
+        l
+    } else { p.missing_list() }
+    p.fin(Node { kind: .ModuleBlock, pos, list })
+}
+fn Parser.variable_statement(mut p: Parser, pos: i64, mods: u32) -> u32 {
+    let a = p.variable_list(false)
+    p.semi()
+    p.fin(Node { kind: .VariableStmt, pos, mods, a })
+}
+fn Parser.variable_list(mut p: Parser, in_for: bool) -> u32 {
+    let pos = p.pos()
+    let op = p.c.kind
+    if op == .KwAwait { p.next() }
+    p.next()
+    let list: u32 = 0
+    if p.c.kind == .KwOf && p.look(Parser.next_id_close_paren) { list = p.missing_list() }
+    else {
+        let old = p.set(NO_IN, in_for)
+        list = if in_for { p.delimited(.Variables, Parser.for_variable) } else { p.delimited(.Variables, Parser.definite_variable) }
+        p.ctx = old
+    }
+    p.fin(Node { kind: .VarDeclList, pos, op, list })
+}
+fn Parser.for_variable(mut p: Parser) -> u32 { p.variable(false) }
+fn Parser.definite_variable(mut p: Parser) -> u32 { p.variable(true) }
+fn Parser.variable(mut p: Parser, definite: bool) -> u32 {
+    let pos = p.pos()
+    let a = p.binding()
+    let e = if definite && p.t.kind(a) == .Identifier && p.c.kind == .Bang && !p.c.newline { p.token() } else { 0 }
+    let d = p.annotation()
+    let c = if p.c.kind is .KwIn | .KwOf { 0 } else { p.initializer() }
+    p.fin(Node { kind: .VarDecl, pos, a, c, d, e })
+}
+fn Parser.binding(mut p: Parser) -> u32 {
+    let array = p.c.kind == .OpenBracket
+    if !array && p.c.kind != .OpenBrace { return p.binding_id() }
+    let pos = p.pos()
+    p.next()
+    let old = p.set(NO_IN, false)
+    let list = if array { p.delimited(.ArrayBinding, Parser.array_binding) } else { p.delimited(.ObjectBinding, Parser.object_binding) }
+    p.ctx = old
+    p.expect(if array { .CloseBracket } else { .CloseBrace })
+    p.fin(Node { kind: if array { .ArrayPattern } else { .ObjectPattern }, pos, list })
+}
+fn Parser.array_binding(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.c.kind == .Comma { return p.fin(Node { kind: .BindingElement, pos }) }
+    let b = p.opt_token(.DotDotDot)
+    let a = p.binding()
+    let c = p.initializer()
+    p.fin(Node { kind: .BindingElement, pos, a, b, c })
+}
+fn Parser.object_binding(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let b = p.opt_token(.DotDotDot)
+    let short = p.is_binding_id()
+    let a = p.property_name()
+    let d: u32 = 0
+    if !short || p.c.kind == .Colon { p.expect(.Colon); d = a; a = p.binding() }
+    let c = p.initializer()
+    p.fin(Node { kind: .BindingElement, pos, a, b, c, d })
+}
+fn Parser.initializer(mut p: Parser) -> u32 { if p.eat(.Eq) { p.assign() } else { 0 } }
+fn Parser.annotation(mut p: Parser) -> u32 { if p.eat(.Colon) { p.type_() } else { 0 } }
+fn Parser.has_mod(p: Parser, mods: u32, k: K) -> bool {
+    for m in p.t.items(mods) { if p.t.kind(m) == k { return true } }
+    false
+}
+fn Parser.function_decl(mut p: Parser, pos: i64, mods: u32) -> u32 {
+    p.next()
+    let b = p.opt_token(.Star)
+    let a = if !p.has_mod(mods, .KwDefault) || p.is_binding_id() { p.binding_id() } else { 0 }
+    let flags = p.function_flags(b, mods)
+    p.type_params()
+    let old = p.ctx
+    if p.has_mod(mods, .KwExport) { p.set(AWAIT, true) }
+    let params = p.parameters(flags)
+    let d = p.return_type(.Colon, false)
+    let c = p.body_or_semi(flags)
+    p.ctx = old
+    p.fin(Node { kind: .FunctionDecl, pos, mods, a, b, c, d, params })
+}
+fn Parser.function_flags(p: Parser, star: u32, mods: u32) -> u32 {
+    (if star != 0 { YIELD } else { 0 }) | (if p.has_mod(mods, .KwAsync) { AWAIT } else { 0 })
+}
+fn Parser.class(mut p: Parser, pos: i64, mods: u32, kind: K) -> u32 {
+    let old = p.ctx
+    let seen = p.saw_await
+    p.expect(.KwClass)
+    let a: u32 = 0
+    if p.is_binding_id() && !(p.c.kind == .KwImplements && p.look(Parser.next_name)) { a = p.binding_id() }
+    p.type_params()
+    if p.has_mod(mods, .KwExport) && p.stack.contains(.SourceElements) && !p.stack.contains(.BlockStatements)
+        && !p.stack.contains(.SwitchStatements) { p.set(AWAIT, true) }
+    let params = if p.c.kind is .KwExtends | .KwImplements { p.elements(.HeritageClauses, Parser.heritage) } else { 0 }
+    let list = if p.expect(.OpenBrace) {
+        let l = p.elements(.ClassMembers, Parser.member)
+        p.expect(.CloseBrace)
+        l
+    } else { p.missing_list() }
+    p.ctx = old
+    if p.has_mod(mods, .KwDeclare) { p.saw_await = seen }
+    p.fin(Node { kind, pos, mods, a, params, list })
+}
+fn Parser.heritage(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let op = p.c.kind
+    p.next()
+    let list = p.delimited(.HeritageElement, Parser.heritage_element)
+    p.fin(Node { kind: .HeritageClause, pos, op, list })
+}
+fn Parser.interface_heritage(mut p: Parser) -> u32 { p.heritage() }
+fn Parser.heritage_element(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let a = p.lhs()
+    if p.t.kind(a) == .ExprWithTypeArgs { return a }
+    p.type_args()
+    p.fin(Node { kind: .ExprWithTypeArgs, pos, a })
+}
+fn Parser.member(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.eat(.Semi) { return p.fin(Node { kind: .SemiClassElement, pos }) }
+    let mods = p.modifiers(.ClassMember)
+    if p.c.kind == .KwStatic && p.look(Parser.next_open_brace) {
+        p.next()
+        let old = p.set(YIELD, false)
+        p.set(AWAIT, true)
+        let c = p.block(false)
+        p.ctx = old
+        return p.fin(Node { kind: .StaticBlock, pos, mods, c })
+    }
+    if p.contextual_modifier(.KwGet) { return p.accessor(pos, mods, .GetAccessor, 0) }
+    if p.contextual_modifier(.KwSet) { return p.accessor(pos, mods, .SetAccessor, 0) }
+    let k = p.c.kind
+    if k == .KwConstructor || (k == .String && cooked(p.t.src[p.c.start..p.c.pos]) == "constructor"
+        && p.look(Parser.next_open_paren)) {
+        p.next()
+        p.type_params()
+        let params = p.parameters(0)
+        let d = p.return_type(.Colon, false)
+        let c = p.body_or_semi(0)
+        return p.fin(Node { kind: .Constructor, pos, mods, c, d, params })
+    }
+    if p.is_index_signature() { return p.index_signature(pos, mods) }
+    if p.literal_name() || k is .Star | .OpenBracket | .PrivateIdentifier {
+        let b = p.opt_token(.Star)
+        let a = p.property_name()
+        let e = p.opt_token(.Question)
+        if b != 0 || p.c.kind is .OpenParen | .Lt { return p.method(pos, mods, b, a, e) }
+        return p.property(pos, mods, a, e)
+    }
+    p.error()
+    let a = p.missing_id()
+    p.property(pos, mods, a, 0)
+}
+fn Parser.method(mut p: Parser, pos: i64, mods: u32, b: u32, a: u32, e: u32) -> u32 {
+    let flags = p.function_flags(b, mods)
+    p.type_params()
+    let params = p.parameters(flags)
+    let d = p.return_type(.Colon, false)
+    let c = p.body_or_semi(flags)
+    p.fin(Node { kind: .Method, pos, mods, a, b, c, d, e, params })
+}
+fn Parser.property(mut p: Parser, pos: i64, mods: u32, a: u32, question: u32) -> u32 {
+    let e = if question == 0 && !p.c.newline { p.opt_token(.Bang) } else { question }
+    let d = p.annotation()
+    let c = p.within(YIELD | AWAIT | NO_IN, false, Parser.initializer)
+    if p.c.kind == .At && !p.c.newline { p.error() }
+    else if p.c.kind == .OpenParen { p.error(); p.next() }
+    else if !p.try_semi() { p.error() }
+    p.fin(Node { kind: .Property, pos, mods, a, c, d, e })
+}
+fn Parser.accessor(mut p: Parser, pos: i64, mods: u32, kind: K, flags: u32) -> u32 {
+    let a = p.property_name()
+    p.type_params()
+    let params = p.parameters(0)
+    let d = p.return_type(.Colon, false)
+    let c = p.body_or_semi(flags)
+    p.fin(Node { kind, pos, mods, a, c, d, params })
+}
+fn Parser.is_index_signature(mut p: Parser) -> bool { p.c.kind == .OpenBracket && p.look(Parser.next_index_signature) }
+fn Parser.next_index_signature(mut p: Parser) -> bool {
+    p.next()
+    if p.c.kind is .DotDotDot | .CloseBracket { return true }
+    if p.c.kind.is_modifier() {
+        p.next()
+        if p.is_id() { return true }
+    } else if !p.is_id() { return false } else { p.next() }
+    if p.c.kind is .Colon | .Comma { return true }
+    if p.c.kind != .Question { return false }
+    p.next() is .Colon | .Comma | .CloseBracket
+}
+fn Parser.index_signature(mut p: Parser, pos: i64, mods: u32) -> u32 {
+    p.bracketed(.Parameters, Parser.parameter, .OpenBracket, .CloseBracket)
+    p.annotation()
+    p.member_semi()
+    p.fin(Node { kind: .IndexSignature, pos, mods })
+}
+
+@derive(Copy, Eq)
+enum ModifierContext { Plain, Decorated, ClassMember, TypeParameter }
+
+fn Parser.modifiers(mut p: Parser, context: ModifierContext) -> u32 {
+    let decorators = context == .Decorated || context == .ClassMember
+    let allow_const = context == .TypeParameter || context == .ClassMember
+    let stop_static_block = context == .ClassMember
+    let pos = p.pos()
+    let nodes: Vec<u32> = []
+    let leading = false
+    let trailing_decorator = false
+    let trailing = false
+    let statics = false
+    while true {
+        if decorators && p.c.kind == .At && !trailing {
+            nodes.push(p.decorator())
+            if leading { trailing_decorator = true }
+            continue
+        }
+        let start = p.pos()
+        let k = p.c.kind
+        if k == .KwConst && allow_const {
+            if !p.look(Parser.next_modifier_target) { break }
+            p.next()
+        } else if stop_static_block && k == .KwStatic && p.look(Parser.next_open_brace) { break }
+        else if statics && k == .KwStatic { break }
+        else if !k.is_modifier() || !p.contextual_modifier(k) { break }
+        if k == .KwStatic { statics = true }
+        nodes.push(p.fin(Node { kind: k, pos: start }))
+        if trailing_decorator { trailing = true } else { leading = true }
+    }
+    if nodes.len() == 0 { return 0 }
+    p.t.add_list(List { pos, end: p.pos(), nodes: move nodes })
+}
+fn Parser.decorator(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.next()
+    let a = p.within(DECORATOR, true, Parser.decorator_expr)
+    p.fin(Node { kind: .Decorator, pos, a })
+}
+fn Parser.decorator_expr(mut p: Parser) -> u32 {
+    if p.in_ctx(AWAIT) && p.c.kind == .KwAwait {
+        let pos = p.pos()
+        let a = p.id()
+        p.next()
+        let m = p.member_rest(pos, a, true)
+        return p.call_rest(pos, m)
+    }
+    p.lhs()
+}
+/// Consumes `k` if what follows shows it's a modifier.
+fn Parser.contextual_modifier(mut p: Parser, k: K) -> bool {
+    if p.c.kind != k { return false }
+    let c = p.c
+    if p.next_follows_modifier() { return true }
+    p.c = c
+    false
+}
+fn Parser.next_follows_modifier(mut p: Parser) -> bool {
+    let k = p.c.kind
+    if k == .KwConst { return p.next() == .KwEnum }
+    if k == .KwExport {
+        p.next()
+        if p.c.kind == .KwDefault { return p.look(Parser.next_follows_default) }
+        if p.c.kind == .KwType { return p.look(Parser.next_follows_export) }
+        return p.follows_export()
+    }
+    if k == .KwDefault { return p.next_follows_default() }
+    if k == .KwStatic { p.next(); return p.modifier_target() }
+    if k is .KwGet | .KwSet { p.next(); return p.c.kind is .OpenBracket | .PrivateIdentifier || p.literal_name() }
+    p.next_modifier_target()
+}
+fn Parser.next_follows_default(mut p: Parser) -> bool {
+    let k = p.next()
+    if k is .KwClass | .KwFunction | .KwInterface | .At { return true }
+    (k == .KwAbstract && p.look(Parser.next_class_same_line)) || (k == .KwAsync && p.look(Parser.next_function_same_line))
+}
+fn Parser.next_follows_export(mut p: Parser) -> bool { p.next(); p.follows_export() }
+fn Parser.follows_export(p: Parser) -> bool { p.c.kind == .At || (!(p.c.kind is .Star | .KwAs | .OpenBrace) && p.modifier_target()) }
+fn Parser.modifier_target(p: Parser) -> bool { p.c.kind is .OpenBracket | .OpenBrace | .Star | .DotDotDot | .PrivateIdentifier || p.literal_name() }
+fn Parser.next_modifier_target(mut p: Parser) -> bool { p.next(); !p.c.newline && p.modifier_target() }
+
+fn Parser.parameters(mut p: Parser, flags: u32) -> u32 {
+    if !p.expect(.OpenParen) { return p.missing_list() }
+    let l = p.parameter_list(flags, true)
+    p.expect(.CloseParen)
+    l
+}
+fn Parser.parameter_list(mut p: Parser, flags: u32, sure: bool) -> u32 {
+    let old = p.ctx
+    let outer = old & AWAIT != 0
+    p.set(YIELD, flags & YIELD != 0)
+    p.set(AWAIT, flags & AWAIT != 0)
+    let l = if sure { if outer { p.delimited(.Parameters, Parser.parameter_in_await) } else { p.delimited(.Parameters, Parser.parameter) } }
+    else if outer { p.delimited(.Parameters, Parser.maybe_parameter_in_await) } else { p.delimited(.Parameters, Parser.maybe_parameter) }
+    p.ctx = old
+    l
+}
+fn Parser.parameter(mut p: Parser) -> u32 { p.parameter_with(false, true) }
+fn Parser.parameter_in_await(mut p: Parser) -> u32 { p.parameter_with(true, true) }
+fn Parser.maybe_parameter(mut p: Parser) -> u32 { p.parameter_with(false, false) }
+fn Parser.maybe_parameter_in_await(mut p: Parser) -> u32 { p.parameter_with(true, false) }
+priv fn Parser.parameter_with(mut p: Parser, outer_await: bool, sure: bool) -> u32 {
+    let pos = p.pos()
+    let old = p.set(AWAIT, outer_await)
+    let mods = p.modifiers(.Decorated)
+    p.ctx = old
+    if p.c.kind == .KwThis {
+        let a = p.make_id(true)
+        let d = p.annotation()
+        return p.fin(Node { kind: .Param, pos, mods, a, d })
+    }
+    let b = p.opt_token(.DotDotDot)
+    if !sure && !(p.is_binding_id() || p.c.kind is .OpenBracket | .OpenBrace) { return 0 }
+    let a = p.binding()
+    if p.t.at(a).end == p.t.at(a).pos && mods == 0 && p.c.kind.is_modifier() { p.next() }
+    let e = p.opt_token(.Question)
+    let d = p.annotation()
+    let c = p.initializer()
+    p.fin(Node { kind: .Param, pos, mods, a, b, c, d, e })
+}
+
+// Imports and exports
+
+fn Parser.import(mut p: Parser, pos: i64, mods: u32) -> u32 {
+    p.next()
+    let after = p.pos()
+    let seen = p.saw_await
+    let candidate = p.import_phase()
+    let id: u32 = 0
+    if p.is_id() { id = p.id() }
+    let phase: K = .Unknown
+    if id != 0 && p.t.at(id).text == "type"
+        && (p.c.kind != .KwFrom || (p.is_id() && p.look(Parser.next_from_or_eq)))
+        && (p.is_id() || p.c.kind is .Star | .OpenBrace) {
+        phase = .KwType
+        id = if p.is_id() { p.id() } else { 0 }
+    } else if id != 0 && candidate != .Unknown && !(p.c.kind is .Comma | .Eq) && !(p.c.kind == .KwFrom && p.look(Parser.next_string)) {
+        phase = candidate
+        id = if p.is_id() { p.id() } else { 0 }
+    }
+    if id != 0 && !(p.c.kind is .Comma | .KwFrom) && !(phase is .KwDefer | .KwSource) {
+        p.expect(.Eq)
+        let b: u32 = 0
+        if p.c.kind == .KwRequire && p.look(Parser.next_open_paren) {
+            let start = p.pos()
+            p.next()
+            p.next()
+            let a = p.module_specifier()
+            p.expect(.CloseParen)
+            b = p.fin(Node { kind: .ExternalModuleRef, pos: start, a })
+        } else { b = p.entity_name(.Identifier) }
+        p.semi()
+        p.saw_await = seen
+        return p.fin(Node { kind: .ImportEquals, pos, mods, a: id, b, flags: if phase == .KwType { TYPE_ONLY } else { 0 } })
+    }
+    let a: u32 = 0
+    if id != 0 || p.c.kind is .Star | .OpenBrace {
+        let b: u32 = 0
+        if id == 0 || p.eat(.Comma) {
+            let start = p.pos()
+            if p.eat(.Star) {
+                p.expect(.KwAs)
+                let n = p.id()
+                b = p.fin(Node { kind: .NamespaceImport, pos: start, a: n })
+            } else {
+                let list = p.bracketed(.ImportOrExport, Parser.import_specifier, .OpenBrace, .CloseBrace)
+                b = p.fin(Node { kind: .NamedImports, pos: start, list })
+            }
+        }
+        a = p.fin(Node { kind: .ImportClause, pos: after, op: phase, a: id, b, flags: if phase == .KwType { TYPE_ONLY } else { 0 } })
+        p.expect(.KwFrom)
+    } else if phase is .KwDefer | .KwSource { a = p.fin(Node { kind: .ImportClause, pos: after, op: phase }) }
+    p.saw_await = seen
+    let b = p.module_specifier()
+    let c = if p.c.kind == .KwWith || (p.c.kind == .KwAssert && !p.c.newline) { p.import_attributes() } else { 0 }
+    p.semi()
+    p.fin(Node { kind: .ImportDecl, pos, mods, a, b, c })
+}
+fn Parser.import_phase(p: Parser) -> K {
+    let t = p.t.src[p.c.start..p.c.pos]
+    if t == "defer" { .KwDefer } else if t == "source" { .KwSource } else { .Unknown }
+}
+fn Parser.module_specifier(mut p: Parser) -> u32 { if p.c.kind == .String { p.literal() } else { p.expr() } }
+fn Parser.import_attributes(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let op = p.c.kind
+    if op == .KwAssert { p.error() }
+    p.next()
+    let flags: u32 = 0
+    let list: u32 = 0
+    if p.expect(.OpenBrace) {
+        if p.c.newline { flags = MULTILINE }
+        list = p.delimited(.Attributes, Parser.import_attribute)
+        p.expect(.CloseBrace)
+    } else { let at = p.pos(); list = p.t.add_list(List { pos: at, end: at }) }
+    p.fin(Node { kind: .ImportAttributes, pos, op, list, flags })
+}
+fn Parser.import_attribute(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let a: u32 = 0
+    if p.c.kind.is_name() { a = p.name() } else if p.c.kind == .String { a = p.literal() }
+    if a != 0 { p.expect(.Colon) } else { p.error() }
+    let b = p.assign()
+    p.fin(Node { kind: .ImportAttribute, pos, a, b })
+}
+fn Parser.import_specifier(mut p: Parser) -> u32 { p.specifier(.ImportSpecifier) }
+fn Parser.export_specifier(mut p: Parser) -> u32 { p.specifier(.ExportSpecifier) }
+fn Parser.export_name(mut p: Parser) -> u32 { if p.c.kind == .String { p.literal() } else { p.name() } }
+fn Parser.at_export_name(p: Parser) -> bool { p.c.kind.is_name() || p.c.kind == .String }
+fn Parser.specifier(mut p: Parser, kind: K) -> u32 {
+    let pos = p.pos()
+    let flags: u32 = 0
+    let b: u32 = 0
+    let a = p.export_name()
+    let as_ok = true
+    if p.t.kind(a) == .Identifier && p.t.at(a).text == "type" {
+        if p.c.kind == .KwAs {
+            // `type as`, `type as as`, `type as as x` and `type as x` all differ.
+            let first = p.name()
+            if p.c.kind == .KwAs {
+                let second = p.name()
+                as_ok = false
+                if p.at_export_name() { flags = TYPE_ONLY; b = first; a = p.export_name() } else { b = a; a = second }
+            } else if p.at_export_name() { b = a; as_ok = false; a = p.export_name() }
+            else { flags = TYPE_ONLY; a = first }
+        } else if p.at_export_name() { flags = TYPE_ONLY; a = p.export_name() }
+    }
+    if as_ok && p.eat(.KwAs) { b = a; a = p.export_name() }
+    if kind == .ImportSpecifier && p.t.kind(a) != .Identifier {
+        p.error()
+        let at = p.t.at(a).pos
+        a = p.fin(Node { kind: .Identifier, pos: at, flags: MISSING })
+    }
+    p.fin(Node { kind, pos, a, b, flags })
+}
+fn Parser.export(mut p: Parser, pos: i64, mods: u32) -> u32 {
+    let old = p.set(AWAIT, true)
+    let seen = p.saw_await
+    let flags = if p.eat(.KwType) { TYPE_ONLY } else { 0 }
+    let start = p.pos()
+    let a: u32 = 0
+    let b: u32 = 0
+    if p.eat(.Star) {
+        if p.eat(.KwAs) { let n = p.export_name(); a = p.fin(Node { kind: .NamespaceExport, pos: start, a: n }) }
+        p.expect(.KwFrom)
+        b = p.module_specifier()
+    } else {
+        let list = p.bracketed(.ImportOrExport, Parser.export_specifier, .OpenBrace, .CloseBrace)
+        a = p.fin(Node { kind: .NamedExports, pos: start, list })
+        if p.c.kind == .KwFrom || (p.c.kind == .String && !p.c.newline) { p.expect(.KwFrom); b = p.module_specifier() }
+    }
+    let c = if b != 0 && p.c.kind is .KwWith | .KwAssert && !p.c.newline { p.import_attributes() } else { 0 }
+    p.semi()
+    p.ctx = old
+    p.saw_await = seen
+    p.fin(Node { kind: .ExportDecl, pos, mods, a, b, c, flags })
+}
+
+// Types
+
+fn Parser.type_(mut p: Parser) -> u32 {
+    let old = p.set(YIELD | AWAIT, false)
+    let n: u32 = 0
+    if p.starts_function_type() { n = p.function_type() }
+    else {
+        let pos = p.pos()
+        n = p.union_type()
+        if !p.in_ctx(NO_COND) && !p.c.newline && p.eat(.KwExtends) {
+            p.within(NO_COND, true, Parser.branch_type)
+            p.expect(.Question)
+            let a = p.within(NO_COND, false, Parser.branch_type)
+            p.expect(.Colon)
+            let b = p.within(NO_COND, false, Parser.branch_type)
+            n = p.fin(Node { kind: .TypeNode, op: .KwExtends, pos, a, b })
+        }
+    }
+    p.ctx = old
+    n
+}
+/// Upstream passes `parseType` here, but Blood can't use a function as a callback inside itself.
+fn Parser.branch_type(mut p: Parser) -> u32 { p.type_() }
+fn Parser.union_type(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let lead = p.eat(.Bar)
+    let n = if lead && p.starts_function_type() { p.function_type() } else { p.intersection_type() }
+    if p.c.kind != .Bar && !lead { return n }
+    let nodes: Vec<u32> = [n]
+    while p.eat(.Bar) { nodes.push(if p.starts_function_type() { p.error(); p.function_type() } else { p.intersection_type() }) }
+    p.type_list(.Bar, pos, move nodes)
+}
+fn Parser.intersection_type(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let lead = p.eat(.Amp)
+    let n = if lead && p.starts_function_type() { p.function_type() } else { p.type_operator() }
+    if p.c.kind != .Amp && !lead { return n }
+    let nodes: Vec<u32> = [n]
+    while p.eat(.Amp) { nodes.push(if p.starts_function_type() { p.error(); p.function_type() } else { p.type_operator() }) }
+    p.type_list(.Amp, pos, move nodes)
+}
+fn Parser.type_list(mut p: Parser, op: K, pos: i64, move nodes: Vec<u32>) -> u32 {
+    let list = p.t.add_list(List { pos, end: p.pos(), nodes: move nodes })
+    p.fin(Node { kind: .TypeNode, op, pos, list })
+}
+fn Parser.type_operator(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let k = p.c.kind
+    if k is .KwKeyof | .KwUnique | .KwReadonly | .KwInfer && !p.look(Parser.next_dot) {
+        p.next()
+        if k != .KwInfer { let a = p.type_operator(); return p.fin(Node { kind: .TypeNode, op: k, pos, a }) }
+        p.id()
+        let c = p.c
+        if p.eat(.KwExtends) {
+            p.within(NO_COND, true, Parser.type_)
+            if !p.in_ctx(NO_COND) && p.c.kind == .Question { p.c = c }
+        }
+        return p.fin(Node { kind: .TypeNode, op: k, pos })
+    }
+    p.within(NO_COND, false, Parser.postfix_type)
+}
+fn Parser.postfix_type(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let n = p.simple_type()
+    while !p.c.newline {
+        let op = p.c.kind
+        if op == .Bang { p.next() }
+        else if op == .Question { if p.look(Parser.next_starts_type) { return n }; p.next() }
+        else if op == .OpenBracket {
+            p.next()
+            if p.starts_type(false) { p.type_(); op = .Dot }
+            p.expect(.CloseBracket)
+        } else { return n }
+        n = p.fin(Node { kind: .TypeNode, op, pos, a: n })
+    }
+    n
+}
+fn Parser.simple_type(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let k = p.c.kind
+    let op = k
+    let a: u32 = 0
+    if k is .KwAny | .KwUnknown | .KwString | .KwNumber | .KwBigint | .KwSymbol | .KwBoolean | .KwUndefined | .KwNever | .KwObject {
+        if p.look(Parser.next_dot) { return p.type_reference() }
+        p.next()
+    }
+    else if k == .StarEq { p.c.pos = p.c.start + 1; p.next() }
+    else if k == .QQ { p.next(); op = .Question; a = p.type_operator() }
+    else if k is .Star | .NoSubst | .String | .Number | .BigInt | .KwTrue | .KwFalse | .KwNull | .KwVoid { p.next() }
+    else if k is .Question | .Bang { p.next(); a = p.type_operator() }
+    else if k == .Minus {
+        if !p.look(Parser.next_number) { return p.type_reference() }
+        p.next()
+        op = p.c.kind
+        p.next()
+    }
+    else if k == .KwThis { p.next(); if p.c.kind == .KwIs && !p.c.newline { p.next(); op = .KwIs; p.type_() } }
+    else if k == .KwTypeof {
+        p.next()
+        if p.c.kind == .KwImport { p.import_type() } else { p.entity_name(.Property); if !p.c.newline { p.type_args() } }
+    }
+    else if k == .OpenBrace { if p.look(Parser.next_mapped) { p.mapped_type() } else { p.type_members() } }
+    else if k == .OpenBracket { p.bracketed(.TupleTypes, Parser.tuple_element, .OpenBracket, .CloseBracket) }
+    else if k == .OpenParen {
+        p.next()
+        a = p.type_()
+        p.expect(.CloseParen)
+        return p.fin(Node { kind: .ParenType, pos, a })
+    }
+    else if k == .KwImport { p.import_type() }
+    else if k == .KwAsserts && p.look(Parser.next_name_same_line) {
+        p.next()
+        if p.c.kind == .KwThis { p.next() } else { p.id() }
+        if p.eat(.KwIs) { p.type_() }
+    }
+    else if k == .TemplateHead {
+        p.next()
+        while true { p.type_(); if p.t.kind(p.template_rest()) != .TemplateMiddle { break } }
+    }
+    else { return p.type_reference() }
+    p.fin(Node { kind: .TypeNode, op, pos, a })
+}
+fn Parser.type_reference(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let name = p.entity_name(.Name)
+    let list: u32 = 0
+    if !p.c.newline { p.c = tsbl.scan.emit_rescan_lt(p.c); list = p.type_args() }
+    p.fin(Node { kind: .TypeRef, pos, a: name, list, flags: if p.t.at(name).pos == p.t.at(name).end { MISSING } else { 0 } })
+}
+@derive(Copy, Eq)
+enum NameContext { Identifier, Name, Property }
+
+priv fn Parser.entity_name(mut p: Parser, context: NameContext) -> u32 {
+    let reserved = context != .Identifier
+    let pos = p.pos()
+    let n = if reserved { p.name() } else { p.id() }
+    while p.eat(.Dot) {
+        if p.c.kind == .Lt { break }
+        let b = p.right_of_dot(context)
+        n = p.fin(Node { kind: .QualifiedName, pos, a: n, b })
+    }
+    n
+}
+fn Parser.right_of_dot(mut p: Parser, context: NameContext) -> u32 {
+    let reserved = context != .Identifier
+    let private = context == .Property
+    if p.c.newline && p.c.kind.is_name() && p.look(Parser.next_name_same_line) { p.error(); return p.missing_id() }
+    if p.c.kind == .PrivateIdentifier {
+        let n = p.private_id()
+        if private { return n }
+        p.error()
+        return p.missing_id()
+    }
+    if reserved { return p.name() }
+    p.quiet_id()
+}
+/// Reads `<..>` type arguments if they're there.
+fn Parser.type_args(mut p: Parser) -> u32 {
+    if p.c.kind != .Lt { return 0 }
+    p.typed_at = p.pos()
+    p.bracketed(.TypeArguments, Parser.type_, .Lt, .Gt)
+}
+fn Parser.type_params(mut p: Parser) { if p.c.kind == .Lt { p.typed_at = p.pos(); let _ = p.bracketed(.TypeParameters, Parser.type_param, .Lt, .Gt) } }
+fn Parser.type_param(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.modifiers(.TypeParameter)
+    p.id()
+    if p.eat(.KwExtends) { if p.starts_type(false) || !p.starts_expr() { p.type_() } else { p.unary() } }
+    if p.eat(.Eq) { p.type_() }
+    p.fin(Node { kind: .TypeNode, pos })
+}
+fn Parser.import_type(mut p: Parser) {
+    p.expect(.KwImport)
+    p.expect(.OpenParen)
+    p.type_()
+    if p.eat(.Comma) {
+        p.expect(.OpenBrace)
+        if p.c.kind is .KwWith | .KwAssert { p.next() } else { p.error() }
+        p.expect(.Colon)
+        if p.expect(.OpenBrace) { p.delimited(.Attributes, Parser.import_attribute); p.expect(.CloseBrace) }
+        p.eat(.Comma)
+        p.expect(.CloseBrace)
+    }
+    p.expect(.CloseParen)
+    if p.eat(.Dot) { p.entity_name(.Name) }
+    if !p.c.newline { p.c = tsbl.scan.emit_rescan_lt(p.c); let _ = p.type_args() }
+}
+fn Parser.tuple_element(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.look(Parser.named_tuple_element) {
+        p.eat(.DotDotDot)
+        p.name()
+        p.eat(.Question)
+        p.expect(.Colon)
+    }
+    p.eat(.DotDotDot)
+    p.type_()
+    p.fin(Node { kind: .TypeNode, pos })
+}
+fn Parser.named_tuple_element(mut p: Parser) -> bool {
+    if p.c.kind == .DotDotDot { p.next() }
+    if !p.c.kind.is_name() { return false }
+    let k = p.next()
+    k == .Colon || (k == .Question && p.next() == .Colon)
+}
+fn Parser.next_mapped(mut p: Parser) -> bool {
+    p.next()
+    if p.c.kind is .Plus | .Minus { return p.next() == .KwReadonly }
+    if p.c.kind == .KwReadonly { p.next() }
+    p.c.kind == .OpenBracket && p.next_id() && p.next() == .KwIn
+}
+fn Parser.mapped_type(mut p: Parser) {
+    p.next()
+    if p.c.kind is .KwReadonly | .Plus | .Minus { let k = p.c.kind; p.next(); if k != .KwReadonly { p.expect(.KwReadonly) } }
+    p.expect(.OpenBracket)
+    p.name()
+    p.expect(.KwIn)
+    p.type_()
+    if p.eat(.KwAs) { p.type_() }
+    p.expect(.CloseBracket)
+    if p.c.kind is .Question | .Plus | .Minus { let k = p.c.kind; p.next(); if k != .Question { p.expect(.Question) } }
+    p.annotation()
+    p.semi()
+    p.elements(.TypeMembers, Parser.type_member)
+    let _ = p.expect(.CloseBrace)
+}
+fn Parser.type_members(mut p: Parser) {
+    if p.expect(.OpenBrace) { p.elements(.TypeMembers, Parser.type_member); let _ = p.expect(.CloseBrace) }
+}
+fn Parser.type_member(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.c.kind is .OpenParen | .Lt || (p.c.kind == .KwNew && p.look(Parser.next_paren_or_lt)) {
+        p.eat(.KwNew)
+        p.signature()
+        p.member_semi()
+        return p.fin(Node { kind: .TypeNode, pos })
+    }
+    let mods = p.modifiers(.Plain)
+    if p.contextual_modifier(.KwGet) { return p.accessor(pos, mods, .GetAccessor, TYPE_SIG) }
+    if p.contextual_modifier(.KwSet) { return p.accessor(pos, mods, .SetAccessor, TYPE_SIG) }
+    if p.is_index_signature() { return p.index_signature(pos, mods) }
+    p.property_name()
+    p.eat(.Question)
+    if p.c.kind is .OpenParen | .Lt { p.signature() } else { p.annotation(); p.initializer() }
+    p.member_semi()
+    p.fin(Node { kind: .TypeNode, pos })
+}
+fn Parser.signature(mut p: Parser) { p.type_params(); p.parameters(TYPE_SIG); let _ = p.return_type(.Colon, true) }
+fn Parser.starts_function_type(mut p: Parser) -> bool {
+    let k = p.c.kind
+    k is .Lt | .KwNew || (k == .OpenParen && p.look(Parser.next_function_type)) || (k == .KwAbstract && p.look(Parser.next_new))
+}
+fn Parser.next_function_type(mut p: Parser) -> bool {
+    if p.next() is .CloseParen | .DotDotDot { return true }
+    if p.c.kind.is_modifier() { p.modifiers(.Plain) }
+    p.eat(.DotDotDot)
+    if p.is_id() || p.c.kind == .KwThis { p.next() }
+    else if p.c.kind is .OpenBracket | .OpenBrace {
+        let errors = p.c.errors
+        p.binding()
+        if errors != p.c.errors { return false }
+    } else { return false }
+    p.c.kind is .Colon | .Comma | .Question | .Eq || (p.c.kind == .CloseParen && p.next() == .Arrow)
+}
+fn Parser.function_type(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.eat(.KwAbstract)
+    p.eat(.KwNew)
+    p.type_params()
+    let params = p.parameters(TYPE_SIG)
+    let d = p.return_type(.Arrow, false)
+    p.fin(Node { kind: .FunctionType, pos, d, flags: if p.t.lists[params.to_u64()].missing { MISSING } else { 0 } })
+}
+fn Parser.return_type(mut p: Parser, token: K, is_type: bool) -> u32 {
+    if token == .Arrow { p.expect(.Arrow) }
+    else if p.eat(.Colon) {}
+    else if is_type && p.c.kind == .Arrow { p.error(); p.next() }
+    else { return 0 }
+    p.within(NO_COND, false, Parser.type_or_predicate)
+}
+fn Parser.type_or_predicate(mut p: Parser) -> u32 {
+    if p.is_id() {
+        let c = p.c
+        let pos = p.pos()
+        p.id()
+        if p.c.kind == .KwIs && !p.c.newline { p.next(); p.type_(); return p.fin(Node { kind: .TypeNode, op: .KwIs, pos }) }
+        p.c = c
+    }
+    p.type_()
+}

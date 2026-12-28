@@ -1,0 +1,1526 @@
+namespace tsbl.checker
+
+pub struct InlineImport {
+    assigned: bool = false
+    symbol: u64
+    token: u64
+    query: bool
+    module: str
+}
+
+priv struct Unit {
+    umd: u64 = 0
+    esm: bool = false
+    /// Unchecked JavaScript, which still reports some errors.
+    plain: bool = false
+    path: str
+    scope: u64
+    start: u64
+    skip: bool
+    helpers: Vec<HelperUse> = []
+    statements: Vec<u64>
+    augmentations: Vec<u64> = []
+    exports: Map<str, str>
+    origins: Map<str, u64>
+    stars: Map<str, u64> = Map.new()
+    type_exports: Set<str>
+    export_assignment: bool = false
+    commonjs: bool = false
+    /// The calls of `require` in a CommonJS module.
+    loads: Vec<u64> = []
+    import_types: Vec<u64> = []
+    synthetic_default: bool = false
+}
+
+priv fn Checker.check_target(mut c: Checker, start: u64, declaration: bool) {
+    for i in start..c.tok.len() {
+        let kind = c.kind(i)
+        if kind == "bigint" && !declaration && c.options.target < 2020 && !c.type_literals.contains(i) {
+            c.grammar_error(i, 2737, "BigInt literals are not available when targeting lower than ES2020.")
+        }
+        if kind == "regex" && c.options.target < 2024 {
+            let text = c.at(i)
+            let j = text.len()
+            while j > 0 && text.byte(j-1) != '/' { j -= 1 }
+            if j == 0 { continue }
+            for k in j..text.len() {
+                let b = text.byte(k)
+                let version: u64 = if b == 's' { 2018 } else if b == 'd' { 2022 } else if b == 'v' { 2024 } else { 0 }
+                if version > c.options.target {
+                    c.err_at(c.tok[i].start+k, 1501, "This regular expression flag is only available when targeting 'es$version' or later.")
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.uses_import_meta(c: Checker, start: u64) -> bool {
+    for i in start + 2..c.tok.len() {
+        if c.spellings[c.tok[i].text.to_u64()] == "meta" && c.spellings[c.tok[i-1].text.to_u64()] == "." && c.spellings[c.tok[i-2].text.to_u64()] == "import" { return true }
+    }
+    false
+}
+
+priv fn Checker.parse_unit(mut c: Checker, file: tsbl.modules.File) -> Unit {
+    c.cur = 0
+    c.jsx = file.path.ends_with(".tsx") || js_path(file.path)
+    c.augmentation_names = Set.new()
+    if file.text.contains("module") {
+        for name in file.links.keys_view() { c.augmentation_names.insert(name.clone()) }
+    }
+    let first_node = c.n.len()
+    c.p = c.tok.len()
+    let start = c.p
+    let js = file.path.ends_with(".js") || file.path.ends_with(".jsx") || file.path.ends_with(".mjs") || file.path.ends_with(".cjs")
+    c.js = js
+    let declaration = tsbl.modules.declaration(file.path)
+    let first = if file.tokens.is_empty() { file.text.len() } else { file.tokens[0].start }
+    let comments = file.text[0..first]
+    let skip = comments.contains("@ts-nocheck") || (js && !c.options.check_js && !comments.contains("@ts-check")) || declaration && c.options.skip_lib_check ||
+        c.options.skip_default_lib_check && !file.replaces.is_empty()
+    c.plain = c.plain_file(comments)
+    if c.plain { skip = false }
+    if skip { c.quiet += 1 }
+    c.file_start = start
+    c.explicit_module = file.path.ends_with(".mts") || file.path.ends_with(".cts")
+    let external = c.explicit_module
+    c.add_tokens(file.text, file.tokens, file.offset)
+    if c.uses_import_meta(start) { external = true }
+    let xs: Vec<u64> = []
+    let type_exports: Set<str> = Set.new()
+    let export_assignment = false
+    let es_syntax = false
+    let value_export = false
+    let missing_declare = false
+    let umd: u64 = 0
+    let export_pos: u64 = 0
+    let exports: Map<str, str> = Map.new()
+    if file.path.ends_with(".json") {
+        c.push_scope(0)
+        let ty = if c.eof() { c.mk(Ty { kind: .Object }) } else { ANY }
+        if !c.eof() {
+            let expression = c.assign()
+            ty = c.widen(c.ex(expression, 0))
+            if !c.eof() { c.err(c.p, 1012, "Unexpected token.") }
+        }
+        c.declare("default", .Export, ty, 0, start)
+        exports.insert("default", "default")
+        return Unit { esm: file.esm, path: file.path.clone(), scope: c.cur, start, skip, statements: move xs, exports, origins: Map.new(), type_exports: Set.new() }
+    }
+    while !c.eof() {
+        let before = c.p
+        let x = c.statement_item(true)
+        xs.push(x)
+        before = c.after_decorators(x, before)
+        if !declaration && c.n[x].kind == .AmbientModule && c.at(before) == "module" {
+            c.grammar_error(c.n[x].t, 1035, "Only ambient modules can use quoted names.")
+        }
+        if declaration {
+            // A declaration file only reports the first missing modifier.
+            // Check it before adding the file's implicit ambient flag.
+            if !missing_declare && !(c.n[x].kind == .Class && has(c.n[x].fl, AMBIENT)) && !one_of(c.at(before), "declare export default") &&
+                (c.n[x].kind is .Class | .VariableStatement | .FunctionDeclaration | .Namespace | .Enum | .AmbientModule | .Augmentation) {
+                c.grammar_error(before, 1046, "Top-level declarations in .d.ts files must start with either a 'declare' or 'export' modifier.")
+                missing_declare = true
+            }
+            c.n[x].fl = c.n[x].fl | AMBIENT
+            if c.n[x].kind == .VariableStatement { for d in c.n[x].xs.clone() { c.n[d].fl = c.n[d].fl | AMBIENT } }
+        }
+        if c.n[x].kind == .Import && c.n[x].a != 0 {
+            external = true
+            es_syntax = true
+        }
+        if c.n[x].kind == .NamespaceExport { umd = x; continue }
+        if c.at(before) == "export" {
+            external = true
+            let n = c.node(x)
+            if n.kind == .ExportAssignment {
+                export_pos = before
+                export_assignment = true
+                exports.insert("default", if c.n[n.a].kind == .Identifier { c.n[n.a].s.clone() } else { "@assignment" })
+                if c.options.es_module && (!declaration || file.path.ends_with(".d.mts")) || c.options.node_version != 0 && file.esm {
+                    c.err(before, 1203, "Export assignment cannot be used when targeting ECMAScript modules. Consider using 'export default' or another module format instead.")
+                }
+                continue
+            }
+            es_syntax = true
+            if !one_of(c.at(before+1), "interface type as") && n.kind != .LocalExport &&
+                (n.kind != .Namespace || c.namespace_has_value(x, true)) { value_export = true }
+            if n.kind == .ReExport { continue }
+            if c.at(before + 1) == "default" {
+                // A reference aliases both symbol spaces. Other expressions get
+                // their own value when the statement is checked.
+                if n.kind == .ExpressionStatement {
+                    // A conflicting export assignment cannot replace the
+                    // declaration that already occupies the default binding.
+                    if exports.contains("default") { continue }
+                    exports.insert("default", if c.n[n.a].kind == .Identifier { c.n[n.a].s.clone() } else { "@default:$x" })
+                } else {
+                    exports.insert("default", if n.s.is_empty() { "@default:$x" } else { n.s.clone() })
+                }
+            } else if n.kind == .VariableStatement {
+                for d in n.xs { c.export_binding(c.n[d].c, mut exports) }
+            } else if n.kind == .Import {
+                for binding in n.xs {
+                    let name = c.n[binding].s.clone()
+                    exports.insert(name.clone(), name.clone())
+                }
+            } else if n.kind == .LocalExport {
+                for binding in n.xs {
+                    let item = c.node(binding)
+                    exports.insert(item.s.clone(), unquote(c.at(item.a)))
+                    if has(item.fl, TYPE_EXPORT) || c.at(before+1) == "type" { type_exports.insert(item.s.clone()) }
+                }
+            } else if !n.s.is_empty() { exports.insert(n.s.clone(), n.s.clone()) }
+        }
+        if c.p == before { c.p += 1 }
+    }
+    if c.options.target < 2024 { c.check_target(start, declaration) }
+    if c.options.capture_suggestions && file.text.contains("@deprecated") {
+        c.mark_deprecated(file, start, first_node)
+    }
+    c.check_type_positions()
+    c.check_ambient_syntax(xs, declaration)
+    if !js { c.bind_assigned_receivers(first_node) }
+    if !js && !declaration { c.bind_expandos(first_node, c.n.len(), start, file.tokens.len(), xs) }
+    let commonjs = js && c.javascript(file, start, first_node, external, mut xs, mut exports)
+    if commonjs {
+        external = true
+        export_assignment = c.assigns_exports(start)
+    }
+    c.external = external || !c.options.legacy_modules && file.esm || c.options.force_modules && !declaration
+        || c.options.jsx_modules && !c.options.legacy_modules && !declaration && c.n[first_node..c.n.len()].any({ n => n.kind == .Jsx })
+    c.strict_mode = c.options.always_strict || unquote(c.at(start)) == "use strict"
+    if c.external {
+        c.push_scope(0)
+        c.module_names.insert(c.cur, module_label(".", file.path))
+    }
+    for x in xs {
+        if c.n[x].kind == .Augmentation && c.at(c.n[x].t) == "global" {
+            c.bind_global(c.node(x))
+        }
+    }
+    if !skip && !js { c.check_merge_exports(xs, declaration) }
+    for x in xs { c.hoist_vars(x) }
+    c.hoist(xs)
+    if commonjs { c.declare_commonjs(start) }
+    if !skip { c.alias_exports_of(xs) }
+    if c.options.no_unused_locals {
+        for x in xs {
+            let n = c.node(x)
+            if exports.contains(n.s) || exports.lookup("default") == .Some(n.s.clone()) { c.exported.insert(n.t) }
+            if n.kind == .VariableStatement { for d in n.xs { if exports.contains(c.n[d].s) { c.exported.insert(c.n[d].t) } } }
+        }
+    }
+    if export_assignment {
+        // A local export clause contributes its target's meaning. Only
+        // type-only aliases can coexist with the assigned value.
+        for x in xs {
+            if c.n[x].kind != .LocalExport { continue }
+            for binding in c.n[x].xs.clone() {
+                let b = c.node(binding)
+                let local = unquote(c.at(b.a))
+                let id = c.sc[c.cur].vals.lookup(local) ?? 0
+                if id == 0 || c.syms[id].kind == .Namespace && !c.value_namespaces.contains(id) { continue }
+                value_export = true
+                if b.s != "default" { exports.remove(b.s) }
+            }
+        }
+        let assigned = exports.lookup("default") ?? ""
+        let owner = c.sc[c.cur].vals.lookup(assigned) ?? 0
+        if exports.len() > 1 && c.namespace_declarations.contains(owner) {
+            for body in c.function_namespaces.lookup(owner) ?? [] {
+                if c.n[c.n[body].a].xs.any({ d => (has(c.n[d].fl, EXPORTED) || has(c.n[body].fl, AMBIENT)) &&
+                    (c.n[d].kind is .TypeAlias | .Interface | .Namespace | .Enum | .Class) }) { value_export = true }
+            }
+        }
+    }
+    if export_assignment && value_export { c.err(export_pos, 2309, "An export assignment cannot be used in a module with other exported elements.") }
+    if umd != 0 {
+        if !external { c.grammar_error(c.n[umd].t, 1314, "Global module exports may only appear in module files."); umd = 0 }
+        else if !declaration { c.grammar_error(c.n[umd].t, 1315, "Global module exports may only appear in declaration files."); umd = 0 }
+    }
+    let synthetic_default = (declaration || js && !es_syntax) && !exports.contains("__esModule")
+    if skip { c.quiet -= 1 }
+    // Strict binding restrictions are grammar errors even when the file
+    // opts out of JavaScript type checking.
+    if js && skip && !comments.contains("@ts-nocheck") && (c.strict_mode || c.external) {
+        for i in first_node..c.n.len() {
+            let item = c.node(i)
+            if item.kind == .BindingIdentifier && one_of(item.s, "eval arguments") { c.strict_name(item.s, item.t) }
+        }
+    }
+    // Grammar checks apply to unchecked JavaScript. Keep the semantic
+    // evaluation of import arguments inside the ordinary expression pass.
+    let plain = std.mem.replace(mut c.plain, false)
+    if js && (skip || plain) && !comments.contains("@ts-nocheck") && file.text.contains("import") {
+        let called: Set<u64> = Set.new()
+        for i in first_node..c.n.len() {
+            let item = c.n[i]
+            if item.kind == .Import && item.b != 0 && c.source_binding(item) {
+                c.check_source_target(item.b, c.options.node_version != 0 && !file.esm)
+            }
+            if item.kind != .Call && item.kind != .New { continue }
+            let callee = c.n[item.a]
+            if callee.kind != .PropertyAccess || !one_of(callee.s, "source defer") || c.n[callee.a].kind != .Unknown || c.at(callee.t) != "import" { continue }
+            called.insert(item.a)
+            if item.kind == .New { continue }
+            if callee.s == "source" { c.check_source_target(callee.t, false) }
+            c.check_import_call(item, callee, callee.s == "source")
+        }
+        for i in first_node..c.n.len() {
+            let item = c.n[i]
+            if item.kind == .PropertyAccess && item.s != "meta" && c.n[item.a].kind == .Unknown && c.at(item.t) == "import" && !called.contains(i) {
+                c.check_import_property(item)
+            }
+        }
+    }
+    let helpers = if c.options.import_helpers && c.external && !declaration && !skip {
+        c.required_helpers(first_node, c.options.commonjs || file.path.ends_with(".cts") || file.path.ends_with(".cjs") || c.options.node_version != 0 && !file.esm)
+    } else { [] }
+    let loads: Vec<u64> = []
+    if commonjs { for x in first_node..c.n.len() { if c.is_require(x) { loads.push(c.n[c.n[x].xs[0]].t) } } }
+    let import_types: Vec<u64> = []
+    for x in first_node..c.n.len() {
+        let n = c.n[x]
+        if n.kind != .OtherType { continue }
+        // JSDoc rewrites ordinary import types to hidden imports. Its
+        // typeof queries still refer to runtime exports in the source file.
+        if n.t >= start+file.tokens.len() && (!js || c.at(n.t) != "typeof") { continue }
+        let at = if c.at(n.t) == "typeof" { n.t+1 } else { n.t }
+        if c.at(at) == "import" && c.at(at+1) == "(" && c.kind(at+2) == "string" { import_types.push(x) }
+    }
+    Unit { plain, commonjs, import_types: move import_types, loads: move loads, umd, esm: file.esm, path: file.path.clone(), scope: c.cur, start, skip, statements: move xs, exports, origins: Map.new(), type_exports, export_assignment, synthetic_default, helpers: move helpers }
+}
+
+priv fn Checker.requires_extension(mut c: Checker, n: Node, file: tsbl.modules.File, spec: str, units: Vec<Unit>) -> bool {
+    if !file.esm || (!spec.starts_with("./") && !spec.starts_with("../")) || n.a >= 2 && c.at(n.a - 2) == "require" { return false }
+    let parts = spec.split("/")
+    if parts[parts.len()-1].contains(".") { return false }
+    let prefix = "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'."
+    if file.target(spec, c.tok[n.a].start - file.offset) is .Some(i) {
+        let actual = units[i].path.clone()
+        let dir = std.path.parent(file.path) ?? "."
+        let stem = std.path.normalize(std.path.join(dir, spec))
+        if actual == "$stem.ts" || actual == "$stem.tsx" || actual == "$stem.d.ts" {
+            let ext = if actual.ends_with(".tsx") && c.options.preserve_jsx { ".jsx" } else { ".js" }
+            c.err(n.a, 2835, "$prefix Did you mean '$spec$ext'?")
+            return true
+        }
+    }
+    c.err(n.a, 2834, "$prefix Consider adding an extension to the import path.")
+    true
+}
+
+// Re-exports point at the defining scope. Iteration terminates when all names
+// have propagated, including through cycles of export-star declarations.
+priv fn Checker.link_exports(mut c: Checker, files: Vec<tsbl.modules.File>, mut units: Vec<Unit>) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..units.len() {
+            let stmts = units[i].statements.clone()
+            for x in stmts {
+                if c.n[x].kind != .ReExport { continue }
+                let n = c.node(x)
+                let spec = unquote(c.at(n.a))
+                let .Some(target) = files[i].target(spec, c.tok[n.a].start - files[i].offset) else { continue }
+                if n.c != 0 {
+                    let local = units[i].exports.lookup(n.s) ?? ""
+                    let scope = units[i].scope
+                    let existing = c.sc[scope].types.lookup(local) ?? 0
+                    if local.is_empty() || existing != 0 && !c.sc[scope].vals.contains(local) {
+                        let old = c.cur
+                        c.cur = units[i].scope
+                        // A namespace re-export appears on the module surface
+                        // without introducing a local binding of that name.
+                        let binding = "@namespace:${n.c}"
+                        c.declare(binding, .Export, ANY, x, n.c)
+                        if existing != 0 { c.sc[scope].types.insert(binding.clone(), existing) }
+                        c.cur = old
+                        units[i].exports.insert(n.s.clone(), binding)
+                        if c.at(n.t+1) == "type" { units[i].type_exports.insert(n.s.clone()) }
+                        changed = true
+                    }
+                    continue
+                }
+                let names: Vec<str> = []
+                if n.xs.is_empty() && c.at(n.b) == "*" {
+                    for key in units[target].exports.keys_view() {
+                        if key != "default" { names.push(key.clone()) }
+                    }
+                }
+                for b in n.xs { names.push(unquote(c.at(c.n[b].a))) }
+                for idx in 0..names.len() {
+                    let key = names[idx].clone()
+                    let public_name = if n.xs.is_empty() { key.clone() } else { c.n[n.xs[idx]].s.clone() }
+                    let .Some(local) = units[target].exports.lookup(key) else { continue }
+                    let scope = units[target].origins.lookup(key) ?? units[target].scope
+                    let star = n.xs.is_empty()
+                    let erased = c.at(n.t+1) == "type" || units[target].type_exports.contains(key) || !star && has(c.n[n.xs[idx]].fl, TYPE_EXPORT)
+                    if units[i].exports.contains(public_name) {
+                        if units[i].stars.contains(public_name) {
+                            // An explicit binding wins over a star. Among stars
+                            // the value path wins over a type-only path.
+                            if star && (erased || !units[i].type_exports.contains(public_name)) { continue }
+                        } else {
+                            if star || units[i].origins.contains(public_name) { continue }
+                            let prior = c.sc[units[i].scope].vals.lookup(public_name) ?? 0
+                            if prior == 0 || c.syms[prior].kind != .Namespace { continue }
+                            // A cycle of named re-exports has no terminal alias
+                            // target. Each module keeps its own namespace.
+                            if c.circular_export(n.xs[idx], target, key, files, units) { continue }
+                        }
+                    }
+                    if star { units[i].stars.insert(public_name.clone(), x) }
+                    else { units[i].stars.remove(public_name) }
+                    if key == "default" && c.options.node_version != 0 && units[i].esm && !units[target].esm && !units[target].export_assignment {
+                        // A named re-export of the CommonJS default exposes
+                        // the whole module, just like a direct default import.
+                        let binding = "@default:${n.xs[idx]}"
+                        let old = c.cur
+                        c.cur = units[i].scope
+                        c.declare(binding, .Export, ANY, x, c.n[n.xs[idx]].t)
+                        c.cur = old
+                        units[i].exports.insert(public_name.clone(), binding)
+                        units[i].origins.insert(public_name.clone(), units[i].scope)
+                    } else {
+                        units[i].exports.insert(public_name.clone(), local.clone())
+                        units[i].origins.insert(public_name.clone(), scope)
+                    }
+                    if erased { units[i].type_exports.insert(public_name.clone()) }
+                    else { units[i].type_exports.remove(public_name) }
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+priv fn Checker.source_binding(mut c: Checker, n: Node) -> bool {
+    if n.xs.is_empty() {
+        c.err(n.b, 18111, "A source phase import must specify a local binding.")
+    } else if n.xs.len() != 1 || c.n[n.xs[0]].a != 0 {
+        c.err(n.b, 18112, "Named and namespace imports are not allowed in a source phase import.")
+    } else { return true }
+    false
+}
+
+/// Create the scope shared by the type and value sides of a namespace import.
+priv fn Checker.new_export_scope(mut c: Checker) -> u64 {
+    let old = c.push_scope(0)
+    let shared = c.cur
+    c.cur = old
+    shared
+}
+
+/// Project public names, including aliases originating in other files.
+/// Resolving a signature in a cycle can only rely on the type bindings.
+priv fn Checker.bind_namespace_exports(mut c: Checker, shared: u64, unit: Unit, values: bool) {
+    for name in unit.exports.keys_view() {
+        let scope = unit.origins.lookup(name) ?? unit.scope
+        let local = unit.exports.lookup(name) ?? ""
+        if c.sc[scope].types.lookup(local) is .Some(id) { c.sc[shared].types.insert(name.clone(), id) }
+        if values && c.sc[scope].vals.lookup(local) is .Some(id) {
+            if unit.type_exports.contains(name) { c.query_exports.insert((shared, name.clone()), id) }
+            else { c.sc[shared].vals.insert(name.clone(), id) }
+        }
+    }
+}
+
+/// Bind type-only edges before computing any export values. In a cycle,
+/// instantiating the other module's signatures can already need the local
+/// namespace import, even though its runtime properties are still pending.
+priv fn Checker.link_import_types(mut c: Checker, files: Vec<tsbl.modules.File>, units: Vec<Unit>, named_only: bool) {
+    for i in 0..units.len() {
+        let scope = units[i].scope
+        if scope == 0 { continue }
+        for x in units[i].statements {
+            if c.n[x].kind != .Import { continue }
+            let n = c.node(x)
+            if n.a == 0 || n.b != 0 || n.xs.is_empty() { continue }
+            let spec = unquote(c.at(n.a))
+            let .Some(target) = files[i].target(spec, c.tok[n.a].start - files[i].offset) else { continue }
+            if units[target].export_assignment || units[target].commonjs { continue }
+            for binding in n.xs {
+                let b = c.node(binding)
+                let remote = if b.a == 0 { "default" } else { unquote(c.at(b.a)) }
+                if remote == "*" {
+                    if named_only { continue }
+                    let .Some(symbol) = c.sc[scope].vals.lookup(b.s) else { continue }
+                    if c.syms[symbol].kind != .Import { continue }
+                    let shared = c.new_export_scope()
+                    c.bind_namespace_exports(shared, units[target], false)
+                    c.namespace_scopes.insert(symbol, shared)
+                } else if units[target].exports.lookup(remote) is .Some(local) {
+                    let owner = units[target].origins.lookup(remote) ?? units[target].scope
+                    if c.sc[owner].types.lookup(local) is .Some(id) && !c.declared_type_here(scope, b.s) { c.sc[scope].types.insert(b.s.clone(), id) }
+                }
+            }
+        }
+    }
+    c.relink()
+}
+
+/// Import types use their own module resolution site but introduce no
+/// binding in the surrounding scope. Follow re-exports to the declaration
+/// and keep type arguments in the referring file's lexical environment.
+priv fn Checker.link_inline_types(mut c: Checker, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
+    for i in 0..units.len() {
+        for x in units[i].import_types {
+            let query = c.at(c.n[x].t) == "typeof"
+            let at = c.n[x].t + (if query { 1 } else { 0 })
+            let spec = unquote(c.at(at+2))
+            let next = c.skip_group(at+1)
+            let .Some(target) = files[i].target(spec, c.tok[at+2].start - files[i].offset) else { continue }
+            let member = c.at(next) == "."
+            if !member && query && !units[target].export_assignment { continue }
+            let name = if member { c.at(next+1) } else { "default" }
+            let nested = member && c.at(next+2) == "."
+            let id: u64 = 0
+            if (member || units[target].export_assignment) && units[target].exports.lookup(name) is .Some(local) {
+                let owner = units[target].origins.lookup(name) ?? units[target].scope
+                id = if query || nested { c.sc[owner].vals.lookup(local) ?? 0 } else { c.sc[owner].types.lookup(local) ?? 0 }
+            }
+            if !member && !query && id == 0 && units[target].scope != 0 {
+                // A namespace has no instance type. An export assignment
+                // can supply one when its target is a class or type alias.
+                if units[target].commonjs && c.exports_class(units[target].start) { continue }
+                c.inline_types.insert(x, InlineImport { symbol: 0, token: at, query, module: spec })
+                continue
+            }
+            // Object properties in module.exports supply values, while type
+            // names must come from separate declarations such as @typedef.
+            if id == 0 && member && units[target].commonjs && units[target].export_assignment &&
+                units[target].exports.lookup("default") == .Some("@commonjs:=") {
+                let whole = c.sc[units[target].scope].vals.lookup("@commonjs:=") ?? 0
+                c.inline_types.insert(x, InlineImport { symbol: if query { whole } else { 0 },
+                    token: next+1, query, assigned: true, module: module_label(spec, units[target].path) })
+                continue
+            }
+            if id == 0 && (!member || units[target].export_assignment || units[target].commonjs || units[target].scope == 0) { continue }
+            let module = if nested || id == 0 { module_label(spec, units[target].path) } else { "" }
+            c.inline_types.insert(x, InlineImport { symbol: id, token: if member { next+1 } else { at }, query, module })
+        }
+    }
+}
+
+priv fn Checker.link_namespace(mut c: Checker, symbol: u64, unit: Unit, display: str, node_wrapper: bool) {
+    if symbol == 0 { return }
+    let shared = c.namespace_scopes.lookup(symbol) ?? c.new_export_scope()
+    c.bind_namespace_exports(shared, unit, true)
+    let props = c.export_props(unit)
+    if node_wrapper {
+        // Node exposes the entire CommonJS value under the namespace's
+        // default key. The module's own default stays on that inner value.
+        let value = c.module_value(unit, display)
+        props.retain { p => p.name != "default" }
+        props.push(Prop { name: "default", ty: value, fl: RO })
+    }
+    c.namespace_scopes.insert(symbol, shared)
+    c.relink()
+    c.namespace_paths.insert(symbol, "\"$display\"")
+    c.syms[symbol].ty = c.mk(Ty { kind: .Object, ps: move props, name: "typeof import(\"$display\")" })
+}
+
+/// The values that a module exports, as readonly properties.
+pub fn Checker.export_props(mut c: Checker, unit: Unit) -> Vec<Prop> {
+    let props: Vec<Prop> = []
+    for name in unit.exports.keys_view() {
+        let scope = unit.origins.lookup(name) ?? unit.scope
+        let local = unit.exports.lookup(name) ?? ""
+        if c.sc[scope].vals.lookup(local) is .Some(id) {
+            if unit.type_exports.contains(name) || c.syms[id].kind == .Import && has(c.n[c.syms[id].node].fl, TYPE_IMPORT | TYPE_EXPORT) { continue }
+            if c.syms[id].kind == .Namespace && !c.namespace_has_value(c.syms[id].node, true) { continue }
+            let readonly = if c.commonjs_files.lookup(unit.start) is .Some(module) { module.readonly.contains(name) } else { true }
+            props.push(Prop { name: name.clone(), ty: c.sym_type(id), fl: if readonly { RO } else { 0 } })
+        }
+    }
+    props
+}
+
+/// Only unresolved named exports need this walk. A cycle of stars
+/// alone does not declare a binding, so it cannot make an alias circular.
+priv fn Checker.circular_export(c: Checker, first: u64, file: u64, name: str, files: Vec<tsbl.modules.File>, units: Vec<Unit>) -> bool {
+    let visited: Set<u64> = Set.new()
+    let target = file
+    let key = name.clone()
+    loop {
+        let next: u64 = 0
+        for item in units[target].statements {
+            let n = c.n[item]
+            if n.kind != .ReExport { continue }
+            for binding in n.xs {
+                if c.n[binding].s != key { continue }
+                if binding == first { return true }
+                if !visited.insert(binding) { return false }
+                let .Some(to) = files[target].target(unquote(c.at(n.a)), c.tok[n.a].start - files[target].offset) else { return false }
+                target = to
+                next = binding
+                break
+            }
+            if next != 0 { break }
+        }
+        if next == 0 { return false }
+        key = unquote(c.at(c.n[next].a))
+    }
+}
+
+priv fn Checker.link_import(mut c: Checker, n: Node, file: tsbl.modules.File, units: Vec<Unit>, files: Vec<tsbl.modules.File>) {
+    if n.a == 0 { return }
+    if n.kind == .Import && n.b != 0 {
+        if c.source_binding(n) {
+            let id = c.find_val(c.n[n.xs[0]].s)
+            let ty = c.module_source(n.b, true)
+            if id != 0 { c.syms[id].ty = ty }
+        }
+        return
+    }
+    let spec = unquote(c.at(n.a))
+    let side_effect = n.a == n.t + 1
+    let attr = n.a+2 < n.e && one_of(c.at(n.a+1), "with assert") && c.at(n.a+2) == "{"
+    let type_only = c.at(n.t+1) == "type" && !one_of(c.at(n.t+2), "from = ,")
+    if type_only && n.kind == .Import && c.at(n.t+3) == "," && c.wordy(n.t+2) {
+        c.grammar_error(n.t+1, 1363, "A type-only import can specify a default import or named bindings, but not both.")
+    }
+    let require = n.a >= 2 && c.at(n.a-2) == "require"
+    let script = n.s == REQUIRE
+    if require && !script && c.options.es_module && !type_only && !has(n.fl, AMBIENT) {
+        c.err(n.t, 1202, "Import assignment cannot be used when targeting ECMAScript modules. Consider using 'import * as ns from \"mod\"', 'import {a} from \"mod\"', 'import d from \"mod\"', or another module format instead.")
+    }
+    if !type_only && !require && c.verbatim_cjs() && !has(n.fl, AMBIENT) {
+        for binding in n.xs {
+            let item = c.node(binding)
+            if !has(item.fl, TYPE_EXPORT | TYPE_IMPORT) { c.es_in_cjs(if item.a == 0 { item.t } else { item.a }) }
+        }
+    }
+    let json_attribute = false
+    if attr { c.check_attribute_values(n.a+1) }
+    let has_mode = attr && c.resolution_attribute(n.a+3, n.e, type_only)
+    if attr {
+        let j = n.a+3
+        while j+2 < n.e && c.at(j+1) == ":" {
+            let key = unquote(c.at(j))
+            let value = unquote(c.at(j+2))
+            if c.kind(j+2) != "string" {
+                c.err(j+2, 2858, "Import attribute values must be string literal expressions.")
+            } else if key == "type" && value == "json" { json_attribute = true }
+            j += 3
+            if c.at(j) != "," { break }
+            j += 1
+        }
+    }
+    if attr && !type_only {
+        if !c.options.import_attributes {
+            c.grammar_error(n.a+1, 2823, "Import attributes are only supported when the '--module' option is set to 'esnext', 'node18', 'node20', 'nodenext', or 'preserve'.")
+        } else if c.cjs {
+            c.err(n.a+1, 2856, "Import attributes are not allowed on statements that compile to CommonJS 'require' calls.")
+        } else if has_mode {
+            c.grammar_error(n.a+1, 1454, "`resolution-mode` can only be set for type-only imports.")
+        }
+    }
+    if side_effect && !c.options.check_side_effects { return }
+    if attr && c.link_attributed(n, spec) { return }
+    if c.requires_extension(n, file, spec, units) { return }
+    let .Some(target) = file.target(spec, c.tok[n.a].start - file.offset) else {
+        // A script found on disk is a failed module, not an unresolved path.
+        if file.issues.any({ issue => issue.code == 2306 && issue.start + file.offset == c.tok[n.a].start }) { return }
+        if !c.ambient_patterns.is_empty() && c.link_pattern(n, spec) { return }
+        if c.ambient_scopes.lookup(spec) is .Some(scope) {
+            // An augmentation cannot supply the module it failed to resolve.
+            if !c.ambient_units.contains(spec) && file.issues.any({ issue => issue.code == 2307 && issue.start + file.offset == c.tok[n.a].start }) { return }
+            c.link_ambient(n, scope)
+            return
+        }
+        if !c.ambient_modules.contains(spec) {
+            if file.untyped.lookup(spec) is .Some(path) {
+                if c.options.implicit_any && !side_effect {
+                    c.err(n.a, 7016, "Could not find a declaration file for module '$spec'. '$path' implicitly has an 'any' type.")
+                }
+                return
+            }
+            if side_effect { c.err(n.a, 2882, "Cannot find module or type declarations for side-effect import of '$spec'.") }
+            else { c.err(n.a, 2307, "Cannot find module '$spec' or its corresponding type declarations.") }
+        }
+        return
+    }
+    if !type_only && units[target].esm && (c.options.node_version == 16 || c.options.node_version == 18) {
+        if require {
+            c.err(n.a, 1471, "Module '$spec' cannot be imported using this construct. The specifier only resolves to an ES module, which cannot be imported with 'require'. Use an ECMAScript import instead.")
+        } else if c.cjs {
+            c.err(n.a, 1479, "The current file is a CommonJS module whose imports will produce 'require' calls; however, the referenced file is an ECMAScript module and cannot be imported with 'require'. Consider writing a dynamic 'import(\"$spec\")' call instead.")
+        }
+    }
+    if file.esm && c.options.node_version >= 18 && !require && !type_only && !json_attribute && n.kind == .Import && (units[target].path.ends_with(".json") || units[target].path.ends_with(".d.json.ts")) {
+        let version = if c.options.node_version == 99 { "NodeNext" } else { "Node${c.options.node_version}" }
+        c.err(n.a, 1543, "Importing a JSON file into an ECMAScript module requires a 'type: \"json\"' import attribute when 'module' is set to '$version'.")
+    }
+    let ext = tsbl.modules.extension(spec)
+    if !ext.is_empty() && c.at(n.t+1) != "type" && !file.path.ends_with(".d.ts") && !spec.ends_with(".d.ts") {
+        let path = units[target].path.clone()
+        if path.ends_with("$spec/index.ts") || path.ends_with("${std.path.normalize(spec)}/index.ts") {
+            if c.options.rewrite_extensions {
+                c.err(n.a, 2876, "This relative import path is unsafe to rewrite because it looks like a file name, but actually resolves to \"$spec/index.ts\".")
+            }
+        } else if !c.options.allow_ts_extensions && !c.options.rewrite_extensions {
+            c.err(n.a, 5097, "An import path can only end with a '$ext' extension when 'allowImportingTsExtensions' is enabled.")
+        }
+    }
+    let node_wrapper = file.esm && c.options.node_version != 0 && !units[target].esm && !require
+    if n.kind == .ReExport && n.c != 0 {
+        c.link_namespace(c.find_val("@namespace:${n.c}"), units[target], module_label(spec, units[target].path), node_wrapper)
+        return
+    }
+    for binding in n.xs {
+        let b = c.node(binding)
+        let remote = if b.a == 0 { "default" } else { unquote(c.at(b.a)) }
+        if units[target].path.ends_with(".json") {
+            if file.esm && c.options.node_version != 0 && !require && !one_of(remote, "default *") {
+                let version = if c.options.node_version == 99 { "NodeNext" } else { "Node${c.options.node_version}" }
+                c.err(b.a, 1544, "Named imports from a JSON file into an ECMAScript module are not allowed when 'module' is set to '$version'.")
+                continue
+            }
+            let scope = units[target].scope
+            if c.sc[scope].vals.lookup("default") is .Some(exported) {
+                let id = c.find_val(b.s)
+                let value = c.syms[exported].ty
+                if id != 0 {
+                    if remote == "*" && !require && c.options.node_version != 0 {
+                        if file.esm {
+                            c.syms[id].ty = c.mk(Ty { kind: .Object, ps: [Prop { name: "default", ty: value }] })
+                        } else {
+                            let ns = c.t(value)
+                            for i in 0..ns.ps.len() {
+                                if ns.ps[i].name == "default" { ns.ps[i].ty = value }
+                            }
+                            c.syms[id].ty = c.mk(move ns)
+                        }
+                    } else if remote == "default" || remote == "*" || require { c.syms[id].ty = value }
+                    else if c.prop(value, remote) is .Some(prop) { c.syms[id].ty = prop.ty }
+                    else { c.err(b.a, 2305, "Module '\"$spec\"' has no exported member '$remote'.") }
+                }
+            }
+            continue
+        }
+        let display = module_label(spec, units[target].path)
+        // An ES module declaration cannot supply a default via export =.
+        if remote == "default" && !require && units[target].export_assignment &&
+            (units[target].path.ends_with(".d.mts") || units[target].esm && units[target].path.ends_with(".d.ts")) {
+            c.err(b.t, 1192, "Module '\"$display\"' has no default export.")
+            continue
+        }
+        if script && b.a != 0 && units[target].export_assignment {
+            c.link_member(b, units[target], display, spec)
+            continue
+        }
+        let synthetic = remote == "default" && !units[target].export_assignment &&
+            (if file.esm && c.options.node_version != 0 { !units[target].esm }
+             else { !units[target].exports.contains("default") && units[target].synthetic_default && !(file.esm && units[target].esm) })
+        let interop = c.options.node_version >= 20 && units[target].esm && (!file.esm || require) &&
+            units[target].exports.contains("module.exports") && (remote == "*" || remote == "default")
+        if !interop && (synthetic || (remote == "*" || require && b.a == 0) && !units[target].export_assignment) {
+            let symbol = if n.kind == .ReExport && synthetic { c.find_val("@default:$binding") } else { c.find_val(b.s) }
+            if symbol != 0 && c.syms[symbol].kind != .Import && n.kind == .Import {
+                if !type_only && !has(b.fl, TYPE_IMPORT) {
+                    c.err(if require { n.t } else { b.t }, 2440, "Import declaration conflicts with local declaration of '${b.s}'.")
+                }
+                continue
+            }
+            c.link_namespace(symbol, units[target], display, node_wrapper && remote == "*")
+            continue
+        }
+        let lookup = if interop { "module.exports" } else if require && b.a == 0 || remote == "*" && units[target].export_assignment { "default" } else { remote.clone() }
+        // An assigned namespace exports both types and values. Use the
+        // regular import path so aliases obey the same visibility rules.
+        let scope = units[target].origins.lookup(lookup) ?? units[target].scope
+        let resolved = units[target].exports.lookup(lookup)
+        if resolved.is_none() && units[target].export_assignment && !units[target].commonjs {
+            let assigned = units[target].exports.lookup("default") ?? ""
+            let owner = c.sc[units[target].scope].vals.lookup(assigned) ?? 0
+            if c.namespace_scopes.lookup(owner) is .Some(shared) &&
+                (c.sc[shared].types.contains(lookup) || c.sc[shared].vals.contains(lookup)) {
+                scope = shared
+                resolved = .Some(lookup.clone())
+            }
+        }
+        let .Some(local) = resolved else {
+            if n.kind == .ReExport && c.circular_export(binding, target, lookup, files, units) {
+                c.err(b.a, 2303, "Circular definition of import alias '${b.s}'.")
+            } else if hidden_import(b.s) {
+                if !units[target].export_assignment || units[target].commonjs { c.missing_import(b.a, spec, remote, units[target].export_assignment) }
+            } else if remote == "default" && (n.kind != .ReExport || b.a == 0) { c.err(b.t, 1192, "Module '\"$display\"' has no default export.") }
+            else if units[target].export_assignment && !units[target].commonjs && units[target].exports.lookup("default") == .Some(remote.clone()) { c.report_assigned_import(b.a, remote, spec) }
+            else if c.link_assigned_member(b, units[target], display) {
+                if units[target].commonjs { c.n[binding].fl = c.n[binding].fl | PURE_VALUE }
+            } else { c.missing_member(b.a, spec, units[target]) }
+            continue
+        }
+        let alias = units[target].type_exports.contains(lookup)
+        let imported = c.sc[scope].vals.lookup(local) ?? 0
+        let pure = imported == 0 && c.sc[scope].types.contains(local) || c.erased_namespace(imported)
+        if !type_only && !has(b.fl, TYPE_IMPORT | TYPE_EXPORT) && !has(n.fl, AMBIENT) {
+            let pos = if b.a == 0 { b.t } else { b.a }
+            if c.options.verbatim && !alias && c.ambient_const_enum(c.sc[scope].vals.lookup(local) ?? 0) {
+                c.err(pos, 2748, "Cannot access ambient const enums when 'verbatimModuleSyntax' is enabled.")
+            }
+            if pure && c.options.isolated && n.kind == .Import {
+                let symbol = c.find_val(b.s)
+                if symbol != 0 && c.syms[symbol].kind != .Import && (c.syms[symbol].kind != .Namespace || c.value_namespaces.contains(symbol)) {
+                    c.err(pos, 2865, "Import '${b.s}' conflicts with local value, so must be declared with a type-only import when 'isolatedModules' is enabled.")
+                }
+            }
+            if c.js && pure { c.check_js_type(pos, spec, remote, n.kind == .ReExport, b.a != 0 && !require) }
+            if n.kind == .ReExport { c.check_type_export(pos, remote, pure, alias) }
+            else if c.options.verbatim && !c.js {
+                if pure { c.err(pos, 1484, "'$remote' is a type and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.") }
+                else if alias { c.err(pos, 1485, "'$remote' resolves to a type-only declaration and must be imported using a type-only import when 'verbatimModuleSyntax' is enabled.") }
+            }
+        }
+        if n.kind == .ReExport {
+            // A class and a non-instantiated namespace occupy different
+            // spaces. A second namespace on that alias chain overlaps.
+            let own = c.sc[c.cur].vals.lookup(b.s) ?? 0
+            let other = c.sc[units[target].scope].vals.lookup(lookup) ?? 0
+            if own != 0 && other != 0 && c.syms[own].kind == .Namespace && c.syms[other].kind == .Namespace &&
+                has(c.n[c.syms[own].node].fl, EXPORTED) && has(c.n[c.syms[other].node].fl, EXPORTED) {
+                c.err(b.a, 2484, "Export declaration conflicts with exported declaration of '${b.s}'.")
+            }
+            continue
+        }
+        if alias { c.n[binding].fl = c.n[binding].fl | TYPE_EXPORT }
+        if pure { c.n[binding].fl = c.n[binding].fl | PURE_TYPE }
+        if !units[target].commonjs && !c.sc[scope].types.contains(local) {
+            let value = c.sc[scope].vals.lookup(local) ?? 0
+            if value != 0 && (c.syms[value].kind is .Var | .Let | .Const | .Function) { c.n[binding].fl = c.n[binding].fl | PURE_VALUE }
+        }
+        if c.sc[scope].types.lookup(local) is .Some(id) {
+            if c.declared_type_here(c.cur, b.s) && (c.syms[id].kind is .TypeAlias | .Interface | .Enum | .Class) {
+                c.err(if require { n.t } else if b.a != 0 { b.a } else { b.t }, 2440, "Import declaration conflicts with local declaration of '${b.s}'.")
+            } else { c.sc[c.cur].types.insert(b.s.clone(), id) }
+        } else if script { c.sc[c.cur].types.remove(b.s) }
+        if c.sc[scope].vals.lookup(local) is .Some(id) {
+            let symbol = c.find_val(b.s)
+            if symbol == 0 { continue }
+            if c.syms[symbol].kind != .Import {
+                if !type_only && !alias && !has(b.fl, TYPE_IMPORT) {
+                    c.err(if require { n.t } else if b.a != 0 && remote != "*" { b.a } else { b.t }, 2440, "Import declaration conflicts with local declaration of '${b.s}'.")
+                }
+                continue
+            }
+            if c.syms[id].kind == .Import && !alias {
+                c.n[binding].fl = c.n[binding].fl | (c.n[c.syms[id].node].fl & (TYPE_IMPORT | TYPE_EXPORT))
+            }
+            c.link_alias(symbol, id, if require { n.t } else { b.t })
+            let value = c.sym_type(id)
+            // `module.exports = value` leaves no other exports in JavaScript.
+            if units[target].export_assignment && !units[target].commonjs && (c.ty[value].kind is .Function | .Overloads) {
+                let extras: Vec<Prop> = []
+                for key in units[target].exports.keys_view() {
+                    if key == "default" {
+                        if remote == "*" && !require { extras.push(Prop { name: "default", ty: value }) }
+                        continue
+                    }
+                    let variable = units[target].exports.lookup(key) ?? ""
+                    if c.sc[scope].vals.lookup(variable) is .Some(field) {
+                        extras.push(Prop { name: key.clone(), ty: c.sym_type(field) })
+                    }
+                }
+                let original = value
+                value = c.attach_exports(value, extras)
+                if remote == "*" && !require {
+                    // A namespace import exposes the function as its default
+                    // member. The namespace object itself cannot be called.
+                    let surface = c.t(c.ty[value].statics)
+                    surface.name = c.ty[c.ty[original].statics].name.clone()
+                    for i in 0..surface.ps.len() { surface.ps[i].fl = surface.ps[i].fl | RO | MODULE_BINDING }
+                    value = c.mk(move surface)
+                }
+            }
+            c.syms[symbol].ty = value
+            c.syms[symbol].origin = id
+            c.relink()
+            if c.namespace_scopes.lookup(id) is .Some(shared) {
+                if units[target].export_assignment && units[target].exports.len() > 1 {
+                    // Explicit exports take priority over same-name members
+                    // of an assigned namespace, without mutating that namespace.
+                    let old = c.push_scope(0)
+                    let combined = c.cur
+                    c.cur = old
+                    c.sc[combined].types = c.sc[shared].types.clone()
+                    c.sc[combined].vals = c.sc[shared].vals.clone()
+                    for key in units[target].exports.keys_view() {
+                        if key == "default" { continue }
+                        let source = units[target].origins.lookup(key) ?? units[target].scope
+                        let name = units[target].exports.lookup(key) ?? ""
+                        if c.sc[source].types.lookup(name) is .Some(typ) { c.sc[combined].types.insert(key.clone(), typ) }
+                        if c.sc[source].vals.lookup(name) is .Some(val) { c.sc[combined].vals.insert(key.clone(), val) }
+                    }
+                    c.namespace_scopes.insert(symbol, combined)
+                } else { c.namespace_scopes.insert(symbol, shared) }
+                c.namespace_paths.insert(symbol, c.namespace_paths.lookup(id) ?? c.syms[id].name.clone())
+            }
+        }
+    }
+}
+
+/// Check collisions after export propagation so explicit bindings mask
+/// stars regardless of source order. Two paths to the same binding agree.
+priv fn Checker.star_conflicts(mut c: Checker, i: u64, file: tsbl.modules.File, units: Vec<Unit>) {
+    if units[i].stars.is_empty() || c.quiet != 0 { return }
+    let prior: Map<str, (u64, str, str)> = Map.new()
+    for x in units[i].statements {
+        let n = c.n[x]
+        if n.kind != .ReExport || n.c != 0 || !n.xs.is_empty() || c.at(n.b) != "*" { continue }
+        let spec = unquote(c.at(n.a))
+        let .Some(target) = file.target(spec, c.tok[n.a].start - file.offset) else { continue }
+        for name in units[target].exports.keys_view() {
+            if !units[i].stars.contains(name) { continue }
+            let scope = units[target].origins.lookup(name) ?? units[target].scope
+            let local = units[target].exports.lookup(name) ?? ""
+            if prior.lookup(name) is .Some(previous) {
+                if previous.0 != scope || previous.1 != local {
+                    c.err(n.t, 2308, "Module \"${previous.2}\" has already exported a member named '$name'. Consider explicitly re-exporting to resolve the ambiguity.")
+                }
+            } else { prior.insert(name.clone(), (scope, local.clone(), spec.clone())) }
+        }
+    }
+}
+
+priv fn Checker.visit_unit(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>, mut seen: Set<u64>) {
+    if !seen.insert(i) { return }
+    for x in units[i].statements {
+        if (c.n[x].kind is .Import | .ReExport) && c.n[x].a != 0 {
+            let spec = unquote(c.at(c.n[x].a))
+            if files[i].target(spec, c.tok[c.n[x].a].start - files[i].offset) is .Some(other) { c.visit_unit(other, files, units, mut seen) }
+            else if c.ambient_units.lookup(spec) is .Some(providers) {
+                // A bare module can be supplied by several global declaration files.
+                // Finish their merged namespaces before copying the imported value.
+                for other in providers { c.visit_unit(other, files, units, mut seen) }
+            }
+        }
+    }
+    // Inline import queries also need initialized values and namespace
+    // bodies, even when there is no corresponding import statement.
+    for x in units[i].import_types {
+        let t = c.n[x].t
+        let token = if c.at(t) == "typeof" { t+3 } else { t+2 }
+        let spec = unquote(c.at(token))
+        if files[i].target(spec, c.tok[token].start - files[i].offset) is .Some(other) {
+            c.visit_unit(other, files, units, mut seen)
+            // A bare typeof import refers to the module namespace. Materialize
+            // it after visiting the dependency so inferred exports are ready.
+            if c.at(t) == "typeof" && c.at(c.skip_group(t+2)) != "." && !units[other].export_assignment && units[other].scope != 0 {
+                let display = module_label(spec, units[other].path)
+                let value = c.mk(Ty { kind: .Object, ps: c.export_props(units[other]), name: "typeof import(\"$display\")" })
+                c.inline_namespaces.insert(x, value)
+            }
+        }
+    }
+    for t in units[i].loads {
+        if files[i].target(unquote(c.at(t)), c.tok[t].start - files[i].offset) is .Some(other) { c.visit_unit(other, files, units, mut seen) }
+    }
+    if files[i].path.ends_with(".tsx") || files[i].path.ends_with(".jsx") {
+        // The namespace of an implicit import must be bound before its use.
+        if c.jsx_unit(files[i], units) is .Some(runtime) { c.visit_unit(runtime, files, units, mut seen) }
+    }
+    // Each file starts its own control-flow graph.
+    c.restore_narrow(0)
+    c.asg.clear()
+    // Import aliases are linked per file and can change the types of members.
+    c.cur = units[i].scope
+    c.external = units[i].scope != 0
+    c.cjs = c.options.node_version != 0 && !files[i].esm
+    c.strict_mode = c.options.always_strict || unquote(c.at(units[i].start)) == "use strict"
+    c.file_start = units[i].start
+    c.file_end = c.file_start + files[i].tokens.len()
+    let path = files[i].path.clone()
+    c.declaration_file = tsbl.modules.declaration(path)
+    c.js = path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs")
+    c.plain = units[i].plain
+    defer { c.plain = false }
+    if units[i].skip { c.quiet += 1 }
+    c.jsx = files[i].path.ends_with(".tsx") || c.js
+    if c.jsx { c.setup_jsx(files[i], units) }
+    c.star_conflicts(i, files[i], units)
+    if !units[i].helpers.is_empty() { c.check_helpers(files[i], units[i].helpers, units) }
+    // A module may re-export itself as a namespace. Materializing that
+    // namespace reads its own signatures, including qualified types supplied
+    // by later imports. Finish those imports before taking the snapshot.
+    let self_links: Vec<u64> = []
+    for x in units[i].statements {
+        if !(c.n[x].kind is .Import | .ReExport) { continue }
+        let item = c.node(x)
+        if item.a != 0 && files[i].target(unquote(c.at(item.a)), c.tok[item.a].start - files[i].offset) == .Some(i) {
+            self_links.push(x)
+        } else { c.link_import(item, files[i], units, files) }
+    }
+    for x in self_links { c.link_import(c.node(x), files[i], units, files) }
+    // Inline attributes can refer to values imported later in the file.
+    for x in units[i].import_types {
+        let start = c.n[x].t
+        let spec = if c.at(start) == "typeof" { start+3 } else { start+2 }
+        if c.at(spec+1) == "," { c.check_attribute_values(spec+5) }
+    }
+    c.required = Map.new()
+    for t in units[i].loads {
+        let spec = unquote(c.at(t))
+        if files[i].target(spec, c.tok[t].start - files[i].offset) is .Some(target) {
+            let value = c.module_value(units[target], module_label(spec, units[target].path))
+            c.required.insert(t, value)
+        }
+    }
+    let declares = path.ends_with(".d.ts")
+    if !declares { c.fill_ambient_namespaces(units[i].statements) }
+    c.forget_types()
+    for x in units[i].statements {
+        if c.options.check_order == .TypesFirst && c.n[x].kind == .Import && c.n[x].c != 0 {
+            let _ = c.ex(c.n[x].c, 0)
+        }
+        if c.options.isolated || c.options.verbatim || (c.n[x].kind is .LocalExport | .ReExport) {
+            c.check_export_syntax(c.node(x))
+        }
+        if !units[i].skip && (c.n[x].kind is .AmbientModule | .Augmentation) {
+            c.check_ambient_members(c.node(x))
+        }
+    }
+    if c.options.isolated_declarations && !path.ends_with(".d.ts") && !path.ends_with(".d.mts") && !path.ends_with(".d.cts") {
+        // Declaration diagnostics apply to emitted JavaScript inputs even
+        // when their semantic checks are disabled.
+        if units[i].skip { c.quiet -= 1 }
+        c.plain = false
+        c.check_declaration_surface(units[i])
+        c.plain = units[i].plain
+        if units[i].skip { c.quiet += 1 }
+    }
+    // These declarations are already bound. Consumers resolve their signatures
+    // in the declaring scope on demand, even when library checking is off.
+    let lazy = units[i].skip && c.declaration_file
+    c.enter_member_slots(units[i].start)
+    if !lazy { c.query_types(units[i].statements) }
+    if !lazy { c.check_reachability(units[i].statements) }
+    for x in units[i].statements {
+        if lazy {
+            let item = c.n[x]
+            if item.kind is .TypeAlias | .Interface | .FunctionDeclaration { continue }
+            // A typed ambient binding has neither initializer effects nor
+            // control flow. Resolve its annotation in sym_type on first read.
+            if item.kind == .VariableStatement && item.xs.all({ d =>
+                c.n[d].a != 0 && c.n[d].b == 0 && c.n[c.n[d].c].kind == .BindingIdentifier
+            }) { continue }
+            // Ambient classes have no bodies to infer. Only a computed base
+            // needs evaluation before a consumer can ask for its members.
+            if item.kind == .Class && (item.a == 0 || c.n[item.a].kind == .Identifier) { continue }
+        }
+        c.st(x)
+        if c.n[x].kind == .ExportAssignment {
+            let attr = c.node(x)
+            let rhs = c.node(attr.a)
+            if rhs.kind == .Identifier {
+                let id = c.find_val(rhs.s)
+                let type_id = c.find_type(rhs.s)
+                if type_id == 0 || id != 0 && c.unassigned.contains(id) { let _ = c.ex(attr.a, 0) }
+                if type_id != 0 { c.used.insert(c.syms[type_id].pos) }
+                if id != 0 {
+                    c.used.insert(c.syms[id].pos)
+                    let fl = c.n[c.syms[id].node].fl
+                    if c.options.isolated && has(fl, TYPE_EXPORT) && !has(fl, TYPE_IMPORT) {
+                        c.err(rhs.t, 1289, "'${rhs.s}' resolves to a type-only declaration and must be marked type-only in this file before re-exporting when 'isolatedModules' is enabled. Consider using 'import type' where '${rhs.s}' is imported.")
+                    }
+                }
+            } else {
+                let ty = c.ex(attr.a, 0)
+                c.declare("@assignment", .Export, ty, x, attr.t)
+            }
+        }
+    }
+    // An ambient module can assign a namespace that this file declares.
+    if declares { c.fill_ambient_namespaces(units[i].statements) }
+    // Reopen an exported namespace only after its original bodies have run.
+    for x in units[i].augmentations {
+        if c.n[x].kind != .Augmentation {
+            c.st(x)
+            continue
+        }
+        let body = c.node(x)
+        body.kind = .Namespace
+        body.s = units[i].exports.lookup("default") ?? ""
+        c.namespace_body(body)
+    }
+    if units[i].umd != 0 { c.publish_umd(units[i]) }
+    if c.options.no_unused_locals { c.mark_links(files[i]) }
+    if !units[i].skip {
+        c.report_captures()
+        let output: Output = if c.declaration_file { .Nothing } else if c.options.commonjs || c.cjs { .CommonJs } else { .EsModule }
+        c.check_emitted_names(units[i].statements, output)
+        c.check_exports(units[i].statements)
+        if (c.options.commonjs || c.cjs) && !c.declaration_file && !c.options.no_emit { c.check_module_marker(units[i].statements) }
+    }
+    if units[i].skip { c.quiet -= 1 }
+}
+
+pub struct Checked {
+    pub diagnostics: Vec<Diagnostic>
+    /// With `options.metadata`: what the names in types stand for, by their offset in the program.
+    pub references: Map<u64, Reference>
+}
+pub fn check_program(files: Vec<tsbl.modules.File>, options: Options) -> Vec<Diagnostic> {
+    if options.check_order != .Isolated || files.len() < 2 { return check_in_order(files, options, files.len()).diagnostics }
+    // A fresh checker per requested file prevents another file's cached
+    // queries from affecting its diagnostics. Keep the whole binding graph.
+    let result: Vec<Diagnostic> = []
+    for i in 0..files.len() {
+        let start = files[i].offset
+        let end = start + files[i].text.len()
+        for d in check_in_order(files, options, i).diagnostics {
+            if d.start >= start && d.start <= end || d.start == std.u64.MAX && i == 0 { result.push(d.clone()) }
+        }
+    }
+    result.sort_by { a, b => std.Ord.cmp(a.start, b.start) }
+    result
+}
+
+/// Checks the program, and finds out what decorator metadata needs.
+pub fn check_files(files: Vec<tsbl.modules.File>, options: Options) -> Checked {
+    let checked = check_in_order(files, options, files.len())
+    if options.check_order == .Isolated { checked.diagnostics = check_program(files, options) }
+    checked
+}
+
+priv fn check_in_order(files: Vec<tsbl.modules.File>, options: Options, first: u64) -> Checked {
+    let c = checker_for(options, false, program_library(files, options))
+    let units: Vec<Unit> = []
+    // Growing by doubling would copy these arrays and can leave half of them unused.
+    // Real programs average about one node for every two tokens.
+    let tokens: u64 = 0
+    for file in files { tokens += file.tokens.len() }
+    c.tok.reserve(tokens)
+    c.n.reserve(tokens / 2)
+    c.load_decorator_library(files.any({ file => uses_decorators(file.text, file.tokens) }))
+    for file in files {
+        c.file_boundaries.push(c.tok.len())
+        units.push(c.parse_unit(file))
+    }
+    if !files.is_empty() {
+        for name in ["Array", "Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object", "RegExp", "String"] {
+            if !options.bind_call_apply && one_of(name, "CallableFunction NewableFunction") { continue }
+            if !c.global_type(name) && !c.sc[0].types.contains(name) {
+                c.out.push(Diagnostic { start: std.u64.MAX, code: 2318, message: "Cannot find global type '$name'." })
+            }
+        }
+    }
+    c.bind_ambient_modules(units)
+    for unit in units {
+        if unit.scope == 0 { continue }
+        // Inside a module, a declaration of an ambient module augments it.
+        for x in unit.statements {
+            if c.n[x].kind != .AmbientModule { continue }
+            let name = c.n[x].s.clone()
+            let pending = c.ambient_augmentations.lookup(name) ?? []
+            pending.push(x)
+            c.ambient_augmentations.insert(name, pending)
+        }
+    }
+    c.link_exports(files, mut units)
+    if units.any({ unit => unit.statements.any({ x => c.n[x].kind == .Augmentation }) }) {
+        // Find existing re-exports before merging. Then propagate any
+        // new declarations through downstream star exports.
+        // An augmentation can extend a named import re-exported by the
+        // target. Merge with its declaration, not with the import placeholder.
+        c.link_import_types(files, units, true)
+        c.merge_augmentations(files, mut units)
+        c.link_exports(files, mut units)
+    }
+    c.link_import_types(files, units, false)
+    c.link_inline_types(files, units)
+    if first < files.len() {
+        // An isolated query starts with the requested file. Resolve its
+        // defaults before checking dependency bodies, which would otherwise
+        // choose a different entry point into a cycle of omitted arguments.
+        let previous = c.cur
+        c.cur = units[first].scope
+        c.quiet += 1
+        for x in units[first].statements {
+            let item = c.node(x)
+            if !(item.kind is .Class | .Interface | .TypeAlias) || !item.ys.any({ p => c.n[p].b != 0 }) { continue }
+            let scope = c.enter_types(0)
+            c.bind_tparams(item.ys, [])
+            c.leave_types(scope)
+        }
+        c.quiet -= 1
+        c.cur = previous
+    }
+    let seen: Set<u64> = Set.new()
+    for i in 0..files.len() { if units[i].umd != 0 { c.visit_unit(i, files, units, mut seen) } }
+    // A global namespace may be split across referenced declaration files.
+    // Its members must be visible before the first source reads them, even
+    // when the reference is indirect and has no import edge in that source.
+    let uses_jsx = files.any({ file => file.path.ends_with(".tsx") || file.path.ends_with(".jsx") })
+    for i in 0..files.len() {
+        if !tsbl.modules.declaration(files[i].path) { continue }
+        if uses_jsx || units[i].scope == 0 || units[i].statements.any({ x => c.n[x].kind == .Augmentation }) {
+            c.visit_unit(i, files, units, mut seen)
+        }
+    }
+    if first < files.len() { c.visit_unit(first, files, units, mut seen) }
+    for i in 0..files.len() {
+        // Type queries first visit source files in reverse order. Diagnostics
+        // are sorted back into source order after all files have been visited.
+        let index = if options.check_order is .Reverse | .TypesFirst { files.len() - 1 - i } else { i }
+        c.visit_unit(index, files, units, mut seen)
+    }
+    c.settle_references()
+    c.report_unit_cycles(units)
+    c.report_alias_cycles()
+    c.report_inheritance_cycles()
+    c.report_unused()
+    let out = std.mem.take(mut c.out)
+    out.sort_by { a, b => std.Ord.cmp(a.start, b.start) }
+    Checked { diagnostics: move out, references: std.mem.take(mut c.references) }
+}
+
+/// CommonJS output defines `__esModule` itself.
+priv fn Checker.check_module_marker(mut c: Checker, statements: Vec<u64>) {
+    for x in statements {
+        let n = c.n[x]
+        if n.kind != .VariableStatement || !has(n.fl, EXPORTED) || has(n.fl, AMBIENT) { continue }
+        for d in n.xs.clone() {
+            if c.n[d].s == "__esModule" { c.grammar_error(c.n[d].t, 1216, "Identifier expected. '__esModule' is reserved as an exported marker when transforming ECMAScript modules.") }
+        }
+    }
+}
+
+/// A named import of the value that `export =` assigns.
+/// Imports a property of the value that a module assigns to its exports. Returns whether there is one.
+priv fn Checker.link_assigned_member(mut c: Checker, binding: Node, unit: Unit, display: str) -> bool {
+    if !unit.export_assignment { return false }
+    let id = c.find_val(binding.s)
+    if id == 0 || c.syms[id].kind != .Import { return false }
+    let whole = c.module_value(unit, display)
+    if whole == ANY { return false }
+    // A named import has to exist on every possible export assignment.
+    // Property lookup alone also returns partial members of a union.
+    let key = unquote(c.at(binding.a))
+    if c.is_k(whole, .Union) && c.parts(whole).any({ part => c.prop(part, key).is_none() }) { return false }
+    let .Some(field) = c.prop(whole, key) else { return false }
+    c.syms[id].ty = field.ty
+    c.relink()
+    true
+}
+
+/// Reports a name that a module does not export. Ported from `errorNoModuleMemberSymbol` in
+/// `internal/checker/checker.go`.
+priv fn Checker.missing_member(mut c: Checker, t: u64, spec: str, unit: Unit) {
+    let shown = c.at(t)
+    let name = unquote(shown)
+    let names: Vec<str> = []
+    for key in unit.exports.keys_view() { if key != "default" { names.push(key.clone()) } }
+    let similar = if shown == name && !unit.export_assignment { spelling(name, names) } else { "" }
+    if !similar.is_empty() { c.err(t, 2724, "'\"$spec\"' has no exported member named '$shown'. Did you mean '$similar'?"); return }
+    if unit.export_assignment { c.err(t, 2305, "Module '\"$spec\"' has no exported member '$shown'."); return }
+    if unit.exports.contains("default") {
+        c.err(t, 2614, "Module '\"$spec\"' has no exported member '$shown'. Did you mean to use 'import $shown from \"$spec\"' instead?")
+        return
+    }
+    if !c.sc[unit.scope].vals.contains(name) && !c.sc[unit.scope].types.contains(name) {
+        c.err(t, 2305, "Module '\"$spec\"' has no exported member '$shown'.")
+        return
+    }
+    names.sort()
+    for key in names {
+        if unit.exports.lookup(key) == .Some(name.clone()) && (unit.origins.lookup(key) ?? unit.scope) == unit.scope {
+            c.err(t, 2460, "Module '\"$spec\"' declares '$shown' locally, but it is exported as '$key'.")
+            return
+        }
+    }
+    c.err(t, 2459, "Module '\"$spec\"' declares '$shown' locally, but it is not exported.")
+}
+
+priv fn Checker.report_assigned_import(mut c: Checker, t: u64, name: str, spec: str) {
+    if !c.options.commonjs { c.err(t, 2595, "'$name' can only be imported by using a default import.") }
+    else if c.js { c.err(t, 2597, "'$name' can only be imported by using a 'require' call or by using a default import.") }
+    else { c.err(t, 2616, "'$name' can only be imported by using 'import $name = require(\"$spec\")' or a default import.") }
+}
+
+priv fn Checker.verbatim_cjs(c: Checker) -> bool { c.options.verbatim && !c.js && (c.cjs || c.options.commonjs) }
+
+priv fn Checker.es_in_cjs(mut c: Checker, pos: u64) {
+    c.err(pos, 1295, "ECMAScript imports and exports cannot be written in a CommonJS file under 'verbatimModuleSyntax'. Adjust the 'type' field in the nearest 'package.json' to make this file an ECMAScript module, or adjust your 'verbatimModuleSyntax', 'module', and 'moduleResolution' settings in TypeScript.")
+}
+
+/// JavaScript files import types only through comments.
+priv fn Checker.check_js_type(mut c: Checker, pos: u64, spec: str, name: str, exported: bool, member: bool) {
+    if exported { c.err(pos, 18043, "Types cannot appear in export declarations in JavaScript files."); return }
+    let suffix = if member { ".$name" } else { "" }
+    c.err(pos, 18042, "'${c.at(pos)}' is a type and cannot be imported in JavaScript files. Use 'import(\"$spec\")$suffix' in a JSDoc type annotation.")
+}
+
+priv fn Checker.check_type_export(mut c: Checker, pos: u64, name: str, pure: bool, alias: bool) {
+    if c.js || !c.options.verbatim && !c.options.isolated { return }
+    let option = if c.options.verbatim { "verbatimModuleSyntax" } else { "isolatedModules" }
+    if pure { c.err(pos, 1205, "Re-exporting a type when '$option' is enabled requires using 'export type'.") }
+    else if alias { c.err(pos, 1448, "'$name' resolves to a type-only declaration and must be re-exported using a type-only re-export when '$option' is enabled.") }
+}
+
+/// A local export list may refer forward within this module, but cannot
+/// directly re-export declarations inherited from a global scope.
+pub fn Checker.check_local_exports(mut c: Checker, n: Node) {
+    for item in n.xs {
+        let at = c.n[item].a
+        let name = unquote(c.at(at))
+        if c.sc[c.cur].types.contains(name) || c.sc[c.cur].vals.contains(name) { continue }
+        if c.find_type(name) != 0 || c.find_val(name) != 0 || c.global_type(name) || c.global_value(name) || one_of(name, "any unknown never void undefined null number string boolean bigint symbol object") {
+            c.err(at, 2661, "Cannot export '$name'. Only local declarations can be exported from a module.")
+        } else if c.wordy(at) { c.missing_name(at, name, .Any, false) }
+    }
+}
+
+priv fn Checker.check_export_syntax(mut c: Checker, n: Node) {
+    if n.kind == .LocalExport { c.check_local_exports(n) }
+    if has(n.fl, AMBIENT) { return }
+    if n.kind is .LocalExport | .ReExport {
+        let names: Map<str, u64> = Map.new()
+        for item in n.xs {
+            let b = c.node(item)
+            if names.lookup(b.s) is .Some(first) {
+                c.err(first, 2300, "Duplicate identifier '${b.s}'.")
+                c.err(b.t, 2300, "Duplicate identifier '${b.s}'.")
+            } else { names.insert(b.s, b.t) }
+        }
+    }
+    if n.kind == .LocalExport {
+        if c.at(n.t+1) == "type" { return }
+        for item in n.xs {
+            let b = c.node(item)
+            if has(b.fl, TYPE_EXPORT) { continue }
+            let name = unquote(c.at(b.a))
+            let id = c.find_val(name)
+            let flags = if id == 0 { 0 } else { c.n[c.syms[id].node].fl }
+            let pure = has(flags, PURE_TYPE) || id == 0 && c.sc[c.cur].types.contains(name)
+            if c.js && pure { c.check_js_type(b.a, "", name, true, false) }
+            c.check_type_export(b.a, name, pure, has(flags, TYPE_EXPORT | TYPE_IMPORT))
+            if c.verbatim_cjs() { c.es_in_cjs(b.a) }
+        }
+    } else if c.verbatim_cjs() {
+        if c.at(n.t) == "export" && c.at(n.t+1) == "default" { c.es_in_cjs(n.t) }
+        else if has(n.fl, EXPORTED) && !(n.kind is .Interface | .TypeAlias) && n.t > c.file_start && c.at(n.t-1) == "export" {
+            c.err(n.t-1, 1287, "A top-level 'export' modifier cannot be used on value declarations in a CommonJS module when 'verbatimModuleSyntax' is enabled.")
+        }
+    }
+}
+
+/// Publish names globally while resolving their annotations in the file
+/// where the augmentation was written, including its private imports.
+priv fn Checker.bind_global(mut c: Checker, n: Node) {
+    global_placement(mut c, n, c.external, c.declaration_file)
+    if c.external { c.publish_global(n) }
+}
+
+priv fn global_placement(mut c: Checker, n: Node, valid_parent: bool, ambient: bool) {
+    if !valid_parent {
+        c.err(n.t, 2669, "Augmentations for the global scope can only be directly nested in external modules or ambient module declarations.")
+    }
+    if !ambient && !has(n.fl, AMBIENT) {
+        c.err(n.t, 2670, "Augmentations for the global scope should have 'declare' modifier unless they appear in already ambient context.")
+    }
+}
+
+pub fn Checker.publish_global(mut c: Checker, n: Node) {
+    let file_scope = c.cur
+    let first = c.syms.len()
+    let members = c.n[n.a].xs.clone()
+    c.cur = 0
+    for d in members { c.hoist_vars(d) }
+    c.hoist(members)
+    for i in first..c.syms.len() { c.syms[i].scope = file_scope }
+    c.cur = file_scope
+}
+
+/// Populate the target scope before following re-exports, regardless of load order.
+priv fn Checker.merge_augmentations(mut c: Checker, files: Vec<tsbl.modules.File>, mut units: Vec<Unit>) {
+    let old = c.cur
+    defer { c.cur = old }
+    for i in 0..units.len() {
+        if units[i].scope == 0 { continue }
+        let statements = units[i].statements.clone()
+        for x in statements {
+            if c.n[x].kind != .Augmentation || c.at(c.n[x].t) == "global" { continue }
+            let n = c.node(x)
+            let .Some(target) = files[i].target(n.s, c.tok[n.t].start - files[i].offset) else { continue }
+            if units[target].scope == 0 { continue }
+            if c.options.isolated_declarations && !units[target].skip {
+                for stmt in units[target].statements.clone() {
+                    let dep = c.node(stmt)
+                    if dep.kind != .Import || dep.xs.is_empty() || dep.a == 0 { continue }
+                    if files[target].target(unquote(c.at(dep.a)), c.tok[dep.a].start - files[target].offset) is .Some(origin) && origin == i {
+                        c.err(dep.t, 9026, "Declaration emit for this file requires preserving this import for augmentations. This is not supported with --isolatedDeclarations.")
+                    }
+                }
+            }
+            c.cur = units[target].scope
+            if units[target].export_assignment {
+                let name = units[target].exports.lookup("default") ?? ""
+                let owner = c.sc[c.cur].vals.lookup(name) ?? 0
+                if c.namespace_declarations.contains(owner) {
+                    let values = c.n[n.a].xs.any({ d => c.n[d].kind is .FunctionDeclaration | .Class | .VariableStatement | .Enum })
+                    if values && (c.syms[owner].kind is .Var | .Let | .Const) {
+                        if !units[i].skip { c.err(n.t, 2649, "Cannot augment module '$name' with value exports because it resolves to a non-module entity.") }
+                    } else {
+                        // An export-assignment namespace is reopened before
+                        // the importing file runs. Its self-imports already
+                        // refer to the namespace being augmented.
+                        let aliases: Vec<str> = []
+                        for stmt in statements {
+                            let dep = c.node(stmt)
+                            if dep.kind != .Import || dep.a == 0 || files[i].target(unquote(c.at(dep.a)), c.tok[dep.a].start - files[i].offset) != .Some(target) { continue }
+                            for binding in dep.xs {
+                                let b = c.n[binding]
+                                if b.a == 0 || c.at(b.a) == "*" { aliases.push(b.s.clone()) }
+                            }
+                        }
+                        if !aliases.is_empty() { c.augmentation_imports.insert(n.a, move aliases) }
+                        units[target].augmentations.push(x)
+                    }
+                } else if owner != 0 && c.syms[owner].kind != .Import && !units[i].skip {
+                    c.err(n.t, 2671, "Cannot augment module '${n.s}' because it resolves to a non-module entity.")
+                }
+                continue
+            }
+            let members = c.n[n.a].xs.clone()
+            for d in members { c.n[d].fl = c.n[d].fl | AMBIENT }
+            let locals: Vec<u64> = []
+            if c.explicit_exports(members) {
+                for d in members { if !has(c.n[d].fl, EXPORTED) { locals.push(d) } }
+                members.retain({ d => has(c.n[d].fl, EXPORTED) })
+            }
+            if units[i].skip { c.quiet += 1 }
+            for d in members {
+                if c.n[d].kind is .Namespace | .Enum { units[target].augmentations.push(d) }
+                if c.n[d].kind is .Interface | .Namespace | .Enum {
+                    let name = c.n[d].s.clone()
+                    if units[target].origins.lookup(name) is .Some(origin) {
+                        let local = units[target].exports.lookup(name) ?? name.clone()
+                        if c.sc[origin].types.lookup(local) is .Some(id) {
+                            c.sc[c.cur].types.insert(name.clone(), id)
+                        }
+                        if c.sc[origin].vals.lookup(local) is .Some(id) {
+                            c.sc[c.cur].vals.insert(name.clone(), id)
+                        }
+                        continue
+                    }
+                }
+                if c.n[d].kind == .VariableStatement {
+                    for v in c.n[d].xs.clone() {
+                        c.n[v].fl = c.n[v].fl | AMBIENT
+                        let name = c.n[v].s.clone()
+                        units[target].exports.insert(name.clone(), name.clone())
+                    }
+                } else if (c.n[d].kind is .FunctionDeclaration | .Class | .Interface | .Enum | .Namespace | .TypeAlias) {
+                    let name = c.n[d].s.clone()
+                    // A named default declaration augments the default
+                    // export without adding a key visible through export *.
+                    let key = if c.default_export(d).is_some() { "default" } else { name.clone() }
+                    units[target].exports.insert(key, name.clone())
+                }
+                c.hoist_vars(d)
+            }
+            c.hoist(members)
+            // The merged symbol belongs to the target, but the augmentation
+            // body sees its own declarations and the augmenting file's imports.
+            let target_scope = c.cur
+            c.cur = units[i].scope
+            c.push_scope(0)
+            for d in locals { c.hoist_vars(d) }
+            c.hoist(locals)
+            for d in members {
+                let name = c.n[d].s.clone()
+                if name.is_empty() { continue }
+                if c.sc[target_scope].types.lookup(name) is .Some(id) { c.sc[c.cur].types.insert(name.clone(), id) }
+                if c.sc[target_scope].vals.lookup(name) is .Some(id) { c.sc[c.cur].vals.insert(name.clone(), id) }
+                if c.n[d].kind == .Interface { c.augmentation_scopes.insert(d, c.cur) }
+            }
+            c.cur = target_scope
+            if units[i].skip { c.quiet -= 1 }
+        }
+    }
+}
+
+/// Every JavaScript file can contain JSX.
+fn js_path(path: str) -> bool { path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs") }
+
+/// Module symbols are named after the resolved file, without the
+/// declaration or source extension. Package imports retain their specifier.
+priv fn module_label(spec: str, path: str) -> str {
+    if !spec.starts_with(".") && path.contains("/node_modules/") { return spec.clone() }
+    let label = std.path.normalize(path)
+    for ext in [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] {
+        if label.ends_with(ext) { return label[0..label.len()-ext.len()].clone() }
+    }
+    label
+}
+
+/// File offsets follow the token stream. Locate the first boundary after first.
+pub fn Checker.crosses_file(c: Checker, first: u64, last: u64) -> bool {
+    let lo: u64 = 0
+    let hi = c.file_boundaries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if c.file_boundaries[mid] <= first { lo = mid + 1 } else { hi = mid }
+    }
+    lo < c.file_boundaries.len() && c.file_boundaries[lo] <= last
+}
+
+/// Destructuring exports the local bindings, not the source property names.
+priv fn Checker.export_binding(c: Checker, pattern: u64, mut exports: Map<str, str>) {
+    let n = c.n[pattern]
+    if n.kind == .BindingIdentifier {
+        exports.insert(n.s.clone(), n.s.clone())
+        return
+    }
+    for element in n.xs {
+        if element != 0 { c.export_binding(c.n[element].a, mut exports) }
+    }
+}
+
+/// Publish the first declaration of a UMD global. Named exports form the
+/// namespace, while an export assignment can supply a callable or class.
+priv fn Checker.publish_umd(mut c: Checker, unit: Unit) {
+    let n = c.node(unit.umd)
+    let name = n.s.clone()
+    let existing = c.sc[0].vals.lookup(name) ?? 0
+    if existing != 0 && c.umd_globals.contains(existing) { return }
+    let assigned = unit.exports.lookup("default") ?? ""
+    let source = if unit.export_assignment { c.sc[unit.scope].vals.lookup(assigned) ?? 0 } else { 0 }
+    if unit.export_assignment && assigned == name && source == 0 {
+        for x in unit.statements {
+            if c.n[x].kind == .ExportAssignment || x == unit.umd { c.err(c.n[x].t, 2303, "Circular definition of import alias '$name'.") }
+        }
+        return
+    }
+    if existing != 0 {
+        if c.syms[existing].kind is .Const | .Let {
+            let message = "Cannot redeclare block-scoped variable '$name'."
+            c.err(c.syms[existing].pos, 2451, message)
+            c.err(n.t+3, 2451, message)
+        }
+        return
+    }
+    let old = c.cur
+    c.cur = 0
+    defer { c.cur = old }
+    let id = c.declare(name, .Namespace, ANY, unit.umd, n.t+3)
+    c.umd_globals.insert(id)
+    if source == 0 { c.link_namespace(id, unit, name, false) }
+    else {
+        let ty = c.sym_type(source)
+        c.syms[id].ty = ty
+        if c.namespace_scopes.lookup(source) is .Some(scope) { c.namespace_scopes.insert(id, scope) }
+        if c.sc[unit.scope].types.lookup(assigned) is .Some(typ) { c.sc[0].types.insert(name.clone(), typ) }
+    }
+    c.forget_types()
+}
+
+/// A locally declared type and a same-named imported value may coexist.
+pub fn Checker.declared_type_here(c: Checker, scope: u64, name: str) -> bool {
+    let .Some(id) = c.sc[scope].types.lookup(name) else { return false }
+    c.syms[id].scope == scope && c.syms[id].name == name && (c.syms[id].kind is .TypeAlias | .Interface | .Class | .Enum)
+}

@@ -1,0 +1,558 @@
+namespace tsbl.checker
+
+/// Ambient modules with the same specifier share a declaration space.
+/// Bind every module before resolving imports so file order is immaterial.
+pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
+    let old = c.cur
+    let imports: Vec<u64> = []
+    let scopes: Vec<u64> = []
+    c.quiet += 1
+    for i in 0..units.len() {
+        let unit = units[i]
+        if unit.scope == 0 {
+            for x in unit.statements {
+                if c.n[x].kind != .AmbientModule { continue }
+                let spec = c.n[x].s.clone()
+                if c.has_required_attributes(c.node(x)) && spec.contains("*") { continue }
+                if spec.contains("*") && !c.ambient_units.contains(spec) { c.ambient_patterns.push(spec.clone()) }
+                let providers = c.ambient_units.lookup(spec) ?? []
+                providers.push(i)
+                c.ambient_units.insert(spec, move providers)
+            }
+        }
+        c.cur = unit.scope
+        c.bind_ambient_blocks(unit.statements, mut imports, mut scopes)
+    }
+    c.link_ambient_stars(units)
+    // Reading a namespace value can instantiate every exported signature.
+    // Bind imported types in all modules first, including across cycles.
+    for i in 0..imports.len() {
+        let n = c.node(imports[i])
+        let .Some(scope) = c.ambient_scopes.lookup(unquote(c.at(n.a))) else { continue }
+        for binding in n.xs {
+            let item = c.node(binding)
+            let key = if item.a == 0 { "default" } else { unquote(c.at(item.a)) }
+            if c.sc[scope].types.lookup(key) is .Some(id) && c.syms[id].kind != .Import {
+                c.sc[scopes[i]].types.insert(item.s.clone(), id)
+            }
+        }
+    }
+    c.link_inline_ambient(units)
+    for i in 0..imports.len() {
+        let n = c.node(imports[i])
+        c.cur = scopes[i]
+        if c.ambient_scopes.lookup(unquote(c.at(n.a))) is .Some(scope) { c.link_ambient(n, scope) }
+    }
+    c.quiet -= 1
+    c.cur = old
+}
+
+/// An inline import can name a declared module without a file-system
+/// target. Link its symbol before an imported signature reads the type.
+priv fn Checker.link_inline_ambient(mut c: Checker, units: Vec<Unit>) {
+    if c.ambient_scopes.is_empty() { return }
+    for unit in units {
+        for x in unit.import_types {
+            let query = c.at(c.n[x].t) == "typeof"
+            let at = c.n[x].t + (if query { 1 } else { 0 })
+            let spec = unquote(c.at(at+2))
+            let .Some(scope) = c.ambient_scopes.lookup(spec) else { continue }
+            let end = c.skip_group(at+1)
+            let member = c.at(end) == "."
+            let nested = member && c.at(end+2) == "."
+            let name = if member { c.at(end+1) } else { "export=" }
+            let assigned = c.sc[scope].vals.lookup("export=") ?? 0
+            let owner = if member { c.namespace_scopes.lookup(assigned) ?? scope } else { scope }
+            let symbol = if query || nested { c.sc[owner].vals.lookup(name) ?? 0 } else { c.sc[owner].types.lookup(name) ?? 0 }
+            if symbol == 0 { continue }
+            c.inline_types.insert(x, InlineImport { symbol, token: if member { end+1 } else { at }, query, module: if nested { spec } else { "" } })
+        }
+    }
+}
+
+/// Star re-exports carry symbols, so later namespace merges remain visible.
+/// Propagate to a fixed point to handle cycles and reversed file order.
+priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) {
+    let edges: Vec<(u64,u64,bool)> = []
+    for unit in units {
+        for x in unit.statements {
+            if c.n[x].kind != .AmbientModule { continue }
+            let .Some(target) = c.ambient_scopes.lookup(c.n[x].s) else { continue }
+            for d in c.n[c.n[x].a].xs {
+                let item = c.node(d)
+                if item.kind == .LocalExport {
+                    // Local exports may refer to a global augmentation in a
+                    // later declaration. Publish them before propagating stars.
+                    let old = c.cur
+                    c.cur = target
+                    for binding in item.xs {
+                        let name = c.node(binding)
+                        let local = unquote(c.at(name.a))
+                        let ty = c.find_type(local)
+                        let val = c.find_val(local)
+                        if ty != 0 && c.syms[ty].scope == target && !c.sc[target].types.contains(name.s) { c.sc[target].types.insert(name.s.clone(), ty) }
+                        if val != 0 && c.syms[val].scope == target && !has(name.fl, TYPE_EXPORT) && c.at(item.t+1) != "type" && !c.sc[target].vals.contains(name.s) {
+                            c.sc[target].vals.insert(name.s.clone(), val)
+                        }
+                    }
+                    c.cur = old
+                }
+                if item.kind != .ReExport || item.c != 0 || c.at(item.b) != "*" { continue }
+                if c.ambient_scopes.lookup(unquote(c.at(item.a))) is .Some(source) {
+                    if source != target { edges.push((source, target, c.at(item.t+1) == "type")) }
+                }
+            }
+        }
+    }
+    loop {
+        let changed = false
+        for (source, target, only_types) in edges {
+            for name in c.sc[source].types.keys() {
+                if one_of(name, "default export=") || c.sc[target].types.contains(name) { continue }
+                let id = c.sc[source].types.lookup(name) ?? 0
+                if id == 0 || c.syms[id].kind == .Import { continue }
+                c.sc[target].types.insert(name.clone(), id)
+                changed = true
+            }
+            if only_types { continue }
+            for name in c.sc[source].vals.keys() {
+                if one_of(name, "default export=") || c.sc[target].vals.contains(name) { continue }
+                let id = c.sc[source].vals.lookup(name) ?? 0
+                if id == 0 || c.syms[id].kind == .Import { continue }
+                c.sc[target].vals.insert(name.clone(), id)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+}
+
+// An explicit empty attribute type and an omitted one share a symbol.
+priv fn Checker.has_required_attributes(c: Checker, block: Node) -> bool {
+    block.b != 0 && (c.n[block.b].kind != .ObjectType || !c.n[block.b].xs.is_empty())
+}
+
+pub fn Checker.explicit_exports(c: Checker, members: Vec<u64>) -> bool {
+    members.any({ d => (c.n[d].kind is .ExportAssignment | .LocalExport | .ReExport) ||
+        (c.n[d].kind == .ExpressionStatement && c.at(c.n[d].t) == "export") })
+}
+
+priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut imports: Vec<u64>, mut scopes: Vec<u64>) {
+    for x in statements {
+        if c.n[x].kind != .AmbientModule { continue }
+        let block = c.node(x)
+        let enclosing = c.cur
+        if c.has_required_attributes(block) && block.s.contains("*") {
+            let required = c.resolve(block.b)
+            let scope: u64 = 0
+            for pattern in c.attributed_patterns.clone() {
+                if pattern.name == block.s && c.ok(pattern.required, required) && c.ok(required, pattern.required) { scope = pattern.scope; break }
+            }
+            if scope == 0 {
+                c.push_scope(0)
+                c.attributed_patterns.push(AttributePattern { name: block.s.clone(), required, scope: c.cur })
+            } else { c.cur = scope }
+            c.pattern_scopes.insert(block.t, c.cur)
+        } else if c.ambient_scopes.lookup(block.s) is .Some(scope) { c.cur = scope }
+        else {
+            c.push_scope(0)
+            c.ambient_scopes.insert(block.s.clone(), c.cur)
+        }
+        let members = c.n[block.a].xs.clone()
+        for d in members {
+            c.hoist_vars(d)
+            if c.n[d].kind == .Import { imports.push(d); scopes.push(c.cur) }
+        }
+        c.hoist(members)
+        c.alias_exports_of(members)
+        // An export declaration or assignment disables implicit exports
+        // only in this declaration, even when another block shares its scope.
+        if c.explicit_exports(members) {
+            for d in members {
+                if has(c.n[d].fl, EXPORTED) { continue }
+                if c.n[d].kind == .VariableStatement {
+                    for binding in c.n[d].xs { c.ambient_private.insert(binding) }
+                } else { c.ambient_private.insert(d) }
+            }
+            for d in members {
+                if c.n[d].kind != .LocalExport { continue }
+                for binding in c.n[d].xs {
+                    let name = c.n[binding].s
+                    if name != c.at(c.n[binding].a) { continue }
+                    if c.sc[c.cur].vals.lookup(name) is .Some(id) { c.ambient_private.remove(c.syms[id].node) }
+                    if c.sc[c.cur].types.lookup(name) is .Some(id) { c.ambient_private.remove(c.syms[id].node) }
+                }
+            }
+        }
+        for d in members {
+            let item = c.n[d]
+            let default_export = item.kind == .ExpressionStatement && c.at(item.t) == "export" && c.at(item.t+1) == "default"
+            if !default_export && item.kind != .ExportAssignment || c.n[item.a].kind != .Identifier { continue }
+            let name = c.n[c.n[d].a].s.clone()
+            if c.sc[c.cur].vals.lookup(name) is .Some(id) { c.sc[c.cur].vals.insert("default", id) }
+            if c.sc[c.cur].types.lookup(name) is .Some(id) { c.sc[c.cur].types.insert("default", id) }
+        }
+        // A global augmentation inside an ambient package sees that
+        // package's imports. Its declarations are visible to every file.
+        for d in members {
+            if c.n[d].kind == .Augmentation && c.at(c.n[d].t) == "global" { c.publish_global(c.node(d)) }
+        }
+        c.bind_ambient_blocks(members, mut imports, mut scopes)
+        c.cur = enclosing
+    }
+}
+
+/// Fill the namespaces of the ambient modules and global augmentations in
+/// `statements`, so that qualified names in other files can see the members.
+/// `globalThis` is the global scope itself, which is not a namespace here.
+pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
+    let old = c.cur
+    let ambient = std.mem.replace(mut c.ambient_scope, true)
+    c.quiet += 1
+    defer { c.quiet -= 1; c.cur = old; c.ambient_scope = ambient }
+    for x in statements {
+        let block = c.node(x)
+        let global = block.kind == .Augmentation && c.at(block.t) == "global"
+        if block.kind != .AmbientModule && !global { continue }
+        c.cur = if global { old } else { c.pattern_scopes.lookup(block.t) ?? c.ambient_scopes.lookup(block.s) ?? old }
+        let members = c.n[block.a].xs.clone()
+        for d in members {
+            let member = c.node(d)
+            if member.kind == .Import && member.a != 0 {
+                if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) { c.link_ambient(member, scope) }
+            } else if member.kind == .Import || member.kind == .Namespace && !(global && member.s == "globalThis") { c.st(d) }
+        }
+        for d in members {
+            // `export = name` stands for the value, type and namespace `name`.
+            let member = c.node(d)
+            if member.kind != .ExportAssignment || c.n[member.a].kind != .Identifier { continue }
+            let name = c.n[member.a].s.clone()
+            let value = c.find_val(name)
+            let typ = c.find_type(name)
+            if value != 0 { c.sc[c.cur].vals.insert("export=", value) }
+            if typ != 0 { c.sc[c.cur].types.insert("export=", typ) }
+            if c.namespace_scopes.contains(value) {
+                let pending = c.ambient_augmentations.lookup(block.s) ?? []
+                c.ambient_augmentations.insert(block.s.clone(), [])
+                for augmentation in pending {
+                    let body = c.node(augmentation)
+                    body.kind = .Namespace
+                    body.s = name.clone()
+                    c.namespace_body(body)
+                }
+            }
+        }
+        if !global { c.fill_ambient_namespaces(members) }
+    }
+}
+
+pub fn Checker.link_ambient(mut c: Checker, n: Node, scope: u64) {
+    c.link_ambient_named(n, c.ambient_surface(scope), unquote(c.at(n.a)))
+}
+
+// Keep the declaration scope intact for local references. An alias can
+// expose a private symbol under a different name, including "default".
+priv fn Checker.ambient_surface(mut c: Checker, scope: u64) -> u64 {
+    if c.ambient_private.is_empty() { return scope }
+    let surface = scope
+    for key in c.sc[scope].vals.keys() {
+        let id = c.sc[scope].vals.lookup(key) ?? 0
+        if id == 0 || key != c.syms[id].name || !c.ambient_private.contains(c.syms[id].node) { continue }
+        if surface == scope { surface = c.sc.len(); c.pinned += 1; c.sc.push(c.sc[scope].clone()) }
+        c.sc[surface].vals.remove(key)
+    }
+    for key in c.sc[scope].types.keys() {
+        let id = c.sc[scope].types.lookup(key) ?? 0
+        if id == 0 || key != c.syms[id].name || !c.ambient_private.contains(c.syms[id].node) { continue }
+        if surface == scope { surface = c.sc.len(); c.pinned += 1; c.sc.push(c.sc[scope].clone()) }
+        c.sc[surface].types.remove(key)
+    }
+    surface
+}
+
+pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: str) {
+    if n.kind != .Import { return }
+    let assigned = c.sc[scope].vals.lookup("export=")
+    let members = c.namespace_scopes.lookup(assigned ?? 0)
+    for binding in n.xs {
+        let b = c.node(binding)
+        let name = if b.a == 0 { "default" } else { unquote(c.at(b.a)) }
+        let require = n.a >= 2 && c.at(n.a-2) == "require"
+        let whole = one_of(name, "default *") || require
+        if members.is_some() || whole && assigned.is_some() {
+            let from = if whole { scope } else { members ?? scope }
+            let key = if whole { "export=" } else { name.clone() }
+            let typ = c.sc[from].types.lookup(key)
+            let val = c.sc[from].vals.lookup(key)
+            if typ is .Some(id) {
+                c.sc[c.cur].types.insert(b.s.clone(), id)
+                if val.is_none() { c.n[binding].fl = b.fl | PURE_TYPE }
+            }
+            if val is .Some(id) {
+                let local = c.find_val(b.s)
+                if local == 0 { continue }
+                c.syms[local].ty = c.sym_type(id)
+                c.syms[local].origin = id
+                if c.namespace_scopes.lookup(id) is .Some(shared) {
+                    c.namespace_scopes.insert(local, shared)
+                    c.namespace_paths.insert(local, c.namespace_paths.lookup(id) ?? c.syms[id].name.clone())
+                }
+            }
+            continue
+        }
+        if c.sc[scope].types.lookup(name) is .Some(id) {
+            c.sc[c.cur].types.insert(b.s.clone(), id)
+            if !c.sc[scope].vals.contains(name) { c.n[binding].fl = b.fl | PURE_TYPE }
+        }
+        let local = c.find_val(b.s)
+        if local == 0 { continue }
+        if c.sc[scope].vals.lookup(name) is .Some(id) {
+            c.link_alias(local, id, if b.a == 0 { n.t } else { b.t })
+            let value = c.sym_type(id)
+            if name == "default" && c.namespace_declarations.contains(id) {
+                // A namespace merged with an export assignment contributes
+                // the additional module declarations to the value surface.
+                let fields: Vec<Prop> = []
+                for key in c.sc[scope].vals.keys() {
+                    let field = c.sc[scope].vals.lookup(key) ?? 0
+                    if field == id || field == 0 || c.syms[field].kind == .Import { continue }
+                    let flags: u64 = if c.syms[field].kind is .Let | .Var { 0 } else { RO }
+                    fields.push(Prop { name: key.clone(), ty: c.sym_type(field), fl: flags })
+                }
+                if c.is_k(value, .Constructor) {
+                    let merged = c.t(value)
+                    for field in fields { merged.ps.push(field.clone()) }
+                    value = c.mk(move merged)
+                } else { value = c.attach_exports(value, fields) }
+                c.namespace_scopes.insert(local, scope)
+            }
+            c.syms[local].ty = value
+        } else if name == "*" || require {
+            c.namespace_scopes.insert(local, scope)
+            c.relink()
+            // The namespace has both qualified types and a readonly runtime
+            // surface. Imports private to the declaration are not exports.
+            let props: Vec<Prop> = []
+            for key in c.sc[scope].vals.keys() {
+                let member = c.sc[scope].vals.lookup(key) ?? 0
+                if member == 0 || c.syms[member].kind == .Import { continue }
+                props.push(Prop { name: key.clone(), ty: c.sym_type(member), fl: RO })
+            }
+            c.syms[local].ty = c.mk(Ty { kind: .Object, name: "typeof import(\"$display\")", ps: move props })
+        }
+    }
+}
+
+priv fn relative_module_name(name: str) -> bool {
+    let path = name.replace("\\", "/")
+    if path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") || path.starts_with("/") { return true }
+    if path.len() < 3 || path.byte(1) != ':' || path.byte(2) != '/' { return false }
+    let drive = path.byte(0)
+    drive >= 'a' && drive <= 'z' || drive >= 'A' && drive <= 'Z'
+}
+
+/// Check merged interfaces after every augmentation has been bound.
+pub fn Checker.check_ambient_members(mut c: Checker, block: Node) {
+    if block.kind == .AmbientModule && block.b != 0 { c.check_attribute_type(block) }
+    if block.kind == .AmbientModule && !c.external {
+        if relative_module_name(block.s) {
+            c.err(block.t, 2436, "Ambient module declaration cannot specify relative module name.")
+        }
+        for item in c.n[block.a].xs.clone() {
+            let member = c.node(item)
+            if (member.kind is .Import | .ReExport) && member.a != 0 && relative_module_name(unquote(c.at(member.a))) {
+                c.err(member.t, 2439, "Import or export declaration in an ambient module declaration cannot reference module through relative module name.")
+            }
+        }
+    }
+    c.check_export_assignments(c.n[block.a].xs.clone())
+    c.check_merge_exports(c.n[block.a].xs.clone(), true)
+    let augmenting = block.kind == .Augmentation && c.external
+    if augmenting {
+        for item in c.n[block.a].xs.clone() {
+            let member = c.node(item)
+            if member.kind == .Import && member.a != 0 {
+                c.grammar_error(member.t, 2667, "Imports are not permitted in module augmentations. Consider moving them to the enclosing external module.")
+            }
+            if member.kind is .LocalExport | .ReExport | .ExportAssignment {
+                c.grammar_error(member.t, 2666, "Exports and export assignments are not permitted in module augmentations.")
+            }
+            if member.kind == .LocalExport {
+                for binding in member.xs {
+                    let alias = c.node(binding)
+                    let name = unquote(c.at(alias.a))
+                    if alias.s == name {
+                        c.err(alias.a, 2303, "Circular definition of import alias '$name'.")
+                    } else if c.find_type(name) == 0 && c.find_val(name) == 0 && !c.global_type(name) && !c.global_value(name) {
+                        c.err(alias.a, 2304, "Cannot find name '$name'.")
+                    }
+                }
+            }
+        }
+    }
+    let scope = if block.kind == .Augmentation && c.at(block.t) == "global" { 0 }
+        else { c.pattern_scopes.lookup(block.t) ?? c.ambient_scopes.lookup(block.s) ?? c.sc.len() }
+    if scope >= c.sc.len() { return }
+    let old = c.cur
+    defer { c.cur = old }
+    let exported_value = !augmenting && c.n[block.a].xs.any({ item =>
+        let member = c.n[item]
+        has(member.fl, EXPORTED) && ((member.kind is .FunctionDeclaration | .VariableStatement | .Class | .Enum) ||
+            member.kind == .Namespace && c.namespace_has_value(item, true))
+    })
+    for item in c.n[block.a].xs.clone() {
+        let n = c.node(item)
+        if n.kind == .ExportAssignment && exported_value {
+            c.err(n.t, 2309, "An export assignment cannot be used in a module with other exported elements.")
+        }
+        if n.kind == .ExportAssignment && !augmenting && c.n[n.a].kind == .Identifier {
+            c.cur = scope
+            let name = c.n[n.a].s.clone()
+            if c.find_type(name) == 0 && c.find_val(name) == 0 { let _ = c.ident(c.node(n.a)) }
+            continue
+        }
+        if n.kind == .LocalExport && !augmenting {
+            c.cur = scope
+            c.check_local_exports(n)
+            continue
+        }
+        if n.kind == .FunctionDeclaration {
+            // Validate every signature in the module's own scope, even
+            // when no importer instantiates it or selects its overload.
+            c.cur = scope
+            let _ = c.fn_type(n.a)
+            continue
+        }
+        if n.kind != .Interface { continue }
+        let .Some(sym) = c.sc[scope].types.lookup(n.s) else { continue }
+        c.cur = scope
+        c.push_scope(0)
+        c.bind_tparams(n.ys, [])
+        c.check_member_names(n.xs, sym)
+        if c.syms[sym].decls.len() > 1 {
+            let args: Vec<u64> = []
+            for y in n.ys { args.push(c.type_key(y)) }
+            let me = c.mk(Ty { kind: .Reference, name: n.s.clone(), xs: move args, sym })
+            c.interface_bases(item, me)
+        }
+    }
+}
+
+/// Only the first stray statement in an ambient statement list gets TS1036.
+/// Each function or method implementation has its own body diagnostic.
+pub fn Checker.check_ambient_syntax(mut c: Checker, statements: Vec<u64>, ambient: bool) {
+    if c.quiet != 0 { return }
+    let reported = false
+    for x in statements {
+        let kind = c.n[x].kind
+        let declared = ambient || has(c.n[x].fl, AMBIENT)
+        if !ambient && kind == .Import && c.declare_modifiers.lookup(x) is .Some(token) {
+            if c.at(token+1) == "export" { c.grammar_error(token+1, 1029, "'export' modifier must precede 'declare' modifier.") }
+            else { c.grammar_error(token, 1079, "A 'declare' modifier cannot be used with an import declaration.") }
+        }
+        if ambient && (kind == .ExportAssignment || kind == .ExpressionStatement && c.at(c.n[x].t) == "export") {
+            let expr = c.n[x].a
+            let base = expr
+            while c.n[base].kind == .PropertyAccess { base = c.n[base].a }
+            if !(c.n[base].kind is .Identifier | .Undefined) {
+                c.grammar_error(c.n[x].t+2, 2714, "The expression of an export assignment must be an identifier or qualified name in an ambient context.")
+            }
+        }
+        if kind is .AmbientModule | .Augmentation {
+            let name = c.n[x].t
+            let keyword = if c.at(name) == "global" { name } else { name-1 }
+            let start = if keyword > 0 && c.at(keyword-1) == "declare" { keyword-1 } else { keyword }
+            if start > 0 && c.at(start-1) == "export" {
+                c.grammar_error(start-1, 2668, "'export' modifier cannot be applied to ambient modules and module augmentations since they are always visible.")
+            }
+        }
+        if kind is .Namespace | .AmbientModule | .Augmentation {
+            let members = c.n[c.n[x].a].xs.clone()
+            for item in members {
+                if c.n[item].kind == .Augmentation && c.at(c.n[item].t) == "global" {
+                    global_placement(mut c, c.node(item), kind == .AmbientModule, declared)
+                }
+                if c.n[item].kind == .AmbientModule && kind != .AmbientModule {
+                    c.err(c.n[item].t, 2435, "Ambient modules cannot be nested in other modules or namespaces.")
+                }
+                if declared && c.declare_modifiers.lookup(item) is .Some(token) {
+                    c.grammar_error(token, 1038, "A 'declare' modifier cannot be used in an already ambient context.")
+                }
+                if c.n[item].kind == .NamespaceExport { c.grammar_error(c.n[item].t, 1316, "Global module exports may only appear at top level.") }
+            }
+            c.check_ambient_syntax(members, declared)
+        } else if declared && kind == .FunctionDeclaration {
+            c.ambient_body(c.n[x].a)
+        } else if declared && kind == .Class {
+            for member in c.n[x].xs.clone() {
+                if c.n[member].kind == .Method { c.ambient_body(c.n[member].a) }
+            }
+        } else if ambient && !reported && (kind is .Block | .Break | .Continue | .Debugger | .DoWhile | .For | .ForOf | .If | .Label | .Return | .Switch | .Throw | .Try | .While || kind == .Empty && c.at(c.n[x].t) == ";" || kind == .ExpressionStatement && c.at(c.n[x].t) != "export") {
+            c.grammar_error(c.n[x].t, 1036, "Statements are not allowed in ambient contexts.")
+            reported = true
+        }
+    }
+}
+
+pub fn Checker.ambient_body(mut c: Checker, fn_node: u64) {
+    let body = c.n[fn_node].b
+    if body != 0 { c.grammar_error(c.n[body].t, 1183, "An implementation cannot be declared in ambient contexts.") }
+}
+
+/// Ambient declarations can describe a constant value without emitting an
+/// initializer. An explicit type annotation rules out that shorthand.
+pub fn Checker.ambient_initializer(mut c: Checker, declaration: Node, constant: bool) {
+    if declaration.b == 0 { return }
+    let value = c.node(declaration.b)
+    if !constant || declaration.a != 0 {
+        c.grammar_error(value.t, 1039, "Initializers are not allowed in ambient contexts.")
+        return
+    }
+    if value.kind is .StringLiteral | .NumberLiteral | .False | .True { return }
+    if value.kind == .Template && value.xs.is_empty() { return }
+    if value.kind == .Unary && value.s == "-" && c.n[value.a].kind == .NumberLiteral { return }
+    if value.kind == .PropertyAccess || value.kind == .ElementAccess && (c.n[value.b].kind == .StringLiteral || c.n[value.b].kind == .Template && c.n[value.b].xs.is_empty()) {
+        if c.is_k(c.peek(value.a, 0), .EnumObject) { return }
+    }
+    c.grammar_error(value.t, 1254, "A 'const' initializer in an ambient context must be a string or numeric literal or literal enum reference.")
+}
+
+/// Match the longest literal prefix, retaining declaration order on ties.
+/// An augmentation of one matching module must not change its siblings.
+pub fn Checker.link_pattern(mut c: Checker, n: Node, spec: str) -> bool {
+    if n.kind != .Import || c.ambient_units.contains(spec) { return false }
+    let selected = ""
+    let longest: u64 = 0
+    for pattern in c.ambient_patterns {
+        let star = pattern.find("*") ?? 0
+        if !selected.is_empty() && star <= longest || spec.len()+1 < pattern.len() { continue }
+        if spec.starts_with(pattern[0..star]) && spec.ends_with(pattern[star+1..pattern.len()]) {
+            selected = pattern.clone()
+            longest = star
+        }
+    }
+    if selected.is_empty() { return false }
+    let .Some(base) = c.ambient_scopes.lookup(selected) else { return false }
+    let scope = c.ambient_scopes.lookup(spec) ?? base
+    if scope != base {
+        for key in c.sc[base].vals.keys() {
+            if !c.sc[scope].vals.contains(key) { c.sc[scope].vals.insert(key.clone(), c.sc[base].vals.lookup(key) ?? 0) }
+        }
+        for key in c.sc[base].types.keys() {
+            if !c.sc[scope].types.contains(key) { c.sc[scope].types.insert(key.clone(), c.sc[base].types.lookup(key) ?? 0) }
+        }
+    }
+    scope = c.ambient_surface(scope)
+    c.link_ambient_named(n, scope, selected)
+    for binding in n.xs {
+        let at = c.n[binding].a
+        if at == 0 || c.at(at) == "*" { continue }
+        let key = unquote(c.at(at))
+        if !c.sc[scope].vals.contains(key) && !c.sc[scope].types.contains(key) && !c.sc[scope].vals.contains("export=") {
+            if c.sc[scope].vals.contains("default") {
+                c.err(at, 2614, "Module '\"$selected\"' has no exported member '$key'. Did you mean to use 'import $key from \"$selected\"' instead?")
+            } else { c.err(at, 2305, "Module '\"$selected\"' has no exported member '$key'.") }
+        }
+    }
+    true
+}

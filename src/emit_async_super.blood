@@ -1,0 +1,136 @@
+/// `super` inside an async function, ported from upstream's `superAccessState`. The body moves into a generator
+/// function, where `super` isn't allowed, so the method around it hands over `_super` and `_superIndex`.
+namespace tsbl.emit
+
+/// How the code of a method uses `super`.
+struct Supers {
+    /// Whether there's a method to ask.
+    on: bool = false
+    /// The names in `super.name`, in order.
+    names: Vec<str> = []
+    /// Whether there's a `super[key]`.
+    keyed: bool = false
+    /// Whether something assigns to one of them.
+    assigned: bool = false
+}
+fn Supers.any(w: Supers) -> bool { w.on && (w.keyed || !w.names.is_empty()) }
+/// Notes how `n` itself uses `super`.
+fn Supers.track(mut w: Supers, t: Tree, n: u32) {
+    if !w.on { return }
+    let node = t.at(n)
+    match node.kind {
+        .PropAccess => if t.kind(node.a) == .KwSuper {
+            let name = name_of(t, node.c)
+            if !w.names.contains(name) { w.names.push(name) }
+        },
+        .ElemAccess => if t.kind(node.a) == .KwSuper { w.keyed = true },
+        .Binary => if node.op.is_assign() && writes_super(t, node.a) { w.assigned = true },
+        .Prefix | .Postfix => if node.op is .PlusPlus | .MinusMinus && writes_super(t, node.a) { w.assigned = true },
+        _ => {}
+    }
+}
+/// Whether assigning to `n` assigns to a member of `super`.
+fn writes_super(t: Tree, n: u32) -> bool {
+    let node = t.at(n)
+    match node.kind {
+        .PropAccess | .ElemAccess => t.kind(node.a) == .KwSuper,
+        .Paren | .Spread | .SpreadAssign => writes_super(t, node.a),
+        .PropAssign => writes_super(t, node.c),
+        .ArrayLit | .ObjectLit => {
+            for e in t.items(node.list) { if writes_super(t, e) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `base`, or `base` with a number if the file has that name.
+fn Tx.file_name(mut x: Tx, base: str) -> str {
+    x.load_names()
+    let name = base.clone()
+    let i: u64 = 0
+    while x.names.contains(name) { i += 1; name = "${base}_$i" }
+    name
+}
+/// `n` with `_super` instead of `super`, up to where another `super` starts.
+fn Tx.replace_supers(mut x: Tx, w: Supers, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let (kind, a, c) = (x.t.kind(n), x.t.at(n).a, x.t.at(n).c)
+    if kind is .NotEmitted | .FunctionDecl | .FunctionExpr | .Method | .Constructor | .GetAccessor | .SetAccessor | .ClassDecl | .ClassExpr { return n }
+    if kind == .Call && x.is_super_member(a) {
+        let f = x.super_member(w, a)
+        let list = x.t.at(n).list
+        x.replace_listed_supers(w, list)
+        let this = x.this_node()
+        let call = x.call_with(f, this, list)
+        return x.placed(call, n)
+    }
+    if x.is_super_member(n) { return x.super_member(w, n) }
+    for p in x.parts(n) {
+        let new = x.replace_supers(w, x.part_at(n, p))
+        x.put_part(n, p, new)
+    }
+    n
+}
+fn Tx.replace_listed_supers(mut x: Tx, w: Supers, l: u32) {
+    for p in x.list_parts(l) {
+        let new = x.replace_supers(w, x.part_at(0, p))
+        x.put_part(0, p, new)
+    }
+}
+fn Tx.is_super_member(x: Tx, n: u32) -> bool { x.t.kind(n) is .PropAccess | .ElemAccess && x.t.kind(x.t.at(n).a) == .KwSuper }
+/// `_super.name`, `_superIndex(key)` or `_superIndex(key).value`
+fn Tx.super_member(mut x: Tx, w: Supers, n: u32) -> u32 {
+    let c = x.t.at(n).c
+    if x.t.kind(n) == .PropAccess {
+        let a = x.ident(x.file_name("_super"))
+        return x.make(Node { kind: .PropAccess, a, c }, 0)
+    }
+    let f = x.ident(x.file_name("_superIndex"))
+    let call = x.call(f, [c])
+    if w.assigned { x.access(call, "value", 0) } else { call }
+}
+/// Declares what `Tx.super_member` refers to, in the body `block` of the method. The caller adds the statements in `start`.
+fn Tx.declare_supers(mut x: Tx, w: Supers, block: u32, mut start: Vec<u32>) {
+    if !w.any() { return }
+    if !w.names.is_empty() { start.push(x.super_object(w)) }
+    if !w.keyed { return }
+    let name = x.file_name("_superIndex")
+    let body = if w.assigned {
+        "(function (geti, seti) {\n    const cache = Object.create(null);\n    return name => cache[name] || (cache[name] = { get value() { return geti(name); }, set value(v) { seti(name, v); } });\n})(name => super[name], (name, value) => super[name] = value);"
+    } else { "name => super[name];" }
+    x.t.nodes[block.to_u64()].text = "const $name = $body"
+    x.t.flag(block, MULTILINE)
+}
+/// `const _super = Object.create(null, { name: { get: () => super.name, set: v => super.name = v } });`
+fn Tx.super_object(mut x: Tx, w: Supers) -> u32 {
+    let members: Vec<u32> = []
+    for name in w.names {
+        let value = x.super_named(name)
+        let get = x.arrow([], value)
+        let parts: Vec<u32> = [x.prop("get", get)]
+        if w.assigned {
+            let slot = x.super_named(name)
+            let v = x.ident("v")
+            let value = x.binary(slot, .Eq, v, 0)
+            let a = x.ident("v")
+            let set = x.arrow([x.make(Node { kind: .Param, a }, 0)], value)
+            parts.push(x.prop("set", set))
+        }
+        let member = x.object(move parts)
+        members.push(x.prop(name, member))
+    }
+    let all = x.object(move members)
+    x.t.flag(all, MULTILINE)
+    let null = x.make(Node { kind: .KwNull }, 0)
+    let c = x.object_call("Object", "create", [null, all])
+    let a = x.ident(x.file_name("_super"))
+    let v = x.make(Node { kind: .VarDecl, a, c }, 0)
+    x.var_stmt([v], .KwConst, 0)
+}
+fn Tx.super_named(mut x: Tx, name: str) -> u32 { let a = x.make(Node { kind: .KwSuper }, 0); x.access(a, name, 0) }
+fn Tx.arrow(mut x: Tx, move params: Vec<u32>, c: u32) -> u32 {
+    let list = x.make_list(move params)
+    let b = x.make(Node { kind: .Arrow }, 0)
+    x.make(Node { kind: .ArrowFn, params: list, b, c }, 0)
+}

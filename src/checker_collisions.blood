@@ -1,0 +1,953 @@
+/// Errors that depend on where a node sits in the tree: names that collide with the ones emitted
+/// helpers use, and `this`, `super` and `arguments` in initializers, static blocks and constructors.
+/// One walk per file finds them after its statements are checked.
+namespace tsbl.checker
+
+/// A node that can own `this`, `super` or block-scoped names.
+@derive(Copy, Eq)
+priv enum Site {
+    None, Source, Namespace, Enum, Class, Object,
+    /// A member of an object literal other than a method.
+    Entry,
+    /// The computed name of the member that is its parent frame.
+    Key,
+    Property, Method, Constructor, StaticBlock, Arrow, Function,
+    /// The block of any function except an arrow function.
+    Body,
+    Parameter, Block,
+}
+
+@derive(Copy)
+priv struct Frame {
+    site: Site
+    parent: u64 = 0
+    /// The class node of a `Class` frame.
+    node: u64 = 0
+    stat: bool = false
+    ambient: bool = false
+    /// Whether a static initializer inside reads a property of `super`.
+    static_super: bool = false
+    /// Whether a class inside declares a private name.
+    private_names: bool = false
+    /// Whether it declares a variable called `arguments`.
+    arguments: bool = false
+}
+
+/// A node to visit, and what a name declared by it would be.
+@derive(Copy)
+priv struct Visit {
+    node: u64
+    frame: u64
+    statement: bool = false
+    /// Whether the declaration is a direct child of the source file.
+    top: bool = false
+    /// Whether a `var` declares it.
+    hoisted: bool = false
+    /// Where the declaration starts, or 0 if errors about it go to its name.
+    start: u64 = 0
+    /// Whether nothing is emitted for the declaration.
+    erased: bool = false
+}
+
+@derive(Copy)
+priv struct Mention {
+    token: u64
+    /// Where the error goes. It is not always the name.
+    start: u64
+    frame: u64
+}
+
+priv struct Walk {
+    /// Index 0 is no frame, and 1 is the source file.
+    frames: Vec<Frame>
+    pending: Vec<Visit> = []
+    /// Declarations that collide only if their scope turns out to need a helper.
+    reflect: Vec<Mention> = []
+    weak: Vec<Mention> = []
+    promises: Vec<u64> = []
+    arguments: Vec<Mention> = []
+    has_async: bool = false
+    commonjs: bool
+    found: Vec<Finding> = []
+}
+
+priv struct Finding {
+    token: u64
+    code: u64
+    message: str
+}
+
+/// A statement that `break` can leave, and whether `super` was called on every path that did.
+priv struct Exit {
+    label: str
+    called: bool = true
+}
+
+const SOURCE: u64 = 1
+const RESERVED_TYPES: str = "any unknown never number bigint boolean string symbol void object undefined"
+
+priv fn Walk.report(mut w: Walk, token: u64, code: u64, message: str) {
+    w.found.push(Finding { token, code, message: message.clone() })
+}
+
+priv fn Walk.enter(mut w: Walk, site: Site, parent: u64, stat: bool, ambient: bool) -> u64 {
+    w.frames.push(Frame { site, parent, stat, ambient: ambient || w.frames[parent].ambient })
+    w.frames.len() - 1
+}
+
+priv fn scopes_blocks(site: Site) -> bool {
+    site is .Source | .Namespace | .Property | .Method | .Constructor | .StaticBlock | .Arrow | .Function | .Block
+}
+
+/// The nearest frame at or outside `frame` that can hold block-scoped names.
+priv fn Walk.block_scope(w: Walk, frame: u64) -> u64 {
+    let i = frame
+    while i != 0 && !scopes_blocks(w.frames[i].site) { i = w.frames[i].parent }
+    i
+}
+
+/// The frame outside the class or object that a computed name belongs to.
+priv fn Walk.outside_key(w: Walk, key: u64) -> u64 { w.frames[w.frames[w.frames[key].parent].parent].parent }
+
+/// What `super` refers to from `frame`, stopping at functions. Zero is the source file.
+priv fn Walk.super_owner(w: Walk, frame: u64) -> u64 {
+    let i = frame
+    while i != 0 {
+        let site = w.frames[i].site
+        if site == .Key { i = w.outside_key(i); continue }
+        if site is .Property | .Method | .Constructor | .StaticBlock | .Arrow | .Function { return i }
+        i = w.frames[i].parent
+    }
+    0
+}
+
+/// What a file is emitted as.
+@derive(Copy, Eq)
+pub enum Output { Nothing, EsModule, CommonJs }
+
+pub fn Checker.check_emitted_names(mut c: Checker, statements: Vec<u64>, output: Output) {
+    let w = Walk { frames: [Frame { site: .None }, Frame { site: .Source, ambient: output == .Nothing }], commonjs: output == .CommonJs }
+    for x in statements { w.pending.push(Visit { node: x, frame: SOURCE, statement: true, top: true }) }
+    while !w.pending.is_empty() {
+        let next = w.pending.pop() ?? Visit { node: 0, frame: 0 }
+        c.visit_names(mut w, next)
+    }
+    c.report_deferred(mut w)
+    for f in w.found { c.err(f.token, f.code, f.message) }
+}
+
+priv fn Checker.report_deferred(c: Checker, mut w: Walk) {
+    if !c.options.no_emit {
+        for name in w.reflect.clone() {
+            if !w.frames[name.frame].static_super { continue }
+            w.report(name.start, 2818, "Duplicate identifier 'Reflect'. Compiler reserves name 'Reflect' when emitting 'super' references in static initializers.")
+        }
+        for name in w.weak.clone() {
+            if !w.frames[name.frame].private_names { continue }
+            w.report(name.start, 18027, "Compiler reserves name '${c.at(name.token)}' when emitting private identifier downlevel.")
+        }
+        if w.has_async {
+            for token in w.promises.clone() {
+                w.report(token, 2529, "Duplicate identifier 'Promise'. Compiler reserves name 'Promise' in top level scope of a module containing async functions.")
+            }
+        }
+    }
+    for use in w.arguments.clone() {
+        if w.implicit_arguments(use.frame) && w.in_initializer(use.frame) {
+            w.report(use.start, 2815, "'arguments' cannot be referenced in property initializers or class static initialization blocks.")
+        }
+    }
+}
+
+/// Whether `arguments` is the object of an enclosing function instead of a declared variable.
+priv fn Walk.implicit_arguments(w: Walk, frame: u64) -> bool {
+    let i = frame
+    while i != 0 {
+        if w.frames[i].arguments { return false }
+        if w.frames[i].site is .Method | .Constructor | .Function { return true }
+        i = w.frames[i].parent
+    }
+    false
+}
+
+priv fn Walk.in_initializer(w: Walk, frame: u64) -> bool {
+    let i = frame
+    while i != 0 {
+        if w.frames[i].site is .Property | .StaticBlock { return true }
+        if w.frames[i].site == .Body { return false }
+        i = w.frames[i].parent
+    }
+    false
+}
+
+/// The nodes directly inside `x` that hold expressions or statements, in source order. Types are
+/// left out. Fields that hold token positions differ between kinds.
+pub fn Checker.children(c: Checker, x: u64) -> Vec<u64> {
+    let n = c.n[x]
+    let r: Vec<u64> = match n.kind {
+        .Parenthesized | .Unary | .Await | .Yield | .Spread | .NonNull | .As | .Satisfies | .Instantiation |
+        .ExpressionStatement | .ExportAssignment | .Return | .Throw | .Label | .PropertyAccess |
+        .FunctionDeclaration | .Namespace | .AmbientModule | .Augmentation | .StaticBlock => [n.a],
+        .Binary | .Assignment | .ElementAccess | .While | .With | .EnumMember => [n.a, n.b],
+        .BindingElement => [n.c, n.a, n.b],
+        .DoWhile => [n.b, n.a],
+        .Conditional | .If | .ForOf => [n.a, n.b, n.c],
+        .Variable | .Parameter | .Property => [n.c, n.b],
+        .PropertyAssignment => [n.c, n.a, n.b],
+        .Method => [n.c, n.a],
+        .For => [n.a, n.b, n.xs[0], n.c],
+        .Call | .New | .Switch | .Case | .Class => [n.a],
+        .Try => [n.a],
+        _ => [],
+    }
+    if n.kind is .Call | .New | .Switch | .Case | .Class | .Try | .Template | .ArrayLiteral | .ObjectLiteral | .VariableStatement |
+        .Block | .Enum | .ObjectBinding | .ArrayBinding | .Jsx | .Function {
+        for y in n.xs { r.push(y) }
+    }
+    if n.kind == .Jsx { for y in n.ys { r.push(y) } }
+    if n.kind == .Function { r.push(n.b) }
+    if n.kind == .Try { r.push(n.b); r.push(n.c) }
+    r.retain({ y => y != 0 })
+    r
+}
+
+priv fn Checker.visit_names(c: Checker, mut w: Walk, v: Visit) {
+    if v.node == 0 { return }
+    let n = c.n[v.node]
+    let f = v.frame
+    match n.kind {
+        .This => c.check_this_owner(mut w, n.t, f),
+        .Super => c.check_super(mut w, n.t, f, false),
+        .Identifier => if n.s == "arguments" { w.arguments.push(Mention { token: n.t, start: n.t, frame: f }) },
+        .Call => {
+            if c.n[n.a].kind == .Super { c.check_super(mut w, c.n[n.a].t, f, true) }
+            else { w.pending.push(Visit { node: n.a, frame: f }) }
+            for x in n.xs { w.pending.push(Visit { node: x, frame: f }) }
+        }
+        .BindingIdentifier => {
+            c.check_global_name(mut w, n.s, n.t, v, false)
+            c.check_name(mut w, n.s, n.t, v, w.block_scope(f), true)
+        }
+        .VariableStatement => {
+            let erased = has(n.fl, AMBIENT)
+            for x in n.xs { w.pending.push(Visit { node: x, frame: f, top: v.top, hoisted: n.s == "var", erased }) }
+        }
+        .Variable => {
+            w.pending.push(Visit { node: n.c, ..v })
+            w.pending.push(Visit { node: n.b, frame: f })
+        }
+        .ObjectBinding | .ArrayBinding => for x in n.xs { w.pending.push(Visit { node: x, start: 0, ..v }) },
+        .BindingElement => {
+            w.pending.push(Visit { node: n.a, ..v })
+            w.pending.push(Visit { node: n.b, frame: f })
+        }
+        .Import => for x in n.xs {
+            let name = c.n[x]
+            // `import a = b` counts from `import`, and `{ a as b }` from `a`.
+            let start = if c.at(name.t + 1) == "=" { if has(n.fl, EXPORTED) { n.t - 1 } else { n.t } }
+                else if c.at(name.a) == "*" { 0 } else { name.a }
+            c.check_global_name(mut w, name.s, name.t, v, false)
+            c.check_name(mut w, name.s, name.t, Visit { start, erased: has(name.fl | n.fl, TYPE_IMPORT | AMBIENT), ..v }, w.block_scope(f), true)
+        },
+        .Class => c.visit_class(mut w, v),
+        .Function => {
+            let site: Site = if has(n.fl, ARROW) { .Arrow } else { .Function }
+            let inner = c.visit_function(mut w, v.node, site, f, false)
+            if has(n.fl, FUNCTION_EXPRESSION) && !n.s.is_empty() {
+                // The name is only visible inside the function.
+                let token = n.t
+                while token < n.e && c.at(token) != n.s { token += 1 }
+                c.check_name(mut w, n.s, token, Visit { node: v.node, frame: f }, inner, true)
+            }
+        }
+        .FunctionDeclaration => {
+            c.check_global_name(mut w, n.s, n.t, v, false)
+            c.check_name(mut w, n.s, n.t, Visit { erased: has(n.fl, AMBIENT), ..v }, w.block_scope(f), true)
+            w.pending.push(Visit { node: n.a, frame: f, erased: has(n.fl, AMBIENT) })
+        }
+        .Enum => {
+            if one_of(n.s, RESERVED_TYPES) { w.report(n.t, 2431, "Enum name cannot be '${n.s}'.") }
+            c.check_global_name(mut w, n.s, n.t, v, true)
+            c.check_name(mut w, n.s, n.t, Visit { erased: has(n.fl, AMBIENT), ..v }, w.block_scope(f), true)
+            let inner = w.enter(.Enum, f, false, has(n.fl, AMBIENT))
+            for x in n.xs { w.pending.push(Visit { node: x, frame: inner }) }
+        }
+        .Interface | .TypeAlias => {
+            if one_of(n.s, RESERVED_TYPES) && !has(n.fl, DECLARED) {
+                if n.kind == .Interface { w.report(n.t, 2427, "Interface name cannot be '${n.s}'.") }
+                else { w.report(n.t, 2457, "Type alias name cannot be '${n.s}'.") }
+            }
+            c.check_global_name(mut w, n.s, n.t, v, true)
+        }
+        .Namespace => {
+            c.check_global_name(mut w, n.s, n.t, v, false)
+            c.check_name(mut w, n.s, n.t, Visit { erased: has(n.fl, AMBIENT), ..v }, w.block_scope(f), c.instantiated(v.node))
+            c.visit_module(mut w, n.a, f, has(n.fl, AMBIENT))
+        }
+        .AmbientModule | .Augmentation => c.visit_module(mut w, n.a, f, true),
+        .ObjectLiteral => {
+            let inner = w.enter(.Object, f, false, false)
+            for x in n.xs { w.pending.push(Visit { node: x, frame: inner }) }
+        }
+        .PropertyAssignment => {
+            let method = c.n[n.a].kind == .Function && has(c.n[n.a].fl, METHOD)
+            let member = if method { c.visit_function(mut w, n.a, .Method, f, false) } else { w.enter(.Entry, f, false, false) }
+            if !method { w.pending.push(Visit { node: n.a, frame: member }) }
+            w.pending.push(Visit { node: n.b, frame: member })
+            c.visit_key(mut w, n.c, member)
+        }
+        .Block => {
+            let inner = w.enter(.Block, f, false, false)
+            c.visit_statements(mut w, n.xs, inner)
+        }
+        .Switch => {
+            w.pending.push(Visit { node: n.a, frame: f })
+            let inner = w.enter(.Block, f, false, false)
+            for x in n.xs {
+                w.pending.push(Visit { node: c.n[x].a, frame: inner })
+                c.visit_statements(mut w, c.n[x].xs, inner)
+            }
+        }
+        .For | .ForOf => {
+            let inner = w.enter(.Block, f, false, false)
+            for x in c.children(v.node) {
+                // The container of a loop's variable is the statement around the loop.
+                w.pending.push(Visit { node: x, frame: inner, top: v.top && x == n.a, statement: true })
+            }
+        }
+        .Try => {
+            w.pending.push(Visit { node: n.a, frame: f })
+            let inner = w.enter(.Block, f, false, false)
+            for x in n.xs { w.pending.push(Visit { node: x, frame: inner }) }
+            w.pending.push(Visit { node: n.b, frame: inner })
+            w.pending.push(Visit { node: n.c, frame: f })
+        }
+        .If | .While | .With | .DoWhile | .Label => for x in c.children(v.node) { w.pending.push(Visit { node: x, frame: f, statement: true }) },
+        _ => for x in c.children(v.node) { w.pending.push(Visit { node: x, frame: f }) },
+    }
+}
+
+priv fn Checker.visit_statements(c: Checker, mut w: Walk, statements: Vec<u64>, frame: u64) {
+    for x in statements { w.pending.push(Visit { node: x, frame, statement: true }) }
+}
+
+priv fn Checker.visit_module(c: Checker, mut w: Walk, body: u64, parent: u64, ambient: bool) {
+    let inner = w.enter(.Namespace, parent, false, ambient)
+    c.visit_statements(mut w, c.n[body].xs, inner)
+}
+
+priv fn Checker.visit_key(c: Checker, mut w: Walk, key: u64, member: u64) {
+    if key == 0 { return }
+    let frame = w.enter(.Key, member, false, false)
+    w.pending.push(Visit { node: key, frame })
+}
+
+/// Visits the parameters and the body, and returns the frame they are in.
+priv fn Checker.visit_function(c: Checker, mut w: Walk, x: u64, site: Site, parent: u64, stat: bool) -> u64 {
+    let n = c.n[x]
+    let inner = w.enter(site, parent, stat, has(n.fl, AMBIENT))
+    if has(n.fl, ASYNC) && !w.frames[inner].ambient { w.has_async = true }
+    for p in n.xs {
+        let frame = w.enter(.Parameter, inner, false, false)
+        let start = c.n[c.n[p].c].t
+        while start > 0 && one_of(c.at(start - 1), "public private protected readonly override ...") { start -= 1 }
+        w.pending.push(Visit { node: c.n[p].c, frame, start, erased: n.b == 0 })
+        w.pending.push(Visit { node: c.n[p].b, frame })
+    }
+    if n.b != 0 {
+        if c.n[n.b].kind == .Block {
+            let body = if site == .Arrow { inner } else { w.enter(.Body, inner, false, false) }
+            c.visit_statements(mut w, c.n[n.b].xs, body)
+        } else { w.pending.push(Visit { node: n.b, frame: inner }) }
+    }
+    inner
+}
+
+priv fn Checker.visit_class(c: Checker, mut w: Walk, v: Visit) {
+    let n = c.n[v.node]
+    let ambient = has(n.fl, AMBIENT) || w.frames[v.frame].ambient
+    let class = w.enter(.Class, v.frame, false, ambient)
+    w.frames[class].node = v.node
+    if !n.s.is_empty() {
+        if one_of(n.s, RESERVED_TYPES) { w.report(n.t, 2414, "Class name cannot be '${n.s}'.") }
+        if n.s == "Object" && !ambient && w.commonjs {
+            w.report(n.t, 2725, "Class name cannot be 'Object' when targeting ES5 and above with module ${c.module_name()}.")
+        }
+        if v.statement { c.check_global_name(mut w, n.s, n.t, v, true) }
+        let scope = if v.statement { w.block_scope(v.frame) } else { class }
+        c.check_name(mut w, n.s, n.t, Visit { erased: ambient, ..v }, scope, n.s != "Object")
+    }
+    // The base is evaluated outside the class.
+    w.pending.push(Visit { node: n.a, frame: v.frame })
+    for d in c.decorators_of(v.node) { w.pending.push(Visit { node: c.n[d].a, frame: v.frame }) }
+    for x in n.xs {
+        let m = c.n[x]
+        for d in c.member_decorators(x) { w.pending.push(Visit { node: c.n[d].a, frame: v.frame }) }
+        if !(m.kind is .Property | .Method | .StaticBlock) { continue }
+        if m.s.starts_with("#") {
+            let i = w.block_scope(v.frame)
+            while i != 0 { w.frames[i].private_names = true; i = w.frames[i].parent }
+        }
+        let stat = has(m.fl, STATIC)
+        if m.kind == .StaticBlock {
+            let block = w.enter(.StaticBlock, class, true, false)
+            c.visit_statements(mut w, c.n[m.a].xs, block)
+            continue
+        }
+        let constructor = m.kind == .Method && m.s == "constructor" && !stat
+        let member = if m.kind == .Method { c.visit_function(mut w, m.a, if constructor { .Constructor } else { .Method }, class, stat) }
+            else { w.enter(.Property, class, stat, false) }
+        if m.kind == .Property { w.pending.push(Visit { node: m.b, frame: member }) }
+        c.visit_key(mut w, m.c, member)
+        if constructor && !ambient && n.a != 0 && c.n[m.a].b != 0 { c.check_constructor(mut w, n, m) }
+    }
+}
+
+/// The module setting as TypeScript spells it, for a file that is emitted as CommonJS.
+priv fn Checker.module_name(c: Checker) -> str {
+    if c.options.node_version == 0 { "CommonJS" } else if c.options.node_version == 99 { "NodeNext" } else { "Node${c.options.node_version}" }
+}
+
+/// Whether a namespace emits code. One that only holds types or `const` enums does not count.
+pub fn Checker.instantiated(c: Checker, x: u64) -> bool {
+    c.namespace_has_value(x, false)
+}
+
+/// A const enum occupies the value space even when its JavaScript is erased.
+pub fn Checker.namespace_has_value(c: Checker, x: u64, include_const_enums: bool) -> bool {
+    c.n[c.n[x].a].xs.any({ y =>
+        let n = c.n[y]
+        if n.kind == .Namespace { c.namespace_has_value(y, include_const_enums) }
+        else if n.kind == .Enum { include_const_enums || n.t < 2 || c.at(n.t - 2) != "const" }
+        else if n.kind == .Import { has(n.fl, EXPORTED) }
+        else if n.kind == .LocalExport {
+            n.xs.any({ binding =>
+                let key = c.at(c.n[binding].a)
+                !has(c.n[binding].fl, TYPE_EXPORT) && (c.find_val(key) != 0 || c.find_type(key) == 0)
+            })
+        }
+        else { !(n.kind is .Interface | .TypeAlias | .Empty) }
+    })
+}
+
+/// Checks a declared name against the names that emitted code uses. `scope` is the frame that would
+/// need the helper, and `value` is whether the name occupies the module's emitted scope.
+priv fn Checker.check_name(c: Checker, mut w: Walk, name: str, token: u64, v: Visit, scope: u64, value: bool) {
+    if name == "arguments" { w.frames[scope].arguments = true }
+    if v.erased || w.frames[v.frame].ambient { return }
+    let start = if v.start == 0 { token } else { v.start }
+    if name == "Reflect" && c.options.target <= 2021 { w.reflect.push(Mention { token, start, frame: scope }) }
+    if (name == "WeakMap" || name == "WeakSet") && c.options.target <= 2021 {
+        w.weak.push(Mention { token, start, frame: w.block_scope(v.frame) })
+    }
+    if !v.top || !value || !c.external || c.options.no_emit { return }
+    if name == "Promise" && c.options.target < 2017 { w.promises.push(token) }
+    if w.commonjs && (name == "require" || name == "exports" || name == "Object") {
+        w.report(token, 2441, "Duplicate identifier '$name'. Compiler reserves name '$name' in top level scope of a module.")
+    }
+}
+
+/// Scripts share one global scope, where `undefined` and `globalThis` already exist.
+priv fn Checker.check_global_name(c: Checker, mut w: Walk, name: str, token: u64, v: Visit, type_only: bool) {
+    if c.external || name != "globalThis" && (name != "undefined" || type_only) { return }
+    let i = v.frame
+    while v.hoisted && w.frames[i].site == .Block { i = w.frames[i].parent }
+    if i == SOURCE { w.report(token, 2397, "Declaration name conflicts with built-in global identifier '$name'.") }
+}
+
+priv fn Checker.check_this_owner(c: Checker, mut w: Walk, token: u64, frame: u64) {
+    let i = frame
+    let keyed = false
+    loop {
+        let site = w.frames[i].site
+        if site == .Key {
+            if w.frames[w.frames[w.frames[i].parent].parent].site == .Class { keyed = true }
+            i = w.outside_key(i)
+            continue
+        }
+        if site is .None | .Source | .Namespace | .Enum | .Property | .Method | .Constructor | .StaticBlock | .Function { break }
+        i = w.frames[i].parent
+    }
+    let owner = w.frames[i]
+    if owner.site == .Property && owner.stat && c.options.legacy_decorators && has(c.n[w.frames[owner.parent].node].fl, DECORATED) {
+        w.report(token, 2816, "Cannot use 'this' in a static property initializer of a decorated class.")
+    }
+    if keyed { return }
+    if owner.site == .Namespace { w.report(token, 2331, "'this' cannot be referenced in a module or namespace body.") }
+    if owner.site == .Enum { w.report(token, 2332, "'this' cannot be referenced in current location.") }
+}
+
+priv fn Checker.check_super(c: Checker, mut w: Walk, token: u64, frame: u64, call: bool) {
+    let i = w.super_owner(frame)
+    // Property access sees through arrow functions, but a call must be in the constructor itself.
+    if !call { while w.frames[i].site == .Arrow { i = w.super_owner(w.frames[i].parent) } }
+    let owner = w.frames[i]
+    let legal = if call { owner.site == .Constructor } else { owner.site is .Property | .Method | .Constructor | .StaticBlock }
+    if !legal {
+        let j = frame
+        while j != i && w.frames[j].site != .Key { j = w.frames[j].parent }
+        if j != i { w.report(token, 2466, "'super' cannot be referenced in a computed property name.") }
+        else if call { w.report(token, 2337, "Super calls are not permitted outside constructors or in nested functions inside constructors.") }
+        else { w.report(token, 2660, "'super' can only be referenced in members of derived classes or object literal expressions.") }
+        return
+    }
+    if w.frames[owner.parent].site == .Object { return }
+    let base = c.n[w.frames[owner.parent].node].a
+    if base == 0 {
+        w.report(token, 2335, "'super' can only be referenced in a derived class.")
+        return
+    }
+    if c.is_null(base) { return }
+    if owner.site == .Constructor {
+        let j = frame
+        while !(w.frames[j].site is .Parameter | .Constructor | .Method | .Arrow | .Function) { j = w.frames[j].parent }
+        if w.frames[j].site == .Parameter && w.frames[j].parent == i {
+            w.report(token, 2336, "'super' cannot be referenced in constructor arguments.")
+            return
+        }
+    }
+    if call || !owner.stat || !(owner.site is .Property | .StaticBlock) { return }
+    let j = frame
+    while j != 0 {
+        // A class expression's own name collides through its members, so its frame is marked too.
+        if w.frames[j].site == .Class || scopes_blocks(w.frames[j].site) && (j != SOURCE || c.external) { w.frames[j].static_super = true }
+        j = w.frames[j].parent
+    }
+}
+
+priv fn Checker.is_null(c: Checker, x: u64) -> bool {
+    let i = x
+    while c.n[i].kind == .Parenthesized { i = c.n[i].a }
+    c.n[i].kind == .Null
+}
+
+/// Checks the constructor `m` of a class that has a base.
+priv fn Checker.check_constructor(c: Checker, mut w: Walk, class: Node, m: Node) {
+    let f = c.n[m.a]
+    let null = c.is_null(class.a) || has(class.fl, NULL_BASE)
+    // The error covers the modifiers too.
+    let start = m.t
+    while start > 0 && one_of(c.at(start - 1), "public private protected") { start -= 1 }
+    let super_call = c.find_super(f.b)
+    if super_call == 0 {
+        if !null { w.report(start, 2377, "Constructors for derived classes must contain a 'super' call.") }
+    } else {
+        let at = c.n[super_call].t
+        if null { w.report(at, 17005, "A constructor cannot contain a 'super' call when its class extends 'null'.") }
+        let standard = c.options.define_fields && c.options.target >= 2022
+        let initializes = f.xs.any({ p => has(c.n[p].fl, ACC) }) ||
+            class.xs.any({ x => c.n[x].s.starts_with("#") || c.n[x].kind == .Property && !has(c.n[x].fl, STATIC) && c.n[x].b != 0 })
+        if !standard && initializes {
+            let root = c.n[f.b].xs.any({ x =>
+                let y = c.n[x].a
+                while c.n[y].kind == .Parenthesized { y = c.n[y].a }
+                c.n[x].kind == .ExpressionStatement && y == super_call
+            })
+            if !root {
+                w.report(at, 2401, "A 'super' call must be a root-level statement within a constructor of a derived class that contains initialized properties, parameter properties, or private identifiers.")
+            } else if !c.super_comes_first(c.n[f.b].xs) {
+                w.report(start, 2376, "A 'super' call must be the first statement in the constructor to refer to 'super' or 'this' when a derived class contains initialized properties, parameter properties, or private identifiers.")
+            }
+        }
+    }
+    if null { return }
+    let exits: Vec<Exit> = []
+    let called = false
+    for p in f.xs { for x in c.children(p) { called = c.super_order(mut w, mut exits, x, called) } }
+    let _ = c.super_order(mut w, mut exits, f.b, called)
+}
+
+/// The first `super(...)` in `root` outside nested functions, or 0.
+priv fn Checker.find_super(c: Checker, root: u64) -> u64 {
+    let todo: Vec<u64> = [root]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        if c.n[x].kind == .Function { continue }
+        if c.n[x].kind == .Call && c.n[c.n[x].a].kind == .Super { return x }
+        let inside = c.children(x)
+        while !inside.is_empty() { todo.push(inside.pop() ?? 0) }
+    }
+    0
+}
+
+/// Whether a statement calls `super` before any statement mentions `super` or `this` otherwise.
+priv fn Checker.super_comes_first(c: Checker, statements: Vec<u64>) -> bool {
+    for x in statements {
+        let y = c.n[x].a
+        while c.n[y].kind is .Parenthesized | .As | .Satisfies | .NonNull { y = c.n[y].a }
+        if c.n[x].kind == .ExpressionStatement && c.n[y].kind == .Call && c.n[c.n[y].a].kind == .Super { return true }
+        let todo: Vec<u64> = [x]
+        while !todo.is_empty() {
+            let z = todo.pop() ?? 0
+            if c.n[z].kind is .This | .Super { return false }
+            if c.n[z].kind is .Function | .FunctionDeclaration { continue }
+            if c.n[z].kind == .Class {
+                for d in c.decorators_of(z) { todo.push(c.n[d].a) }
+            }
+            if c.n[z].kind == .Method {
+                for d in c.member_decorators(z) { todo.push(c.n[d].a) }
+            }
+            if c.n[z].kind == .Property { todo.push(c.n[z].c); continue }
+            for y in c.children(z) { todo.push(y) }
+        }
+    }
+    false
+}
+
+/// Follows control flow through `x` and reports `this` and `super.name` where `super` may not have
+/// been called. `called` is whether every path to `x` called it. The result is the same for every
+/// path out of `x`, so it is true if there are none.
+priv fn Checker.super_order(c: Checker, mut w: Walk, mut exits: Vec<Exit>, x: u64, called: bool) -> bool {
+    if x == 0 { return called }
+    let n = c.n[x]
+    match n.kind {
+        .This | .Super => {
+            if called { return true }
+            if n.kind == .This { w.report(n.t, 17009, "'super' must be called before accessing 'this' in the constructor of a derived class.") }
+            else { w.report(n.t, 17011, "'super' must be called before accessing a property of 'super' in the constructor of a derived class.") }
+            false
+        }
+        .Call => {
+            let direct = c.n[n.a].kind == .Super
+            let now = if direct { called } else { c.super_order(mut w, mut exits, n.a, called) }
+            for y in n.xs { now = c.super_order(mut w, mut exits, y, now) }
+            now || direct
+        }
+        .Function | .FunctionDeclaration | .Namespace | .Enum => called,
+        .Class => {
+            let now = called
+            for d in c.decorators_of(x) { now = c.super_order(mut w, mut exits, c.n[d].a, now) }
+            now = c.super_order(mut w, mut exits, n.a, now)
+            for m in n.xs {
+                for d in c.member_decorators(m) { now = c.super_order(mut w, mut exits, c.n[d].a, now) }
+            }
+            now
+        }
+        .Binary => {
+            // Descend the left spine without recursion, because it can be long.
+            let chain: Vec<u64> = []
+            let left = x
+            while c.n[left].kind == .Binary { chain.push(left); left = c.n[left].a }
+            let now = c.super_order(mut w, mut exits, left, called)
+            while !chain.is_empty() {
+                let link = c.n[chain.pop() ?? 0]
+                let after = c.super_order(mut w, mut exits, link.b, now)
+                if !one_of(link.s, "&& || ??") { now = after }
+            }
+            now
+        }
+        .Assignment => {
+            let left = c.super_order(mut w, mut exits, n.a, called)
+            let right = c.super_order(mut w, mut exits, n.b, left)
+            if one_of(n.s, "&&= ||= ??=") { left } else { right }
+        }
+        .Conditional | .If => {
+            let start = c.super_order(mut w, mut exits, n.a, called)
+            // A literal condition makes the other branch unreachable.
+            let yes = c.super_order(mut w, mut exits, n.b, start || c.n[n.a].kind == .False)
+            let no = c.super_order(mut w, mut exits, n.c, start || c.n[n.a].kind == .True)
+            yes && no
+        }
+        .Return | .Throw => { c.super_order(mut w, mut exits, n.a, called); true }
+        .Continue => true,
+        .Break => {
+            let i = exits.len()
+            while i > 0 {
+                i -= 1
+                if exits[i].label != n.s { continue }
+                exits[i].called = exits[i].called && called
+                break
+            }
+            true
+        }
+        .Label => {
+            exits.push(Exit { label: n.s.clone() })
+            let end = c.super_order(mut w, mut exits, n.a, called)
+            end && (exits.pop() ?? Exit { label: "" }).called
+        }
+        .While | .For | .ForOf | .DoWhile => {
+            let condition = if n.kind == .While || n.kind == .DoWhile { n.a } else if n.kind == .For { n.b } else { 0 }
+            let endless = n.kind == .For && condition == 0 || c.n[condition].kind == .True
+            let start = called
+            if n.kind == .For { start = c.super_order(mut w, mut exits, n.a, start) }
+            if n.kind == .ForOf { start = c.super_order(mut w, mut exits, n.b, start) }
+            exits.push(Exit { label: "" })
+            let done = start
+            if n.kind == .DoWhile {
+                done = c.super_order(mut w, mut exits, n.b, start)
+                done = c.super_order(mut w, mut exits, condition, done)
+            } else {
+                done = c.super_order(mut w, mut exits, condition, start)
+                if n.kind == .ForOf { c.super_order(mut w, mut exits, n.a, start) }
+                let end = c.super_order(mut w, mut exits, if n.kind == .While { n.b } else { n.c }, done)
+                if n.kind == .For { c.super_order(mut w, mut exits, n.xs[0], end) }
+            }
+            (done || endless) && (exits.pop() ?? Exit { label: "" }).called
+        }
+        .Switch => {
+            let start = c.super_order(mut w, mut exits, n.a, called)
+            exits.push(Exit { label: "" })
+            let end = start
+            let default = false
+            for y in n.xs {
+                let clause = c.n[y]
+                if clause.a == 0 { default = true }
+                c.super_order(mut w, mut exits, clause.a, start)
+                // Any clause can be entered directly, whatever the one before it did.
+                end = start
+                for z in clause.xs { end = c.super_order(mut w, mut exits, z, end) }
+            }
+            end && (default || start) && (exits.pop() ?? Exit { label: "" }).called
+        }
+        .Try => {
+            let body = c.super_order(mut w, mut exits, n.a, called)
+            // An exception can come before anything in the block.
+            let caught = if n.b == 0 { true } else { c.super_order(mut w, mut exits, n.b, called) }
+            let last = c.super_order(mut w, mut exits, n.c, called)
+            body && caught || n.c != 0 && last
+        }
+        _ => {
+            let now = called
+            for y in c.children(x) { now = c.super_order(mut w, mut exits, y, now) }
+            now
+        }
+    }
+}
+
+/// Whether the innermost function, field initializer or static block around the current expression
+/// is a static block.
+pub fn Checker.in_static_block(c: Checker) -> bool {
+    let i = c.jump_stack.len()
+    while i > 0 {
+        i -= 1
+        if c.n[c.jump_stack[i]].kind is .Function | .StaticBlock | .Property { return c.n[c.jump_stack[i]].kind == .StaticBlock }
+    }
+    false
+}
+
+/// The token of the `export` in `export default` if statement `x` is a default export.
+pub fn Checker.default_export(c: Checker, x: u64) -> Option<u64> {
+    let n = c.n[x]
+    if n.kind == .ExpressionStatement { return if c.at(n.t) == "export" && c.at(n.t + 1) == "default" { .Some(n.t) } else { .None } }
+    if !(n.kind is .FunctionDeclaration | .Class | .Interface) { return .None }
+    let i = n.t
+    while i > 1 {
+        i -= 1
+        if c.at(i) == "default" { return if c.at(i - 1) == "export" { .Some(i - 1) } else { .None } }
+        if !one_of(c.at(i), "function * async class abstract interface") { return .None }
+    }
+    .None
+}
+
+/// Whether two declarations are both default exports. Those conflict as `default`, not by name.
+pub fn Checker.both_default(c: Checker, a: u64, b: u64) -> bool { c.default_export(a).is_some() && c.default_export(b).is_some() }
+
+/// The token of a type that `export default` names, or 0 if it exports a value.
+pub fn Checker.exported_type(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    if c.default_export(x).is_none() || c.n[n.a].kind != .Identifier { return 0 }
+    let value = c.find_val(c.n[n.a].s)
+    if value != 0 && c.syms[value].kind == .Import && has(c.n[c.syms[value].node].fl, PURE_TYPE | TYPE_IMPORT | TYPE_EXPORT) { return c.syms[value].pos }
+    if value != 0 && (c.syms[value].kind != .Namespace || c.value_namespaces.contains(value)) { return 0 }
+    let id = c.find_type(c.n[n.a].s)
+    if id == 0 { 0 } else { c.syms[id].pos }
+}
+
+/// One declaration of an exported name.
+@derive(Copy)
+priv struct Exported {
+    node: u64
+    /// Where an error about the name goes, and where one about the declaration goes.
+    name: u64
+    start: u64
+    alias: bool
+}
+
+pub fn Checker.check_export_assignments(mut c: Checker, statements: Vec<u64>) {
+    let first: u64 = 0
+    for x in statements {
+        if c.n[x].kind != .ExportAssignment { continue }
+        let pos = c.n[c.n[x].a].t
+        if first == 0 { first = pos; continue }
+        c.err(first, 2300, "Duplicate identifier 'export='.")
+        c.err(pos, 2300, "Duplicate identifier 'export='.")
+    }
+}
+
+pub fn Checker.check_exports(mut c: Checker, statements: Vec<u64>) {
+    c.check_export_assignments(statements)
+    c.check_default_exports(statements)
+    if !c.external { return }
+    let exported: Map<str, Vec<Exported>> = Map.new()
+    for x in statements {
+        let n = c.n[x]
+        if !has(n.fl, EXPORTED) { continue }
+        let names: Vec<u64> = if n.kind == .VariableStatement && n.s == "var" { c.bound_names(n.xs) }
+            else if n.kind is .FunctionDeclaration | .Class | .Interface | .Enum | .Namespace { [x] } else { [] }
+        for y in names {
+            let list = exported.lookup(c.n[y].s) ?? []
+            list.push(Exported { node: y, name: c.n[y].t, start: c.n[y].t, alias: false })
+            exported.insert(c.n[y].s.clone(), list)
+        }
+    }
+    for name in exported.keys() {
+        let list = exported.lookup(name) ?? []
+        // A declaration that cannot merge with the first is reported as a duplicate instead.
+        let variable = c.n[list[0].node].kind == .BindingIdentifier
+        let merges = list.all({ d => !(c.n[d.node].kind is .Enum | .Namespace) && (c.n[d.node].kind == .BindingIdentifier) == variable })
+        if merges && list.filter({ d => c.n[d.node].kind == .Class }).len() < 2 { c.check_redeclared(name, list) }
+    }
+}
+
+/// The identifiers that a list of variables or binding elements declares.
+pub fn Checker.bound_names(c: Checker, declarations: Vec<u64>) -> Vec<u64> {
+    let names: Vec<u64> = []
+    let todo = declarations.clone()
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        match c.n[x].kind {
+            .BindingIdentifier => names.push(x),
+            .Variable => todo.push(c.n[x].c),
+            .BindingElement => todo.push(c.n[x].a),
+            .ObjectBinding | .ArrayBinding => for y in c.n[x].xs { todo.push(y) },
+            _ => {},
+        }
+    }
+    names
+}
+
+priv fn Checker.check_default_exports(mut c: Checker, statements: Vec<u64>) {
+    let all: Vec<Exported> = []
+    for x in statements {
+        let n = c.n[x]
+        if n.kind is .LocalExport | .ReExport {
+            for y in n.xs {
+                if c.n[y].s != "default" { continue }
+                let start = c.n[y].a
+                all.push(Exported { node: y, name: c.n[y].t, start, alias: true })
+            }
+            continue
+        }
+        let .Some(export) = c.default_export(x) else { continue }
+        if n.kind == .ExpressionStatement {
+            let named = c.n[n.a].kind == .Identifier
+            all.push(Exported { node: x, name: if named { c.n[n.a].t } else { export }, start: export, alias: false })
+        } else {
+            let name = if n.s.is_empty() { export } else { n.t }
+            all.push(Exported { node: x, name, start: name, alias: false })
+        }
+    }
+    if all.len() < 2 { return }
+    // A declaration that conflicts is not merged into the symbol, so later ones compare without it.
+    let merged: Vec<Exported> = []
+    for d in all {
+        let kind = c.n[d.node].kind
+        let conflict = merged.any({ m =>
+            let other = c.n[m.node].kind
+            if kind == .ExpressionStatement { true }
+            else if d.alias { m.alias || c.n[c.n[m.node].a].kind is .Identifier | .PropertyAccess | .Class && other == .ExpressionStatement }
+            else if other == .ExpressionStatement && !(c.n[c.n[m.node].a].kind is .Identifier | .PropertyAccess | .Class) { kind != .Interface }
+            else { kind == .Class && other == .Class }
+        })
+        if !conflict { merged.push(d); continue }
+        for m in merged { c.err(m.name, 2528, "A module cannot have multiple default exports.") }
+        c.err(d.name, 2528, "A module cannot have multiple default exports.")
+    }
+    c.check_redeclared("default", merged)
+    let class = merged.any({ d => c.n[d.node].kind == .Class && !has(c.n[d.node].fl, AMBIENT) })
+    if !class || !merged.any({ d => c.n[d.node].kind == .FunctionDeclaration }) { return }
+    for d in merged {
+        if c.n[d.node].kind == .Class { c.class_overload(d.name, "default") }
+        if c.n[d.node].kind == .FunctionDeclaration { c.function_overload(d.name) }
+    }
+}
+
+pub fn Checker.class_overload(mut c: Checker, token: u64, name: str) {
+    c.err(token, 2813, "Class declaration cannot implement overload list for '$name'.")
+}
+pub fn Checker.function_overload(mut c: Checker, token: u64) {
+    c.err(token, 2814, "Function with bodies can only merge with classes that are ambient.")
+}
+
+/// Reports declarations that share an exported name and are not overloads of one function.
+priv fn Checker.check_redeclared(mut c: Checker, name: str, merged: Vec<Exported>) {
+    let implemented = merged.filter({ d => c.n[d.node].kind != .FunctionDeclaration || c.n[c.n[d.node].a].b != 0 })
+    if implemented.filter({ d => c.n[d.node].kind != .Interface }).len() < 2 { return }
+    for d in implemented { c.err(d.start, 2323, "Cannot redeclare exported variable '$name'.") }
+}
+
+/// Only meanings shared by two declarations require matching visibility.
+/// A type and a value can share a spelling without being merged.
+@derive(Copy)
+priv struct ExportSpaces {
+    only_functions: bool = true
+    prior_local: u64 = 0
+    local: u64 = 0
+    named: u64 = 0
+    primary: u64 = 0
+}
+
+priv fn Checker.declaration_spaces(c: Checker, x: u64) -> u64 {
+    match c.n[x].kind {
+        .Interface | .TypeAlias => 2,
+        .Class | .Enum => 3,
+        .Namespace => if c.namespace_has_value(x, true) { 5 } else { 4 },
+        .Variable | .FunctionDeclaration => 1,
+        _ => 0,
+    }
+}
+
+/// Compare declarations only within the same source file or namespace body.
+/// Reopening a namespace creates a fresh set of local bindings.
+pub fn Checker.check_merge_exports(mut c: Checker, statements: Vec<u64>, ambient: bool) {
+    if !statements.any({ x => has(c.n[x].fl, EXPORTED) || c.default_export(x).is_some() }) { return }
+    if ambient && !statements.any({ x => c.n[x].kind is .LocalExport | .ReExport | .ExportAssignment || c.n[x].kind == .ExpressionStatement && c.default_export(x).is_some() }) { return }
+    let names: Map<str, ExportSpaces> = Map.new()
+    let declarations: Vec<u64> = []
+    for x in statements {
+        if c.n[x].kind == .VariableStatement {
+            for d in c.n[x].xs { if !c.n[d].s.is_empty() { declarations.push(d) } }
+        } else if !c.n[x].s.is_empty() && c.declaration_spaces(x) != 0 { declarations.push(x) }
+    }
+    for x in declarations {
+        let n = c.n[x]
+        let meaning = c.declaration_spaces(x)
+        let group = names.lookup(n.s) ?? ExportSpaces {}
+        if n.kind != .FunctionDeclaration { group.only_functions = false }
+        if c.default_export(x).is_some() { group.primary = group.primary | meaning }
+        else if has(n.fl, EXPORTED) {
+            // The local symbol is bound first. A later export excluded by
+            // that declaration is a duplicate, not a merged declaration.
+            let prior = group.prior_local
+            if prior != 0 && meaning & group.local != 0 {
+                let kind = c.n[prior].kind
+                if kind == .TypeAlias || n.kind == .TypeAlias || kind == .Class && n.kind == .Class ||
+                    kind == .Enum && n.kind == .Interface || kind == .Interface && n.kind == .Enum ||
+                    n.kind == .Variable && kind == .FunctionDeclaration { continue }
+            }
+            group.named = group.named | meaning
+        } else {
+            group.local = group.local | meaning
+            group.prior_local = x
+        }
+        names.insert(n.s.clone(), group)
+    }
+    for x in declarations {
+        let name = c.n[x].s.clone()
+        let group = names.lookup(name) ?? ExportSpaces {}
+        // Function overloads have a separate modifier check (TS2383).
+        if group.only_functions { continue }
+        let meaning = c.declaration_spaces(x)
+        if meaning & group.primary & (group.named | group.local) != 0 {
+            c.err(c.n[x].t, 2652, "Merged declaration '$name' cannot include a default export declaration. Consider adding a separate 'export default $name' declaration instead.")
+        } else if meaning & group.local & group.named != 0 {
+            c.err(c.n[x].t, 2395, "Individual declarations in merged declaration '$name' must be all exported or all local.")
+        } else { continue }
+        c.export_conflicts.insert(x)
+    }
+}
+
+pub fn Checker.separate_exports(c: Checker, a: u64, b: u64) -> bool {
+    c.export_conflicts.contains(a) && c.export_conflicts.contains(b) &&
+        (has(c.n[a].fl, EXPORTED) != has(c.n[b].fl, EXPORTED) || c.default_export(a).is_some() != c.default_export(b).is_some())
+}

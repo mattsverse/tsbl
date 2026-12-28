@@ -1,0 +1,424 @@
+namespace tsbl.checker
+
+/// A reopened namespace sees exported symbols in its parent scope. Each body
+/// gets a fresh local scope, keeping unexported declarations private to it.
+pub fn Checker.namespace_body(mut c: Checker, n: Node) {
+    if n.a == 0 { return }
+    let id = c.find_val(n.s)
+    if id == 0 { return }
+    // Each namespace body has a separate control-flow graph. A write in
+    // this body does not definitely initialize an enclosing declaration.
+    let outer = std.mem.replace(mut c.unassigned, Set.new())
+    let mark = c.nar.len()
+    defer { c.unassigned = move outer; c.restore_narrow(mark) }
+    let old = c.cur
+    let ambient = c.ambient_scope
+    c.ambient_scope = ambient || has(n.fl, AMBIENT)
+    defer { c.cur = old; c.ambient_scope = ambient }
+    if c.namespace_scopes.lookup(id) is .Some(shared) { c.cur = shared }
+    else {
+        c.push_scope(0)
+        c.namespace_scopes.insert(id, c.cur)
+        c.relink()
+        c.forget_types()
+    }
+    let shared = c.cur
+    c.push_scope(0)
+    c.sc[c.cur].namespace_owner = id
+    if c.augmentation_imports.lookup(n.a) is .Some(aliases) {
+        for alias in aliases { c.sc[c.cur].vals.insert(alias.clone(), id) }
+    }
+    let xs = c.n[n.a].xs.clone()
+    let implicit_exports = c.ambient_scope && !c.explicit_exports(xs)
+    if c.ambient_scope {
+        for x in xs {
+            c.n[x].fl = c.n[x].fl | AMBIENT
+            if c.n[x].kind == .VariableStatement {
+                for d in c.n[x].xs.clone() { c.n[d].fl = c.n[d].fl | AMBIENT }
+            }
+        }
+    }
+    // A dotted namespace can reopen one declared in an earlier body.
+    for x in xs {
+        if !implicit_exports && !has(c.n[x].fl, EXPORTED) { continue }
+        let key = c.n[x].s.clone()
+        if c.n[x].kind is .Interface | .Namespace | .Enum | .Class | .TypeAlias {
+            if c.sc[shared].types.lookup(key) is .Some(previous) {
+                c.sc[c.cur].types.insert(key.clone(), previous)
+            }
+        }
+        if !(c.n[x].kind is .Namespace | .Enum) { continue }
+        if c.sc[shared].vals.lookup(key) is .Some(previous) {
+            c.sc[c.cur].vals.insert(key.clone(), previous)
+        }
+    }
+    c.check_merge_exports(xs, c.ambient_scope)
+    c.hoist_vars(n.a)
+    c.hoist(xs)
+    if c.augmentation_imports.contains(n.a) {
+        for x in xs { if c.n[x].kind == .Interface { c.augmentation_scopes.insert(x, c.cur) } }
+    }
+    c.check_reopened_functions(shared, xs, implicit_exports)
+    if !c.unreachable_parents.contains(n.a) { c.check_reachability(xs) }
+    // Publish hoisted exports before checking bodies so a member may use
+    // a qualified reference to itself or to a later declaration.
+    for x in xs {
+        let item = c.node(x)
+        if item.kind == .ExportAssignment {
+            c.grammar_error(item.t, 1063, "An export assignment cannot be used in a namespace.")
+        } else if c.default_export(x) is .Some(token) {
+            let at = if item.kind == .ExpressionStatement { token } else { token+1 }
+            c.grammar_error(at, 1319, "A default export can only be used in an ECMAScript-style module.")
+        }
+        // A namespace can expose a local alias only in an ambient
+        // declaration. An external module reference is always invalid.
+        if item.kind == .Import && item.a != 0 {
+            c.err(item.a, 1147, "Import declarations in a namespace cannot reference a module.")
+        }
+        if item.kind == .ReExport || item.kind == .LocalExport && !c.ambient_scope {
+            c.err(if item.kind == .ReExport { item.a } else { item.t }, 1194, "Export declarations are not permitted in a namespace.")
+        }
+        if item.kind == .LocalExport {
+            for binding in item.xs {
+                let key = c.at(c.n[binding].a)
+                let name = c.n[binding].s.clone()
+                let local_value = c.find_val(key)
+                if c.sc[shared].vals.contains(name) || c.sc[shared].types.contains(name) {
+                    c.err(c.n[binding].a, 2484, "Export declaration conflicts with exported declaration of '$name'.")
+                }
+                if local_value != 0 {
+                    let symbol = local_value
+                    c.exported.insert(c.syms[symbol].pos)
+                    c.sc[shared].vals.insert(name.clone(), symbol)
+                }
+                let local_type = c.find_type(key)
+                if local_type != 0 {
+                    let symbol = local_type
+                    c.exported.insert(c.syms[symbol].pos)
+                    c.sc[shared].types.insert(name.clone(), symbol)
+                }
+            }
+            continue
+        }
+        if !implicit_exports && !has(item.fl, EXPORTED) { continue }
+        let ids: Vec<u64> = if item.kind is .VariableStatement | .Import { item.xs.clone() } else { [x] }
+        for d in ids {
+            let name = c.n[d].s.clone()
+            // Exporting an interface alone does not publish an unexported
+            // namespace or value of the same name.
+            if !(item.kind is .Interface | .TypeAlias) && c.sc[c.cur].vals.lookup(name) is .Some(symbol) {
+                // Reopened bodies are checked separately, but all their
+                // exported namespaces merge with the same function.
+                if item.kind == .FunctionDeclaration {
+                    let merged = c.function_namespaces.lookup(symbol) ?? []
+                    for body in c.function_namespaces.lookup(id) ?? [] {
+                        for member in c.n[c.n[body].a].xs {
+                            let nested = c.n[member]
+                            if nested.kind == .Namespace && nested.s == name && has(nested.fl, EXPORTED) && !merged.contains(member) {
+                                merged.push(member)
+                            }
+                        }
+                    }
+                    if !merged.is_empty() { c.function_namespaces.insert(symbol, move merged) }
+                }
+                c.check_namespace_value(id, shared, symbol)
+                c.exported.insert(c.syms[symbol].pos)
+                c.sc[shared].vals.insert(name.clone(), symbol)
+            }
+            if c.sc[c.cur].types.lookup(name) is .Some(symbol) {
+                c.exported.insert(c.syms[symbol].pos)
+                c.sc[shared].types.insert(name.clone(), symbol)
+            }
+        }
+    }
+    c.forget_types()
+    if c.syms[id].kind == .Namespace {
+        // A qualified access inside the namespace sees the hoisted exports,
+        // including the class constructors, before initializers have run.
+        let fields: Vec<Prop> = []
+        for name in c.sc[shared].vals.keys() {
+            let member = c.sc[shared].vals.lookup(name) ?? 0
+            let ty = c.syms[member].ty
+            fields.push(Prop { name: name.clone(), ty: if ty == 0 { ANY } else { ty } })
+        }
+        c.syms[id].ty = c.mk(Ty { kind: .Object, name: "typeof ${n.s}", ps: move fields })
+    }
+    for x in xs {
+        if c.n[x].kind == .ExportAssignment { let _ = c.ex(c.n[x].a, 0) }
+        c.st(x)
+        if c.n[x].kind == .Import && (implicit_exports || has(c.n[x].fl, EXPORTED)) {
+            // Alias resolution replaces the placeholder type binding.
+            for binding in c.n[x].xs.clone() {
+                let name = c.n[binding].s.clone()
+                if c.sc[c.cur].types.lookup(name) is .Some(target) { c.sc[shared].types.insert(name.clone(), target) }
+            }
+        }
+    }
+    c.forget_types()
+    let members: Vec<Prop> = []
+    for name in c.sc[shared].vals.keys() {
+        let symbol = c.sc[shared].vals.lookup(name) ?? 0
+        let flags: u64 = if c.syms[symbol].kind == .Const { RO } else { 0 }
+        members.push(Prop { name: name.clone(), ty: c.sym_type(symbol), fl: flags })
+    }
+    if c.syms[id].kind == .Namespace {
+        c.syms[id].ty = c.mk(Ty { kind: .Object, name: "typeof ${n.s}", sym: id, ps: move members })
+    } else if c.syms[id].kind is .Var | .Let | .Const {
+        // The value's annotation may refer to a type declared in its
+        // merged namespace. Resolve it once those exports are available.
+        let declaration = c.n[c.syms[id].node]
+        if declaration.kind == .Variable && declaration.a != 0 && c.syms[id].ty == ANY && c.n[declaration.a].kind == .OtherType && c.n[declaration.a].s == n.s {
+            c.syms[id].ty = 0
+            c.syms[id].ty = c.sym_type(id)
+        }
+    } else if c.syms[id].kind == .Function {
+        let callable = c.sym_type(id)
+        let merged = c.t(c.attach_exports(callable, members))
+        if merged.statics != 0 {
+            let properties = c.t(merged.statics)
+            properties.name = "typeof ${n.s}"
+            merged.statics = c.mk(move properties)
+        }
+        c.syms[id].ty = c.mk(move merged)
+    } else if c.syms[id].kind is .Class | .Enum {
+        let merged = c.t(c.syms[id].ty)
+        merged.ps = move members
+        c.syms[id].ty = c.mk(move merged)
+        // Namespace exports become own statics and can shadow an
+        // inherited method, even when the class body was empty.
+        let cls = c.node(c.syms[id].node)
+        if cls.kind == .Class && cls.a != 0 {
+            c.cur = old
+            c.check_static_base(cls, id, 0)
+        }
+    }
+}
+
+pub fn Checker.namespace_type(mut c: Checker, n: Node, first: u64) -> u64 {
+    let parent = c.namespace_paths.lookup(first) ?? n.s.clone()
+    let owner = first
+    let at = n.t + 2
+    loop {
+        let .Some(scope) = c.namespace_scopes.lookup(owner) else { return ANY }
+        let key = c.at(at)
+        // An external module can also supply members through export =.
+        if c.syms[owner].kind == .Import && !c.namespace_paths.contains(owner) && !c.sc[scope].types.contains(key) && !c.sc[scope].vals.contains(key) { return ANY }
+        if c.at(at + 1) != "." {
+            let symbol = c.sc[scope].types.lookup(key) ?? 0
+            if symbol == 0 || c.syms[symbol].kind == .Namespace {
+                let value = c.sc[scope].vals.lookup(key) ?? 0
+                if value != 0 && c.syms[value].kind != .Namespace {
+                    let name = n.s.clone()
+                    for i in n.t+1..=at { name.push(c.at(i)) }
+                    c.err(n.t, 2749, "'$name' refers to a value, but is being used as a type here. Did you mean 'typeof $name'?")
+                } else { c.err(at, 2694, "Namespace '$parent' has no exported member '$key'.") }
+                c.provisional += 1
+                return ANY
+            }
+            return c.named_type(Node { kind: .TypeName, t: at, s: key, xs: n.xs.clone() }, symbol, true)
+        }
+        let symbol = c.sc[scope].types.lookup(key) ?? 0
+        if symbol != 0 && c.syms[symbol].kind == .Enum {
+            let member = c.enum_member(symbol, c.at(at+2))
+            if member != 0 { return c.enum_literal(symbol, member) }
+        }
+        let .Some(next) = c.sc[scope].vals.lookup(key) else {
+            c.err(at, 2694, "Namespace '$parent' has no exported member '$key'.")
+            c.provisional += 1
+            return ANY
+        }
+        if !c.namespace_scopes.contains(next) && !c.namespace_declarations.contains(next) && c.syms[next].kind != .Import {
+            let tail = c.at(at+2)
+            if symbol != 0 && (c.syms[symbol].kind is .Class | .Interface | .TypeAlias) {
+                c.err(at+2, 2713, "Cannot access '$key.$tail' because '$key' is a type, but not a namespace. Did you mean to retrieve the type of the property '$tail' in '$key' with '$key[\"$tail\"]'?")
+            } else if c.prop(c.sym_type(next), tail).is_some() && c.at(at+3) != "." {
+                let name = n.s.clone()
+                for i in n.t+1..=at+2 { name.push(c.at(i)) }
+                c.err(n.t, 2749, "'$name' refers to a value, but is being used as a type here. Did you mean 'typeof $name'?")
+            } else { c.err(at, 2694, "Namespace '$parent' has no exported member '$key'.") }
+            return ANY
+        }
+        parent = "$parent.$key"
+        owner = next
+        at += 2
+    }
+}
+
+/// Keep the parameter list and the static properties of a callable in
+/// separate types. Aliases then carry both across a module boundary.
+pub fn Checker.attach_exports(mut c: Checker, callable: u64, fields: Vec<Prop>) -> u64 {
+    if !(c.ty[callable].kind is .Function | .Overloads) || fields.is_empty() { return callable }
+    let merged = c.t(callable)
+    let members = c.ty[merged.statics].ps.clone()
+    for field in fields {
+        if !members.any({ m => m.name == field.name }) { members.push(field.clone()) }
+    }
+    merged.statics = c.mk(Ty { kind: .Object, ps: move members })
+    c.mk(move merged)
+}
+
+/// Reopened namespaces share exported values with one another and with
+/// the static side of a class. A class also supplies its own prototype.
+priv fn Checker.check_namespace_value(mut c: Checker, owner: u64, shared: u64, id: u64) {
+    let symbol = c.syms[id].clone()
+    if symbol.kind == .Namespace && !c.instantiated(symbol.node) { return }
+    let name = symbol.name.clone()
+    let other: u64 = 0
+    if c.syms[owner].kind == .Class {
+        if name == "prototype" {
+            c.err(symbol.pos, 2300, "Duplicate identifier 'prototype'.")
+            return
+        }
+        let decl = c.syms[owner].node
+        for member in c.n[decl].xs.clone() {
+            if !has(c.n[member].fl, STATIC) || c.n[member].s != name { continue }
+            c.err(c.n[member].t, 2300, "Duplicate identifier '$name'.")
+            c.err(symbol.pos, 2300, "Duplicate identifier '$name'.")
+        }
+    }
+    if c.sc[shared].vals.lookup(name) is .Some(prior) && prior != id {
+        let kind = c.syms[prior].kind
+        if kind == .Var && symbol.kind == .Function || kind == .Function && symbol.kind == .Var {
+            other = c.syms[prior].pos
+        }
+    }
+    if other != 0 {
+        c.err(other, 2300, "Duplicate identifier '$name'.")
+        c.err(symbol.pos, 2300, "Duplicate identifier '$name'.")
+    }
+}
+
+/// Resolve an internal import-equals alias in both declaration spaces.
+/// Preserve the import symbol for use tracking and type-only restrictions.
+pub fn Checker.namespace_alias(mut c: Checker, x: u64, defer_missing: bool) {
+    let n = c.node(x)
+    if n.a != 0 || n.xs.len() != 1 { return }
+    let binding = c.node(n.xs[0])
+    let start = if n.t > 0 && c.at(n.t-1) == "export" { n.t-1 } else { n.t }
+    let at = binding.t + 2
+    if c.at(at-1) != "=" || !c.wordy(at) || c.at(at+1) == "(" { return }
+    if has(binding.fl, TYPE_IMPORT) { c.grammar_error(n.t, 1392, "An import alias cannot use 'import type'") }
+    let parent = c.at(at)
+    let value = c.find_val(parent)
+    let erased = value != 0 && c.syms[value].kind == .Import && has(c.n[c.syms[value].node].fl, TYPE_IMPORT)
+    let typ = c.find_type(parent)
+    if c.at(at+1) != "." { c.link_alias(c.find_val(binding.s), value, n.t) }
+    if value == 0 || !c.namespace_scopes.contains(value) {
+        if value != 0 && (c.syms[value].kind is .Namespace | .Import) {
+            if defer_missing && c.quiet == 0 && c.syms[value].kind == .Namespace && c.at(at+1) == "." {
+                c.pending_namespace_aliases.push((c.cur, x))
+            }
+            return
+        }
+        if typ != 0 {
+            if c.syms[typ].kind is .Enum | .TypeParameter | .Namespace { return }
+            c.err(at, 2702, "'$parent' only refers to a type, but is being used as a namespace here.")
+        } else if !c.global_value(parent) {
+            if has(n.fl, EXPORTED) && !has(n.fl, AMBIENT) && !c.options.verbatim { c.missing_name(at, parent, .Value, false) }
+            c.missing_namespace(at, parent)
+        }
+        return
+    }
+    c.used.insert(c.syms[value].pos)
+    parent = c.namespace_paths.lookup(value) ?? parent.clone()
+    while c.at(at+1) == "." && c.wordy(at+2) {
+        let .Some(scope) = c.namespace_scopes.lookup(value) else { return }
+        at += 2
+        let key = c.at(at)
+        value = c.sc[scope].vals.lookup(key) ?? 0
+        typ = c.sc[scope].types.lookup(key) ?? 0
+        if value != 0 && c.syms[value].kind == .Import && has(c.n[c.syms[value].node].fl, TYPE_IMPORT) { erased = true }
+        if value == 0 && typ == 0 || c.at(at+1) == "." && !c.namespace_scopes.contains(value) {
+            if typ != 0 && c.syms[typ].kind == .Enum { c.renamed_members.insert(c.find_val(binding.s), (typ, c.at(at+2))) }
+            if has(n.fl, EXPORTED) && !has(n.fl, AMBIENT) {
+                c.type_only_namespace(c.find_val(c.at(binding.t+2)), c.at(binding.t+2), binding.t+2)
+            }
+            c.err(at, 2694, "Namespace '$parent' has no exported member '$key'.")
+            return
+        }
+        parent = "$parent.$key"
+    }
+    if erased { c.err(binding.t+2, 1380, "An import alias cannot reference a declaration that was imported using 'import type'.") }
+    let local = c.find_val(binding.s)
+    if local == 0 { return }
+    if c.syms[local].node != n.xs[0] {
+        // Type-only namespaces may share their name with a local value.
+        let runtime = value != 0 && (c.syms[value].kind != .Namespace || c.value_namespaces.contains(value))
+        if runtime && c.syms[local].kind != .Import && !has(binding.fl, TYPE_IMPORT) {
+            c.err(start, 2440, "Import declaration conflicts with local declaration of '${binding.s}'.")
+        }
+        return
+    }
+    if value != 0 {
+        c.renamed.insert(local, value)
+        c.syms[local].ty = c.sym_type(value)
+        if c.namespace_scopes.lookup(value) is .Some(scope) {
+            c.namespace_scopes.insert(local, scope)
+            c.relink()
+            c.namespace_paths.insert(local, parent.clone())
+        }
+    }
+    if typ != 0 {
+        if c.declared_type_here(c.cur, binding.s) && (c.syms[typ].kind is .TypeAlias | .Interface | .Enum | .Class) {
+            c.err(start, 2440, "Import declaration conflicts with local declaration of '${binding.s}'.")
+        } else { c.sc[c.cur].types.insert(binding.s.clone(), typ) }
+    }
+    if c.options.verbatim && !has(n.fl, AMBIENT) && c.ambient_const_enum(value) {
+        c.err(start, 2748, "Cannot access ambient const enums when 'verbatimModuleSyntax' is enabled.")
+    }
+    c.forget_types()
+}
+
+pub fn Checker.namespace_member(mut c: Checker, access: Node) -> Option<u64> {
+    let path: Vec<str> = [access.s.clone()]
+    let x = access.a
+    while c.n[x].kind == .PropertyAccess {
+        path.push(c.n[x].s.clone())
+        x = c.n[x].a
+    }
+    if c.n[x].kind != .Identifier { return .None }
+    let id = c.find_val(c.n[x].s)
+    while !path.is_empty() {
+        if id == 0 || c.syms[id].kind != .Namespace { return .None }
+        let .Some(scope) = c.namespace_scopes.lookup(id) else { return .None }
+        let key = path.pop() ?? ""
+        id = c.sc[scope].vals.lookup(key) ?? 0
+    }
+    if id == 0 || !(c.syms[id].kind is .Class | .Namespace | .Enum) { return .None }
+    .Some(c.sym_type(id))
+}
+
+/// Only namespaces with a runtime body need a value binding. A class or
+/// function must establish that binding before the namespace augments it.
+pub fn Checker.check_namespace_merge(mut c: Checker, x: u64) {
+    let n = c.node(x)
+    let id = c.find_val(n.s)
+    if id == 0 || !c.instantiated(x) { return }
+    let symbol = c.syms[id].clone()
+    if symbol.kind is .Var | .Let | .Const {
+        let block = symbol.kind != .Var && symbol.pos < n.t
+        let code: u64 = if block { 2451 } else { 2300 }
+        let message = if block { "Cannot redeclare block-scoped variable '${n.s}'." } else { "Duplicate identifier '${n.s}'." }
+        c.err(symbol.pos, code, message)
+        c.err(n.t, code, message)
+    } else if symbol.kind is .Class | .Function {
+        if c.ambient_scope || has(n.fl, AMBIENT) || has(c.n[symbol.node].fl, AMBIENT) { return }
+        if symbol.pos < c.file_start || c.file_end != 0 && symbol.pos >= c.file_end {
+            c.err(n.t, 2433, "A namespace declaration cannot be in a different file from a class or function with which it is merged.")
+        } else if symbol.pos > n.t {
+            c.err(n.t, 2434, "A namespace declaration cannot be located prior to a class or function with which it is merged.")
+        }
+    }
+}
+
+pub fn Checker.erased_namespace(c: Checker, source: u64) -> bool {
+    source != 0 && c.syms[source].kind == .Namespace && c.namespace_declarations.contains(source) && !c.value_namespaces.contains(source)
+}
+
+/// Resolve a direct import alias, retaining the local spelling for diagnostics.
+pub fn Checker.type_only_namespace(mut c: Checker, id: u64, name: str, pos: u64) -> bool {
+    let source = if c.syms[id].kind == .Import { c.syms[id].origin } else { id }
+    if !c.erased_namespace(source) { return false }
+    c.err(pos, 2708, "Cannot use namespace '$name' as a value.")
+    true
+}

@@ -1,0 +1,2581 @@
+namespace tsbl.checker
+
+/// Short entity names are more informative than a generic object diagnostic.
+priv fn Checker.entity_path(c: Checker, x: u64) -> str {
+    let parts: Vec<str> = []
+    let current = x
+    let size: u64 = 0
+    while c.n[current].kind == .PropertyAccess {
+        let part = c.n[current].s
+        size += part.len() + 1
+        if size >= 100 { return "" }
+        parts.push(part.clone())
+        current = c.n[current].a
+    }
+    if c.n[current].kind != .Identifier || size + c.n[current].s.len() >= 100 { return "" }
+    let path = c.n[current].s.clone()
+    while !parts.is_empty() { path.push("."); path.push(parts.pop() ?? "") }
+    path
+}
+
+/// Strips null and undefined from `t`, reporting a possibly-nullish object.
+pub fn Checker.object(mut c: Checker, x: u64, t: u64, optional: bool) -> u64 {
+    if t == ANY { return t }
+    if c.is_k(t, .Indexed) {
+        // A lookup into a concrete table may select an optional property.
+        // Narrowing the lookup removes nullish values only on that path.
+        let bound = c.index_constraint(t)
+        let table = c.ty[t].xs[0]
+        if (c.ty[table].kind is .Object | .Reference) && c.n[x].kind != .NonNull && !optional &&
+            (c.parts(bound).contains(UNDEF) || c.parts(bound).contains(NULL)) && c.narrowed(c.key(x)).is_none() {
+            return c.object(x, bound, false)
+        }
+        let limit = c.without(bound, [NULL, UNDEF])
+        return if limit == 0 || limit == NEVER || c.is_k(limit, .Indexed) { ANY } else { c.object(x, limit, optional) }
+    }
+    let n = c.node(x)
+    if t == UNKNOWN {
+        let name = c.entity_path(x)
+        if name.is_empty() { c.err(n.t, 2571, "Object is of type 'unknown'.") } else { c.err(n.t, 18046, "'$name' is of type 'unknown'.") }
+        return ANY
+    }
+    let ps = c.parts(t)
+    let nu = ps.contains(NULL)
+    let un = ps.contains(UNDEF)
+    if !nu && !un { return t }
+    if !optional && (c.options.strict_nulls || t == NULL || t == UNDEF) {
+        let name = c.entity_path(x)
+        let start = c.tok[n.t].start
+        let end = if n.e > n.t { c.tok[n.e-1].end } else { start }
+        let w = if nu && un { "null' or 'undefined" } else if nu { "null" } else { "undefined" }
+        let off: u64 = if nu && un { 2 } else if nu { 0 } else { 1 }
+        if n.kind == .Null || n.kind == .Undefined || n.kind == .Identifier && n.s == "undefined" { c.err(n.t, 18050, "The value '$w' cannot be used here.") }
+        else if name.is_empty() { c.report_span(start, end, 2531 + off, "Object is possibly '$w'.") } else { c.report_span(start, end, 18047 + off, "'$name' is possibly '$w'.") }
+    }
+    let r = c.without(t, [NULL, UNDEF])
+    if r == NEVER { ANY } else { r }
+}
+
+/// Whether `x` continues an optional chain such as `a?.b.c`.
+pub fn Checker.in_chain(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    (n.kind is .PropertyAccess | .Call | .ElementAccess | .NonNull) && (has(n.fl, OPT) || c.in_chain(n.a))
+}
+
+/// Only the outermost link includes the undefined contributed by a
+/// short circuit. A real undefined in the member type remains visible
+/// to the next link. Parentheses and argument expressions start new chains.
+pub fn Checker.chain_input(mut c: Checker, x: u64, hint: u64) -> u64 {
+    let saved = c.chain_operand
+    c.chain_operand = x
+    defer { c.chain_operand = saved }
+    c.ex(x, hint)
+}
+
+/// Only the continuing branch evaluates computed keys and call arguments.
+/// Save flow after the receiver, so assignments in the receiver always hold.
+pub fn Checker.begin_chain_branch(mut c: Checker, receiver: u64) {
+    let x = c.chain_operand
+    if x == 0 || c.n[x].a != receiver || !c.in_chain(x) { return }
+    if c.chain_branch.is_none() {
+        c.chain_branch = .Some(ChainBranch { unassigned: c.unassigned.clone(), narrowing: c.nar.len(), assignments: c.asg.len() })
+    }
+    // An argument or computed key runs only after every optional receiver
+    // on the way to this link has passed its nullish check.
+    c.defined_on_path(x)
+}
+
+/// A constraint lookup resolves the intermediate parameters too, including
+/// the parameter at the depth limit. Rebinding invalidates these answers.
+pub fn Checker.apparent_receiver(mut c: Checker, t: u64) -> u64 {
+    let owner = t
+    if c.is_k(owner, .TypeParameter) {
+        let path: Vec<u64> = []
+        while c.is_k(owner, .TypeParameter) {
+            if c.apparent_bounds.lookup(owner) is .Some(entry) && entry.0 == c.rebound {
+                owner = entry.1
+                break
+            }
+            path.push(owner)
+            if path.len() > 50 { owner = UNKNOWN; break }
+            owner = c.bounds.lookup(c.ty[owner].sym) ?? UNKNOWN
+        }
+        for item in path { c.apparent_bounds.insert(item, (c.rebound, owner)) }
+    }
+    if c.is_k(owner, .EnumLiteral) {
+        let value = c.t(owner)
+        let id = c.enum_member(value.sym, value.name.split(".")[1])
+        return if c.is_k(c.rcache.lookup(id) ?? NUM, .StringLiteral) { STR } else { NUM }
+    }
+    owner
+}
+
+pub fn Checker.check_import_property(mut c: Checker, n: Node) {
+    if one_of(n.s, "source defer") { c.grammar_error(n.c+1, 1005, "'(' expected.") }
+    else { c.err(n.c, 18061, "'${n.s}' is not a valid meta-property for keyword 'import'. Did you mean 'meta', 'defer', or 'source'?") }
+}
+
+priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
+    if n.s == "exports" && c.commonjs_name(n.a, "module") { return c.module_exports() }
+    if c.n[n.a].kind == .Identifier && c.n[n.a].s == "Symbol" && c.library.files.contains("es2015.symbol") && c.find_val("Symbol") == 0 {
+        if one_of(n.s, "iterator asyncIterator hasInstance isConcatSpreadable match matchAll replace search species split toPrimitive toStringTag unscopables dispose asyncDispose") {
+            return c.mk(Ty { kind: .UniqueSymbol, name: "typeof Symbol.${n.s}" })
+        }
+        if n.s == "prototype" { return c.mk(Ty { kind: .Library, name: "Symbol" }) }
+        if n.s == "for" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "key", ty: STR }], ret: SYMB }) }
+        if n.s == "keyFor" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "sym", ty: SYMB }], ret: c.union([STR, UNDEF]) }) }
+    }
+    if n.s == "target" && c.at(c.n[n.a].t) == "new" {
+        let owner = c.this_function
+        let function = c.node(owner)
+        if owner == 0 || has(function.fl, METHOD) && !(has(function.fl, CLASS_METHOD) && function.s == "constructor") {
+            c.err(n.t, 17013, "Meta-property 'new.target' is only allowed in the body of a function declaration, function expression, or constructor.")
+            return ANY
+        }
+        if has(function.fl, CLASS_METHOD) && c.cls != 0 { return c.sym_type(c.cls) }
+        let id = c.find_val(function.s)
+        if id != 0 && c.n[c.syms[id].node].a == owner { return c.sym_type(id) }
+        return c.fn_type(owner)
+    }
+    if c.n[n.a].kind == .Unknown && c.at(c.n[n.a].t) == "import" && n.s != "meta" {
+        c.check_import_property(n)
+        return ANY
+    }
+    if n.s == "meta" && c.at(c.n[n.a].t) == "import" {
+        if c.cjs { c.err(n.t, 1470, "The 'import.meta' meta-property is not allowed in files which will build into CommonJS output.") }
+        else if !c.options.import_meta {
+            c.err(n.t, 1343, "The 'import.meta' meta-property is only allowed when the '--module' option is 'es2020', 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', or 'nodenext'.")
+        }
+        return ANY
+    }
+    let raw = if n.s == "length" && !c.in_chain(n.a) { c.array_target(n.a) } else { c.chain_input(n.a, 0) }
+    // An empty literal used directly as a receiver has no evolving variable
+    // whose subsequent writes could supply an element type.
+    if c.options.strict_nulls && c.n[n.a].kind == .ArrayLiteral && c.n[n.a].xs.is_empty() { raw = c.arr(NEVER) }
+    if raw == ANY && c.quiet == 0 && c.n[n.a].kind == .Identifier {
+        let owner = c.find_val(c.n[n.a].s)
+        if c.value_namespaces.contains(owner) && c.syms[owner].kind == .Namespace && !c.namespace_scopes.contains(owner) {
+            c.pending_namespace_reads.push((owner, n.c))
+        }
+    }
+    if c.namespace_this && (raw == ANY || c.is_k(raw, .Object)) {
+        // During the body of A.B, A's provisional object predates B. Read
+        // live exported bindings so A.B can refer to its own declarations.
+        if c.namespace_member(n) is .Some(value) { return value }
+    }
+    if c.n[n.a].kind == .This && c.static_context { c.read_private(c.cls, n.s, true) }
+    if raw == ANY && n.s == "prototype" && c.n[n.a].kind == .This && c.static_context && c.cls != 0 && has(c.n[c.this_function].fl, CLASS_METHOD) {
+        let class_ = c.mk(Ty { kind: .Constructor, name: c.syms[c.cls].name.clone(), sym: c.cls })
+        if c.prop(class_, "prototype") is .Some(instance) { return instance.ty }
+    }
+    if c.missing_feature(n, raw) { return ANY }
+    if raw == ANY && c.n[n.a].kind == .Identifier && one_of(c.n[n.a].s, "Math Atomics Date") {
+        let owner = c.n[n.a].s.clone()
+        if c.find_val(owner) == 0 && c.global_value(owner) {
+            let library = if owner != "Date" { owner.clone() }
+                else if n.s == "UTC" && (c.library.year >= 2017 || c.library.files.contains("es2017.date")) { "DateConstructor2017" }
+                else { "DateConstructor" }
+            let method = c.primitive_method(library, n.s)
+            if method != 0 { return method }
+            if owner == "Math" && one_of(n.s, "PI E LN2 LN10 LOG2E LOG10E SQRT2 SQRT1_2") { return NUM }
+        }
+    }
+    if raw == ANY && n.s == "NumberFormat" && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Intl" &&
+        c.find_val("Intl") == 0 && c.global_value("Intl") { return c.number_format_constructor() }
+    if raw == ANY && n.s == "defineProperty" && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Object" && c.find_val("Object") == 0 && c.global_value("Object") {
+        return c.define_property()
+    }
+    if c.initializing != 0 { c.check_field_read(n) }
+    if c.global_object(n.a) {
+        if c.global_member(n.s, n.c) is .Some(value) { return value }
+        if c.options.implicit_any { c.err(n.c, 7017, "Element implicitly has an 'any' type because type 'typeof globalThis' has no index signature.") }
+        return ANY
+    }
+    let opt = has(n.fl, OPT)
+    let t = c.object(n.a, raw, opt)
+    if n.s.starts_with("#") { return c.private_access(n, t, .Read) }
+    if c.is_k(t, .Mapped) && c.partial_mapped_access(t, c.mk(Ty { kind: .StringLiteral, name: n.s.clone() }), n, writing) is .Some(value) { return value }
+    if t == ANY { return ANY }
+    if t == NEVER {
+        c.err(n.c, 2339, "Property '${n.s}' does not exist on type 'never'.")
+        return ANY
+    }
+    let r: Vec<u64> = []
+    let apparent = c.apparent_receiver(t)
+    if apparent == ANY { return ANY }
+    for p in c.parts(apparent) {
+        let y = c.head(p)
+        let w = c.primitive_base(p)
+        if y.statics != 0 {
+            if c.prop(y.statics, n.s) is .Some(field) {
+                if !writing { c.check_expando_read(n, field.ty) }
+                r.push(field.ty)
+                continue
+            }
+        }
+        let text = w == STR || (y.kind is .TemplateLiteral | .StringMapping)
+        if w == BIG && one_of(n.s, "valueOf toString toLocaleString") {
+            let supported = c.global_type("BigInt")
+            let ps: Vec<Prop> = []
+            let ret = STR
+            if n.s == "valueOf" { ret = if supported { BIG } else { c.mk(Ty { kind: .Library, name: "Object" }) } }
+            else if supported && n.s == "toString" { ps.push(Prop { name: "radix", ty: NUM, fl: OPT }) }
+            else if supported {
+                ps.push(Prop { name: "locales", ty: ANY, fl: OPT })
+                ps.push(Prop { name: "options", ty: ANY, fl: OPT })
+            }
+            r.push(c.mk(Ty { kind: .Function, ps: move ps, ret }))
+            continue
+        }
+        let owner = if w == NUM { "Number" } else if text { "String" } else if y.kind == .Library && y.name == "Date" { "Date" } else { "" }
+        if !owner.is_empty() {
+            let method = c.primitive_method(owner, n.s)
+            if method != 0 { r.push(method); continue }
+        }
+        // Const enums erase to their member values and have no runtime
+        // Object prototype. A declared member can itself be named toString.
+        let enum_pos = if y.kind == .EnumObject { c.syms[y.sym].pos } else { 0 }
+        if (p != UNKNOWN || opt || !c.options.strict_nulls) && one_of(n.s, OBJ_MEMBERS) && !(enum_pos >= 2 && c.at(enum_pos-2) == "const") && (y.kind != .EnumObject || c.enum_member(y.sym, n.s) == 0) {
+            // An explicit declaration shadows the Object prototype. An
+            // index signature alone does not override an inherited method.
+            let own = (y.kind is .Object | .Reference | .Constructor) && c.index_member(p, n.s) is .Some(field) && field.index_key == 0 && field.name == n.s
+            if !own {
+                r.push(c.object_method(n.s))
+                continue
+            }
+        }
+        let known = false
+        if y.kind == .Object && w != p && c.prop(p, n.s) is .Some(brand) { r.push(brand.ty); continue }
+        if text || y.kind == .Array || y.kind == .Tuple {
+            known = one_of(n.s, if text { STR_MEMBERS } else { ARR_MEMBERS })
+            if y.readonly && one_of(n.s, "push pop shift unshift reverse sort splice fill copyWithin") {
+                c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(t)}'.")
+                return ANY
+            }
+            if n.s == "length" { r.push(c.sequence_length(p)) } else if known { r.push(c.lib_method(if text { STR } else { p }, n.s)) }
+        } else if y.kind == .Library {
+            if y.name == GLOBAL_WINDOW || y.name == "Window" {
+                if c.window_member(p, n.s) is .Some(ty) { r.push(ty); continue }
+                c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${y.name}'.")
+                return ANY
+            }
+            if y.name == "Object" || y.name == "AbstractModuleSource" || buffer_type(y.name) && n.s == "length" {
+                c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${y.name}'.")
+                return ANY
+            }
+            let members = tsbl.libindex.built_in_members(y.name)
+            if members.is_empty() || one_of(n.s, members) {
+                r.push(c.library_member(p, n.s))
+                continue
+            }
+        } else if y.kind == .Function {
+            if n.s == "length" { r.push(NUM); continue }
+            if n.s == "name" { r.push(STR); continue }
+            if c.options.bind_call_apply && n.s == "bind" {
+                r.push(c.mk(Ty { kind: .Callback, name: "bind", xs: [p] }))
+                continue
+            }
+            if c.options.bind_call_apply && c.ty[p].xs.is_empty() && one_of(n.s, "call apply") {
+                r.push(c.function_invocation(c.t(p), n.s))
+                continue
+            }
+            if one_of(n.s, "call apply bind prototype arguments caller") { return ANY }
+        } else if w == NUM {
+            known = one_of(n.s, NUM_MEMBERS)
+            if known { r.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "x", ty: ANY, fl: OPT }], ret: STR })) }
+        } else if y.kind == .Enum {
+            if one_of(n.s, if c.numeric_enum(y.sym) { NUM_MEMBERS } else { STR_MEMBERS }) { return ANY }
+            c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(p)}'.")
+            return ANY
+        } else if y.kind == .EnumObject {
+            let member = c.enum_member(y.sym, n.s)
+            if member != 0 { known = true; r.push(c.enum_literal(y.sym, member)) }
+            else if c.prop(p, n.s) is .Some(field) { known = true; r.push(field.ty) }
+        } else if (y.kind is .Object | .Reference | .Constructor) {
+            if c.index_member(p, n.s) is .Some(q) {
+                known = true
+                if !writing && q.index_key == 0 { c.check_expando_read(n, q.ty); c.check_export_read(n, q.ty) }
+                c.note_member(n.c, q, y.kind == .Constructor)
+                if has(q.fl, PRIV) || q.name.starts_with("#") { c.read_private(q.owner, q.name, y.kind == .Constructor) }
+                let restricted = c.n[n.a].kind == .Super && !c.static_context && c.restricted_super(n, p, q)
+                if !writing && !restricted { c.check_abstract_read(n.a, n.c, q); c.check_visibility(n, p, q.owner, q.fl) }
+                if q.index_key != 0 && c.options.index_access {
+                    c.err(n.c, 4111, "Property '${n.s}' comes from an index signature, so it must be accessed with ['${n.s}'].")
+                }
+                let actual = if c.n[n.a].kind == .Super && c.this_ty != 0 { c.this_ty } else { p }
+                let value = c.receiver_member(actual, q)
+                if c.ty[value].returns_this || c.ty[value].accepts_this {
+                    let method = c.t(value)
+                    let receiver = if c.is_k(t, .TypeParameter) { t } else { actual }
+                    if method.returns_this { method.ret = receiver }
+                    if method.accepts_this { method.this_ty = receiver }
+                    value = c.mk(move method)
+                }
+                r.push(if has(q.fl, OPT) || q.index_key != 0 && c.options.unchecked_index { c.union([value, UNDEF]) } else { value })
+            }
+            if !known && y.js_literal { return ANY }
+            if !known && n.s == "prototype" {
+                if c.prop(p, "new") is .Some(signature) && signature.index_key == 0 { r.push(ANY); continue }
+            }
+            if !known && y.kind == .Constructor && one_of(n.s, "prototype name length call apply bind") { return ANY }
+        } else if w != BOOL && w != UNKNOWN && w != OBJECT { return ANY }
+        if !known {
+            if c.augmented_member(p, n.s) is .Some(extra) { r.push(extra); continue }
+            // A later namespace body can add exports to the same function.
+            if y.kind == .Function && c.merged_export_type(n.a, n.s) is .Some(later) { r.push(later); continue }
+            if c.static_suggestion(t, n.s, n) { return ANY }
+            let suggested = c.suggest_member(t, n.s)
+            let message = "Property '${n.s}' does not exist on type '${c.show(t)}'."
+            if suggested.is_empty() {
+                if c.is_k(t, .Union) {
+                    message.push("\n  Property '${n.s}' does not exist on type '${c.show(p)}'.")
+                }
+                c.err(n.c, 2339, message)
+            }
+            else { c.err(n.c, 2551, "$message Did you mean '$suggested'?") }
+            return ANY
+        }
+    }
+    let ty = c.union(r)
+    if c.is_k(ty, .Union) && c.is_k(apparent, .Union) {
+        ty = c.project_discriminant(apparent, n.s, ty)
+    }
+    if opt && raw != t { c.chain_skips = true }
+    c.narrowed("${c.key(n.a)}.${n.s}") ?? ty
+}
+/// Distributing U & {tag: K} over the alternatives of U leaves a
+/// common constraint on every branch. Reading that tag preserves K
+/// when its entire range is represented by the union.
+priv fn Checker.project_discriminant(mut c: Checker, owner: u64, name: str, values: u64) -> u64 {
+    let candidate: u64 = 0
+    for part in c.parts(owner) {
+        if !c.is_k(part, .Object) || c.ty[part].xs.is_empty() { return values }
+        let found = false
+        for item in c.ty[part].xs {
+            for field in c.ty[item].ps {
+                if field.name != name || has(field.fl, OPT) || !c.is_k(field.ty, .TypeParameter) { continue }
+                if candidate != 0 && candidate != field.ty { return values }
+                candidate = field.ty
+                found = true
+            }
+        }
+        if !found { return values }
+    }
+    let bound = c.constraint_of(candidate)
+    if bound != 0 && bound != ANY && c.ok(bound, values) { candidate } else { values }
+}
+
+pub fn Checker.lib_method(mut c: Checker, t: u64, s: str) -> u64 {
+    let ret = ANY
+    if c.widen(t) == STR {
+        if s == "normalize" && c.library.files.contains("es2015.core") {
+            let forms: Vec<u64> = []
+            for form in ["NFC", "NFD", "NFKC", "NFKD"] { forms.push(c.lit(.StringLiteral, form)) }
+            let literal = c.mk(Ty { kind: .Function, ps: [Prop { name: "form", ty: c.union(forms) }], ret: STR })
+            let general = c.mk(Ty { kind: .Function, ps: [Prop { name: "form", ty: STR, fl: OPT }], ret: STR })
+            return c.mk(Ty { kind: .Overloads, xs: [literal, general] })
+        }
+        if one_of(s, "charAt concat normalize padEnd padStart repeat replace replaceAll slice substring toLowerCase toUpperCase trim trimStart trimEnd") { ret = STR }
+        if one_of(s, "charCodeAt indexOf lastIndexOf localeCompare search") { ret = NUM }
+        if one_of(s, "startsWith endsWith includes") { ret = BOOL }
+        if s == "split" { ret = c.arr(STR) }
+        if s == "match" { ret = c.union([c.mk(Ty { kind: .Library, name: "RegExpMatchArray" }), NULL]) }
+    } else {
+        let e = c.element_type(t) ?? ANY
+        if one_of(s, "reduce reduceRight") { return c.mk(Ty { kind: .Callback, name: s.clone(), xs: [e], readonly: c.ty[t].readonly }) }
+        if one_of(s, "entries keys values") { return c.iterator_method("ArrayIterator", s, NUM, e) }
+        if s == "push" || s == "unshift" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "items", ty: c.arr(e), fl: REST }], ret: NUM }) }
+        if one_of(s, "includes indexOf lastIndexOf") {
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "searchElement", ty: e }, Prop { name: "fromIndex", ty: NUM, fl: OPT }], ret: if s == "includes" { BOOL } else { NUM } })
+        }
+        if s == "at" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "index", ty: NUM }], ret: c.union([e, UNDEF]) }) }
+        if s == "with" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "index", ty: NUM }, Prop { name: "value", ty: e }], ret: c.arr(e) }) }
+        if s == "toReversed" { return c.mk(Ty { kind: .Function, ret: c.arr(e) }) }
+        if s == "sort" || s == "toSorted" {
+            let compare = c.mk(Ty { kind: .Function, ps: [Prop { name: "a", ty: e }, Prop { name: "b", ty: e }], ret: NUM })
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "compareFn", ty: compare, fl: OPT }], ret: if s == "sort" { t } else { c.arr(e) } })
+        }
+        if s == "splice" || s == "toSpliced" {
+            let position = Prop { name: "start", ty: NUM }
+            let remove = c.mk(Ty { kind: .Function, ps: [position.clone(), Prop { name: "deleteCount", ty: NUM, fl: OPT }], ret: c.arr(e) })
+            let replace = c.mk(Ty { kind: .Function, ps: [position, Prop { name: "deleteCount", ty: NUM }, Prop { name: "items", ty: c.arr(e), fl: REST }], ret: c.arr(e) })
+            return c.mk(Ty { kind: .Overloads, xs: [remove, replace] })
+        }
+        if one_of(s, "findIndex findLastIndex") { ret = NUM }
+        if one_of(s, "some every") { ret = BOOL }
+        if s == "join" { ret = STR }
+        if one_of(s, "slice reverse filter concat") { ret = c.arr(e) }
+        if one_of(s, "pop shift find findLast") { ret = c.union([e, UNDEF]) }
+        if one_of(s, "map flatMap filter forEach some every find findIndex findLast findLastIndex concat") { return c.mk(Ty { kind: .Callback, name: s.clone(), xs: [e], ret }) }
+    }
+    c.mk(Ty { kind: .Function, ps: [Prop { name: "args", ty: ANY, fl: REST }], ret })
+}
+
+pub fn Checker.primitive_base(mut c: Checker, t: u64) -> u64 {
+    if c.is_k(t, .Object) {
+        for part in c.ty[t].xs {
+            if part == NUM || part == STR || part == BIG || part == SYMB { return part }
+        }
+    }
+    c.widen(t)
+}
+
+priv fn Checker.num_ok(mut c: Checker, t: u64) -> bool {
+    if t == ANY || t == NEVER { return true }
+    for p in c.parts(t) {
+        let w = c.primitive_base(p)
+        if w != NUM && w != BIG && !(c.ty[p].kind is .Enum | .EnumLiteral) { return false }
+    }
+    true
+}
+// Evaluate a left-associated chain without recursing down its left spine.
+priv fn Checker.binary_type(mut c: Checker, root: u64, want: u64) -> u64 {
+    let chain: Vec<u64> = []
+    let x = root
+    let target = want
+    let guarded_end: u64 = 0
+    while c.n[x].kind == .Binary {
+        if c.n[x].s != "&&" { guarded_end = 0 }
+        else if guarded_end == 0 { guarded_end = c.n[x].e }
+        chain.push(guarded_end)
+        chain.push(x)
+        chain.push(target)
+        if c.n[x].s != "||" && c.n[x].s != "??" { target = 0 }
+        x = c.n[x].a
+    }
+    let brand = c.n[x].kind == .Identifier && c.n[x].s.starts_with("#") && c.n[chain[chain.len()-2]].s == "in"
+    let result = if brand { ANY } else { c.ex(x, target) }
+    while !chain.is_empty() {
+        let w = chain.pop() ?? 0
+        let i = chain.pop() ?? 0
+        let n = c.node(i)
+        result = c.binary_rhs(n, w, result, chain.pop() ?? 0)
+    }
+    result
+}
+// Bit 0 represents a possible false result and bit 1 a possible true
+// result. These checks use syntax only, independent of flow narrowing.
+priv fn Checker.possibilities(c: Checker, x: u64, nullish: bool, depth: u64) -> u64 {
+    if x == 0 || depth > 64 { return 3 }
+    let n = c.n[x]
+    if (n.kind is .Parenthesized | .As | .Satisfies | .NonNull) { return c.possibilities(n.a, nullish, depth+1) }
+    if n.kind == .Conditional { return c.possibilities(n.b, nullish, depth+1) | c.possibilities(n.c, nullish, depth+1) }
+    if n.kind == .Null || n.kind == .Undefined { return if nullish { 2 } else { 1 } }
+    if nullish {
+        if (n.kind is .Await | .Call | .ElementAccess | .PropertyAccess | .New | .Yield | .This | .Identifier) { return 3 }
+        if n.kind == .Binary || n.kind == .Assignment {
+            if one_of(n.s, "|| ||= && &&=") { return 3 }
+            if n.s == "=" || n.s == "," { return c.possibilities(n.b, true, depth+1) }
+            if n.s == "??" || n.s == "??=" {
+                let left = c.possibilities(n.a, true, depth+1)
+                return (left & 1) | (if (left & 2) != 0 { c.possibilities(n.b, true, depth+1) } else { 0 })
+            }
+        }
+        return 1
+    }
+    if n.kind == .NumberLiteral { return if n.s == "0" || n.s == "1" { 3 } else { 2 } }
+    if n.kind == .StringLiteral { return if unquote(n.s).is_empty() { 1 } else { 2 } }
+    if n.kind == .Template && n.e == n.t+1 { return if c.at(n.t).len() == 2 { 1 } else { 2 } }
+    if n.kind is .ArrayLiteral | .Function | .Class | .Jsx | .ObjectLiteral | .RegexLiteral { return 2 }
+    if n.kind == .Unary && n.s == "void" { return 1 }
+    3
+}
+pub fn Checker.check_void_test(mut c: Checker, x: u64, ty: u64) {
+    if ty == VOID && x != 0 { c.err(c.n[x].t, 1345, "An expression of type 'void' cannot be tested for truthiness.") }
+}
+
+priv fn Checker.expression_token(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    if n.kind == .Satisfies { return c.n[n.a].e }
+    if n.kind == .Function && has(n.fl, FUNCTION_EXPRESSION) && !n.s.is_empty() {
+        let name = n.t + 1
+        if has(n.fl, ASYNC) { name += 1 }
+        if has(n.fl, GEN) { name += 1 }
+        return name
+    }
+    if n.kind == .Class && n.s.is_empty() && n.t > 0 && c.at(n.t-1) == "class" { return n.t-1 }
+    n.t
+}
+
+pub fn Checker.check_condition(mut c: Checker, x: u64) {
+    if c.quiet > 0 { return }
+    let result = c.possibilities(x, false, 0)
+    let token = c.expression_token(x)
+    if result == 1 { c.err(token, 2873, "This kind of expression is always falsy.") }
+    if result == 2 { c.err(token, 2872, "This kind of expression is always truthy.") }
+}
+
+/// Walk without recursion because comma expressions can be long, left-deep trees.
+priv fn Checker.side_effect_free(c: Checker, root: u64) -> bool {
+    let todo: Vec<u64> = [root]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        let n = c.n[x]
+        match n.kind {
+            .Parenthesized => todo.push(n.a),
+            .Binary => { todo.push(n.a); todo.push(n.b) }
+            .Conditional => { todo.push(n.b); todo.push(n.c) }
+            .Unary => if !one_of(n.s, "typeof ! + - ~") { return false },
+            .Identifier | .StringLiteral | .NumberLiteral | .Template | .True | .False | .Null | .Undefined |
+            .Function | .Class | .ArrayLiteral | .ObjectLiteral | .NonNull | .Jsx => {},
+            .RegexLiteral => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn Checker.primitive_operand(c: Checker, t: u64) -> bool {
+    if t == ANY || t == UNKNOWN || t == OBJECT { return false }
+    c.ty[t].kind is .Primitive | .StringLiteral | .NumberLiteral | .BigIntLiteral | .TemplateLiteral | .UniqueSymbol | .Enum | .EnumLiteral
+}
+
+priv fn Checker.reference_literal(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    (n.kind is .ObjectLiteral | .ArrayLiteral | .RegexLiteral | .Class) || n.kind == .Function && !has(n.fl, ARROW)
+}
+
+priv fn Checker.global_nan(c: Checker, x: u64) -> bool {
+    let id = x
+    while c.n[id].kind == .Parenthesized { id = c.n[id].a }
+    c.n[id].kind == .Identifier && c.n[id].s == "NaN" && c.find_val("NaN") == 0 && !c.options.no_lib
+}
+
+/// Unrelated type parameters need a common instantiation. Comparing one to
+/// a concrete type instead asks whether its constraint admits that type.
+priv fn Checker.overlap(mut c: Checker, a: u64, b: u64) -> bool {
+    if c.ok(a, b) || c.ok(b, a) { return true }
+    let left = c.is_k(a, .TypeParameter)
+    let right = c.is_k(b, .TypeParameter)
+    if left && right {
+        // A union constraint can explicitly include the other parameter.
+        for part in c.parts(c.constraint_of(a)) { if part == b { return true } }
+        for part in c.parts(c.constraint_of(b)) { if part == a { return true } }
+        return false
+    }
+    if !left && !right { return false }
+    let bound = c.constraint_of(if left { a } else { b })
+    let other = if left { b } else { a }
+    bound == 0 || c.ok(bound, other) || c.ok(other, bound)
+}
+
+/// Without an outer context, the right operand of || or ?? gets its
+/// contextual type from the left. The fallback handles the nullish case.
+priv fn Checker.fallback_context(mut c: Checker, n: Node, left: u64, want: u64) -> u64 {
+    if want != 0 || n.s == "&&" || left == ANY { return want }
+    let target = c.without(left, [NULL, UNDEF])
+    if target == NEVER { 0 } else { target }
+}
+
+priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_end: u64) -> u64 {
+    if n.s == "&&" || n.s == "||" {
+        c.check_condition(n.a)
+        c.check_void_test(n.a, a)
+        if n.s == "&&" || c.condition_body != 0 {
+            // A later operand can use the guarded function, even when
+            // another test intervenes in a left-associated && chain.
+            let tested = c.unparenthesized(n.a)
+            while c.n[tested].kind == .Binary && c.n[tested].s == "&&" { tested = c.unparenthesized(c.n[tested].b) }
+            let used = n.s == "&&" && (c.n[tested].kind is .Identifier | .PropertyAccess) &&
+                (c.ty[a].kind is .Function | .Overloads | .Library | .Union) &&
+                c.access_in(c.n[n.b].t, if guarded_end == 0 { c.n[n.b].e } else { guarded_end }, tested)
+            if !used { c.check_truth_test(n.a, a, c.condition_body) }
+        }
+        let mark = c.nar.len()
+        let am = c.asg.len()
+        let before = c.unassigned.clone()
+        c.narrow(n.a, n.s == "&&")
+        let b = c.ex(n.b, c.fallback_context(n, a, want))
+        if n.kind == .Assignment { c.assignable(n.b, b, want, c.n[n.a].t, false) }
+        c.join_flow(before)
+        c.merge(mark, am)
+        if c.options.strict_nulls && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() && (want == 0 || n.kind == .Assignment && n.s == "&&") { b = c.arr(NEVER) }
+        // A left operand that always decides the result supplies its type.
+        if n.s == "||" && a != ANY && c.options.strict_nulls && c.falsy(a) == NEVER { return a }
+        return if a == ANY { ANY } else if n.s == "&&" { c.union([c.falsy(a), b]) } else { c.union([c.truthy(a), b]) }
+    }
+    if n.s == "??" {
+        if c.condition_body != 0 { c.check_truth_test(n.a, a, c.condition_body) }
+        let before = c.unassigned.clone()
+        let mark = c.nar.len()
+        let am = c.asg.len()
+        let b = c.ex(n.b, c.fallback_context(n, a, want))
+        if n.kind == .Assignment { c.assignable(n.b, b, want, c.n[n.a].t, false) }
+        c.join_flow(before)
+        c.merge(mark, am)
+        let target = n.a
+        while c.n[target].kind is .Parenthesized | .As | .Satisfies | .NonNull { target = c.n[target].a }
+        let possibility = c.possibilities(target, true, 0)
+        if possibility == 1 || possibility == 2 {
+            let left = c.n[target]
+            let start = c.tok[c.expression_token(target)].start
+            let end = if left.e > left.t { c.tok[left.e-1].end } else { start }
+            if possibility == 1 { c.report_span(start, end, 2869, "Right operand of ?? is unreachable because the left operand is never nullish.") }
+            else { c.report_span(start, end, 2871, "This expression is always nullish.") }
+        }
+        if c.options.strict_nulls && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() && want == 0 { b = c.arr(NEVER) }
+        return c.inferred_union([c.without(a, [NULL, UNDEF]), b])
+    }
+    let b = c.ex(n.b, want)
+    if n.s == "," {
+        let left = c.node(n.a)
+        if !c.options.allow_unreachable && !has(n.fl, SKIP_UNUSED) && c.side_effect_free(n.a) {
+            if left.t < left.e && left.e <= c.tok.len() {
+                c.report_span(c.tok[left.t].start, c.tok[left.e-1].end, 2695, "Left side of comma operator is unused and has no side effects.")
+            }
+        }
+        return b
+    }
+    if n.s == "instanceof" {
+        if c.parts(a).all({ part => c.primitive_operand(part) }) {
+            c.err(c.n[n.a].t, 2358, "The left-hand side of an 'instanceof' expression must be of type 'any', an object type or a type parameter.")
+        }
+        for part in c.parts(b) {
+            if part == NEVER || part == ANY { continue }
+            if c.primitive_operand(part) || part == UNKNOWN || part == OBJECT || (c.ty[part].kind is .Array | .Tuple) {
+                c.err(c.n[n.b].t, 2359, "The right-hand side of an 'instanceof' expression must be either of type 'any', a class, function, or other type assignable to the 'Function' interface type, or an object type with a 'Symbol.hasInstance' method.")
+                break
+            }
+        }
+        return BOOL
+    }
+    if n.s == "in" {
+        let key = c.object(n.a, a, false)
+        let obj = c.object(n.b, b, false)
+        if c.n[n.a].kind == .Identifier && c.n[n.a].s.starts_with("#") {
+            let field = c.node(n.a)
+            let owner = c.private_owner(field.s)
+            if owner != 0 {
+                c.read_private(owner, field.s, false)
+                c.read_private(owner, field.s, true)
+            } else if c.cls == 0 {
+                c.err(field.t, 18016, "Private identifiers are not allowed outside class bodies.")
+            } else {
+                c.err(field.t, 2339, "Property '${field.s}' does not exist on type '${c.show(obj)}'.")
+            }
+        } else if key != ANY {
+            let keys = c.union([STR, NUM, SYMB])
+            if !c.ok(key, keys) { c.mismatch(c.n[n.a].t, c.widen(key), keys, false) }
+        }
+        if obj != ANY && !c.ok(obj, OBJECT) { c.mismatch(c.n[n.b].t, c.present_source(obj, OBJECT), OBJECT, false) }
+        return BOOL
+    }
+    let x = c.primitive_base(a)
+    let y = c.primitive_base(b)
+    let comparable = c.comparable
+    if one_of(n.s, "== != === !==") { c.comparable = true }
+    defer { c.comparable = comparable }
+    if one_of(n.s, "== != === !==") {
+        let always = if n.s == "==" || n.s == "===" { "false" } else { "true" }
+        if (!c.js || n.s.len() == 3) && (c.reference_literal(n.a) || c.reference_literal(n.b)) {
+            c.err(n.t, 2839, "This condition will always return '$always' since JavaScript compares objects by reference, not value.")
+        }
+        if c.global_nan(n.a) || c.global_nan(n.b) { c.err(n.t, 2845, "This condition will always return '$always'.") }
+        let nullish = a == NULL || a == UNDEF || b == NULL || b == UNDEF
+        if !nullish && !c.ok(a, b) && !c.ok(b, a) {
+            let hit = false
+            for p in c.parts(a) { for q in c.parts(b) { if c.overlap(p, q) || (c.scalar_intersection(p) || c.scalar_intersection(q)) && c.primitive_base(p) == c.primitive_base(q) { hit = true } } }
+            if !hit {
+                // Keep literal names when widening would hide the reason
+                // for the error, including through a generic constraint.
+                let left = c.widen(a)
+                let right = c.widen(b)
+                let literal = c.ok(left, right) || c.ok(right, left)
+                let l = if literal { a } else { left }
+                let r = if literal { b } else { right }
+                c.err(n.t, 2367, "This comparison appears to be unintentional because the types '${c.show(l)}' and '${c.show(r)}' have no overlap.")
+            }
+        }
+        return BOOL
+    }
+    let op = if n.kind == .Assignment { "${n.s}=" } else { n.s.clone() }
+    if n.s == "+" || one_of(n.s, "< > <= >=") {
+        let l = if c.is_k(a, .EnumLiteral) && c.ok(a, STR) { STR } else { x }
+        let r = if c.is_k(b, .EnumLiteral) && c.ok(b, STR) { STR } else { y }
+        // String concatenation accepts nullish operands through ToString.
+        if n.s != "+" || l != STR && r != STR && l != ANY && r != ANY {
+            l = c.object(n.a, l, false)
+            r = c.object(n.b, r, false)
+        }
+        // An unconstrained indexed access cannot be assumed numeric.
+        if n.s == "+" && l != STR && r != STR {
+            if c.is_k(a, .Indexed) && c.index_constraint(a) == 0 { l = a }
+            if c.is_k(b, .Indexed) && c.index_constraint(b) == 0 { r = b }
+        }
+        if n.s != "+" || l == ANY || r == ANY || l == STR || r == STR {
+            let at = if c.parts(l).contains(SYMB) { n.a } else if c.parts(r).contains(SYMB) { n.b } else { 0 }
+            if at != 0 {
+                c.err(c.n[at].t, 2469, "The '$op' operator cannot be applied to type 'symbol'.")
+                return if n.s == "+" { ANY } else { BOOL }
+            }
+        }
+        if n.s == "+" && (l == BIG && r == NUM || l == NUM && r == BIG) {
+            c.err(n.t, 2365, "Operator '$op' cannot be applied to types '${c.show(a)}' and '${c.show(b)}'.")
+            return ANY
+        }
+        if l == ANY || r == ANY { return if n.s != "+" { BOOL } else if l == STR || r == STR { STR } else { ANY } }
+        if n.s == "+" && (l == STR || r == STR) && l != SYMB && r != SYMB { return STR }
+        if c.num_ok(l) && c.num_ok(r) {
+            if n.s != "+" { return BOOL }
+            if l == BIG && r == BIG { return BIG }
+            if !c.parts(l).contains(BIG) && !c.parts(r).contains(BIG) { return NUM }
+        }
+        if n.s != "+" {
+            let numeric = c.union([NUM, BIG])
+            let left_number = c.ok(l, numeric)
+            let right_number = c.ok(r, numeric)
+            c.comparable = true
+            if left_number == right_number && (left_number || c.overlap(l, r)) { return BOOL }
+        }
+        c.err(n.t, 2365, "Operator '$op' cannot be applied to types '${c.show(if x == y { x } else { l })}' and '${c.show(r)}'.")
+        return if n.s == "+" { ANY } else { BOOL }
+    }
+    let left = c.arith(n.a, x, true)
+    let right = c.arith(n.b, y, false)
+    if c.parts(x).contains(BIG) || c.parts(y).contains(BIG) {
+        if x == BIG && y == BIG && n.s != ">>>" {
+            if n.s == "**" && c.options.target < 2016 {
+                c.err(c.n[n.a].t, 2791, "Exponentiation cannot be performed on 'bigint' values unless the 'target' option is set to 'es2016' or later.")
+            }
+            return BIG
+        }
+        if x == ANY || y == ANY { return ANY }
+        let same = x == BIG && y == BIG
+        c.err(n.t, 2365, "Operator '$op' cannot be applied to types '${c.show(if same { a } else { x })}' and '${c.show(if same { b } else { y })}'.")
+        return ANY
+    }
+    if left && right && c.options.capture_suggestions && one_of(n.s, "<< >> >>>") {
+        c.shift_count(n, op, false)
+    }
+    if n.kind == .Assignment && (!left || !right) { return ANY }
+    NUM
+}
+priv fn Checker.arith(mut c: Checker, x: u64, t: u64, left: bool) -> bool {
+    let r = c.object(x, t, false)
+    if c.num_ok(r) { return true }
+    let m = "side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type."
+    if left { c.err(c.n[x].t, 2362, "The left-hand $m") } else { c.err(c.n[x].t, 2363, "The right-hand $m") }
+    false
+}
+priv fn Checker.owner_name(c: Checker, owner: u64) -> str {
+    let name = c.syms[owner].name.clone()
+    let parameters = c.n[c.syms[owner].node].ys
+    if parameters.is_empty() { return name }
+    name.push("<")
+    for i in 0..parameters.len() {
+        if i != 0 { name.push(", ") }
+        name.push(c.n[parameters[i]].s)
+    }
+    name.push(">")
+    name
+}
+
+pub fn Checker.check_abstract_read(mut c: Checker, receiver: u64, token: u64, field: Prop) {
+    if !has(field.fl, ABS) || field.owner == 0 || c.n[receiver].kind != .This { return }
+    if has(field.fl, CLASS_METHOD) && !has(field.fl, GET) && field.setter_access == 0 { return }
+    if !c.constructor_body && (c.initializing == 0 || c.sc[c.cur].func != c.init_scope || c.static_context) { return }
+    let name = c.syms[field.owner].name.clone()
+    c.err(token, 2715, "Abstract property '${field.name}' in class '$name' cannot be accessed in the constructor.")
+}
+
+priv fn Checker.restricted_super(mut c: Checker, n: Node, base: u64, field: Prop) -> bool {
+    if has(field.fl, ABS) {
+        let name = if field.owner != 0 { c.owner_name(field.owner) } else { c.show(base) }
+        c.err(n.c, 2513, "Abstract method '${n.s}' in class '$name' cannot be accessed via super expression.")
+        return true
+    }
+    if field.owner == 0 { return false }
+    let owner = c.syms[field.owner].node
+    if !c.n[owner].xs.any({ x => c.n[x].kind == .Property && !has(c.n[x].fl, STATIC | AUTO_ACCESSOR) && c.n[x].s == n.s }) { return false }
+    c.err(n.c, 2855, "Class field '${n.s}' defined by the parent class is not accessible in the child class via super.")
+    true
+}
+
+/// A receiver can inherit a class through several interface bases.
+priv fn Checker.derived_receiver(mut c: Checker, receiver: u64, target: u64) -> bool {
+    if c.syms[receiver].kind != .Interface { return c.class_extends(receiver, target) }
+    let pending: Vec<u64> = [receiver]
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let id = pending.pop() ?? 0
+        if !seen.insert(id) { continue }
+        if c.class_extends(id, target) { return true }
+        if c.syms[id].kind != .Interface { continue }
+        for decl in c.syms[id].decls.clone() {
+            for base in c.n[c.n[decl].b].xs.clone() {
+                let t = c.with_args(c.syms[id].scope, [], [], base)
+                if c.is_k(t, .Reference) { pending.push(c.ty[t].sym) }
+            }
+        }
+    }
+    false
+}
+
+/// A protected member is accessible in a derived class through that
+/// class's own instances, including a constrained explicit this parameter.
+pub fn Checker.check_visibility(mut c: Checker, n: Node, receiver: u64, owner: u64, flags: u64) {
+    if !has(flags, PRIV | PROT) || owner == 0 || owner == c.cls || c.enclosing_classes.contains(owner) { return }
+    if has(flags, PRIV) {
+        c.err(n.c, 2341, "Property '${n.s}' is private and only accessible within class '${c.owner_name(owner)}'.")
+        return
+    }
+    let candidates = c.enclosing_classes.clone()
+    candidates.push(c.cls)
+    let context = c.base_constraint(c.this_ty)
+    if c.is_k(context, .Reference) { candidates.push(c.ty[context].sym) }
+    let actual = c.base_constraint(receiver)
+    let derived: u64 = 0
+    for id in candidates {
+        if !c.class_extends(id, owner) { continue }
+        if id == owner || c.n[n.a].kind is .Super | .This || !c.is_k(actual, .Reference) || c.derived_receiver(c.ty[actual].sym, id) { return }
+        derived = id
+    }
+    if derived == 0 {
+        c.err(n.c, 2445, "Property '${n.s}' is protected and only accessible within class '${c.owner_name(owner)}' and its subclasses.")
+    } else {
+        c.err(n.c, 2446, "Property '${n.s}' is protected and only accessible through an instance of class '${c.syms[derived].name}'. This is an instance of class '${c.show(actual)}'.")
+    }
+}
+
+/// Check the reference before checking the value being assigned. An
+/// invalid destination has no type to impose on its right-hand side.
+priv fn Checker.assignment_target(mut c: Checker, x: u64, rest: bool, mode: AccessMode) -> u64 {
+    let base = x
+    while c.n[base].kind is .Parenthesized | .NonNull | .As | .Satisfies { base = c.n[base].a }
+    if c.in_chain(base) && (c.n[base].kind is .PropertyAccess | .ElementAccess) {
+        if rest { c.err(c.n[x].t, 2778, "The target of an object rest assignment may not be an optional property access.") }
+        else { c.err(c.n[x].t, 2779, "The left-hand side of an assignment expression may not be an optional property access.") }
+    } else if (c.n[base].kind is .Identifier | .PropertyAccess | .ElementAccess | .Unknown) || base == x && (c.n[x].kind is .ObjectLiteral | .ArrayLiteral) {
+        return c.write_target(x, mode)
+    } else {
+        c.err(c.n[x].t, 2364, "The left-hand side of an assignment expression must be a variable or a property access.")
+    }
+    c.ex(x, 0)
+    ANY
+}
+
+/// Only the declaring class can initialize a readonly field. The same
+/// restriction applies to property access and literal element access.
+priv fn Checker.initializes_field(c: Checker, receiver: u64, p: Prop) -> bool {
+    c.constructor_body && c.n[receiver].kind == .This && c.cls != 0 && p.owner == c.cls && !has(p.fl, GET)
+}
+
+/// Reports writes to constants and readonly members and returns the declared type.
+pub fn Checker.target(mut c: Checker, x: u64) -> u64 { c.write_target(x, .Write) }
+
+@derive(Copy, Eq)
+priv enum AccessMode { Read, Write, Update }
+
+priv fn Checker.write_target(mut c: Checker, x: u64, mode: AccessMode) -> u64 {
+    let n = c.node(x)
+    if n.kind == .Parenthesized { return c.write_target(n.a, mode) }
+    if n.kind == .ElementAccess { return c.indexed(n, true) }
+    if n.kind == .Identifier {
+        c.strict_name(n.s, n.t)
+        if c.commonjs_name(x, "exports") || c.commonjs_name(x, "module") { return ANY }
+        let id = c.find_val(n.s)
+        if id == 0 {
+            if c.library_declares(n.s) && one_of(n.s, "eval parseInt parseFloat isNaN isFinite decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape") {
+                c.err(n.t, 2630, "Cannot assign to '${n.s}' because it is a function.")
+                return ANY
+            }
+            return c.ident(n)
+        }
+        c.note_name(n.t, id)
+        let s = c.syms[id].clone()
+        if s.kind == .Const { c.err(n.t, 2588, "Cannot assign to '${n.s}' because it is a constant.") }
+        if s.kind == .Function { c.err(n.t, 2630, "Cannot assign to '${n.s}' because it is a function.") }
+        if s.kind == .Class { c.err(n.t, 2629, "Cannot assign to '${n.s}' because it is a class.") }
+        if s.kind == .Namespace && !c.type_only_namespace(id, n.s, n.t) { c.err(n.t, 2631, "Cannot assign to '${n.s}' because it is a namespace.") }
+        if s.kind == .Enum { c.err(n.t, 2628, "Cannot assign to '${n.s}' because it is an enum.") }
+        if s.kind == .Import { c.err(n.t, 2632, "Cannot assign to '${n.s}' because it is an import.") }
+        return if (s.kind is .Let | .Var | .Parameter) { c.sym_type(id) } else { ANY }
+    }
+    if n.kind == .PropertyAccess {
+        if c.initializing != 0 { c.check_field_read(n) }
+        let o = c.object(n.a, c.ex(n.a, 0), false)
+        if n.s.starts_with("#") { return c.private_access(n, o, mode) }
+        if c.is_k(o, .EnumObject) && c.enum_member(c.ty[o].sym, n.s) != 0 || n.s == "globalThis" && c.global_object(n.a) {
+            c.err(n.c, 2540, "Cannot assign to '${n.s}' because it is a read-only property.")
+            return ANY
+        }
+        if c.is_k(o, .TypeParameter) && c.generic_index_write(c.parameter_view(o), c.mk(Ty { kind: .StringLiteral, name: n.s.clone() })) {
+            c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(o)}'.")
+            return ANY
+        }
+        if c.prop(o, n.s) is .Some(p) {
+            if c.n[n.a].kind != .Super || c.static_context || !c.restricted_super(n, o, p) {
+                c.check_abstract_read(n.a, n.c, p)
+                c.check_visibility(n, o, p.owner, if p.setter_access != 0 { p.setter_access } else { p.fl })
+            }
+            if p.write_ty != 0 {
+                c.read_private(p.owner, p.name, c.is_k(o, .Constructor))
+                return p.write_ty
+            }
+            if has(p.fl, RO) && p.index_key != 0 { c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading.") }
+            else if has(p.fl, RO) && !c.initializes_field(n.a, p) {
+                c.err(n.c, 2540, "Cannot assign to '${n.s}' because it is a read-only property.")
+                return ANY
+            }
+            return p.ty
+        }
+        return c.member(n, false)
+    }
+    if n.kind == .ArrayLiteral || n.kind == .ObjectLiteral { return ANY }
+    c.ex(x, 0)
+}
+/// Object patterns can pick numeric elements and methods from arrays,
+/// including a tuple produced by a rest element.
+pub fn Checker.sequence_binding(mut c: Checker, t: u64, item: Node, fallback: bool) -> u64 {
+    let name = item.s
+    if !c.options.no_lib {
+        if name == "length" { return c.sequence_length(t) }
+        let index = std.num.parse_u64(name) ?? std.u64.MAX
+        if index != std.u64.MAX && "$index" == name {
+            if c.is_k(t, .Tuple) || c.tuple_alternatives(t) { return c.tuple_binding(t, index, item.t, fallback) }
+            let element = c.ty[t].xs[0]
+            return if c.options.unchecked_index { c.union([element, UNDEF]) } else { element }
+        }
+        if one_of(name, OBJ_MEMBERS) { return ANY }
+        if one_of(name, ARR_MEMBERS) && !(c.ty[t].readonly && one_of(name, "push pop shift unshift reverse sort splice fill copyWithin")) {
+            return c.lib_method(t, name)
+        }
+    }
+    c.err(item.t, 2339, "Property '$name' does not exist on type '${c.show(t)}'.")
+    ANY
+}
+
+/// Destructuring writes each leaf after evaluating the right-hand side.
+/// A default expression can read earlier leaves but cannot initialize them.
+pub fn Checker.assigned(mut c: Checker, x: u64, t: u64) {
+    c.assign_from(x, t, 0, true)
+}
+
+priv fn Checker.assign_from(mut c: Checker, x: u64, t: u64, source: u64, definite: bool) {
+    let fresh = c.n[source].kind == .ObjectLiteral
+    if fresh && c.n[x].kind == .ObjectLiteral { c.pattern_excess(x, source) }
+    if c.n[x].kind == .Identifier { c.binding_sources.remove(c.find_val(c.n[x].s)) }
+    if c.n[x].kind is .ArrayLiteral | .ObjectLiteral {
+        let array = c.n[x].kind == .ArrayLiteral
+        let children = c.n[x].xs.clone()
+        if !array && children.is_empty() && c.options.strict_nulls { let _ = c.object(x, if t == VOID { UNDEF } else { t }, false) }
+        for i in 0..children.len() {
+            let child = children[i]
+            if child == 0 || c.n[child].kind == .Elision { continue }
+            let item = c.node(child)
+            let dest = if item.kind is .PropertyAssignment | .Spread { item.a } else { child }
+            if item.kind == .PropertyAssignment && c.n[dest].kind == .Function && has(c.n[dest].fl, METHOD) {
+                c.err(item.t, 1136, "Property assignment expected.")
+                continue
+            }
+            if item.kind == .PropertyAssignment && c.at(item.t).starts_with("#") {
+                c.err(item.t, 18064, "Private identifiers cannot be used in destructuring patterns.")
+            }
+            let key = if item.kind == .PropertyAssignment && item.c != 0 { c.ex(item.c, 0) } else { 0 }
+            let fallback = if c.n[dest].kind == .Assignment { c.n[dest].b } else { item.b }
+            if c.n[dest].kind == .Assignment {
+                dest = c.n[dest].a
+                if item.kind == .Spread { c.grammar_error(c.n[dest].e, 1186, "A rest element cannot have an initializer.") }
+            }
+            let expected = c.assignment_target(dest, !array && item.kind == .Spread, .Write)
+            let value = ANY
+            if item.kind == .Spread && array && t != ANY {
+                value = c.rest_binding(t, i, c.element_type(t) ?? ANY)
+            } else if item.kind == .Spread && !array && (c.ty[t].kind is .Object | .Reference | .Constructor) {
+                value = c.object_rest(t, item.t, children)
+            } else if item.kind != .Spread && t != ANY {
+                if array {
+                    value = c.position_type(t, i, c.n[dest].t, item.kind == .Assignment, source, c.element_type(t) ?? ANY)
+                } else if key != 0 { value = c.binding_index(t, key, c.n[item.c].t) }
+                else if item.kind == .PropertyAssignment {
+                    if c.ty[t].kind is .Array | .Tuple { value = c.sequence_binding(t, item, fallback != 0) }
+                    else if c.ty[t].kind is .Primitive | .StringLiteral | .NumberLiteral | .BigIntLiteral { value = c.binding_property(t, item, false) }
+                    else if c.prop(t, item.s) is .Some(field) {
+                        c.check_abstract_read(source, item.t, field)
+                        if has(field.fl, PRIV | PROT) { c.check_visibility(Node { a: source, c: item.t, s: item.s.clone() }, t, field.owner, field.fl) }
+                        if has(field.fl, PRIV) { c.read_private(field.owner, field.name, c.is_k(t, .Constructor)) }
+                        value = if c.options.unchecked_index && field.index_key != 0 { c.union([field.ty, UNDEF]) } else { field.ty }
+                    }
+                    else if (!fresh || fallback == 0) && (c.is_k(t, .Object) || c.is_k(t, .Reference)) {
+                        c.err(item.t, 2339, "Property '${item.s}' does not exist on type '${c.show(t)}'.")
+                    }
+                }
+            }
+            if fallback != 0 && (item.kind is .Assignment | .PropertyAssignment) {
+                let before = c.unassigned.clone()
+                let initial = c.ex(fallback, expected)
+                if !c.ok(initial, expected) { c.mismatch(c.n[dest].t, initial, expected, false) }
+                value = c.without(value, [UNDEF])
+                c.join_flow(before)
+            }
+            if !c.ok(value, expected) { c.mismatch(c.n[dest].t, value, expected, false) }
+            c.assign_from(dest, if c.n[dest].kind is .ArrayLiteral | .ObjectLiteral { value } else { expected }, 0, definite)
+        }
+        return
+    }
+    if c.n[x].kind == .Parenthesized { c.assign_from(c.n[x].a, t, source, definite); return }
+    if c.in_chain(x) { return }
+    if c.n[x].kind == .PropertyAccess || c.n[x].kind == .ElementAccess && c.n[c.n[x].b].kind == .StringLiteral {
+        let path = c.node(x)
+        let name = if path.kind == .PropertyAccess { path.s.clone() } else { unquote(c.n[path.b].s) }
+        if c.prop(c.peek(path.a, 0), name) is .Some(p) {
+            // Updating a possibly absent index does not establish its presence.
+            if !definite && c.options.unchecked_index && p.index_key != 0 { return }
+            if p.write_ty != 0 && p.write_ty != p.ty {
+                // A setter may accept more than the getter can return.
+                let read = if c.is_k(p.ty, .Union) && c.ok(t, p.ty) { c.assignment_type(p.ty, t) } else { p.ty }
+                c.set_nar(c.key(x), read)
+                return
+            }
+        }
+    }
+    // A module object keeps its declared type.
+    if c.current_exports(x) { c.forget_exports(); return }
+    if c.n[x].kind == .Identifier {
+        let id = c.find_val(c.n[x].s)
+        if c.syms[id].kind == .Enum { return }
+        if definite { c.unassigned.remove(id) }
+        if c.quiet == 0 && c.options.strict_nulls && c.syms[id].kind == .Let && c.n[c.syms[id].node].b == 0 && definite {
+            c.initialized_locals.insert(c.syms[id].node)
+        }
+    }
+    let k = c.access_path(x)
+    if k.is_empty() { return }
+    if c.n[x].kind == .Identifier && source != 0 && c.options.implicit_any && !c.js && c.n[source].kind == .ArrayLiteral {
+        let id = c.find_val(c.n[x].s)
+        let decl = c.n[c.syms[id].node]
+        if decl.kind == .Variable && decl.a == 0 && (decl.b == 0 || (c.n[decl.b].kind is .Null | .Undefined) || c.n[decl.b].kind == .ArrayLiteral && c.n[decl.b].xs.is_empty()) {
+            if c.n[source].xs.is_empty() { c.evolve_array(id, NEVER); return }
+        }
+    }
+    c.set_nar(k, t)
+    let symbol = if c.n[x].kind == .Identifier { c.find_val(c.n[x].s) } else { 0 }
+    if definite && symbol != 0 { c.nar[c.nar.len()-1].symbol = symbol }
+    c.asg.push(Narrow { key: k, ty: t, symbol })
+}
+
+priv fn Checker.check_delete(mut c: Checker, x: u64) {
+    let n = c.node(x)
+    while n.kind == .Parenthesized { n = c.node(n.a) }
+    if n.kind != .PropertyAccess && n.kind != .ElementAccess {
+        if n.kind == .Identifier && (c.strict_mode || c.external || c.cls != 0) { c.err(n.t, 1102, "'delete' cannot be called on an identifier in strict mode.") }
+        c.err(n.t, 2703, "The operand of a 'delete' operator must be a property reference.")
+        return
+    }
+    defer {
+        if n.kind == .PropertyAccess && n.s.starts_with("#") {
+            c.err(n.t, 18011, "The operand of a 'delete' operator cannot be a private identifier.")
+        }
+    }
+    let base = c.without(c.peek(n.a, 0), [NULL, UNDEF])
+    let key = if n.kind == .PropertyAccess { n.s.clone() } else { unquote(c.n[n.b].s) }
+    if c.is_k(base, .Array) && c.ty[base].readonly && n.kind == .ElementAccess {
+        c.err(n.t, 2542, "Index signature in type '${c.show(base)}' only permits reading.")
+        return
+    }
+    let field = c.prop(if c.is_k(base, .EnumObject) { c.enum_shape(base) } else { base }, key)
+    if field is .None && (c.is_k(base, .Constructor) || c.is_k(base, .Function)) && one_of(key, "name length") {
+        c.err(n.t, 2704, "The operand of a 'delete' operator cannot be a read-only property.")
+        return
+    }
+    let .Some(p) = field else { return }
+    if p.index_key != 0 {
+        if has(p.fl, RO) { c.err(n.t, 2542, "Index signature in type '${c.show(base)}' only permits reading.") }
+        return
+    }
+    if has(p.fl, RO) {
+        c.err(n.t, 2704, "The operand of a 'delete' operator cannot be a read-only property.")
+    } else if c.options.strict_nulls && !has(p.fl, OPT) && p.ty != ANY && p.ty != UNKNOWN && p.ty != NEVER && (c.options.exact_optional || !c.parts(p.ty).contains(UNDEF)) {
+        c.err(n.t, 2790, "The operand of a 'delete' operator must be optional.")
+    }
+}
+/// Lexical declarations are visible to scripts but are not properties
+/// of the global object. This distinction also applies to DOM's const name.
+pub fn Checker.global_member(mut c: Checker, name: str, at: u64) -> Option<u64> {
+    let id = c.sc[0].vals.lookup(name) ?? 0
+    if id != 0 && !(c.syms[id].kind is .Let | .Const | .Class) { return .Some(c.sym_type(id)) }
+    if id != 0 || name == "name" && c.library.dom && !c.options.no_lib {
+        c.err(at, 2339, "Property '$name' does not exist on type 'typeof globalThis'.")
+        return .Some(ANY)
+    }
+    if name == "undefined" { return .Some(UNDEF) }
+    if name == "globalThis" || c.global_value(name) { return .Some(c.global_value_type(name)) }
+    .None
+}
+
+/// Whether an expression denotes the global object.
+priv fn Checker.global_object(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if n.kind == .Identifier { return n.s == "globalThis" && c.find_val("globalThis") == 0 && !c.options.no_lib }
+    n.kind == .This && c.this_ty == 0 && c.this_function == 0 && !c.namespace_this && (!c.external || c.commonjs_files.contains(c.file_start))
+}
+
+/// A direct literal access retains the fresh object type, unlike a read
+/// through a variable whose initializer has already widened.
+priv fn Checker.fresh_receiver(c: Checker, receiver: u64) -> bool {
+    let x = receiver
+    while c.n[x].kind is .Parenthesized | .PropertyAccess { x = c.n[x].a }
+    c.n[x].kind == .ObjectLiteral
+}
+
+priv fn Checker.index_suggestion(mut c: Checker, receiver: u64, members: Vec<Prop>, key: u64, writing: bool) -> str {
+    let name = if writing { "set" } else { "get" }
+    let .Some(field) = members.find({ p => p.name == name }) else { return "" }
+    if !c.is_k(field.ty, .Function) { return "" }
+    let f = c.t(field.ty)
+    if f.ps.is_empty() || has(f.ps[0].fl, OPT | REST) || !c.ok(key, f.ps[0].ty) { return "" }
+    if c.dotted_name(receiver) { "${c.entity_text(receiver)}.$name" } else { name }
+}
+
+priv fn Checker.object_method(mut c: Checker, name: str) -> u64 {
+    if name == "toString" { return c.mk(Ty { kind: .Function, ret: STR }) }
+    if name == "constructor" { return c.mk(Ty { kind: .Library, name: "Function" }) }
+    ANY
+}
+
+/// An element is readable on a union only when every constituent
+/// provides a property or an applicable index signature. A missing key
+/// belongs to the entire receiver in the diagnostic.
+priv fn Checker.union_element(mut c: Checker, n: Node, receiver: u64, index: u64, numeric: bool) -> u64 {
+    let literal = c.ty[index].kind is .StringLiteral | .NumberLiteral
+    if !literal && index != STR && index != NUM && index != ANY { return ANY }
+    let name = c.ty[index].name.clone()
+    let slot = if literal && numeric { std.num.parse_u64(name) ?? std.u64.MAX } else { std.u64.MAX }
+    let values: Vec<u64> = []
+    let missing = false
+    let arrays = true
+    let unchecked = false
+    for part in c.parts(receiver) {
+        let kind = c.ty[part].kind
+        if literal && one_of(name, OBJ_MEMBERS) && (!(kind is .Object | .Reference | .Constructor) || c.index_member(part, name).is_none()) {
+            values.push(c.object_method(name))
+            continue
+        }
+        if (kind is .Array | .Tuple) || c.widen(part) == STR {
+            if index == ANY { return ANY }
+            if numeric {
+                if kind == .Tuple && slot < c.ty[part].xs.len() {
+                    values.push(c.tuple_item(part, slot))
+                    continue
+                }
+                values.push(if kind == .Array { c.ty[part].xs[0] } else if kind == .Tuple { c.union(c.ty[part].xs.clone()) } else { STR })
+                unchecked = true
+            } else if literal && name == "length" { values.push(NUM) }
+            else if literal && one_of(name, if c.widen(part) == STR { STR_MEMBERS } else { ARR_MEMBERS }) { values.push(c.lib_method(part, name)) }
+            else { missing = true }
+            continue
+        }
+        arrays = false
+        if !(kind is .Object | .Reference | .Constructor) || c.ty[part].js_literal { return ANY }
+        let fields = c.members_of(part)
+        if fields.any({ p => p.name == "?" }) { return ANY }
+        if literal && fields.find({ p => p.name == name }) is .Some(field) {
+            values.push(c.receiver_member(part, field))
+            if has(field.fl, OPT) { values.push(UNDEF) }
+        } else if c.matching_index(fields, index, numeric) is .Some(field) {
+            values.push(field.ty)
+            unchecked = true
+        } else { missing = true }
+    }
+    if missing {
+        if c.options.implicit_any {
+            if arrays { c.err(c.n[n.b].t, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'.") }
+            else { c.missing_element(n.t, index, receiver, literal) }
+        }
+        return ANY
+    }
+    if unchecked && c.options.unchecked_index { values.push(UNDEF) }
+    c.union(values)
+}
+
+priv fn Checker.missing_element(mut c: Checker, at: u64, index: u64, receiver: u64, literal: bool) {
+    let object = c.show(receiver)
+    let key = c.show(index)
+    let why = if index == ANY { "" }
+        else if literal { "\n  Property '${c.ty[index].name}' does not exist on type '$object'." }
+        else { "\n  No index signature with a parameter of type '$key' was found on type '$object'." }
+    c.err(at, 7053, "Element implicitly has an 'any' type because expression of type '$key' can't be used to index type '$object'.$why")
+}
+
+/// A constraint's string or symbol index permits reads, but a subtype
+/// can give an individual property a narrower type. Number indexes and
+/// explicitly declared properties remain writable.
+priv fn Checker.generic_index_write(mut c: Checker, bound: u64, index: u64) -> bool {
+    let members = c.members_of(bound)
+    if !members.any({ p => p.name == "[]" && p.index_key != NUM }) { return false }
+    for key in c.parts(index) {
+        let k = c.t(key)
+        if (k.kind is .StringLiteral | .NumberLiteral) && members.any({ p => p.name == k.name && p.index_key == 0 }) { continue }
+        let numeric = c.widen(key) == NUM || k.kind == .StringLiteral && tsbl.numeric.numeric_name(k.name)
+        if numeric && members.any({ p => p.name == "[]" && p.index_key == NUM }) { continue }
+        if c.matching_index(members, key, numeric) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
+    if c.js && c.commonjs_name(n.a, "module") && c.n[n.b].kind == .StringLiteral && unquote(c.n[n.b].s) == "exports" { return c.module_exports() }
+    if c.global_object(n.a) {
+        let index = c.ex(n.b, 0)
+        let name = if c.is_k(index, .StringLiteral) { c.ty[index].name.clone() } else { "" }
+        if !name.is_empty() {
+            if writing && name == "globalThis" {
+                c.err(c.n[n.b].t, 2540, "Cannot assign to 'globalThis' because it is a read-only property.")
+                return ANY
+            }
+            if c.global_member(name, n.t) is .Some(value) { return value }
+        }
+        if c.options.implicit_any && (index == STR || !name.is_empty()) {
+            let why = if index == STR { "No index signature with a parameter of type 'string' was found on type 'typeof globalThis'." }
+                else { "Property '$name' does not exist on type 'typeof globalThis'." }
+            c.err(n.t, 7053, "Element implicitly has an 'any' type because expression of type '${c.show(index)}' can't be used to index type 'typeof globalThis'.\n  $why")
+        }
+        return ANY
+    }
+    let source = if writing { c.array_target(n.a) } else { c.chain_input(n.a, 0) }
+    if !writing { c.begin_chain_branch(n.a) }
+    let o = c.object(n.a, source, has(n.fl, OPT))
+    let i = c.unfold(c.expression(n.b, 0, c.n[n.b].kind == .Template))
+    if !c.numeric_loop_keys.is_empty() {
+        let index = c.unparenthesized(n.b)
+        if c.n[index].kind == .Identifier && c.numeric_loop_keys.contains(c.find_val(c.n[index].s)) { i = NUM }
+    }
+    if (o != ANY || c.surely_any(n.a) || c.n[n.a].kind == .Super) && !c.deferred(o) && c.invalid_index(i, c.n[n.b].t, true) { return ANY }
+    if o == ANY || o == NEVER || i == ANY && !c.surely_any(n.b) { return ANY }
+    if c.generic_element(source, i, n.t, writing) is .Some(access) { return access }
+    if c.is_k(o, .Mapped) && c.partial_mapped_access(o, i, n, writing) is .Some(value) { return value }
+    let parameter = c.is_k(o, .TypeParameter)
+    o = c.parameter_view(o)
+    if parameter && writing && c.generic_index_write(o, i) {
+        c.err(n.t, 2862, "Type '${c.show(source)}' is generic and can only be indexed for reading.")
+        return ANY
+    }
+    let y = c.t(o)
+    let key = c.t(i)
+    let literal = key.kind == .StringLiteral || key.kind == .NumberLiteral
+    let numeric = c.widen(i) == NUM || key.kind == .StringLiteral && tsbl.numeric.numeric_name(key.name)
+    let at = c.n[n.b].t
+    let checked = !writing && c.options.unchecked_index
+    if y.kind == .Library && (y.name == GLOBAL_WINDOW || y.name == "Window") {
+        if numeric { return c.mk(Ty { kind: .Library, name: "Window" }) }
+        let keys = c.parts(i)
+        let values: Vec<u64> = []
+        for part in keys {
+            if c.is_k(part, .StringLiteral) && c.window_member(o, c.ty[part].name.clone()) is .Some(value) { values.push(value) }
+            else if c.widen(part) == NUM { values.push(c.mk(Ty { kind: .Library, name: "Window" })) }
+        }
+        if values.len() == keys.len() { return if writing { c.write_intersection(values) } else { c.union(values) } }
+        if c.options.implicit_any && i != ANY { c.err(at, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'.") }
+        return ANY
+    }
+    if y.kind == .EnumObject && writing && literal && c.enum_member(y.sym, key.name) != 0 {
+        c.err(at, 2540, "Cannot assign to '${key.name}' because it is a read-only property.")
+        return ANY
+    }
+    if y.kind == .EnumObject && !writing {
+        if c.enum_index(n, y, key, numeric) is .Some(value) { return value }
+    }
+    if numeric && y.kind == .Library && one_of(y.name, "RegExpMatchArray RegExpExecArray TemplateStringsArray") {
+        let first = literal && key.name == "0" && y.name != "TemplateStringsArray"
+        return if checked && !first { c.union([STR, UNDEF]) } else { STR }
+    }
+    if numeric && y.kind == .Library && one_of(y.name, TYPED_ARRAYS) {
+        let element = array_element(y.name)
+        return if checked { c.union([element, UNDEF]) } else { element }
+    }
+    if !writing && source != o && has(n.fl, OPT) { c.chain_skips = true }
+    if !writing && y.kind == .Union { return c.union_element(n, o, i, numeric) }
+    if !writing && literal && one_of(key.name, OBJ_MEMBERS) && (y.kind is .Reference | .Object | .Array | .Tuple) && c.index_member(o, key.name).is_none() {
+        let value = c.object_method(key.name)
+        return value
+    }
+    if i == ANY {
+        if y.kind == .Array {
+            if writing && y.readonly { c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading.") }
+            return if checked { c.union([y.xs[0], UNDEF]) } else { y.xs[0] }
+        }
+        if (y.kind is .Reference | .Object) && c.matching_index(c.members_of(o), NUM, true) is .Some(field) {
+            if writing && has(field.fl, RO) { c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading.") }
+            return if checked { c.union([field.ty, UNDEF]) } else { field.ty }
+        }
+        if c.options.implicit_any && (y.kind is .Reference | .Object) && !y.js_literal && !c.members_of(o).any({ p => p.name == "?" || p.name == "[]" }) {
+            c.missing_element(n.t, i, o, false)
+        }
+        return ANY
+    }
+    if writing && numeric && y.readonly {
+        if y.kind == .Tuple && literal {
+            c.err(at, 2540, "Cannot assign to '${key.name}' because it is a read-only property.")
+            return ANY
+        }
+        c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading.")
+    }
+    if numeric && y.kind == .Tuple && literal {
+        let index = std.num.parse_u64(key.name) ?? std.u64.MAX
+        if c.spread_at(o, index, checked) is .Some(item) { return item }
+        if index < y.xs.len() { return c.tuple_item(o, index) }
+        if y.tuple_rest != 0 { return if checked { c.union([y.tuple_rest, UNDEF]) } else { y.tuple_rest } }
+        if key.name.starts_with("-") { c.err(at, 2514, "A tuple type cannot be indexed with a negative value.") }
+        else { c.err(at, 2493, "Tuple type '${c.show(o)}' of length '${y.xs.len()}' has no element at index '${key.name}'.") }
+        return UNDEF
+    }
+    if (y.kind is .Array | .Tuple) || c.widen(o) == STR {
+        if numeric {
+            let item = if y.kind == .Array { y.xs[0] } else if y.kind == .Tuple { c.element_type(o) ?? ANY } else { STR }
+            return if checked { c.union([item, UNDEF]) } else { item }
+        }
+        if key.kind == .StringLiteral && key.name == "length" { return NUM }
+        if key.kind == .StringLiteral && c.widen(o) == STR {
+            let member = c.primitive_method("String", key.name)
+            if member != 0 { return member }
+            if one_of(key.name, OBJ_MEMBERS) { return c.object_method(key.name) }
+            if c.augmented_member(o, key.name) is .Some(extra) { return extra }
+        }
+        if key.kind == .StringLiteral && one_of(key.name, if c.widen(o) == STR { STR_MEMBERS } else { ARR_MEMBERS }) { return c.lib_method(o, key.name) }
+        if c.options.implicit_any && c.widen(i) == STR { c.err(at, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'.") }
+        return ANY
+    }
+    if y.statics != 0 && (literal || key.kind == .UniqueSymbol) {
+        if c.prop(y.statics, if literal { key.name } else { c.symbol_property(i) }) is .Some(field) { return field.ty }
+    }
+    if y.kind == .Library && one_of(y.name, "Generator AsyncGenerator") && key.kind == .UniqueSymbol {
+        return c.library_member(o, c.symbol_property(i))
+    }
+    if !(y.kind is .Object | .Reference | .Constructor | .EnumObject) && !(parameter && (o == UNKNOWN || y.kind == .Library)) { return ANY }
+    if key.kind == .TypeParameter {
+        let bound = c.constraint_of(i)
+        if bound != 0 && bound != ANY && c.ok(bound, c.key_type(o)) {
+            if y.mapped_origin != 0 {
+                let value = c.index_constraint(c.index_type(y.mapped_origin, i, at))
+                if !writing && y.ps.any({ p => has(p.fl, OPT) }) && c.parts(c.index_constraint(c.index_type(o, i, at))).contains(UNDEF) {
+                    return c.union([value, UNDEF])
+                }
+                return value
+            }
+            if checked && c.parts(bound).any({ k => k == STR || k == NUM || k == SYMB }) {
+                return c.mk(Ty { kind: .Indexed, xs: [o, i], checked_read: true })
+            }
+            return c.index_type(o, i, at)
+        }
+    }
+    let members = c.members_of(o)
+    let fresh = !writing && y.object_literal && c.fresh_receiver(n.a)
+    if (key.kind is .Enum | .EnumLiteral) || key.kind == .Union && key.xs.all({ k => c.ty[k].kind is .StringLiteral | .NumberLiteral | .EnumLiteral }) {
+        let values: Vec<u64> = []
+        for k in c.key_parts(i) {
+            let is_enum = c.is_k(k, .EnumLiteral)
+            let value = if is_enum { c.enum_value(k) } else { k }
+            if value == ANY { return ANY }
+            let name = c.ty[value].name.clone()
+            for field in members {
+                if field.name != name { continue }
+                c.read_private(field.owner, name, y.kind == .Constructor)
+                if writing && has(field.fl, RO) {
+                    c.err(at, 2540, "Cannot assign to '$name' because it is a read-only property.")
+                    return ANY
+                }
+                let item = if writing && field.write_ty != 0 { field.write_ty } else { field.ty }
+                values.push(if has(field.fl, OPT) && !(writing && c.options.exact_optional) { c.union([item, UNDEF]) } else { item })
+                break
+            } else {
+                if c.matching_index(members, value, c.widen(value) == NUM || tsbl.numeric.numeric_name(name)) is .Some(p) {
+                    if writing && has(p.fl, RO) { c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading."); return ANY }
+                    values.push(p.ty)
+                    if checked { values.push(UNDEF) }
+                    continue
+                }
+                if c.options.implicit_any && !y.js_literal && !members.any({ p => p.name == "?" }) {
+                    let display = if is_enum { "[${c.ty[k].name}]" } else { name }
+                    let message = "Property '$display' does not exist on type '${c.show(o)}'."
+                    if fresh { c.err(n.t, 2339, message) }
+                    else { c.err(n.t, 7053, "Element implicitly has an 'any' type because expression of type '${c.show(i)}' can't be used to index type '${c.show(o)}'.\n  $message") }
+                }
+                return ANY
+            }
+        }
+        if writing { return c.write_intersection(values) }
+        return c.union(values)
+    }
+    for p in members {
+        if p.name == "?" { return ANY }
+        if literal && p.name == key.name || key.kind == .UniqueSymbol && p.name == c.symbol_property(i) {
+            if !writing || p.write_ty != 0 { c.read_private(p.owner, p.name, y.kind == .Constructor) }
+            if writing && has(p.fl, RO) && !c.initializes_field(n.a, p) {
+                c.err(at, 2540, "Cannot assign to '${c.display_key(p.name)}' because it is a read-only property.")
+                return ANY
+            }
+            if writing && p.write_ty != 0 { return p.write_ty }
+            let read = c.receiver_member(o, p)
+            return if !writing && has(p.fl, OPT) { c.union([read, UNDEF]) } else { read }
+        }
+    }
+    if c.matching_index(members, i, numeric) is .Some(p) {
+        if writing && has(p.fl, RO) { c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading.") }
+        return if checked { c.union([p.ty, UNDEF]) } else { p.ty }
+    }
+    if literal && c.function_property(o, key.name) is .Some(field) {
+        if writing { c.err(at, 2540, "Cannot assign to '${key.name}' because it is a read-only property.") }
+        return field.ty
+    }
+    if y.js_literal { return ANY }
+    if fresh {
+        if literal && c.options.implicit_any {
+            c.err(n.t, 2339, "Property '${key.name}' does not exist on type '${c.show(o)}'.")
+            return UNDEF
+        }
+        if i == STR || i == NUM {
+            let values: Vec<u64> = [UNDEF]
+            for field in members { values.push(field.ty) }
+            return c.union(values)
+        }
+    }
+    let restricted = members.any({ p => p.name == "[]" && c.valid_index_key(p.index_key) && p.index_key != STR && p.index_key != NUM && p.index_key != SYMB })
+    if c.options.implicit_any && (literal || i == NUM || i == STR || key.kind == .UniqueSymbol || restricted) {
+        if literal && c.static_suggestion(o, key.name, n) { return ANY }
+        let object = c.show(o)
+        if members.any({ p => p.name == "[]" && p.index_key == NUM }) {
+            c.err(at, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'.")
+            return ANY
+        }
+        if literal {
+            let suggestion = c.suggest_member(o, key.name)
+            if !suggestion.is_empty() {
+                c.err(at, 2551, "Property '${key.name}' does not exist on type '$object'. Did you mean '$suggestion'?")
+                return ANY
+            }
+        }
+        let method = c.index_suggestion(n.a, members, i, writing)
+        if !method.is_empty() {
+            c.err(n.t, 7052, "Element implicitly has an 'any' type because type '$object' has no index signature. Did you mean to call '$method'?")
+            return ANY
+        }
+        let index = if key.kind == .UniqueSymbol { "unique symbol" } else { c.show(i) }
+        let why = if key.kind == .UniqueSymbol { "Property '${c.display_key(c.symbol_property(i))}' does not exist on type '$object'." }
+            else if literal { "Property '${key.name}' does not exist on type '$object'." }
+            else { "No index signature with a parameter of type '$index' was found on type '$object'." }
+        let detail = if restricted && !literal && i != STR && i != NUM && key.kind != .UniqueSymbol { "" } else { "\n  $why" }
+        c.err(n.t, 7053, "Element implicitly has an 'any' type because expression of type '$index' can't be used to index type '$object'.$detail")
+    }
+    ANY
+}
+
+// A conditional in return position checks each arm under its own flow
+// state, before union reduction can absorb an invalid arm into any.
+pub fn Checker.return_operand(mut c: Checker, x: u64, want: u64, target: u64, owner: u64, site: Option<u64>) -> u64 {
+    if target == 0 { return c.ex(x, want) }
+    let inner = x
+    while c.n[inner].kind == .Parenthesized { inner = c.n[inner].a }
+    if c.n[inner].kind == .Conditional { return c.conditional_expression(c.node(inner), want, target, owner) }
+    let value = c.ex(x, want)
+    if owner != 0 && has(c.n[owner].fl, ASYNC) { value = c.checked_await(value, c.async_return_site(owner, site ?? c.n[inner].t), true) }
+    if target != VOID || value != UNDEF && value != ANY && value != VOID {
+        c.assignable(x, value, target, site ?? c.n[inner].t, false)
+    }
+    value
+}
+
+priv fn Checker.conditional_expression(mut c: Checker, n: Node, want: u64, target: u64, owner: u64) -> u64 {
+    c.check_condition(n.a)
+    let predicate = c.ex(n.a, 0)
+    c.check_void_test(n.a, predicate)
+    c.check_truth_test(n.a, predicate, n.b)
+    let mark = c.nar.len()
+    let am = c.asg.len()
+    // Both arms still contribute to the type of the expression.
+    let condition = c.flow_boolean(n.a, 0)
+    let before = c.unassigned.clone()
+    if condition == .False { c.unassigned = Set.new() }
+    c.narrow(n.a, true)
+    let a = c.return_operand(n.b, want, target, owner, .None)
+    let yes = std.mem.replace(mut c.unassigned, move before)
+    c.merge(mark, am)
+    if condition == .True { c.unassigned = Set.new() }
+    c.narrow(n.a, false)
+    let b = c.return_operand(n.c, want, target, owner, .None)
+    if condition == .True { c.unassigned = move yes }
+    else if condition != .False { c.join_flow(yes) }
+    c.merge(mark, am)
+    // Distinct instantiations of one declaration can have a common
+    // supertype even when the arguments alone are incomparable.
+    if a != b && c.is_k(a, .Reference) && c.is_k(b, .Reference) && c.ty[a].sym == c.ty[b].sym {
+        let before = c.limited
+        let left = c.subtype(a, b)
+        let right = c.subtype(b, a)
+        if c.limited == before && left != right { return if left { b } else { a } }
+    }
+    if a != b && c.is_k(a, .Function) && c.is_k(b, .Function) {
+        if c.call_subtype(a, b) { return b }
+        if c.call_subtype(b, a) { return a }
+    } else if c.is_k(a, .Object) && c.is_k(b, .Object) && c.ty[a].xs.is_empty() && c.ty[b].xs.is_empty() &&
+        c.ty[a].ps.len() == 1 && c.ty[b].ps.len() == 1 {
+        let left = c.ty[a].ps[0].clone()
+        let right = c.ty[b].ps[0].clone()
+        if left.name == right.name && left.fl == right.fl {
+            if c.call_subtype(left.ty, right.ty) { return b }
+            if c.call_subtype(right.ty, left.ty) { return a }
+        }
+    }
+    return c.inferred_union([a, b])
+}
+
+pub fn Checker.ex(mut c: Checker, x: u64, want: u64) -> u64 {
+    let value = c.expression(x, want, false)
+    c.unfold(value)
+}
+
+/// A direct argument of a const type parameter has the same literal
+/// context as a const assertion, including nested array and object values.
+pub fn Checker.const_argument(mut c: Checker, x: u64, want: u64) -> u64 {
+    c.unfold(c.expression(x, want, true))
+}
+
+/// A destructuring assignment supplies positional context to nested literals.
+/// Read declared types without evaluating property accesses or writing flow
+/// state until the right-hand side has been checked.
+/// Infer the type displayed for a destructuring pattern only when a
+/// fresh source has an extra key. A rest element accepts remaining keys.
+priv fn Checker.pattern_shape(mut c: Checker, x: u64) -> u64 {
+    let pat = c.node(x)
+    let binding = pat.kind == .ObjectBinding
+    if !binding && pat.kind != .ObjectLiteral { return c.assignment_context(x) }
+    let fields: Vec<Prop> = []
+    for id in pat.xs {
+        let item = c.node(id)
+        if item.kind == .Spread || has(item.fl, REST) || item.c != 0 { return ANY }
+        let optional = item.b != 0 || c.n[item.a].kind == .Assignment
+        let ty = c.pattern_shape(item.a)
+        if binding && optional {
+            ty = c.peek(item.b, 0)
+            if c.default_parameter != 0 && c.widening(item.b) { ty = c.widen(ty) }
+            if c.options.strict_nulls { ty = c.union([ty, UNDEF]) }
+        }
+        fields.push(Prop { name: item.s.clone(), ty, fl: if optional { OPT } else { 0 } })
+    }
+    c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+pub fn Checker.pattern_excess(mut c: Checker, pattern: u64, source: u64) {
+    let items = c.n[pattern].xs.clone()
+    let shape: u64 = 0
+    for id in c.n[source].xs.clone() {
+        let prop = c.node(id)
+        if prop.kind == .Spread || prop.c != 0 || items.any({ key => c.n[key].s == prop.s }) { continue }
+        if shape == 0 { shape = c.pattern_shape(pattern) }
+        if shape == ANY { return }
+        c.err(prop.t, 2353, "Object literal may only specify known properties, and '${prop.s}' does not exist in type '${c.show(shape)}'.")
+    }
+}
+
+priv fn Checker.assignment_context(mut c: Checker, x: u64) -> u64 {
+    let n = c.node(x)
+    if n.kind == .ArrayLiteral {
+        let types: Vec<u64> = []
+        let tail: u64 = 0
+        for child in n.xs {
+            if c.n[child].kind == .Spread {
+                let rest = c.assignment_context(c.n[child].a)
+                if c.is_k(rest, .Tuple) {
+                    for item in c.ty[rest].xs { types.push(item) }
+                    tail = c.ty[rest].tuple_rest
+                } else {
+                    tail = c.element_type(rest) ?? ANY
+                    if types.is_empty() { return c.arr(tail) }
+                }
+                break
+            }
+            types.push(c.assignment_context(child))
+        }
+        return c.mk(Ty { kind: .Tuple, xs: move types, tuple_rest: tail })
+    }
+    if n.kind is .Assignment | .Parenthesized { return c.assignment_context(n.a) }
+    if n.kind == .Identifier {
+        let id = c.find_val(n.s)
+        if id != 0 && (c.syms[id].kind is .Let | .Var | .Parameter) { return c.sym_type(id) }
+    }
+    ANY
+}
+
+/// Const context propagates through literal elements and properties, stopping
+/// at calls and references so an existing mutable object stays mutable.
+priv fn Checker.expression(mut c: Checker, x: u64, want: u64, constant: bool) -> u64 {
+    if x == 0 { return ANY }
+    let n = c.node(x)
+    let k = n.kind
+    if k == .Jsx { return c.check_jsx(n) }
+    if k == .Identifier {
+        let value = c.ident(n)
+        if c.is_k(value, .EnumObject) {
+            let symbol = c.syms[c.ty[value].sym]
+            let pos = symbol.pos
+            if c.type_context == 0 && (c.options.isolated || c.options.verbatim && c.syms[c.find_val(n.s)].kind != .Import) && c.ambient_const_enum(c.ty[value].sym) {
+                let option = if c.options.verbatim { "verbatimModuleSyntax" } else { "isolatedModules" }
+                c.err(n.t, 2748, "Cannot access ambient const enums when '$option' is enabled.")
+            }
+            let exported = n.t >= 2 && c.at(n.t-2) == "export" && one_of(c.at(n.t-1), "default =")
+            if pos >= 2 && c.at(pos-2) == "const" && !exported && !one_of(c.at(n.t+1), ". ?. [") {
+                c.err(n.t, 2475, "'const' enums can only be used in property or index access expressions or the right hand side of an import declaration or export assignment or type query.")
+            }
+        }
+        return c.reference_type(x, value, want)
+    }
+    if k == .NumberLiteral { return c.lit(.NumberLiteral, n.s) }
+    if k == .RegexLiteral { return c.mk(Ty { kind: .Library, name: "RegExp" }) }
+    if k == .StringLiteral { return c.lit(.StringLiteral, unquote(n.s)) }
+    if k == .TemplateStrings { return c.mk(Ty { kind: .Library, name: "TemplateStringsArray" }) }
+    if k == .Template { return c.template_value(x, n, want, constant) }
+    if k == .True { return TRUE }
+    if k == .False { return FALSE }
+    if k == .Null { return NULL }
+    if k == .Undefined || k == .Elision { return UNDEF }
+    if k == .Super && c.cls != 0 {
+        if c.this_function != 0 && !has(c.n[c.this_function].fl, METHOD) && c.this_ty == 0 { return ANY }
+        let own = c.node(c.syms[c.cls].node)
+        if own.a != 0 { return c.base_of(own, c.static_context) }
+        return ANY
+    }
+    if k == .This {
+        if c.this_ty != 0 { return c.narrowed("this") ?? c.this_ty }
+        if c.this_function != 0 || c.namespace_this {
+            if c.options.implicit_this {
+                c.err(n.t, 2683, "'this' implicitly has type 'any' because it does not have a type annotation.")
+            }
+        } else if c.external && !c.commonjs_files.contains(c.file_start) { return UNDEF }
+        else if c.options.implicit_this && c.sc[c.cur].func != 0 {
+            c.err(n.t, 7041, "The containing arrow function captures the global value of 'this'.")
+        }
+        return ANY
+    }
+    if k == .Parenthesized { return c.expression(n.a, want, constant) }
+    if (k is .PropertyAccess | .Call | .ElementAccess) && c.chain_operand != x && c.in_chain(x) {
+        let saved = c.chain_skips
+        c.chain_skips = false
+        let branch = std.mem.replace(mut c.chain_branch, .None)
+        let result = c.chain_input(x, want)
+        if std.mem.replace(mut c.chain_branch, move branch) is .Some(before) {
+            let writes: Vec<u64> = []
+            for id in before.unassigned.items_view() {
+                if !c.unassigned.contains(id) { writes.push(id) }
+            }
+            if !writes.is_empty() { c.chain_writes.insert(x, move writes) }
+            c.join_flow(before.unassigned)
+            c.merge(before.narrowing, before.assignments)
+        }
+        let skipped = c.chain_skips
+        c.chain_skips = saved
+        return if skipped { c.union([result, UNDEF]) } else { result }
+    }
+    if k == .PropertyAccess { return c.reference_type(x, c.member(n, false), want) }
+    if k == .Instantiation { return c.instantiation(n) }
+    if k == .Call {
+        let result = c.call(n, want)
+        if c.commonjs_exports.contains(x) {
+            let descriptor = c.peek(n.xs[2], 0)
+            c.publish_export(x, c.descriptor_type(descriptor))
+        }
+        return result
+    }
+    if k == .New { return c.new_(n, want) }
+    if k == .Binary { return c.binary_type(x, want) }
+    if k == .Function {
+        let callable = c.func_body(x, want)
+        return c.expando_function(x, callable, 0)
+    }
+    if k == .ObjectLiteral && n.xs.is_empty() && c.expandos.contains(x) {
+        let members = c.expando_members(x, 0)
+        return c.mk(Ty { kind: .Object, ps: move members, js_literal: !c.options.implicit_any })
+    }
+    if k == .Class {
+        // The class expression name is local to its heritage and body.
+        let old = c.push_scope(0)
+        let variable = c.initializing_variable
+        let inferred = variable != 0 && c.n[c.syms[variable].node].b == x
+        let name = if !n.s.is_empty() { n.s.clone() } else if inferred { c.syms[variable].name.clone() } else { "(Anonymous class)" }
+        if n.s.is_empty() && !inferred && c.class_names.lookup(x) is .Some(assigned) { name = assigned }
+        let symbol = c.class_symbols.lookup(x) ?? 0
+        if symbol == 0 {
+            symbol = c.declare_type(if n.s.is_empty() { "@class:$x" } else { name.clone() }, .Class, x, 0)
+            // Inferring the members of a value evaluates the class early.
+            if c.expando_writes.len() > 0 { c.class_symbols.insert(x, symbol) }
+        } else {
+            c.syms[symbol].scope = c.cur
+            if !n.s.is_empty() { c.sc[c.cur].types.insert(name.clone(), symbol) }
+        }
+        c.syms[symbol].name = name.clone()
+        let ctor = c.mk(Ty { kind: .Constructor, name: name.clone(), sym: symbol })
+        // Deferred method bodies can construct the variable being initialized.
+        if inferred && c.n[c.syms[variable].node].a == 0 { c.syms[variable].ty = ctor }
+        if !n.s.is_empty() { c.declare(name, .Class, ctor, x, n.t) }
+        c.class_check(x, symbol, want, .Expression)
+        c.check_decorators(x, symbol)
+        c.cur = old
+        c.expando_class(x)
+        return ctor
+    }
+    if k == .NonNull {
+        // An assertion inside a chain removes nullish values only on the
+        // evaluated path. A terminal assertion covers the entire result.
+        let value = if c.chain_operand == x { c.chain_input(n.a, want) } else { c.ex(n.a, want) }
+        // When flow knows only nullish values, the assertion applies to
+        // the declared union, just as a type guard can reintroduce a member.
+        if c.n[n.a].kind == .Identifier && c.parts(value).all({ part => part == NULL || part == UNDEF }) {
+            let id = c.find_val(c.n[n.a].s)
+            if id != 0 { value = c.sym_type(id) }
+        }
+        let parts: Vec<u64> = []
+        for t in c.parts(value) {
+            if t == NULL || t == UNDEF { continue }
+            if c.is_k(t, .TypeParameter) && c.bounds.lookup(c.ty[t].sym) is .Some(bound) {
+                let defined = c.without(bound, [NULL, UNDEF])
+                if defined != bound { parts.push(defined); continue }
+            }
+            parts.push(t)
+        }
+        return c.union(parts)
+    }
+    if k == .Yield { return c.check_yield(n, want) }
+    if k == .Spread { c.ex(n.a, 0); return ANY }
+    if k == .Await {
+        let func = c.sc[c.cur].func
+        if c.in_static_block() {
+            c.err(n.t, 18037, "'await' expression cannot be used inside a class static block.")
+        } else if func != 0 && !has(c.n[func].fl, ASYNC) || func == 0 && c.namespace_this ||
+            c.initializing != 0 && c.n[c.initializing].kind == .Property && func == c.init_scope {
+            c.err(n.t, 1308, "'await' expressions are only allowed within async functions and at the top levels of modules.")
+        } else if func == 0 && c.file_end != 0 {
+            if c.cjs && c.external {
+                c.grammar_error(n.t, 1309, "The current file is a CommonJS module and cannot use 'await' at the top level.")
+            } else if !c.external {
+                c.grammar_error(n.t, 1375, "'await' expressions are only allowed at the top level of a file when that file is a module, but this file has no imports or exports. Consider adding an empty 'export {}' to make this file a module.")
+            }
+            if !c.options.top_level_await {
+                c.grammar_error(n.t, 1378, "Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.")
+            }
+        }
+        // The operand may produce the contextual value synchronously
+        // or through a thenable. Infer from the operand of Awaited<T>.
+        let hint: u64 = 0
+        if want != 0 && want != ANY && want != UNKNOWN && want != VOID {
+            let value = c.awaited(want)
+            if c.is_k(value, .SignatureUtility) && c.ty[value].name == "Awaited" { value = c.ty[value].xs[0] }
+            let promise = c.mk(Ty { kind: .Library, name: "PromiseLike", xs: [value] })
+            hint = c.union([value, promise])
+        }
+        let t = c.ex(n.a, hint)
+        let result = c.checked_await(t, n.t, false)
+        if result != t && c.quiet == 0 { c.unwrapped_promises.insert(x) }
+        return result
+    }
+    if k == .As || k == .Satisfies {
+        if has(n.fl, DECLARED) { return c.declared_value(n) }
+        if c.options.erasable && c.at(n.t) == "<" { c.non_erasable(n.t) }
+        if k == .As && n.b == 0 {
+            let source = c.expression(n.a, want, true)
+            let base = n.a
+            while c.n[base].kind == .Parenthesized { base = c.n[base].a }
+            let value = c.node(base)
+            if !(value.kind is .NumberLiteral | .StringLiteral | .True | .False | .ArrayLiteral | .ObjectLiteral | .Template) &&
+                !(value.kind == .Unary && one_of(value.s, "+ -") && c.n[value.a].kind == .NumberLiteral) && !c.is_k(source, .EnumLiteral) && !(source == ANY && (value.kind is .PropertyAccess | .ElementAccess)) {
+                c.err(c.n[n.a].t, 1355, "A 'const' assertion can only be applied to references to enum members, or string, number, boolean, array, or object literals.")
+            }
+            return source
+        }
+        let t = if n.b == 0 { 0 } else { c.resolve(n.b) }
+        let s = c.ex(n.a, t)
+        if n.b == 0 { return s }
+        if k == .Satisfies {
+            c.satisfies(n, s, t)
+            return s
+        }
+        c.check_assertion(n.a, n.t, s, t)
+        return t
+    }
+    if k == .Conditional { return c.conditional_expression(n, want, 0, 0) }
+    if k == .Unary {
+        let update = n.s == "++" || n.s == "--"
+        let optional = update && c.in_chain(n.a)
+        if optional { c.err(c.n[n.a].t, 2777, "The operand of an increment or decrement operator may not be an optional property access.") }
+        let t = if update && !optional { c.write_target(n.a, .Update) } else { c.ex(n.a, 0) }
+        if n.s == "typeof" {
+            if c.typeof_result == 0 {
+                let names: Vec<u64> = []
+                for name in ["bigint", "boolean", "function", "number", "object", "string", "symbol", "undefined"] {
+                    names.push(c.lit(.StringLiteral, name))
+                }
+                c.typeof_result = c.union(names)
+            }
+            return c.typeof_result
+        }
+        if n.s == "void" { return UNDEF }
+        if n.s == "delete" { c.check_delete(n.a); return BOOL }
+        if n.s == "!" { c.check_condition(n.a); c.check_void_test(n.a, t); return BOOL }
+        if one_of(n.s, "+ - ~") && c.parts(c.widen(t)).contains(SYMB) {
+            c.err(c.n[n.a].t, 2469, "The '${n.s}' operator cannot be applied to type 'symbol'.")
+            return ANY
+        }
+        if n.s == "+" && c.n[n.a].kind == .NumberLiteral && c.is_k(t, .NumberLiteral) { return t }
+        if n.s == "+" && c.parts(c.widen(c.constraint_of(t))).contains(BIG) {
+            c.err(c.n[n.a].t, 2736, "Operator '+' cannot be applied to type '${c.show(c.widen(t))}'.")
+            return NUM
+        }
+        if n.s == "++" || n.s == "--" || n.s == "-" || n.s == "~" {
+            if n.s.len() == 2 {
+                // target already evaluates non-reference operands. Repeating that
+                // traversal for nested updates doubles the work at each level.
+                let base = n.a
+                while c.n[base].kind == .Parenthesized { base = c.n[base].a }
+                let read = if optional || t == ANY && c.n[base].kind == .ElementAccess { t } else if (c.n[base].kind is .Identifier | .PropertyAccess | .ElementAccess | .ArrayLiteral | .ObjectLiteral) { c.ex(n.a, 0) } else { t }
+                if !c.is_k(read, .EnumObject) && !c.num_ok(c.object(n.a, read, false)) { c.err(c.n[n.a].t, 2356, "An arithmetic operand must be of type 'any', 'number', 'bigint' or an enum type.") } else if !(c.n[base].kind is .Identifier | .PropertyAccess | .ElementAccess | .NonNull | .As | .Satisfies | .Unknown) {
+                    c.err(c.n[n.a].t, 2357, "The operand of an increment or decrement operator must be a variable or a property access.")
+                }
+            }
+            if n.s == "-" && c.n[n.a].kind == .NumberLiteral && (c.ty[t].kind is .NumberLiteral | .BigIntLiteral) { return if c.ty[t].name == "0" || c.ty[t].name == "0n" { t } else { c.lit(.NumberLiteral, "-${c.ty[t].name}") } }
+        }
+        let numeric = c.widen(t)
+        if c.parts(numeric).contains(BIG) { return numeric }
+        return NUM
+    }
+    if k == .Assignment {
+        if c.commonjs_exports.contains(x) { return c.write_export(x) }
+        if c.expando_writes.lookup(x) is .Some(owner) {
+            // A conflicting declaration in a different script can win
+            // name resolution over the local object initializer.
+            let base = c.n[n.a].a
+            let id = if c.n[base].kind == .Identifier { c.find_val(c.n[base].s) } else { 0 }
+            let replaced = c.syms[id].kind == .Class && c.n[owner].kind == .ObjectLiteral || c.merged_export(id, c.member_name(x)) != 0
+            if id == 0 || !replaced {
+                return c.write_expando(x, owner)
+            }
+        }
+        let t = c.assignment_target(n.a, false, if n.s == "=" { .Write } else { .Update })
+        // For arithmetic and shift assignments, the target of an identifier
+        // write is its base primitive. A subsequent plain write still uses
+        // the declared literal type.
+        if c.n[n.a].kind == .Identifier {
+            let rhs = n.b
+            while c.n[rhs].kind == .Parenthesized { rhs = c.n[rhs].a }
+            if n.s == "=" && c.n[rhs].kind == .Binary && one_of(c.n[rhs].s, "+ - * / % ** << >> >>>") ||
+                one_of(n.s, "+= -= *= /= %= **= <<= >>= >>>= &= |= ^=") { t = c.widen(t) }
+        }
+        if n.s == "=" {
+            let left = c.node(n.a)
+            let hint = if left.kind == .ArrayLiteral && c.n[n.b].kind == .ArrayLiteral {
+                c.assignment_context(n.a)
+            } else { t }
+            let v = c.ex(n.b, hint)
+            if left.kind == .ArrayLiteral { c.iterated_type(v, left.t) }
+            if left.kind == .ElementAccess && c.options.implicit_any && c.n[c.array_receiver(left.a)].kind == .Identifier && c.quiet == 0 {
+                let id = c.find_val(c.n[c.array_receiver(left.a)].s)
+                let element = c.evolving_element(id)
+                if element != 0 && c.syms[id].func == c.sc[c.cur].func && c.widen(c.peek(left.b, 0)) == NUM {
+                    let next = if c.widening(n.b) { c.widen(v) } else { v }
+                    c.evolve_array(id, c.inferred_union([element, next]))
+                    return v
+                }
+            }
+            let exact = false
+            if c.options.exact_optional && (left.kind is .PropertyAccess | .ElementAccess) && c.parts(v).contains(UNDEF) && !c.ok(v, t) {
+                let key = if left.kind == .PropertyAccess { left.s.clone() } else { unquote(c.n[left.b].s) }
+                if c.prop(c.peek(left.a, 0), key) is .Some(p) { exact = has(p.fl, OPT) }
+            }
+            if exact {
+                c.err(left.t, 2412, "Type '${c.show(v)}' is not assignable to type '${c.show(t)}' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.")
+            } else { c.assignable(n.b, v, t, left.t, false) }
+            let auto = if t == ANY && left.kind == .Identifier && c.options.implicit_any && !c.js {
+                let binding = c.syms[c.find_val(left.s)]
+                let decl = c.n[binding.node]
+                decl.kind == .Variable && decl.a == 0 && decl.b == 0 && !has(decl.fl, AMBIENT) && (binding.func == c.sc[c.cur].func || binding.func != 0)
+            } else { false }
+            c.assign_from(n.a, if left.kind is .ArrayLiteral | .ObjectLiteral { v } else if auto || t == ANY && left.kind == .Identifier && c.n[n.b].kind == .ArrayLiteral { c.widen(v) }
+                else if c.is_k(t, .Union) { c.assignment_type(t, v) }
+                else if left.kind == .ElementAccess && c.is_k(t, .Indexed) && (v == UNDEF || v == NULL) { v }
+                else { t }, n.b, true)
+            return v
+        }
+        let op = n.s[0..n.s.len() - 1].clone()
+        // The left side of a logical assignment guards the write.
+        // Reading its binding here is allowed before initialization.
+        let left = n.a
+        while c.n[left].kind == .Parenthesized { left = c.n[left].a }
+        let lhs = if one_of(op, "&& || ??") && c.n[left].kind == .Identifier {
+            let name = c.node(left)
+            name.fl = name.fl | DEFINITE
+            c.ident(name)
+        } else if t == ANY && c.n[left].kind == .ElementAccess { t } else if c.n[left].kind == .PropertyAccess {
+            // The assignment target already checked the setter visibility.
+            c.reference_type(left, c.member(c.node(left), true), if op == "||" || op == "??" { t } else { 0 })
+        } else { c.ex(n.a, if op == "||" || op == "??" { t } else { 0 }) }
+        let r = c.binary_rhs(Node { kind: .Assignment, s: op.clone(), t: n.t, a: n.a, b: n.b }, t, lhs, 0)
+        if !c.ok(r, t) && !one_of(op, "&& || ??") { c.mismatch(n.t, r, t, false) }
+        // The value after a logical assignment is either the unchanged
+        // short-circuit branch or the assigned value, as for the expression.
+        let after = if one_of(op, "&& || ??") && c.is_k(t, .Union) { c.assignment_type(t, r) } else { t }
+        c.assign_from(n.a, after, 0, op == "||" || op == "??")
+        return r
+    }
+    if k == .ArrayLiteral {
+        let shape = want
+        if c.is_k(want, .Union) {
+            let tuples = c.parts(want).filter { part => c.is_k(part, .Tuple) }
+            if tuples.len() == 1 { shape = tuples[0] }
+        }
+        // A literal length in an intersection gives an array literal a
+        // tuple context even if the element type comes from an array.
+        if c.is_k(shape, .Object) && c.ty[shape].xs.any({ part => c.is_k(part, .Array) }) &&
+            c.prop(shape, "length") is .Some(length) && c.is_k(length.ty, .NumberLiteral) {
+            for part in c.ty[shape].xs.clone() {
+                if c.is_k(part, .Array) {
+                    shape = c.mk(Ty { kind: .Tuple, tuple_rest: c.ty[part].xs[0] })
+                    break
+                }
+            }
+        }
+        let alternatives = c.tuple_alternatives(shape)
+        let tuple = alternatives || c.is_k(shape, .Tuple)
+        let hint = c.array_context(want)
+        let r: Vec<u64> = []
+        let placeholders: Vec<u64> = []
+        let tail: u64 = 0
+        for i in 0..n.xs.len() {
+            let h = if tuple && alternatives { c.tuple_binding(shape, r.len(), n.t, true) }
+                else if tuple && c.spread_context(shape, r.len(), n.xs.len()-1-i) is .Some(context) { context }
+                else if tuple && r.len() < c.ty[shape].xs.len() {
+                    if c.options.exact_optional { c.ty[shape].xs[r.len()] } else { c.tuple_item(shape, r.len()) }
+                }
+                else if tuple && c.ty[shape].tuple_rest != 0 { c.ty[shape].tuple_rest } else { hint }
+            if c.n[n.xs[i]].kind == .Spread {
+                let item = c.node(n.xs[i])
+                let source = c.ex(item.a, 0)
+                let value = c.t(source)
+                if value.kind == .Tuple { for el in value.xs { r.push(el) } }
+                else if constant && value.kind == .TypeParameter && (c.ty[c.base_constraint(source)].kind is .Array | .Tuple) {
+                    r.push(c.mk(Ty { kind: .Indexed, xs: [source, NUM], spread_element: true }))
+                }
+                else if value.kind == .Array && tuple && !alternatives && !constant && i + 1 == n.xs.len() && r.len() >= c.ty[shape].xs.len() - c.ty[shape].tuple_optional { tail = value.xs[0] }
+                else {
+                    // A spread of unknown length cannot establish a fixed
+                    // upper bound for subsequent destructuring positions.
+                    tuple = false
+                    r.push(c.iterated_type(source, c.n[item.a].t))
+                }
+                continue
+            }
+            let e = c.expression(n.xs[i], h, constant)
+            let explicit_union = c.n[n.xs[i]].kind == .Identifier && c.is_k(e, .Union)
+            // Empty nested literals start with a bottom element type.
+            // In loose mode nullish literals behave the same way. Defer
+            // widening those candidates until sibling elements are known.
+            if !constant && !tuple && h == 0 {
+                let item = c.n[n.xs[i]]
+                if item.kind == .ArrayLiteral && (item.xs.is_empty() || !c.options.strict_nulls && item.xs.all({ x =>
+                    (c.n[x].kind is .Null | .Undefined | .Elision) || c.n[x].kind == .Identifier && c.n[x].s == "undefined" && c.find_val("undefined") == 0
+                })) { placeholders.push(e); continue }
+                if !c.options.strict_nulls && (e == NULL || e == UNDEF) && c.widening(n.xs[i]) { continue }
+            }
+            r.push(if !constant && !explicit_union && c.widening(n.xs[i]) { c.contextual_widen(e, h) } else { e })
+        }
+        if constant {
+            let mutable = c.parts(want).any({ t => (c.ty[t].kind is .Array | .Tuple) && !c.ty[t].readonly })
+            return c.mk(Ty { kind: .Tuple, readonly: !mutable, xs: move r })
+        }
+        if !placeholders.is_empty() {
+            if r.is_empty() || !r.any({ ty => c.is_k(ty, .Array) }) { r.append_cloned(placeholders) }
+        }
+        if r.is_empty() {
+            if tuple { return c.mk(Ty { kind: .Tuple }) }
+            // An empty literal contributes no candidates for a generic
+            // element. A concrete contextual array still supplies its type.
+            if c.options.strict_nulls && !c.js && (hint == 0 || hint == ANY || hint == UNKNOWN || c.deferred(hint) || c.is_k(hint, .Tuple)) { return c.arr(NEVER) }
+            return c.arr(if hint != 0 { hint } else { ANY })
+        }
+        if tuple { return c.mk(Ty { kind: .Tuple, xs: move r, tuple_rest: tail }) }
+        if r.len() > 1 && r.all({ t => c.is_k(t, .Reference) && c.syms[c.ty[t].sym].kind == .Class }) {
+            return c.arr(c.reduced_union(r))
+        }
+        return c.arr(c.inferred_union(r))
+    }
+    if k == .ObjectLiteral {
+        let ps: Vec<Prop> = []
+        let open = false
+        let dynamic: Vec<Prop> = []
+        let context = c.object_context(n, want, false)
+        if (c.js || c.options.implicit_this) && want != 0 {
+            c.literal_contexts.insert(x, context)
+            let marker = c.contextual_this(context)
+            if marker != 0 { c.literal_this.insert(x, marker) }
+        }
+        let receiver = c.literal_this.lookup(x) ?? 0
+        let explicit: Map<str,u64> = Map.new()
+        let accessors: Map<str, AccessorPair> = Map.new()
+        let first = true
+        for y in n.xs {
+            let q = c.node(y)
+            if c.at(q.t).starts_with("#") && q.s.len() > 1 {
+                c.err(q.t, 18016, "Private identifiers are not allowed outside class bodies.")
+            }
+            if q.kind == .Spread {
+                let input = c.ex(q.a, context)
+                if !c.spreadable(input) {
+                    c.err(q.t, 2698, "Spread types may only be created from object types.")
+                    open = true
+                    continue
+                }
+                let source = c.spread_shape(input)
+                c.note_spread(n, y, source)
+                c.spread_overrides(source, explicit)
+                if n.xs.len() == 1 && c.is_k(source, .Union) {
+                    let alternatives: Vec<u64> = []
+                    for item in c.parts(source) {
+                        let fields: Vec<Prop> = []
+                        if item == NULL || item == UNDEF || !c.copy_properties(item, q.t, mut fields) { return ANY }
+                        alternatives.push(c.mk(Ty { kind: .Object, ps: move fields }))
+                    }
+                    return c.union(alternatives)
+                }
+                if !c.copy_spread(source, q.t, mut ps, !first) { open = true }
+                first = false
+                continue
+            }
+            if !first && explicit.is_empty() { ps.retain({ p => p.index_key == 0 }) }
+            first = false
+            let literal_key: u64 = 0
+            let computed: u64 = 0
+            if q.kind == .PropertyAssignment && q.c != 0 {
+                let key = c.check_computed(q, "object")
+                if c.is_k(key, .EnumLiteral) {
+                    literal_key = key
+                    key = c.enum_value(key)
+                } else if c.ty[key].kind is .NumberLiteral | .UniqueSymbol { literal_key = key }
+                computed = key
+                if q.s == "[]" {
+                    if c.ty[key].kind is .StringLiteral | .NumberLiteral { q.s = c.ty[key].name.clone() }
+                    else if c.ty[key].kind == .UniqueSymbol { q.s = c.symbol_property(key) }
+                }
+            }
+            let h: u64 = 0
+            if context != 0 && q.kind == .PropertyAssignment {
+                // A call has to tell an unknown context from a missing one.
+                if context == ANY && c.n[q.a].kind == .Call { h = ANY }
+                else if q.s != "[]" && (computed == 0 || c.widen(computed) != SYMB) {
+                    if c.prop(context, q.s) is .Some(p) {
+                        h = p.ty
+                        // A primitive alternative also contributes its wrapper
+                        // signature when contextualizing a callback property.
+                        if c.n[q.a].kind == .Function && c.is_k(context, .Union) {
+                            for part in c.parts(context) {
+                                let base = c.widen(part)
+                                if base != NUM && base != STR { continue }
+                                let method = c.primitive_method(if base == NUM { "Number" } else { "String" }, q.s)
+                                if method == 0 && base == STR && one_of(q.s, STR_MEMBERS) { method = c.lib_method(STR, q.s) }
+                                if method != 0 && method != ANY { h = c.union([h, method]) }
+                            }
+                        }
+                    }
+                    // Alternatives without the property leave the context to the others.
+                    else if c.is_k(context, .Union) { h = c.open_slot(context, q.s) }
+                } else if computed != 0 { h = c.computed_context(context, computed, q.s) }
+            }
+            if q.s == "[]" && (computed == STR || computed == NUM || computed == SYMB) {
+                let old = c.this_ty
+                if c.n[q.a].kind == .Function && !has(c.n[q.a].fl, ARROW) {
+                    if !c.js && c.options.implicit_this { c.bind_receiver(q.a, x) }
+                    c.this_ty = ANY
+                }
+                let value = c.expression(q.a, h, constant)
+                c.this_ty = old
+                let ty = if constant || !c.widening(q.a) { value } else { c.contextual_widen(value, h) }
+                let name = if c.n[q.c].kind == .Identifier { c.n[q.c].s.clone() } else { "" }
+                dynamic.push(Prop { name, index_key: computed, ty })
+                continue
+            }
+            if q.kind != .PropertyAssignment || q.s == "[]" {
+                open = true
+                c.ex(if q.kind == .PropertyAssignment { q.a } else { y }, h)
+                continue
+            }
+            if receiver != 0 && c.n[q.a].kind == .ObjectLiteral { c.literal_this.insert(q.a, receiver) }
+            let old = c.this_ty
+            if !has(c.n[q.a].fl, ARROW) && c.n[q.a].kind == .Function {
+                if !c.js && c.options.implicit_this { c.bind_receiver(q.a, x) }
+                c.this_ty = ANY
+            }
+            let attributes = c.is_k(h, .Object) && c.ty[h].name == "ImportAttributes"
+            if has(q.fl, GET | REST) && c.n[q.a].b == 0 && !c.ambient_scope && c.n[q.a].e > 0 {
+                c.grammar_error(c.n[q.a].e - 1, 1005, "'{' expected.")
+            }
+            let v = c.expression(q.a, if constant { h } else { c.accessor_hint(n.xs, q, h) }, constant || attributes)
+            c.this_ty = old
+            if has(q.fl, GET) && c.is_k(v, .Function) { v = c.ty[v].ret }
+            else if has(q.fl, REST) && c.is_k(v, .Function) && !c.ty[v].ps.is_empty() { v = c.ty[v].ps[0].ty }
+            else if has(q.fl, GET | REST) { v = ANY }
+            if explicit.contains(q.s) {
+                if has(q.fl, GET | REST) {
+                    for i in 0..ps.len() {
+                        if ps[i].name != q.s { continue }
+                        if has(q.fl, REST) { ps[i].write_ty = v } else { ps[i].ty = v; ps[i].fl = ps[i].fl | GET }
+                    }
+                }
+                let method = has(c.n[q.a].fl, METHOD) && !has(q.fl, GET | REST)
+                let prior_method = ps.any({ p => p.name == q.s && has(p.fl, METHOD) })
+                if (method || prior_method) && !accessors.contains(q.s) && !has(q.fl, GET | REST) {
+                    if method != prior_method { c.grammar_error(q.t, 1119, "An object literal cannot have property and accessor with the same name.") }
+                    c.err(explicit.lookup(q.s) ?? q.t, 2300, "Duplicate identifier '${q.s}'.")
+                    c.err(q.t, 2300, "Duplicate identifier '${q.s}'.")
+                } else { c.duplicate_object_key(q, mut accessors) }
+                if has(q.fl, GET | REST) || accessors.contains(q.s) { continue }
+            }
+            explicit.insert(q.s.clone(), q.t)
+            if has(q.fl, GET) { accessors.insert(q.s.clone(), AccessorPair { getter: q.t }) }
+            else if has(q.fl, REST) { accessors.insert(q.s.clone(), AccessorPair { setter: q.t }) }
+            let field = Prop { name: q.s.clone(), literal_key, ty: if constant || !c.widening(q.a) { v } else { c.contextual_widen(v, h) }, fl: (q.fl & GET) | (if constant { RO } else if !has(q.fl, GET | REST) { c.n[q.a].fl & METHOD } else { 0 }), write_ty: if has(q.fl, REST) { v } else { 0 } }
+            if !c.options.strict_nulls && c.options.implicit_any && !c.js && !constant && h == 0 && c.implicit_widening(q.a, field.ty) {
+                c.err(q.t, 7018, "Object literal's property '${q.s}' implicitly has an '${c.show(field.ty)}' type.")
+            }
+            c.record_key(mut field, q.t)
+            for i in 0..ps.len() {
+                if ps[i].name == q.s { ps[i] = field.clone(); break }
+            } else { ps.push(move field) }
+        }
+        if open { return ANY }
+        let computed_keys = if dynamic.is_empty() { 0 } else { c.literal_indexes(mut ps, move dynamic, constant) }
+        return c.mk(Ty { kind: .Object, ps: move ps, computed_keys, object_literal: true, js_literal: c.js && !c.options.implicit_any })
+    }
+    if k == .ElementAccess {
+        let value = c.indexed(n, false)
+        let path = c.access_path(x)
+        return if path.is_empty() { value } else { c.narrowed(path) ?? value }
+    }
+    ANY
+}
+
+/// A computed key can denote a named property as well as an arbitrary
+/// index. Include all such values when reading through a broad key.
+priv fn Checker.literal_indexes(mut c: Checker, mut ps: Vec<Prop>, move dynamic: Vec<Prop>, constant: bool) -> u64 {
+    for key in [STR, NUM, SYMB] {
+        if !dynamic.any({ field => field.index_key == key }) { continue }
+        let values: Vec<u64> = []
+        for field in dynamic {
+            if field.index_key == key || key == STR && field.index_key == NUM { values.push(field.ty) }
+        }
+        for field in ps {
+            if field.name == "[]" { continue }
+            let symbol = field.name.starts_with("[Symbol.") || c.property_symbol(field.name) != 0
+            if (key == SYMB) != symbol { continue }
+            if key == NUM && !tsbl.numeric.numeric_name(field.name) { continue }
+            values.push(field.ty)
+        }
+        ps.push(Prop { name: "[]", index_key: key, index_name: "x", ty: c.union(values), fl: if constant { RO } else { 0 } })
+    }
+    c.mk(Ty { kind: .Object, ps: move dynamic })
+}
+
+/// Computed property names can still select a callback signature even
+/// when their runtime value is unknown. Prefer a named member, followed
+/// by an exact index signature and then the string fallback for numbers.
+priv fn Checker.computed_context(mut c: Checker, context: u64, key: u64, name: str) -> u64 {
+    let kind = c.widen(key)
+    let hints: Vec<u64> = []
+    for part in c.parts(context) {
+        let hint: u64 = 0
+        for field in c.members_of(part) {
+            if field.name != "[]" {
+                if field.name == name { hint = field.ty; break }
+            } else if field.index_key == kind || hint == 0 && kind == NUM && field.index_key == STR {
+                hint = field.ty
+            }
+        }
+        if hint != 0 { hints.push(hint) }
+    }
+    if hints.is_empty() { 0 } else { c.union(hints) }
+}
+
+// Narrow the contextual type before checking callback properties, even if
+// the discriminating literal comes after the callback in source order.
+pub fn Checker.object_context(mut c: Checker, n: Node, want: u64, excess: bool) -> u64 {
+    if !c.is_k(want, .Union) { return want }
+    let candidates = c.parts(want)
+    for x in n.xs {
+        let q = c.node(x)
+        if q.kind != .PropertyAssignment || !(c.n[q.a].kind is .Identifier | .NumberLiteral | .StringLiteral | .True | .False | .Null | .Undefined | .Template) { continue }
+        let lit = c.peek(q.a, 0)
+        if c.n[q.a].kind == .Identifier && lit != UNDEF && lit != TRUE && lit != FALSE && !(c.ty[lit].kind is .NumberLiteral | .StringLiteral) { continue }
+        let next: Vec<u64> = []
+        let discriminant = false
+        let matched = false
+        for t in candidates {
+            // Primitive alternatives cannot consume a fresh object. They
+            // do not make a discriminant absent from the object variants.
+            if t == NULL || t == UNDEF || excess && c.primitive_operand(t) { continue }
+            let .Some(prop) = c.prop(t, q.s) else {
+                if excess { next.push(t) }
+                continue
+            }
+            if c.parts(prop.ty).any({ v => c.case_literal(v) || v == NEVER }) { discriminant = true }
+            if lit == UNDEF && has(prop.fl, OPT) || c.ok(lit, prop.ty) { next.push(t); matched = true }
+        }
+        // A missing discriminant cannot conflict. Retain those alternatives
+        // until another property excludes them.
+        if discriminant && matched { candidates = move next }
+    }
+    // Omitting an optional discriminant selects the variant that
+    // accepts undefined. A spread could supply that discriminant.
+    if !excess && candidates.len() > 1 && !n.xs.any({ id => c.n[id].kind == .Spread }) {
+        let optional: Set<str> = Set.new()
+        for t in candidates {
+            if !(c.ty[t].kind is .Object | .Reference) { continue }
+            for p in c.members_of(t) {
+                if has(p.fl, OPT) && c.parts(p.ty).any({ v => c.case_literal(v) && v != UNDEF }) &&
+                    !n.xs.any({ id => c.n[id].s == p.name }) { optional.insert(p.name.clone()) }
+            }
+        }
+        for key in optional.items_view() {
+            let next: Vec<u64> = []
+            for t in candidates {
+                let .Some(field) = c.prop(t, key) else { next.push(t); continue }
+                if has(field.fl, OPT) || !(c.ty[field.ty].kind is .StringLiteral | .NumberLiteral) && field.ty != TRUE && field.ty != FALSE { next.push(t) }
+            }
+            if !next.is_empty() { candidates = move next }
+        }
+    }
+    if candidates.len() == c.ty[want].xs.len() { want } else { c.union(candidates) }
+}
+
+/// Object literals and JSX use the same constraint check. Falsy members
+/// disappear from unions before the remaining alternatives are checked.
+pub fn Checker.spreadable(mut c: Checker, ty: u64) -> bool {
+    if ty == ANY || ty == OBJECT { return true }
+    if c.depth > 20 { c.limited += 1; return true }
+    c.deepen()
+    defer { c.depth -= 1 }
+    if c.is_k(ty, .Union) {
+        let found = false
+        for part in c.parts(ty) {
+            if part == FALSE || part == NULL || part == UNDEF || part == VOID { continue }
+            if c.is_k(part, .NumberLiteral) && c.ty[part].name == "0" || c.is_k(part, .StringLiteral) && c.ty[part].name.is_empty() { continue }
+            if !c.spreadable(part) { return false }
+            found = true
+        }
+        return found
+    }
+    if c.is_k(ty, .Object) && !c.ty[ty].xs.is_empty() { return c.ty[ty].xs.clone().all({ item => c.spreadable(item) }) }
+    if c.is_k(ty, .TypeParameter) {
+        let bound = c.constraint_of(ty)
+        return bound == 0 || bound != ANY && bound != ty && c.spreadable(bound)
+    }
+    if c.is_k(ty, .Indexed) {
+        let bound = c.index_bound(ty)
+        return bound == ty || c.is_k(bound, .Indexed) || c.spreadable(bound)
+    }
+    ty != UNKNOWN && !c.primitive_operand(ty) && !(c.ty[ty].kind is .Keys | .StringMapping)
+}
+
+/// A short-circuit spread contributes no properties on the falsy path.
+/// A single object alternative therefore supplies optional fields.
+pub fn Checker.spread_shape(mut c: Checker, source: u64) -> u64 {
+    if !c.is_k(source, .Union) { return source }
+    let object: u64 = 0
+    for part in c.parts(source) {
+        if part == FALSE || part == NULL || part == UNDEF || part == VOID { continue }
+        if c.is_k(part, .NumberLiteral) && c.ty[part].name == "0" || c.is_k(part, .StringLiteral) && c.ty[part].name.is_empty() { continue }
+        if c.is_k(part, .Object) && c.ty[part].ps.is_empty() && c.ty[part].xs.is_empty() { continue }
+        if object != 0 || !(c.ty[part].kind is .Object | .Reference) { return source }
+        object = part
+    }
+    if object == 0 { return source }
+    let fields = c.members_of(object)
+    for i in 0..fields.len() {
+        if fields[i].index_key != 0 { continue }
+        fields[i].fl = fields[i].fl | OPT
+        if !c.options.exact_optional { fields[i].ty = c.union([fields[i].ty, UNDEF]) }
+    }
+    c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+/// A spread always replaces an explicit property only if each possible
+/// source declares it as required. Index signatures do not guarantee presence.
+pub fn Checker.spread_overrides(mut c: Checker, source: u64, explicit: Map<str,u64>) {
+    if !c.options.strict_nulls || explicit.is_empty() || source == ANY || source == NEVER { return }
+    let parts = c.parts(source)
+    for (name, token) in explicit.entries() {
+        for part in parts {
+            let .Some(field) = c.prop(c.apparent_receiver(part), name) else { break }
+            if field.name != name || field.index_key != 0 || has(field.fl, OPT) { break }
+        } else {
+            c.err(token, 2783, "'$name' is specified more than once, so this usage will be overwritten.")
+        }
+    }
+}
+
+pub fn Checker.copy_properties(mut c: Checker, source: u64, pos: u64, mut fields: Vec<Prop>) -> bool {
+    c.copy_spread(source, pos, mut fields, false)
+}
+
+priv fn Checker.copy_spread(mut c: Checker, source: u64, pos: u64, mut fields: Vec<Prop>, merge: bool) -> bool {
+    if source == ANY || source == NEVER { return false }
+    if source == OBJECT || c.is_k(source, .Function) && c.ty[source].statics == 0 {
+        if merge { fields.retain({ field => field.index_key == 0 }) }
+        return true
+    }
+    if !(c.ty[source].kind is .Object | .Reference | .Constructor) {
+        if (c.ty[source].kind is .Primitive | .StringLiteral | .NumberLiteral) {
+            c.err(pos, 2698, "Spread types may only be created from object types.")
+        }
+        return false
+    }
+    let properties = c.members_of(source)
+    if c.is_k(source, .Constructor) && c.prop(source, "prototype") is .Some(proto) { properties.push(proto) }
+    if merge {
+        // Only indexes common to both operands survive. Either source may
+        // supply the value at a particular key.
+        fields.retain({ field => field.index_key == 0 || properties.any({ p => p.index_key == field.index_key }) })
+    }
+    for p in properties {
+        if merge && p.index_key != 0 {
+            for i in 0..fields.len() {
+                if fields[i].index_key == p.index_key { fields[i].ty = c.union([fields[i].ty, p.ty]); break }
+            }
+            continue
+        }
+        if has(p.fl, PRIV | PROT) {
+            fields.retain({ field => field.name != p.name })
+            continue
+        }
+        if has(p.fl, CLASS_METHOD) || p.name.starts_with("#") { continue }
+        let read = if p.write_ty != 0 && !has(p.fl, GET) { UNDEF } else { p.ty }
+        let field = Prop { name: p.name.clone(), ty: read, fl: p.fl & (OPT | ABSENT_PROPERTY), index_key: p.index_key, index_name: p.index_name.clone() }
+        for i in 0..fields.len() {
+            if fields[i].name != p.name || fields[i].index_key != p.index_key { continue }
+            if has(p.fl, OPT) {
+                field.ty = c.union([fields[i].ty, if c.options.exact_optional { read } else { c.without(read, [UNDEF]) }])
+                field.fl = fields[i].fl & OPT
+            }
+            fields[i] = field.clone()
+            break
+        } else { fields.push(move field) }
+    }
+    true
+}
+
+/// A truth test of a required function usually indicates a forgotten call.
+/// Recognize a guarded use of the same access chain in the true branch.
+priv fn Checker.uses_access(c: Checker, body: u64, x: u64) -> bool {
+    if body == 0 || !c.access_in(c.n[body].t, c.n[body].e, x) { return false }
+    if c.n[x].kind != .Identifier { return true }
+    // A callback parameter can hide the value tested by the outer guard.
+    let name = c.n[x].s
+    let stack: Vec<u64> = [body]
+    while !stack.is_empty() {
+        let item = stack.pop() ?? 0
+        let n = c.n[item]
+        if n.kind == .Identifier && n.s == name { return true }
+        if n.kind == .Function && (n.s == name || n.xs.any({ p => c.n[p].s == name || c.pattern_binds(c.n[p].c, name) })) { continue }
+        for child in c.children(item) { stack.push(child) }
+    }
+    false
+}
+
+priv fn Checker.access_in(c: Checker, first: u64, limit: u64, x: u64) -> bool {
+    let tested = c.n[x]
+    let start = if tested.kind == .PropertyAccess { c.n[tested.a].t } else { tested.t }
+    let end = if tested.kind == .PropertyAccess { tested.c } else { tested.t }
+    if end < start { return false }
+    for i in first..limit {
+        if i < first+end-start || c.at(i) != tested.s { continue }
+        for offset in 0..end-start {
+            if c.at(i-(end-start)+offset) != c.at(start+offset) { break }
+        } else { return true }
+    }
+    false
+}
+
+pub fn Checker.check_truth_test(mut c: Checker, x: u64, ty: u64, body: u64) {
+    if !c.options.strict_nulls || c.quiet > 0 { return }
+    let n = c.node(x)
+    if n.kind == .Parenthesized { c.check_truth_test(n.a, ty, body); return }
+    if n.kind == .Binary && one_of(n.s, "&& || ??") {
+        c.check_truth_test(n.b, c.peek(n.b, 0), body)
+        return
+    }
+    if n.kind == .PropertyAccess {
+        let base = n.a
+        while c.n[base].kind == .Parenthesized { base = c.n[base].a }
+        if c.n[base].kind == .As { return }
+        if c.is_k(ty, .EnumLiteral) && c.is_k(c.peek(base, 0), .EnumObject) {
+            let value = c.enum_value(ty)
+            if value != ANY {
+                let result = if c.truthy(value) == NEVER { "false" } else { "true" }
+                c.err(c.n[n.a].t, 2845, "This condition will always return '$result'.")
+            }
+            return
+        }
+    }
+    let promise = c.is_k(ty, .Library) && one_of(c.ty[ty].name, "Promise PromiseLike")
+    if !promise && (!(n.kind is .Identifier | .PropertyAccess) || !(c.ty[ty].kind is .Function | .Overloads)) { return }
+    if (n.kind is .Identifier | .PropertyAccess) && c.uses_access(body, x) { return }
+    let at = if n.kind == .PropertyAccess { c.n[n.a].t } else { n.t }
+    if promise { c.err(at, 2801, "This condition will always return true since this '${c.show(ty)}' is always defined.") }
+    else { c.err(at, 2774, "This condition will always return true since this function is always defined. Did you mean to call it instead?") }
+}
+
+/// Attribute values in an import options literal retain their literal types.
+pub fn Checker.import_options(mut c: Checker, arg: u64) {
+    let n = c.node(arg)
+    let attributes = c.attributes_type()
+    let options = c.mk(Ty { kind: .Object, name: "ImportCallOptions", ps: [Prop { name: "with", fl: OPT, ty: attributes }] })
+    let ty = c.ex(arg, options)
+    if ty == ANY || ty == UNDEF { return }
+    if n.kind == .ObjectLiteral {
+        for x in n.xs {
+            if c.n[x].s == "assert" {
+                c.err(c.n[x].t, 2880, "Import assertions have been replaced by import attributes. Use 'with' instead of 'assert'.")
+                return
+            }
+        }
+    }
+    if c.prop(ty, "with") is .None && !(c.is_k(ty, .Object) && c.ty[ty].ps.is_empty()) {
+        c.err(n.t, 2559, "Type '${c.show(ty)}' has no properties in common with type 'ImportCallOptions'.")
+    } else if !c.ok(ty, options) {
+        let required = c.mk(Ty { kind: .Object, name: "ImportCallOptions", ps: [Prop { name: "with", ty: attributes }] })
+        c.mismatch(n.t, ty, required, false)
+    }
+}
+
+/// Private identifiers are lexically scoped. An index signature cannot
+/// provide one, and a nested declaration can hide an enclosing private name.
+priv fn Checker.private_access(mut c: Checker, n: Node, receiver: u64, mode: AccessMode) -> u64 {
+    let writing = mode != .Read
+    let owner = c.private_owner(n.s)
+    if owner == 0 && c.plain {
+        c.err(n.c, 1111, "Private field '${n.s}' must be declared in an enclosing class.")
+        return ANY
+    }
+    if owner != 0 && (receiver == ANY || c.prop(receiver, n.s) is .Some(field) && field.owner == owner) {
+        let getter = false
+        let setter = false
+        for member in c.n[c.syms[owner].node].xs.clone() {
+            let item = c.node(member)
+            if item.s != n.s || item.kind != .Method { continue }
+            if has(item.fl, GET) { getter = true }
+            else if has(item.fl, REST) { setter = true }
+            else if writing { c.err(n.c, 2803, "Cannot assign to private method '${n.s}'. Private methods are not writable.") }
+        }
+        if setter && !getter && mode != .Write {
+            c.err(n.t, 2806, "Private accessor was defined without a getter.")
+        }
+        if getter && !setter && writing {
+            c.err(n.c, 2540, "Cannot assign to '${n.s}' because it is a read-only property.")
+        }
+    }
+    if receiver == ANY {
+        if c.cls == 0 && c.enclosing_classes.all({ id => id == 0 }) {
+            if c.declared_any(n.a) { c.err(n.c, 18016, "Private identifiers are not allowed outside class bodies.") }
+        } else if owner == 0 {
+            c.err(n.c, 2339, "Property '${n.s}' does not exist on type 'any'.")
+        }
+        return ANY
+    }
+    let types: Vec<u64> = []
+    let apparent = c.apparent_receiver(receiver)
+    for part in c.parts(apparent) {
+        let stat = c.is_k(part, .Constructor)
+        let resolved = c.prop(part, n.s)
+        if !stat && owner != 0 && resolved is .Some(other) && other.owner != owner {
+            if c.members_of(part).find({ q => q.name == n.s && q.owner == owner }) is .Some(own) { resolved = .Some(own) }
+        }
+        if resolved is .Some(field) && field.index_key == 0 && field.name == n.s && field.owner != 0 && (!stat || field.owner == c.ty[part].sym) {
+            if field.owner != c.cls && !c.enclosing_classes.contains(field.owner) {
+                c.err(n.c, 18013, "Property '${n.s}' is not accessible outside class '${c.syms[field.owner].name}' because it has a private identifier.")
+                return ANY
+            }
+            if owner != 0 && field.owner != owner {
+                c.err(n.c, 18014, "The property '${n.s}' cannot be accessed on type '${c.show(part)}' within this class because it is shadowed by another private identifier with the same spelling.")
+                return ANY
+            }
+            if writing && has(field.fl, RO) && field.write_ty == 0 && !(c.constructor_body && c.n[n.a].kind == .This) {
+                c.err(n.c, 2540, "Cannot assign to '${n.s}' because it is a read-only property.")
+            }
+            if !writing || field.write_ty != 0 { c.read_private(field.owner, field.name, stat) }
+            types.push(if writing && field.write_ty != 0 { field.write_ty } else { field.ty })
+        } else {
+            if c.ty[part].js_literal { return ANY }
+            c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(receiver)}'.")
+            return ANY
+        }
+    }
+    c.union(types)
+}
+
+pub fn Checker.private_owner(c: Checker, name: str) -> u64 {
+    let owner = c.cls
+    let i = c.enclosing_classes.len()
+    loop {
+        if owner != 0 && c.n[c.syms[owner].node].xs.any({ x => c.n[x].s == name }) { break }
+        if i == 0 { owner = 0; break }
+        i -= 1
+        owner = c.enclosing_classes[i]
+    }
+    owner
+}
+
+/// Project the receiver's explicit this parameter and argument list onto
+/// CallableFunction.call and CallableFunction.apply.
+priv fn Checker.function_invocation(mut c: Checker, receiver: Ty, method: str) -> u64 {
+    let params: Vec<Prop> = [Prop { name: "thisArg", ty: if receiver.this_ty == 0 { UNKNOWN } else { receiver.this_ty } }]
+    if method == "call" {
+        for p in receiver.ps { params.push(p.clone()) }
+    } else {
+        let args = c.argument_tuple(receiver, 0)
+        params.push(Prop { name: "args", ty: args, fl: if receiver.ps.is_empty() { OPT } else { 0 } })
+    }
+    c.mk(Ty { kind: .Function, ps: move params, ret: receiver.ret })
+}
+
+/// Retain the caller's spelling of bracketed accesses when suggesting
+/// that a static member be read from its class instead of an instance.
+priv fn Checker.static_suggestion(mut c: Checker, receiver: u64, name: str, access: Node) -> bool {
+    if name == "prototype" || !c.is_k(receiver, .Reference) { return false }
+    let ty = c.t(receiver)
+    if ty.sym == 0 || c.syms[ty.sym].kind != .Class { return false }
+    let ctor = c.mk(Ty { kind: .Constructor, name: ty.name, sym: ty.sym, captures: ty.captures })
+    let .Some(field) = c.prop(ctor, name) else { return false }
+    if field.index_key != 0 || field.name != name { return false }
+    let object = c.show(receiver)
+    let token = access.c
+    let suffix = ".$name"
+    if access.kind == .ElementAccess {
+        token = access.t
+        suffix = "["
+        for i in c.n[access.b].t..c.n[access.b].e { suffix.push(c.at(i)) }
+        suffix.push("]")
+    }
+    let display = if access.kind == .ElementAccess && c.n[access.b].kind == .StringLiteral {
+        tsbl.scan.cooked(c.at(c.n[access.b].t))
+    } else { name.clone() }
+    c.err(token, 2576, "Property '$display' does not exist on type '$object'. Did you mean to access the static member '$object$suffix' instead?")
+    true
+}
+
+@derive(Copy)
+priv struct AccessorPair {
+    getter: u64 = 0
+    setter: u64 = 0
+}
+
+/// Only a getter and a setter may share a key. On a repeated accessor
+/// the binder also reports every declaration of the original pair.
+priv fn Checker.duplicate_object_key(mut c: Checker, q: Node, mut accessors: Map<str, AccessorPair>) {
+    let pair = accessors.lookup(q.s)
+    if has(q.fl, GET | REST) != pair.is_some() {
+        c.grammar_error(q.t, 1119, "An object literal cannot have property and accessor with the same name.")
+    } else if pair is .Some(previous) {
+        let getter = has(q.fl, GET)
+        if getter && previous.getter != 0 || !getter && previous.setter != 0 {
+            c.grammar_error(q.t, 1118, "An object literal cannot have multiple get/set accessors with the same name.")
+            for pos in [previous.getter, previous.setter, q.t] {
+                if pos != 0 { c.err(pos, 2300, "Duplicate identifier '${q.s}'.") }
+            }
+        } else {
+            let next = if getter { AccessorPair { getter: q.t, ..previous } } else { AccessorPair { setter: q.t, ..previous } }
+            accessors.insert(q.s.clone(), next)
+        }
+    } else { c.grammar_error(q.t, 1117, "An object literal cannot have multiple properties with the same name.") }
+}

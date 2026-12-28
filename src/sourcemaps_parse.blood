@@ -1,0 +1,1673 @@
+/// Parses TypeScript into a print plan: for every node that TypeScript's printer visits, the source
+/// range it maps and the tokens and nodes it prints, in order. Types are skipped.
+///
+/// The parser is lenient, because syntax errors are reported elsewhere. It always makes progress.
+namespace tsbl.sourcemaps
+
+/// One step of printing a node. `a` and `b` are source offsets, unless they're node numbers.
+@derive(Copy, Eq)
+priv enum Op {
+    /// Source text `a..b`, printed without a mapping.
+    Text,
+    /// Source text `a..b`, mapped at both ends. Skipped if the JavaScript doesn't have it.
+    Mark,
+    /// Node `a`, in parentheses if it binds looser than `b`.
+    Kid,
+    /// Node `a`, an object literal that is an arrow function's body, in parentheses of its own.
+    Wrapped,
+    /// Node `a`, a statement of a list.
+    Stmt,
+    /// `N.name = name;` after an exported declaration `b` named `a` in a namespace.
+    Export,
+    /// `name;`, the field that a parameter property named `a` declares.
+    Field,
+    /// `this.name = name;` for a parameter property named `a`.
+    Assign,
+    /// Nothing is printed, but there's a mapping to `a` and then one to `b`.
+    Hole,
+    /// Node `a`, a statement in a place that needs one, so an erased one leaves a `;`.
+    Body,
+    /// The name that a decorated class without one gets.
+    Unnamed,
+    /// An optional `;` or `,`, with the comments before `a`.
+    Semi,
+    Comma,
+}
+@derive(Copy)
+priv struct Part { op: Op, a: u64, b: u64 }
+
+@derive(Copy, Eq)
+priv enum Shape {
+    Plain,
+    /// A name, keyword or literal, printed as it's written.
+    Leaf,
+    /// An identifier that refers to a value, which a namespace or enum may qualify.
+    Name,
+    Jsx,
+    Object,
+    Paren,
+    /// A type assertion, or the parentheses around one.
+    Cast,
+    /// A property access, which can be an inlined constant.
+    Access,
+    Shorthand,
+    Heritage,
+    Variables,
+    Enum,
+    ConstEnum,
+    Module,
+    Import,
+    ImportEquals,
+    Exports,
+    Specifier,
+    Function,
+    /// Starts with a decorator, which moves to a new line after the node starts.
+    Decorated,
+    /// Printed only if the JavaScript has its first tokens next.
+    Optional,
+    Elided,
+    /// Isn't printed either, but makes the namespace around it one with values.
+    Ambient,
+}
+priv struct Node { shape: Shape, pos: u64, end: u64, prec: u64, parts: Vec<Part> }
+
+/// Precedences, from the loosest: the order of `OperatorPrecedence` upstream.
+priv const COMMA: u64 = 0
+priv const SPREAD: u64 = 1
+priv const YIELD: u64 = 2
+priv const ASSIGNMENT: u64 = 3
+priv const CONDITIONAL: u64 = 4
+priv const LOGICAL_OR: u64 = 5
+priv const RELATIONAL: u64 = 11
+priv const EXPONENT: u64 = 15
+priv const UNARY: u64 = 16
+priv const UPDATE: u64 = 17
+priv const LEFT_HAND_SIDE: u64 = 18
+priv const CHAIN: u64 = 19
+priv const MEMBER: u64 = 20
+priv const PRIMARY: u64 = 21
+priv const PARENTHESES: u64 = 22
+
+@derive(Copy)
+priv struct Tok { start: u64, end: u64, kind: tsbl.scan.Kind, nl: bool }
+
+/// Tokens are scanned on demand, because only the parser knows where regexes, template pieces and
+/// JSX text begin.
+priv struct Reader {
+    src: view str,
+    lx: tsbl.scan.Lexer,
+    t: Vec<Tok>,
+    i: u64,
+    nodes: Vec<Node>,
+    comments: Vec<(u64, u64)>,
+    jsx: bool,
+    no_in: bool,
+    in_cond: bool,
+    /// In the `extends` clause of a conditional type.
+    in_extends: bool,
+    in_decorator: bool,
+}
+
+/// The nodes of a file, its comments and its top-level statements.
+priv struct Plan { nodes: Vec<Node>, comments: Vec<(u64, u64)>, parts: Vec<Part> }
+
+priv fn parse(src: str, jsx: bool) -> Plan {
+    let r = Reader { src, lx: tsbl.scan.Lexer.new(src, jsx), t: [], i: 0, nodes: [], comments: [], jsx, no_in: false, in_cond: false, in_extends: false, in_decorator: false }
+    let parts: Vec<Part> = []
+    while kind(mut r) != .EndOfFile {
+        statements(mut r, mut parts)
+        if kind(mut r) != .EndOfFile { r.i += 1 }
+    }
+    Plan { nodes: std.mem.take(mut r.nodes), comments: std.mem.take(mut r.comments), parts }
+}
+
+// Tokens.
+
+/// Adds the token the lexer is at, and the comments before it.
+priv fn push_token(mut r: Reader) {
+    let st = r.lx.st
+    let i = st.full_start
+    while i + 1 < st.start {
+        if r.src.byte(i) == '/' && (r.src.byte(i + 1) == '/' || r.src.byte(i + 1) == '*') {
+            let end = std.num.min(comment_end(r.src, i), st.start)
+            r.comments.push((i, end))
+            i = end
+        } else { i += 1 }
+    }
+    r.t.push(Tok { start: st.start, end: std.num.min(st.pos, r.src.len()), kind: st.kind, nl: r.lx.line_break_before() })
+}
+priv fn tok(mut r: Reader, ahead: u64) -> Tok {
+    while r.t.len() <= r.i + ahead {
+        let n = r.t.len()
+        if n > 0 && r.t[n - 1].kind == .EndOfFile {
+            let last = r.t[n - 1]
+            r.t.push(last)
+        } else {
+            let _ = r.lx.scan()
+            push_token(mut r)
+        }
+    }
+    r.t[r.i + ahead]
+}
+priv fn kind(mut r: Reader) -> tsbl.scan.Kind { tok(mut r, 0).kind }
+priv fn peek(mut r: Reader, ahead: u64) -> tsbl.scan.Kind { tok(mut r, ahead).kind }
+priv fn start(mut r: Reader) -> u64 { tok(mut r, 0).start }
+/// The end of the last token that was read.
+priv fn done(r: Reader) -> u64 { if r.i == 0 || r.i > r.t.len() { 0 } else { r.t[r.i - 1].end } }
+
+/// Forgets the current token and those after it, to scan again from `pos`.
+priv fn rewind(mut r: Reader, pos: u64) {
+    while r.t.len() > r.i { let _ = r.t.pop() ?? Tok { start: 0, end: 0, kind: .Unknown, nl: false } }
+    while r.comments.len() > 0 && r.comments[r.comments.len() - 1].0 >= pos { let _ = r.comments.pop() ?? (0, 0) }
+    r.lx.reset(pos)
+}
+priv fn rescan_slash(mut r: Reader) {
+    let t = tok(mut r, 0)
+    rewind(mut r, t.start)
+    let _ = r.lx.rescan_slash()
+    push_token(mut r)
+    r.t[r.i].nl = t.nl
+}
+/// Reads the `}` after a substitution as the next piece of the template.
+priv fn rescan_template(mut r: Reader) {
+    let t = tok(mut r, 0)
+    rewind(mut r, t.start)
+    let _ = r.lx.rescan_template(false)
+    push_token(mut r)
+}
+priv fn rescan_greater(mut r: Reader) {
+    let t = tok(mut r, 0)
+    rewind(mut r, t.start)
+    let _ = r.lx.scan()
+    let _ = r.lx.rescan_greater_than()
+    push_token(mut r)
+    r.t[r.i].nl = t.nl
+}
+priv fn split_less(mut r: Reader) {
+    let t = tok(mut r, 0)
+    if t.kind != .LessThanLessThan { return }
+    rewind(mut r, t.start)
+    let _ = r.lx.scan()
+    let _ = r.lx.rescan_less_than()
+    push_token(mut r)
+    r.t[r.i].nl = t.nl
+}
+
+/// Whether a `/` after a token of kind `k` starts a regex.
+priv fn regex_after(k: tsbl.scan.Kind) -> bool {
+    match k {
+        .NumericLiteral | .BigIntLiteral | .StringLiteral | .RegularExpressionLiteral | .NoSubstitutionTemplateLiteral
+            | .TemplateTail | .CloseParen | .CloseBracket | .CloseBrace | .PlusPlus | .MinusMinus | .Identifier | .PrivateIdentifier
+            | .KwThis | .KwSuper | .KwNull | .KwTrue | .KwFalse => false,
+        _ => !k.is_keyword() || k.is_reserved(),
+    }
+}
+
+priv fn eat(mut r: Reader, k: tsbl.scan.Kind) -> bool {
+    if kind(mut r) == k { r.i += 1; true } else { false }
+}
+/// Reads a token into `ps`, if it's a `k`.
+priv fn text(mut r: Reader, mut ps: Vec<Part>, k: tsbl.scan.Kind) -> bool {
+    if kind(mut r) != k { return false }
+    any(mut r, mut ps, .Text)
+    true
+}
+priv fn mark(mut r: Reader, mut ps: Vec<Part>, k: tsbl.scan.Kind) -> bool {
+    if kind(mut r) != k { return false }
+    any(mut r, mut ps, .Mark)
+    true
+}
+priv fn any(mut r: Reader, mut ps: Vec<Part>, op: Op) {
+    let t = tok(mut r, 0)
+    if t.kind != .EndOfFile { ps.push(Part { op, a: t.start, b: t.end }); r.i += 1 }
+}
+priv fn kid(mut ps: Vec<Part>, n: u64, prec: u64) { ps.push(Part { op: .Kid, a: n, b: prec }) }
+priv fn semi(mut r: Reader, mut ps: Vec<Part>) {
+    let _ = eat(mut r, .Semicolon)
+    ps.push(Part { op: .Semi, a: done(r), b: 0 })
+}
+priv fn comma(mut r: Reader, mut ps: Vec<Part>) -> bool {
+    if !eat(mut r, .Comma) { return false }
+    ps.push(Part { op: .Comma, a: done(r), b: 0 })
+    true
+}
+
+/// Adds a node that ends at the last token.
+priv fn node(mut r: Reader, shape: Shape, pos: u64, prec: u64, move parts: Vec<Part>) -> u64 {
+    let end = std.num.max(done(r), pos)
+    r.nodes.push(Node { shape, pos, end, prec, parts })
+    r.nodes.len() - 1
+}
+/// Reads one token as a node.
+priv fn leaf(mut r: Reader, shape: Shape) -> u64 {
+    let t = tok(mut r, 0)
+    if t.kind != .EndOfFile { r.i += 1 }
+    r.nodes.push(Node { shape, pos: t.start, end: t.end, prec: PRIMARY, parts: [] })
+    r.nodes.len() - 1
+}
+priv fn prec_of(r: Reader, n: u64) -> u64 { r.nodes[n].prec }
+
+// Types.
+
+/// Skips from an opening bracket to the one that closes it.
+priv fn skip_balanced(mut r: Reader) -> bool {
+    let depth: u64 = 0
+    let last: tsbl.scan.Kind = .OpenParen
+    while true {
+        let k = kind(mut r)
+        if (k == .Slash || k == .SlashEquals) && regex_after(last) {
+            rescan_slash(mut r)
+            k = .RegularExpressionLiteral
+        }
+        last = k
+        match k {
+            .EndOfFile => { return false }
+            .OpenParen | .OpenBracket | .OpenBrace => { depth += 1 }
+            .CloseParen | .CloseBracket | .CloseBrace => {
+                if depth <= 1 { r.i += 1; return true }
+                depth -= 1
+            }
+            .TemplateHead => { if !skip_template(mut r) { return false }; last = .TemplateTail; continue }
+            _ => {}
+        }
+        r.i += 1
+    }
+    false
+}
+priv fn ends_span(k: tsbl.scan.Kind) -> bool { k == .CloseBrace || k == .TemplateMiddle || k == .TemplateTail }
+priv fn skip_template(mut r: Reader) -> bool {
+    r.i += 1
+    while true {
+        // The rest of the template was already scanned if this was skipped before.
+        while !ends_span(kind(mut r)) {
+            let k = kind(mut r)
+            if k == .EndOfFile { return false }
+            if k == .OpenBrace || k == .OpenParen || k == .OpenBracket { if !skip_balanced(mut r) { return false } }
+            else if k == .TemplateHead { if !skip_template(mut r) { return false } }
+            else { r.i += 1 }
+        }
+        if kind(mut r) == .CloseBrace { rescan_template(mut r) }
+        let k = kind(mut r)
+        r.i += 1
+        if k != .TemplateMiddle { return k == .TemplateTail }
+    }
+    false
+}
+priv fn skip_type_parameters(mut r: Reader) -> bool {
+    let depth: u64 = 0
+    while true {
+        match kind(mut r) {
+            .LessThan => { depth += 1 }
+            .LessThanLessThan => { depth += 2 }
+            .GreaterThan => {
+                if depth <= 1 { r.i += 1; return true }
+                depth -= 1
+            }
+            .OpenParen | .OpenBracket | .OpenBrace => { if !skip_balanced(mut r) { return false }; continue }
+            .TemplateHead => { if !skip_template(mut r) { return false }; continue }
+            .EndOfFile | .Semicolon | .CloseParen | .CloseBracket | .CloseBrace => { return false }
+            _ => {}
+        }
+        r.i += 1
+    }
+    false
+}
+priv fn skip_type_arguments(mut r: Reader) -> bool {
+    split_less(mut r)
+    if !eat(mut r, .LessThan) { return false }
+    let in_extends = r.in_extends
+    r.in_extends = false
+    let closed = false
+    while skip_type(mut r) {
+        if !eat(mut r, .Comma) { closed = eat(mut r, .GreaterThan); break }
+    }
+    r.in_extends = in_extends
+    closed
+}
+priv fn skip_type(mut r: Reader) -> bool {
+    if kind(mut r) == .Bar || kind(mut r) == .Ampersand { r.i += 1 }
+    while true {
+        if !skip_operand_type(mut r) { return false }
+        if kind(mut r) != .Bar && kind(mut r) != .Ampersand { break }
+        r.i += 1
+    }
+    if !r.in_extends && kind(mut r) == .KwExtends && !tok(mut r, 0).nl {
+        let save = r.i
+        r.i += 1
+        r.in_extends = true
+        let read = skip_type(mut r)
+        r.in_extends = false
+        if read && eat(mut r, .Question) {
+            return skip_type(mut r) && eat(mut r, .Colon) && skip_type(mut r)
+        }
+        r.i = save
+    }
+    true
+}
+priv fn skip_operand_type(mut r: Reader) -> bool {
+    let k = kind(mut r)
+    let next = tok(mut r, 1)
+    if k == .KwAsserts && next.kind.is_word() && !next.nl {
+        r.i += 2
+        return if eat(mut r, .KwIs) { skip_type(mut r) } else { true }
+    }
+    if (k == .KwKeyOf || k == .KwUnique || k == .KwReadonly || k == .KwInfer)
+        && (next.kind.is_word() || next.kind == .OpenParen || next.kind == .OpenBracket || next.kind == .OpenBrace || next.kind == .StringLiteral) {
+        r.i += 1
+        if !skip_operand_type(mut r) { return false }
+        if k == .KwInfer && kind(mut r) == .KwExtends {
+            let save = r.i
+            r.i += 1
+            if !skip_operand_type(mut r) || (!r.in_extends && kind(mut r) == .Question) { r.i = save }
+        }
+        return true
+    }
+    if k == .KwAbstract && next.kind == .KwNew { r.i += 1 }
+    let _ = eat(mut r, .KwNew)
+    if kind(mut r) == .LessThan && !skip_type_parameters(mut r) { return false }
+    let at = kind(mut r)
+    if at == .OpenParen {
+        let is_function = starts_function_type(mut r)
+        if !skip_balanced(mut r) { return false }
+        if is_function && eat(mut r, .EqualsGreaterThan) { return skip_type(mut r) }
+    } else if at == .OpenBrace || at == .OpenBracket {
+        if !skip_balanced(mut r) { return false }
+    } else if at == .Minus { r.i += 2 }
+    else if at == .TemplateHead { if !skip_template(mut r) { return false } }
+    else if at.is_word() || at == .StringLiteral || at == .NumericLiteral || at == .BigIntLiteral || at == .NoSubstitutionTemplateLiteral {
+        r.i += 1
+        let last = at
+        if at == .KwTypeOf { last = kind(mut r); r.i += 1 }
+        if last == .KwImport && kind(mut r) == .OpenParen && !skip_balanced(mut r) { return false }
+        while eat(mut r, .Dot) { r.i += 1 }
+        if kind(mut r) == .KwIs && !tok(mut r, 0).nl { r.i += 1; return skip_type(mut r) }
+        split_less(mut r)
+        if kind(mut r) == .LessThan && !tok(mut r, 0).nl && !skip_type_arguments(mut r) { return false }
+    } else { return false }
+    while kind(mut r) == .OpenBracket && !tok(mut r, 0).nl { if !skip_balanced(mut r) { return false } }
+    true
+}
+/// Whether the parentheses at the cursor hold the parameters of a function type, not a type.
+priv fn starts_function_type(mut r: Reader) -> bool {
+    let save = r.i
+    r.i += 1
+    let k = kind(mut r)
+    let found = k == .CloseParen || k == .DotDotDot
+    if !found {
+        let named = true
+        if k == .OpenBrace || k == .OpenBracket { named = skip_balanced(mut r) } else if k.is_word() { r.i += 1 } else { named = false }
+        found = named && match kind(mut r) {
+            .Colon | .Comma | .Question | .Equals => true,
+            .CloseParen => peek(mut r, 1) == .EqualsGreaterThan,
+            _ => false,
+        }
+    }
+    r.i = save
+    found
+}
+priv fn annotation(mut r: Reader) { if eat(mut r, .Colon) { let _ = skip_type(mut r) } }
+
+// Expressions.
+
+priv fn expression(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let l = assignment(mut r)
+    while kind(mut r) == .Comma {
+        let ps: Vec<Part> = []
+        kid(mut ps, l, COMMA)
+        any(mut r, mut ps, .Text)
+        kid(mut ps, assignment(mut r), COMMA)
+        l = node(mut r, .Plain, pos, COMMA, move ps)
+    }
+    l
+}
+/// An expression inside brackets, where `in` and `:` have their usual meaning.
+priv fn nested(mut r: Reader) -> u64 {
+    let (no_in, in_cond, in_decorator) = (r.no_in, r.in_cond, r.in_decorator)
+    r.no_in = false
+    r.in_cond = false
+    r.in_decorator = false
+    let e = expression(mut r)
+    r.in_decorator = in_decorator
+    r.no_in = no_in
+    r.in_cond = in_cond
+    e
+}
+
+/// Whether an arrow function starts here, and whether it has a return type.
+priv fn arrow_ahead(mut r: Reader) -> (bool, bool) {
+    let save = r.i
+    let k = kind(mut r)
+    if k == .KwAsync && !tok(mut r, 1).nl && (peek(mut r, 1) == .OpenParen || peek(mut r, 1) == .LessThan || (peek(mut r, 1).is_word() && peek(mut r, 2) == .EqualsGreaterThan)) {
+        r.i += 1
+        k = kind(mut r)
+    }
+    if k.is_word() {
+        let found = peek(mut r, 1) == .EqualsGreaterThan
+        r.i = save
+        return (found, false)
+    }
+    let found = k == .LessThan || k == .OpenParen
+    let typed = false
+    if k == .LessThan { found = skip_type_parameters(mut r) }
+    found = found && kind(mut r) == .OpenParen && skip_balanced(mut r)
+    if found && eat(mut r, .Colon) { typed = true; found = skip_type(mut r) }
+    found = found && kind(mut r) == .EqualsGreaterThan
+    r.i = save
+    (found, typed)
+}
+priv fn arrow(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    if kind(mut r) == .KwAsync && peek(mut r, 1) != .EqualsGreaterThan { any(mut r, mut ps, .Mark) }
+    if kind(mut r) == .LessThan { let _ = skip_type_parameters(mut r) }
+    if kind(mut r) == .OpenParen { let _ = parameters(mut r, mut ps); annotation(mut r) }
+    else {
+        let at = start(mut r)
+        let one: Vec<Part> = []
+        kid(mut one, leaf(mut r, .Leaf), COMMA)
+        // `async x => x` gets parentheses.
+        kid(mut ps, node(mut r, .Plain, at, COMMA, move one), SPREAD)
+    }
+    let _ = mark(mut r, mut ps, .EqualsGreaterThan)
+    if kind(mut r) == .OpenBrace { body(mut r, mut ps, []) }
+    else {
+        let e = assignment(mut r)
+        if starts_with_object(r, e) { ps.push(Part { op: .Wrapped, a: e, b: 0 }) } else { kid(mut ps, e, YIELD) }
+    }
+    node(mut r, .Plain, pos, ASSIGNMENT, move ps)
+}
+/// Whether the first thing `n` prints is an object literal.
+priv fn starts_with_object(r: Reader, n: u64) -> bool { r.nodes[leftmost(r, n)].shape == .Object }
+priv fn leftmost(r: Reader, n: u64) -> u64 {
+    let at = n
+    while r.nodes[at].shape != .Object && r.nodes[at].shape != .Function && !r.nodes[at].parts.is_empty() && r.nodes[at].parts[0].op == .Kid {
+        at = r.nodes[at].parts[0].a
+    }
+    at
+}
+/// Reads an expression statement. An erased assertion can leave an object or function in front,
+/// which gets parentheses, but only around the function if it's called.
+priv fn expression_statement(mut r: Reader, mut ps: Vec<Part>) {
+    let e = expression(mut r)
+    let first = r.nodes[leftmost(r, e)].shape
+    if first == .Function && !r.nodes[e].parts.is_empty() && r.nodes[e].parts[0].op == .Kid {
+        let callee = r.nodes[e].parts[0].a
+        while r.nodes[callee].shape == .Cast { callee = r.nodes[callee].parts[0].a }
+        if r.nodes[callee].shape == .Function && r.nodes[e].shape == .Plain {
+            r.nodes[e].parts[0].b = PARENTHESES
+            kid(mut ps, e, COMMA)
+            return
+        }
+    }
+    kid(mut ps, e, if first == .Function || first == .Object { PARENTHESES } else { COMMA })
+}
+
+priv fn assignment(mut r: Reader) -> u64 {
+    let k = kind(mut r)
+    if k == .OpenParen || k == .LessThan || k.is_word() {
+        let (found, typed) = arrow_ahead(mut r)
+        if found && !(typed && r.in_cond) { return arrow(mut r) }
+        if found {
+            // `a ? (b) : c => d` is only an arrow function if another `:` follows it.
+            let (save, count) = (r.i, r.nodes.len())
+            let e = arrow(mut r)
+            if kind(mut r) == .Colon { return e }
+            r.i = save
+            r.nodes.truncate(count)
+        }
+    }
+    let pos = start(mut r)
+    if k == .KwYield {
+        let ps: Vec<Part> = []
+        any(mut r, mut ps, .Text)
+        let same_line = !tok(mut r, 0).nl
+        if same_line { let _ = mark(mut r, mut ps, .Asterisk) }
+        if same_line && !ends_expression(kind(mut r)) { kid(mut ps, assignment(mut r), SPREAD) }
+        return node(mut r, .Plain, pos, YIELD, move ps)
+    }
+    let l = binary(mut r, LOGICAL_OR)
+    if kind(mut r) == .Question {
+        let ps: Vec<Part> = []
+        kid(mut ps, l, LOGICAL_OR)
+        any(mut r, mut ps, .Mark)
+        let (no_in, in_cond) = (r.no_in, r.in_cond)
+        r.no_in = false
+        r.in_cond = true
+        kid(mut ps, assignment(mut r), YIELD)
+        r.no_in = no_in
+        r.in_cond = in_cond
+        let _ = mark(mut r, mut ps, .Colon)
+        kid(mut ps, assignment(mut r), YIELD)
+        return node(mut r, .Plain, pos, CONDITIONAL, move ps)
+    }
+    if kind(mut r).is_assignment() {
+        let ps: Vec<Part> = []
+        kid(mut ps, l, CONDITIONAL)
+        any(mut r, mut ps, .Text)
+        kid(mut ps, assignment(mut r), YIELD)
+        return node(mut r, .Plain, pos, ASSIGNMENT, move ps)
+    }
+    l
+}
+priv fn ends_expression(k: tsbl.scan.Kind) -> bool {
+    match k {
+        .CloseParen | .CloseBracket | .CloseBrace | .Comma | .Semicolon | .Colon | .EndOfFile | .KwIn | .KwOf => true,
+        _ => false,
+    }
+}
+priv fn binary_precedence(k: tsbl.scan.Kind) -> u64 {
+    match k {
+        .QuestionQuestion | .BarBar => LOGICAL_OR,
+        .AmpersandAmpersand => 6,
+        .Bar => 7,
+        .Caret => 8,
+        .Ampersand => 9,
+        .EqualsEquals | .ExclamationEquals | .EqualsEqualsEquals | .ExclamationEqualsEquals => 10,
+        .LessThan | .GreaterThan | .LessThanEquals | .GreaterThanEquals | .KwInstanceOf | .KwIn => RELATIONAL,
+        .LessThanLessThan | .GreaterThanGreaterThan | .GreaterThanGreaterThanGreaterThan => 12,
+        .Plus | .Minus => 13,
+        .Asterisk | .Slash | .Percent => 14,
+        .AsteriskAsterisk => EXPONENT,
+        _ => 0,
+    }
+}
+priv fn binary(mut r: Reader, min: u64) -> u64 {
+    let pos = start(mut r)
+    let l = unary(mut r)
+    while true {
+        if kind(mut r) == .GreaterThan { rescan_greater(mut r) }
+        let k = kind(mut r)
+        if (k == .KwAs || k == .KwSatisfies) && !tok(mut r, 0).nl && min <= RELATIONAL {
+            r.i += 1
+            if !eat(mut r, .KwConst) { let _ = skip_type(mut r) }
+            l = cast(mut r, pos, l, .Cast)
+            continue
+        }
+        let prec = binary_precedence(k)
+        if prec == 0 || prec < min || (k == .KwIn && r.no_in) { break }
+        let ps: Vec<Part> = []
+        kid(mut ps, l, if k == .AsteriskAsterisk { UPDATE } else { prec })
+        any(mut r, mut ps, .Text)
+        let right = if k == .AsteriskAsterisk { prec } else { prec + 1 }
+        kid(mut ps, binary(mut r, right), right)
+        l = node(mut r, .Plain, pos, prec, move ps)
+    }
+    l
+}
+/// Wraps `e` in a node that prints only `e`.
+priv fn cast(mut r: Reader, pos: u64, e: u64, shape: Shape) -> u64 {
+    let ps: Vec<Part> = []
+    kid(mut ps, e, COMMA)
+    let prec = prec_of(r, e)
+    node(mut r, shape, pos, prec, move ps)
+}
+priv fn unary(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let k = kind(mut r)
+    let prefix = match k {
+        .Exclamation | .Tilde | .Plus | .Minus | .PlusPlus | .MinusMinus | .KwTypeOf | .KwVoid | .KwDelete => true,
+        .KwAwait => {
+            let next = peek(mut r, 1)
+            !ends_expression(next) && !next.is_assignment() && next != .Dot && next != .QuestionDot && next != .EqualsGreaterThan && next != .Question
+        }
+        _ => false,
+    }
+    if prefix {
+        let ps: Vec<Part> = []
+        any(mut r, mut ps, .Text)
+        kid(mut ps, unary(mut r), UNARY)
+        return node(mut r, .Plain, pos, UNARY, move ps)
+    }
+    if k == .LessThan && !r.jsx {
+        r.i += 1
+        if !eat(mut r, .KwConst) { let _ = skip_type(mut r) }
+        let _ = eat(mut r, .GreaterThan)
+        let e = unary(mut r)
+        return cast(mut r, pos, e, .Cast)
+    }
+    let e = postfix(mut r)
+    let t = tok(mut r, 0)
+    if (t.kind == .PlusPlus || t.kind == .MinusMinus) && !t.nl {
+        let ps: Vec<Part> = []
+        kid(mut ps, e, LEFT_HAND_SIDE)
+        any(mut r, mut ps, .Text)
+        return node(mut r, .Plain, pos, UPDATE, move ps)
+    }
+    e
+}
+priv fn postfix(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let e = if kind(mut r) == .KwNew && peek(mut r, 1) != .Dot { new_expression(mut r) } else { primary(mut r) }
+    tail(mut r, pos, e, true)
+}
+priv fn new_expression(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    let at = start(mut r)
+    let c = if kind(mut r) == .KwNew && peek(mut r, 1) != .Dot { new_expression(mut r) } else { primary(mut r) }
+    let callee = tail(mut r, at, c, false)
+    let first = callee
+    while r.nodes[first].shape != .Cast && r.nodes[first].shape != .Paren && !r.nodes[first].parts.is_empty() && r.nodes[first].parts[0].op == .Kid {
+        first = r.nodes[first].parts[0].a
+    }
+    // An erased assertion can leave a call in front, which needs parentheses.
+    kid(mut ps, callee, if r.nodes[first].shape == .Cast { PARENTHESES } else { MEMBER })
+    split_less(mut r)
+    if kind(mut r) == .LessThan { let _ = type_arguments(mut r) }
+    let called = kind(mut r) == .OpenParen
+    if called { arguments(mut r, mut ps) }
+    node(mut r, .Plain, pos, if called { MEMBER } else { LEFT_HAND_SIDE }, move ps)
+}
+priv fn arguments(mut r: Reader, mut ps: Vec<Part>) {
+    let (no_in, in_cond, in_decorator) = (r.no_in, r.in_cond, r.in_decorator)
+    r.no_in = false
+    r.in_cond = false
+    r.in_decorator = false
+    let _ = text(mut r, mut ps, .OpenParen)
+    while kind(mut r) != .CloseParen && kind(mut r) != .EndOfFile {
+        let i = r.i
+        kid(mut ps, element(mut r), SPREAD)
+        if !comma(mut r, mut ps) || r.i == i { break }
+    }
+    let _ = text(mut r, mut ps, .CloseParen)
+    r.in_decorator = in_decorator
+    r.no_in = no_in
+    r.in_cond = in_cond
+}
+/// An argument or array element, which can be spread.
+priv fn element(mut r: Reader) -> u64 {
+    if kind(mut r) != .DotDotDot { return assignment(mut r) }
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    kid(mut ps, assignment(mut r), SPREAD)
+    node(mut r, .Plain, pos, SPREAD, move ps)
+}
+/// Skips type arguments, if what follows shows that `<` isn't a comparison.
+priv fn type_arguments(mut r: Reader) -> bool {
+    let save = r.i
+    let first = tok(mut r, 0)
+    if skip_type_arguments(mut r) {
+        let t = tok(mut r, 0)
+        let follows = match t.kind {
+            .OpenParen | .NoSubstitutionTemplateLiteral | .TemplateHead => true,
+            .LessThan | .GreaterThan | .Plus | .Minus => false,
+            _ => t.nl || binary_precedence(t.kind) > 0 || t.kind == .KwAs || t.kind == .KwSatisfies || !starts_expression(t.kind),
+        }
+        if follows { return true }
+    }
+    r.i = save
+    if first.kind == .LessThanLessThan { rewind(mut r, first.start) }
+    false
+}
+priv fn starts_expression(k: tsbl.scan.Kind) -> bool {
+    match k {
+        .NumericLiteral | .BigIntLiteral | .StringLiteral | .OpenBrace | .OpenBracket | .PlusPlus | .MinusMinus | .Exclamation | .Tilde | .At => true,
+        .KwExtends | .KwImplements | .KwIn | .KwInstanceOf => false,
+        _ => k.is_word(),
+    }
+}
+priv fn tail(mut r: Reader, pos: u64, first: u64, calls: bool) -> u64 {
+    let e = first
+    let prec = MEMBER
+    while true {
+        let t = tok(mut r, 0)
+        if t.kind == .Exclamation && !t.nl { r.i += 1; e = cast(mut r, pos, e, .Plain); continue }
+        let ps: Vec<Part> = []
+        if t.kind == .QuestionDot && calls {
+            prec = CHAIN
+            kid(mut ps, e, CHAIN)
+            any(mut r, mut ps, .Mark)
+            if kind(mut r) == .LessThan || kind(mut r) == .LessThanLessThan { let _ = skip_type_arguments(mut r) }
+            if kind(mut r) == .OpenParen { arguments(mut r, mut ps) }
+            else if kind(mut r) == .OpenBracket { index(mut r, mut ps) }
+            else { kid(mut ps, leaf(mut r, .Leaf), COMMA) }
+            e = node(mut r, .Plain, pos, prec, move ps)
+            continue
+        }
+        kid(mut ps, e, prec)
+        if t.kind == .Dot {
+            any(mut r, mut ps, .Text)
+            kid(mut ps, leaf(mut r, .Leaf), COMMA)
+            e = node(mut r, .Access, pos, prec, move ps)
+            continue
+        }
+        if t.kind == .OpenBracket && !r.in_decorator {
+            index(mut r, mut ps)
+            e = node(mut r, .Access, pos, prec, move ps)
+            continue
+        }
+        if t.kind == .LessThan || t.kind == .LessThanLessThan {
+            let save = r.i
+            if type_arguments(mut r) {
+                let k = kind(mut r)
+                if k == .OpenParen && !calls { r.i = save; break }
+                if k != .OpenParen && k != .NoSubstitutionTemplateLiteral && k != .TemplateHead { e = node(mut r, .Plain, pos, prec, move ps); continue }
+            } else { break }
+        }
+        let k = kind(mut r)
+        if k == .OpenParen && calls {
+            arguments(mut r, mut ps)
+            e = node(mut r, .Plain, pos, prec, move ps)
+            continue
+        }
+        if k == .NoSubstitutionTemplateLiteral || k == .TemplateHead {
+            kid(mut ps, template(mut r), COMMA)
+            e = node(mut r, .Plain, pos, prec, move ps)
+            continue
+        }
+        break
+    }
+    e
+}
+priv fn index(mut r: Reader, mut ps: Vec<Part>) {
+    any(mut r, mut ps, .Text)
+    kid(mut ps, nested(mut r), COMMA)
+    let _ = text(mut r, mut ps, .CloseBracket)
+}
+priv fn template(mut r: Reader) -> u64 {
+    if kind(mut r) != .TemplateHead { return leaf(mut r, .Leaf) }
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    kid(mut ps, leaf(mut r, .Leaf), COMMA)
+    while true {
+        let at = start(mut r)
+        let span: Vec<Part> = []
+        kid(mut span, nested(mut r), COMMA)
+        if !ends_span(kind(mut r)) { break }
+        if kind(mut r) == .CloseBrace { rescan_template(mut r) }
+        let last = kind(mut r) != .TemplateMiddle
+        kid(mut span, leaf(mut r, .Leaf), COMMA)
+        kid(mut ps, node(mut r, .Plain, at, PRIMARY, move span), COMMA)
+        if last { break }
+    }
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn primary(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let k = kind(mut r)
+    let next = tok(mut r, 1)
+    let ps: Vec<Part> = []
+    match k {
+        .OpenParen => {
+            any(mut r, mut ps, .Text)
+            let e = nested(mut r)
+            let closed = eat(mut r, .CloseParen)
+            if r.nodes[e].shape == .Cast { return cast(mut r, pos, e, .Cast) }
+            kid(mut ps, e, COMMA)
+            if closed { let end = done(r); ps.push(Part { op: .Text, a: end - 1, b: end }) }
+            node(mut r, .Paren, pos, PARENTHESES, move ps)
+        }
+        .OpenBracket => array(mut r)
+        .OpenBrace => object(mut r)
+        .NoSubstitutionTemplateLiteral | .TemplateHead => template(mut r)
+        .Slash | .SlashEquals => { rescan_slash(mut r); leaf(mut r, .Leaf) }
+        .LessThan => if r.jsx { jsx_element(mut r) } else { leaf(mut r, .Leaf) }
+        .KwFunction => function(mut r, pos, move ps)
+        .KwClass => class(mut r, pos, move ps)
+        .At => { let e = class(mut r, pos, move ps); r.nodes[e].shape = .Decorated; e }
+        .KwImport | .KwNew => {
+            if next.kind != .Dot { return leaf(mut r, .Leaf) }
+            any(mut r, mut ps, .Text)
+            any(mut r, mut ps, .Text)
+            kid(mut ps, leaf(mut r, .Leaf), COMMA)
+            node(mut r, .Plain, pos, MEMBER, move ps)
+        }
+        _ => {
+            if k == .KwAsync && next.kind == .KwFunction && !next.nl { return function(mut r, pos, move ps) }
+            if k == .Identifier || (k.is_keyword() && !k.is_reserved()) { return leaf(mut r, .Name) }
+            if ends_expression(k) && k != .KwOf {
+                // Something is missing here.
+                r.nodes.push(Node { shape: .Elided, pos, end: pos, prec: PRIMARY, parts: [] })
+                return r.nodes.len() - 1
+            }
+            leaf(mut r, .Leaf)
+        }
+    }
+}
+priv fn hole(mut r: Reader) -> Part { Part { op: .Hole, a: start(mut r), b: done(r) } }
+priv fn array(mut r: Reader) -> u64 {
+    let (no_in, in_cond) = (r.no_in, r.in_cond)
+    r.no_in = false
+    r.in_cond = false
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    while kind(mut r) != .CloseBracket && kind(mut r) != .EndOfFile {
+        let i = r.i
+        if kind(mut r) == .Comma { ps.push(hole(mut r)) } else { kid(mut ps, element(mut r), SPREAD) }
+        if !comma(mut r, mut ps) || r.i == i { break }
+    }
+    let _ = text(mut r, mut ps, .CloseBracket)
+    r.no_in = no_in
+    r.in_cond = in_cond
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn object(mut r: Reader) -> u64 {
+    let (no_in, in_cond) = (r.no_in, r.in_cond)
+    r.no_in = false
+    r.in_cond = false
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    while kind(mut r) != .CloseBrace && kind(mut r) != .EndOfFile {
+        let i = r.i
+        kid(mut ps, property(mut r), COMMA)
+        if !comma(mut r, mut ps) || r.i == i { break }
+    }
+    let _ = text(mut r, mut ps, .CloseBrace)
+    r.no_in = no_in
+    r.in_cond = in_cond
+    node(mut r, .Object, pos, PRIMARY, move ps)
+}
+/// Whether the word at the cursor is a modifier, and not a name.
+priv fn modifies(mut r: Reader) -> bool {
+    match peek(mut r, 1) {
+        .OpenBracket | .OpenBrace | .Asterisk | .DotDotDot | .StringLiteral | .NumericLiteral | .BigIntLiteral => true,
+        _ => peek(mut r, 1).is_word(),
+    }
+}
+priv fn property_name(mut r: Reader) -> u64 {
+    if kind(mut r) != .OpenBracket { return leaf(mut r, .Leaf) }
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    index(mut r, mut ps)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn property(mut r: Reader) -> u64 {
+    if kind(mut r) == .DotDotDot { return element(mut r) }
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    if kind(mut r) == .KwAsync && modifies(mut r) { any(mut r, mut ps, .Mark) }
+    if (kind(mut r) == .KwGet || kind(mut r) == .KwSet) && modifies(mut r) { any(mut r, mut ps, .Text) }
+    let _ = mark(mut r, mut ps, .Asterisk)
+    kid(mut ps, property_name(mut r), COMMA)
+    let _ = eat(mut r, .Question) || eat(mut r, .Exclamation)
+    if kind(mut r) == .OpenParen || kind(mut r) == .LessThan {
+        let _ = signature(mut r, mut ps, [])
+        return node(mut r, .Plain, pos, PRIMARY, move ps)
+    }
+    if text(mut r, mut ps, .Colon) {
+        kid(mut ps, assignment(mut r), SPREAD)
+        return node(mut r, .Plain, pos, PRIMARY, move ps)
+    }
+    if text(mut r, mut ps, .Equals) { kid(mut ps, assignment(mut r), SPREAD) }
+    node(mut r, .Shorthand, pos, PRIMARY, move ps)
+}
+
+// Bindings and functions.
+
+priv fn binding(mut r: Reader) -> u64 {
+    let k = kind(mut r)
+    if k != .OpenBrace && k != .OpenBracket { return leaf(mut r, .Leaf) }
+    let close: tsbl.scan.Kind = if k == .OpenBrace { .CloseBrace } else { .CloseBracket }
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    while kind(mut r) != close && kind(mut r) != .EndOfFile {
+        let i = r.i
+        if kind(mut r) == .Comma { ps.push(hole(mut r)) }
+        else {
+            let at = start(mut r)
+            let one: Vec<Part> = []
+            let _ = mark(mut r, mut one, .DotDotDot)
+            if k == .OpenBrace {
+                kid(mut one, property_name(mut r), COMMA)
+                if text(mut r, mut one, .Colon) { kid(mut one, binding(mut r), COMMA) }
+            } else { kid(mut one, binding(mut r), COMMA) }
+            initializer(mut r, mut one)
+            kid(mut ps, node(mut r, .Plain, at, PRIMARY, move one), COMMA)
+        }
+        if !comma(mut r, mut ps) || r.i == i { break }
+    }
+    let _ = text(mut r, mut ps, close)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn initializer(mut r: Reader, mut ps: Vec<Part>) {
+    if !text(mut r, mut ps, .Equals) { return }
+    let no_in = r.no_in
+    r.no_in = false
+    kid(mut ps, assignment(mut r), SPREAD)
+    r.no_in = no_in
+}
+/// Reads parameters. Returns the names of those that are also properties.
+priv fn parameters(mut r: Reader, mut ps: Vec<Part>) -> Vec<u64> {
+    let (no_in, in_cond) = (r.no_in, r.in_cond)
+    r.no_in = false
+    r.in_cond = false
+    let props: Vec<u64> = []
+    let _ = text(mut r, mut ps, .OpenParen)
+    while kind(mut r) != .CloseParen && kind(mut r) != .EndOfFile {
+        let i = r.i
+        let pos = start(mut r)
+        let one: Vec<Part> = []
+        let is_this = kind(mut r) == .KwThis
+        let is_property = false
+        decorators(mut r, mut one)
+        while kind(mut r).is_modifier() && modifies(mut r) { r.i += 1; is_property = true }
+        let _ = mark(mut r, mut one, .DotDotDot)
+        let name = binding(mut r)
+        kid(mut one, name, COMMA)
+        if is_property && r.nodes[name].shape == .Leaf { props.push(name) }
+        let _ = eat(mut r, .Question)
+        annotation(mut r)
+        initializer(mut r, mut one)
+        let decorated = r.src.byte(pos) == '@'
+        kid(mut ps, node(mut r, if is_this { .Elided } else if decorated { .Decorated } else { .Plain }, pos, PRIMARY, move one), COMMA)
+        if !comma(mut r, mut ps) || r.i == i { break }
+    }
+    let _ = text(mut r, mut ps, .CloseParen)
+    r.no_in = no_in
+    r.in_cond = in_cond
+    props
+}
+/// Reads a function's type parameters, parameters, return type and body. Returns whether it has a body.
+priv fn signature(mut r: Reader, mut ps: Vec<Part>, move given: Vec<u64>) -> bool {
+    let props = given
+    if kind(mut r) == .LessThan { let _ = skip_type_parameters(mut r) }
+    for p in parameters(mut r, mut ps) { props.push(p) }
+    annotation(mut r)
+    if kind(mut r) != .OpenBrace { let _ = eat(mut r, .Semicolon); return false }
+    body(mut r, mut ps, props)
+    true
+}
+/// Reads a function body, and assigns the parameter properties `props` after its `super` call.
+priv fn body(mut r: Reader, mut ps: Vec<Part>, props: Vec<u64>) {
+    let (no_in, in_cond) = (r.no_in, r.in_cond)
+    r.no_in = false
+    r.in_cond = false
+    any(mut r, mut ps, .Text)
+    let items: Vec<Part> = []
+    statements(mut r, mut items)
+    let at: u64 = 0
+    if !props.is_empty() {
+        for k in 0..items.len() {
+            if items[k].op != .Stmt { continue }
+            let pos = r.nodes[items[k].a].pos
+            if at == k && (r.src.byte(pos) == '"' || r.src.byte(pos) == '\'') { at = k + 1 }
+            if r.src[pos..r.nodes[items[k].a].end].starts_with("super") { at = k + 1; break }
+        }
+    }
+    for k in 0..items.len() + 1 {
+        if k == at { for p in props { ps.push(Part { op: .Assign, a: p, b: 0 }) } }
+        if k < items.len() { ps.push(items[k]) }
+    }
+    let _ = mark(mut r, mut ps, .CloseBrace)
+    r.no_in = no_in
+    r.in_cond = in_cond
+}
+pub fn is_erased(s: Shape) -> bool { s == .Elided || s == .Ambient }
+priv fn function(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    let _ = mark(mut r, mut ps, .KwAsync)
+    let _ = text(mut r, mut ps, .KwFunction)
+    let _ = mark(mut r, mut ps, .Asterisk)
+    if kind(mut r).is_word() { kid(mut ps, leaf(mut r, .Leaf), COMMA) }
+    let has_body = signature(mut r, mut ps, [])
+    node(mut r, if has_body { .Function } else { .Ambient }, pos, PRIMARY, move ps)
+}
+priv fn decorators(mut r: Reader, mut ps: Vec<Part>) {
+    while kind(mut r) == .At {
+        let pos = start(mut r)
+        let one: Vec<Part> = []
+        any(mut r, mut one, .Text)
+        // A bracket after it starts the name of the member.
+        r.in_decorator = true
+        kid(mut one, postfix(mut r), LEFT_HAND_SIDE)
+        r.in_decorator = false
+        kid(mut ps, node(mut r, .Plain, pos, PRIMARY, move one), COMMA)
+    }
+}
+priv fn class(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    decorators(mut r, mut ps)
+    while kind(mut r) == .KwAbstract || kind(mut r) == .KwDeclare { r.i += 1 }
+    let _ = text(mut r, mut ps, .KwClass)
+    let k = kind(mut r)
+    if k.is_word() && k != .KwExtends && !(k == .KwImplements && peek(mut r, 1).is_word()) { kid(mut ps, leaf(mut r, .Leaf), COMMA) }
+    else { ps.push(Part { op: .Unnamed, a: 0, b: 0 }) }
+    if kind(mut r) == .LessThan { let _ = skip_type_parameters(mut r) }
+    if kind(mut r) == .KwExtends {
+        let at = start(mut r)
+        let clause: Vec<Part> = []
+        any(mut r, mut clause, .Text)
+        while true {
+            let base = start(mut r)
+            let one: Vec<Part> = []
+            kid(mut one, postfix(mut r), MEMBER)
+            if kind(mut r) == .LessThan { let _ = skip_type_arguments(mut r) }
+            kid(mut clause, node(mut r, .Plain, base, PRIMARY, move one), COMMA)
+            if peek(mut r, 1) == .OpenBrace || !comma(mut r, mut clause) { break }
+        }
+        kid(mut ps, node(mut r, .Heritage, at, PRIMARY, move clause), COMMA)
+    }
+    if eat(mut r, .KwImplements) { while skip_type(mut r) && eat(mut r, .Comma) {} }
+    let _ = text(mut r, mut ps, .OpenBrace)
+    let members: Vec<Part> = []
+    let props: Vec<u64> = []
+    while kind(mut r) != .CloseBrace && kind(mut r) != .EndOfFile {
+        let i = r.i
+        kid(mut members, class_member(mut r, mut props), COMMA)
+        if r.i == i { r.i += 1 }
+    }
+    for p in props { ps.push(Part { op: .Field, a: p, b: 0 }) }
+    for m in members { ps.push(m) }
+    let _ = text(mut r, mut ps, .CloseBrace)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn class_member(mut r: Reader, mut props: Vec<u64>) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    if kind(mut r) == .Semicolon {
+        any(mut r, mut ps, .Text)
+        return node(mut r, .Optional, pos, PRIMARY, move ps)
+    }
+    if kind(mut r) == .KwStatic && peek(mut r, 1) == .OpenBrace {
+        any(mut r, mut ps, .Text)
+        body(mut r, mut ps, [])
+        return node(mut r, .Plain, pos, PRIMARY, move ps)
+    }
+    let gone = false
+    while true {
+        decorators(mut r, mut ps)
+        let k = kind(mut r)
+        if !k.is_modifier() || !modifies(mut r) || (k != .KwStatic && tok(mut r, 1).nl) { break }
+        if k == .KwAbstract || k == .KwDeclare { gone = true }
+        if k == .KwStatic || k == .KwAsync || k == .KwAccessor { any(mut r, mut ps, .Mark) } else { r.i += 1 }
+    }
+    let accessor = (kind(mut r) == .KwGet || kind(mut r) == .KwSet) && modifies(mut r)
+    if accessor { any(mut r, mut ps, .Text) }
+    let generator = mark(mut r, mut ps, .Asterisk)
+    if kind(mut r) == .OpenBracket && peek(mut r, 1).is_word() && peek(mut r, 2) == .Colon {
+        let _ = skip_balanced(mut r)
+        annotation(mut r)
+        let _ = eat(mut r, .Semicolon) || eat(mut r, .Comma)
+        return node(mut r, .Elided, pos, PRIMARY, move ps)
+    }
+    let t = tok(mut r, 0)
+    let is_constructor = !accessor && !generator && peek(mut r, 1) == .OpenParen && r.src[t.start..t.end] == "constructor"
+    if is_constructor { any(mut r, mut ps, .Text) } else { kid(mut ps, property_name(mut r), COMMA) }
+    let _ = eat(mut r, .Question) || eat(mut r, .Exclamation)
+    if kind(mut r) == .OpenParen || kind(mut r) == .LessThan {
+        if kind(mut r) == .LessThan { let _ = skip_type_parameters(mut r) }
+        let mine = parameters(mut r, mut ps)
+        annotation(mut r)
+        let has_body = kind(mut r) == .OpenBrace
+        if has_body {
+            body(mut r, mut ps, mine)
+            for p in mine { props.push(p) }
+        } else { let _ = eat(mut r, .Semicolon) }
+        return node(mut r, if has_body { .Plain } else { .Elided }, pos, PRIMARY, move ps)
+    }
+    annotation(mut r)
+    initializer(mut r, mut ps)
+    semi(mut r, mut ps)
+    node(mut r, if gone { .Elided } else { .Plain }, pos, PRIMARY, move ps)
+}
+
+// JSX.
+
+/// Scans the name at the cursor again, with its dashes.
+priv fn jsx_name(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    rewind(mut r, pos)
+    let _ = r.lx.scan()
+    let _ = r.lx.extend_jsx_name()
+    push_token(mut r)
+    let e = leaf(mut r, .Leaf)
+    if kind(mut r) != .Colon { return e }
+    let ps: Vec<Part> = []
+    kid(mut ps, e, COMMA)
+    any(mut r, mut ps, .Text)
+    kid(mut ps, jsx_name(mut r), COMMA)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn jsx_tag(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let e = jsx_name(mut r)
+    if r.nodes[e].shape == .Leaf && r.src[pos..r.nodes[e].end] != "this" { r.nodes[e].shape = .Name }
+    while kind(mut r) == .Dot {
+        let ps: Vec<Part> = []
+        kid(mut ps, e, COMMA)
+        any(mut r, mut ps, .Text)
+        kid(mut ps, leaf(mut r, .Leaf), COMMA)
+        e = node(mut r, .Plain, pos, PRIMARY, move ps)
+    }
+    e
+}
+/// Reads `{expression}`, `{...expression}` or `{}`.
+priv fn jsx_expression(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Mark)
+    let _ = mark(mut r, mut ps, .DotDotDot)
+    if kind(mut r) != .CloseBrace { kid(mut ps, nested(mut r), SPREAD) }
+    let _ = mark(mut r, mut ps, .CloseBrace)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn jsx_attributes(mut r: Reader, mut ps: Vec<Part>) {
+    let pos = start(mut r)
+    let before = done(r)
+    let list: Vec<Part> = []
+    while kind(mut r).is_word() || kind(mut r) == .OpenBrace {
+        let at = start(mut r)
+        let one: Vec<Part> = []
+        if kind(mut r) == .OpenBrace {
+            any(mut r, mut one, .Text)
+            let _ = text(mut r, mut one, .DotDotDot)
+            kid(mut one, nested(mut r), COMMA)
+            let _ = text(mut r, mut one, .CloseBrace)
+        } else {
+            kid(mut one, jsx_name(mut r), COMMA)
+            if text(mut r, mut one, .Equals) {
+                let from = done(r)
+                rewind(mut r, from)
+                let _ = r.lx.scan_jsx_value()
+                push_token(mut r)
+                let value = match kind(mut r) { .OpenBrace => jsx_expression(mut r), .LessThan => jsx_element(mut r), _ => leaf(mut r, .Leaf) }
+                kid(mut one, value, COMMA)
+            }
+        }
+        kid(mut list, node(mut r, .Plain, at, PRIMARY, move one), COMMA)
+    }
+    if list.is_empty() { ps.push(Part { op: .Hole, a: pos, b: before }) }
+    else { kid(mut ps, node(mut r, .Plain, pos, PRIMARY, move list), COMMA) }
+}
+priv fn jsx_element(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let open: Vec<Part> = []
+    any(mut r, mut open, .Text)
+    if kind(mut r) != .GreaterThan {
+        kid(mut open, jsx_tag(mut r), COMMA)
+        if kind(mut r) == .LessThan { let _ = skip_type_arguments(mut r) }
+        jsx_attributes(mut r, mut open)
+        if text(mut r, mut open, .Slash) {
+            let _ = text(mut r, mut open, .GreaterThan)
+            return node(mut r, .Plain, pos, PRIMARY, move open)
+        }
+    }
+    let _ = text(mut r, mut open, .GreaterThan)
+    let ps: Vec<Part> = []
+    kid(mut ps, node(mut r, .Plain, pos, PRIMARY, move open), COMMA)
+    while true {
+        let from = done(r)
+        rewind(mut r, from)
+        let k = r.lx.scan_jsx()
+        push_token(mut r)
+        match k {
+            .OpenBrace => { kid(mut ps, jsx_expression(mut r), COMMA) }
+            .LessThan => { kid(mut ps, jsx_element(mut r), COMMA) }
+            .JsxText | .JsxTextAllWhiteSpaces => { kid(mut ps, leaf(mut r, .Jsx), COMMA) }
+            .LessThanSlash => {
+                let at = start(mut r)
+                let close: Vec<Part> = []
+                any(mut r, mut close, .Text)
+                if kind(mut r) != .GreaterThan { kid(mut close, jsx_tag(mut r), COMMA) }
+                let _ = text(mut r, mut close, .GreaterThan)
+                kid(mut ps, node(mut r, .Plain, at, PRIMARY, move close), COMMA)
+                break
+            }
+            _ => { break }
+        }
+    }
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+
+// Statements.
+
+priv fn statements(mut r: Reader, mut ps: Vec<Part>) {
+    while true {
+        let k = kind(mut r)
+        if k == .EndOfFile || k == .CloseBrace || k == .KwCase || (k == .KwDefault && peek(mut r, 1) == .Colon) { break }
+        let i = r.i
+        statement(mut r, mut ps)
+        if r.i == i { r.i += 1 }
+    }
+}
+priv fn stmt(mut ps: Vec<Part>, n: u64) { ps.push(Part { op: .Stmt, a: n, b: 0 }) }
+priv fn embedded(mut r: Reader, mut ps: Vec<Part>) {
+    let n = ps.len()
+    statement(mut r, mut ps)
+    if ps.len() > n && ps[n].op == .Stmt { ps[n].op = .Body }
+}
+priv fn block(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    let _ = mark(mut r, mut ps, .OpenBrace)
+    statements(mut r, mut ps)
+    let _ = mark(mut r, mut ps, .CloseBrace)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn condition(mut r: Reader, mut ps: Vec<Part>) {
+    let _ = text(mut r, mut ps, .OpenParen)
+    kid(mut ps, nested(mut r), COMMA)
+    let _ = text(mut r, mut ps, .CloseParen)
+}
+priv fn starts_variables(mut r: Reader) -> bool {
+    let next = tok(mut r, 1)
+    let named = next.kind == .Identifier || (next.kind.is_keyword() && !next.kind.is_reserved())
+    match kind(mut r) {
+        .KwVar => true,
+        .KwConst => next.kind != .KwEnum,
+        .KwLet => named || next.kind == .OpenBrace || next.kind == .OpenBracket,
+        .KwUsing => named && !next.nl && (next.kind != .KwOf || peek(mut r, 2) == .Equals),
+        .KwAwait => next.kind == .KwUsing && peek(mut r, 2).is_word() && !next.nl && !tok(mut r, 2).nl,
+        _ => false,
+    }
+}
+priv fn variables(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    let _ = text(mut r, mut ps, .KwAwait)
+    any(mut r, mut ps, .Text)
+    while true {
+        let at = start(mut r)
+        let one: Vec<Part> = []
+        kid(mut one, binding(mut r), COMMA)
+        let _ = eat(mut r, .Exclamation)
+        annotation(mut r)
+        if text(mut r, mut one, .Equals) { kid(mut one, assignment(mut r), SPREAD) }
+        kid(mut ps, node(mut r, .Plain, at, PRIMARY, move one), COMMA)
+        if !comma(mut r, mut ps) { break }
+    }
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn for_statement(mut r: Reader, mut ps: Vec<Part>) {
+    any(mut r, mut ps, .Text)
+    let _ = mark(mut r, mut ps, .KwAwait)
+    let _ = text(mut r, mut ps, .OpenParen)
+    r.no_in = true
+    if kind(mut r) != .Semicolon {
+        let e = if starts_variables(mut r) { variables(mut r) } else { expression(mut r) }
+        kid(mut ps, e, COMMA)
+    }
+    r.no_in = false
+    if text(mut r, mut ps, .KwOf) || text(mut r, mut ps, .KwIn) { kid(mut ps, expression(mut r), COMMA) }
+    else {
+        let _ = text(mut r, mut ps, .Semicolon)
+        if kind(mut r) != .Semicolon { kid(mut ps, expression(mut r), COMMA) }
+        let _ = text(mut r, mut ps, .Semicolon)
+        if kind(mut r) != .CloseParen { kid(mut ps, expression(mut r), COMMA) }
+    }
+    let _ = text(mut r, mut ps, .CloseParen)
+    embedded(mut r, mut ps)
+}
+priv fn case_block(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    let _ = mark(mut r, mut ps, .OpenBrace)
+    while kind(mut r) == .KwCase || kind(mut r) == .KwDefault {
+        let at = start(mut r)
+        let one: Vec<Part> = []
+        let is_case = kind(mut r) == .KwCase
+        any(mut r, mut one, .Text)
+        if is_case { kid(mut one, expression(mut r), COMMA) }
+        let _ = text(mut r, mut one, .Colon)
+        statements(mut r, mut one)
+        kid(mut ps, node(mut r, .Plain, at, PRIMARY, move one), COMMA)
+    }
+    let _ = mark(mut r, mut ps, .CloseBrace)
+    node(mut r, .Plain, pos, PRIMARY, move ps)
+}
+priv fn try_statement(mut r: Reader, mut ps: Vec<Part>) {
+    any(mut r, mut ps, .Text)
+    kid(mut ps, block(mut r), COMMA)
+    if kind(mut r) == .KwCatch {
+        let pos = start(mut r)
+        let clause: Vec<Part> = []
+        any(mut r, mut clause, .Text)
+        if text(mut r, mut clause, .OpenParen) {
+            let at = start(mut r)
+            let one: Vec<Part> = []
+            kid(mut one, binding(mut r), COMMA)
+            annotation(mut r)
+            initializer(mut r, mut one)
+            kid(mut clause, node(mut r, .Plain, at, PRIMARY, move one), COMMA)
+            let _ = text(mut r, mut clause, .CloseParen)
+        }
+        kid(mut clause, block(mut r), COMMA)
+        kid(mut ps, node(mut r, .Plain, pos, PRIMARY, move clause), COMMA)
+    }
+    if text(mut r, mut ps, .KwFinally) { kid(mut ps, block(mut r), COMMA) }
+}
+
+/// Reads a statement into `out`, with the namespace export that may follow it.
+priv fn statement(mut r: Reader, mut out: Vec<Part>) {
+    let pos = start(mut r)
+    let k = kind(mut r)
+    let next = tok(mut r, 1)
+    let ps: Vec<Part> = []
+    match k {
+        .OpenBrace => { stmt(mut out, block(mut r)); return }
+        .Semicolon => { r.i += 1; ps.push(Part { op: .Semi, a: done(r), b: 0 }) }
+        .KwIf => {
+            any(mut r, mut ps, .Text)
+            condition(mut r, mut ps)
+            embedded(mut r, mut ps)
+            if text(mut r, mut ps, .KwElse) { embedded(mut r, mut ps) }
+        }
+        .KwFor => { for_statement(mut r, mut ps) }
+        .KwWhile | .KwWith => {
+            any(mut r, mut ps, .Text)
+            condition(mut r, mut ps)
+            embedded(mut r, mut ps)
+        }
+        .KwDo => {
+            any(mut r, mut ps, .Text)
+            embedded(mut r, mut ps)
+            let _ = text(mut r, mut ps, .KwWhile)
+            condition(mut r, mut ps)
+            semi(mut r, mut ps)
+        }
+        .KwSwitch => {
+            any(mut r, mut ps, .Text)
+            condition(mut r, mut ps)
+            kid(mut ps, case_block(mut r), COMMA)
+        }
+        .KwTry => { try_statement(mut r, mut ps) }
+        .KwReturn | .KwThrow => {
+            any(mut r, mut ps, .Text)
+            if !tok(mut r, 0).nl && !ends_expression(kind(mut r)) { kid(mut ps, expression(mut r), COMMA) }
+            semi(mut r, mut ps)
+        }
+        .KwBreak | .KwContinue | .KwDebugger => {
+            any(mut r, mut ps, .Text)
+            if !tok(mut r, 0).nl && kind(mut r).is_word() { kid(mut ps, leaf(mut r, .Leaf), COMMA) }
+            semi(mut r, mut ps)
+        }
+        _ => {
+            if starts_declaration(mut r) { declaration(mut r, pos, move ps, false, mut out); return }
+            if k.is_word() && next.kind == .Colon {
+                kid(mut ps, leaf(mut r, .Leaf), COMMA)
+                any(mut r, mut ps, .Text)
+                embedded(mut r, mut ps)
+            } else {
+                expression_statement(mut r, mut ps)
+                semi(mut r, mut ps)
+            }
+        }
+    }
+    stmt(mut out, node(mut r, .Plain, pos, PRIMARY, move ps))
+}
+
+priv fn starts_declaration(mut r: Reader) -> bool {
+    let next = tok(mut r, 1)
+    let named = next.kind.is_word() && !next.nl
+    match kind(mut r) {
+        .KwFunction | .KwClass | .At | .KwExport | .KwEnum => true,
+        .KwConst => true,
+        .KwAsync => next.kind == .KwFunction && !next.nl,
+        .KwImport => next.kind != .OpenParen && next.kind != .Dot,
+        .KwInterface | .KwAbstract | .KwDeclare => named,
+        .KwType => named && next.kind != .KwIn && next.kind != .KwInstanceOf && next.kind != .KwAs && next.kind != .KwSatisfies,
+        .KwNamespace => next.kind == .Identifier || (named && !next.kind.is_reserved()),
+        .KwModule => (next.kind == .Identifier || next.kind == .StringLiteral || (named && !next.kind.is_reserved())) && !next.nl,
+        .KwGlobal => next.kind == .OpenBrace,
+        _ => starts_variables(mut r),
+    }
+}
+/// Reads a declaration whose modifiers in `lead` start at `pos`.
+priv fn declaration(mut r: Reader, pos: u64, move lead: Vec<Part>, given: bool, mut out: Vec<Part>) {
+    let ps = lead
+    let exported = given
+    decorators(mut r, mut ps)
+    if kind(mut r) == .KwExport {
+        let next = peek(mut r, 1)
+        if next == .OpenBrace || next == .Asterisk || next == .Equals || next == .KwAs || next == .KwDefault
+            || (next == .KwType && (peek(mut r, 2) == .OpenBrace || peek(mut r, 2) == .Asterisk)) {
+            stmt(mut out, export_statement(mut r, pos, move ps))
+            return
+        }
+        any(mut r, mut ps, .Mark)
+        exported = true
+        decorators(mut r, mut ps)
+    }
+    let k = kind(mut r)
+    let n: u64 = 0
+    match k {
+        .KwDeclare => {
+            r.i += 1
+            let ignored: Vec<Part> = []
+            if kind(mut r) == .KwGlobal || starts_declaration(mut r) { declaration(mut r, pos, [], false, mut ignored) }
+            let valued = !ignored.is_empty() && has_value(r, ignored[0].a)
+            n = node(mut r, if valued { .Ambient } else { .Elided }, pos, PRIMARY, [])
+        }
+        .KwInterface => {
+            r.i += 2
+            if kind(mut r) == .LessThan { let _ = skip_type_parameters(mut r) }
+            if eat(mut r, .KwExtends) { while skip_type(mut r) && eat(mut r, .Comma) {} }
+            if kind(mut r) == .OpenBrace { let _ = skip_balanced(mut r) }
+            n = node(mut r, .Elided, pos, PRIMARY, [])
+        }
+        .KwType => {
+            r.i += 2
+            if kind(mut r) == .LessThan { let _ = skip_type_parameters(mut r) }
+            if eat(mut r, .Equals) { let _ = skip_type(mut r) }
+            let _ = eat(mut r, .Semicolon)
+            n = node(mut r, .Elided, pos, PRIMARY, [])
+        }
+        .KwEnum => { n = enumeration(mut r, pos, move ps) }
+        .KwConst => {
+            if peek(mut r, 1) == .KwEnum { r.i += 1; n = enumeration(mut r, pos, move ps); r.nodes[n].shape = .ConstEnum }
+            else { n = variable_statement(mut r, pos, move ps) }
+        }
+        .KwNamespace | .KwModule | .KwGlobal => {
+            if k != .KwGlobal { r.i += 1 }
+            n = module(mut r, pos, move ps)
+        }
+        .KwImport => { n = import_statement(mut r, pos, move ps) }
+        .KwFunction | .KwAsync => {
+            n = function(mut r, pos, move ps)
+            stmt(mut out, n)
+            if exported { export_tail(r, n, mut out) }
+            return
+        }
+        .KwClass | .KwAbstract | .At => {
+            n = class(mut r, pos, move ps)
+            stmt(mut out, n)
+            if exported { export_tail(r, n, mut out) }
+            return
+        }
+        _ => { n = variable_statement(mut r, pos, move ps) }
+    }
+    stmt(mut out, n)
+}
+/// Adds the assignment that exports `n` from a namespace. Its name is its first leaf.
+priv fn export_tail(r: Reader, n: u64, mut out: Vec<Part>) {
+    if is_erased(r.nodes[n].shape) { return }
+    for p in r.nodes[n].parts {
+        if p.op == .Kid && r.nodes[p.a].shape == .Leaf { out.push(Part { op: .Export, a: p.a, b: n }); return }
+        if p.op == .Text && r.src.byte(p.a) == '(' { return }
+    }
+}
+priv fn variable_statement(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    if !starts_variables(mut r) {
+        kid(mut ps, expression(mut r), COMMA)
+        semi(mut r, mut ps)
+        return node(mut r, .Plain, pos, PRIMARY, move ps)
+    }
+    kid(mut ps, variables(mut r), COMMA)
+    semi(mut r, mut ps)
+    node(mut r, .Variables, pos, PRIMARY, move ps)
+}
+priv fn enumeration(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    r.i += 1
+    kid(mut ps, leaf(mut r, .Leaf), COMMA)
+    let _ = eat(mut r, .OpenBrace)
+    while kind(mut r) != .CloseBrace && kind(mut r) != .EndOfFile {
+        let i = r.i
+        let at = start(mut r)
+        let one: Vec<Part> = []
+        kid(mut one, property_name(mut r), COMMA)
+        if eat(mut r, .Equals) { kid(mut one, assignment(mut r), SPREAD) }
+        kid(mut ps, node(mut r, .Plain, at, PRIMARY, move one), COMMA)
+        if !eat(mut r, .Comma) || r.i == i { break }
+    }
+    let _ = mark(mut r, mut ps, .CloseBrace)
+    node(mut r, .Enum, pos, PRIMARY, move ps)
+}
+/// Whether the statement `n` makes the namespace around it one with values.
+priv fn has_value(r: Reader, n: u64) -> bool {
+    match r.nodes[n].shape {
+        .Elided | .Import | .ConstEnum | .Exports => false,
+        .ImportEquals => r.nodes[n].parts[0].op == .Mark,
+        _ => true,
+    }
+}
+/// Reads a namespace from its name. A dotted name is a namespace in a namespace.
+priv fn module(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    kid(mut ps, leaf(mut r, .Leaf), COMMA)
+    if eat(mut r, .Dot) {
+        let at = start(mut r)
+        stmt(mut ps, module(mut r, at, []))
+        let end = done(r)
+        if end > 0 && r.src.byte(end - 1) == '}' { ps.push(Part { op: .Mark, a: end - 1, b: end }) }
+    } else if eat(mut r, .OpenBrace) {
+        statements(mut r, mut ps)
+        let _ = mark(mut r, mut ps, .CloseBrace)
+    } else { let _ = eat(mut r, .Semicolon) }
+    // A namespace without values isn't printed.
+    let shape: Shape = .Elided
+    for p in ps {
+        if p.op == .Stmt && has_value(r, p.a) { shape = .Module }
+    }
+    node(mut r, shape, pos, PRIMARY, move ps)
+}
+/// Reads the names in the braces of an import or export.
+priv fn specifiers(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    while kind(mut r) != .CloseBrace && kind(mut r) != .EndOfFile {
+        let i = r.i
+        let at = start(mut r)
+        let one: Vec<Part> = []
+        // `type` is a name in `type`, `type as x` and `type as as x`, but not in `type x` or `type as`.
+        let erased = false
+        if kind(mut r) == .KwType && (peek(mut r, 1).is_word() || peek(mut r, 1) == .StringLiteral) {
+            let (b, c) = (peek(mut r, 2), peek(mut r, 3))
+            erased = peek(mut r, 1) != .KwAs || !b.is_word() || (b == .KwAs && c.is_word())
+        }
+        if erased { r.i += 1 }
+        kid(mut one, leaf(mut r, .Leaf), COMMA)
+        if text(mut r, mut one, .KwAs) { kid(mut one, leaf(mut r, .Leaf), COMMA) }
+        kid(mut ps, node(mut r, if erased { .Elided } else { .Specifier }, at, PRIMARY, move one), COMMA)
+        if !comma(mut r, mut ps) || r.i == i { break }
+    }
+    let _ = text(mut r, mut ps, .CloseBrace)
+    node(mut r, .Optional, pos, PRIMARY, move ps)
+}
+/// Reads `* as name`.
+priv fn star(mut r: Reader) -> u64 {
+    let pos = start(mut r)
+    let ps: Vec<Part> = []
+    any(mut r, mut ps, .Text)
+    let _ = text(mut r, mut ps, .KwAs)
+    kid(mut ps, leaf(mut r, .Leaf), COMMA)
+    node(mut r, .Optional, pos, PRIMARY, move ps)
+}
+/// Reads a module specifier with its attributes and semicolon.
+priv fn module_specifier(mut r: Reader, mut ps: Vec<Part>) {
+    kid(mut ps, leaf(mut r, .Leaf), COMMA)
+    if kind(mut r) == .KwWith || (kind(mut r) == .KwAssert && !tok(mut r, 0).nl) {
+        let pos = start(mut r)
+        let one: Vec<Part> = []
+        any(mut r, mut one, .Text)
+        let _ = text(mut r, mut one, .OpenBrace)
+        while kind(mut r) != .CloseBrace && kind(mut r) != .EndOfFile {
+            let i = r.i
+            kid(mut one, property(mut r), COMMA)
+            if !comma(mut r, mut one) || r.i == i { break }
+        }
+        let _ = text(mut r, mut one, .CloseBrace)
+        kid(mut ps, node(mut r, .Plain, pos, PRIMARY, move one), COMMA)
+    }
+    semi(mut r, mut ps)
+}
+priv fn import_statement(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    any(mut r, mut ps, .Text)
+    let erased = kind(mut r) == .KwType && peek(mut r, 1) != .Comma && peek(mut r, 1) != .Equals && (peek(mut r, 1) != .KwFrom || peek(mut r, 2) == .KwFrom || peek(mut r, 2) == .Equals)
+    if erased { r.i += 1 }
+    let shape: Shape = if erased { .Elided } else { .Import }
+    if kind(mut r) == .StringLiteral {
+        module_specifier(mut r, mut ps)
+        return node(mut r, shape, pos, PRIMARY, move ps)
+    }
+    if kind(mut r).is_word() && peek(mut r, 1) == .Equals {
+        kid(mut ps, leaf(mut r, .Leaf), COMMA)
+        any(mut r, mut ps, .Text)
+        kid(mut ps, expression(mut r), COMMA)
+        semi(mut r, mut ps)
+        return node(mut r, if erased { .Elided } else { .ImportEquals }, pos, PRIMARY, move ps)
+    }
+    let at = start(mut r)
+    let clause: Vec<Part> = []
+    if (kind(mut r) == .KwDefer && peek(mut r, 1) == .Asterisk) || (kind(mut r) == .KwSource && peek(mut r, 1).is_word() && (peek(mut r, 1) != .KwFrom || peek(mut r, 2) == .KwFrom)) { any(mut r, mut clause, .Text) }
+    if kind(mut r).is_word() {
+        let from = start(mut r)
+        let one: Vec<Part> = []
+        kid(mut one, leaf(mut r, .Leaf), COMMA)
+        kid(mut clause, node(mut r, .Specifier, from, PRIMARY, move one), COMMA)
+        let _ = comma(mut r, mut clause)
+    }
+    if kind(mut r) == .Asterisk { kid(mut clause, star(mut r), COMMA) }
+    else if kind(mut r) == .OpenBrace { kid(mut clause, specifiers(mut r), COMMA) }
+    kid(mut ps, node(mut r, .Plain, at, PRIMARY, move clause), COMMA)
+    let _ = text(mut r, mut ps, .KwFrom)
+    module_specifier(mut r, mut ps)
+    node(mut r, shape, pos, PRIMARY, move ps)
+}
+/// Reads an `export` that isn't a modifier, or that comes with `default`.
+priv fn export_statement(mut r: Reader, pos: u64, move lead: Vec<Part>) -> u64 {
+    let ps = lead
+    let t = tok(mut r, 0)
+    r.i += 1
+    let erased = eat(mut r, .KwType)
+    let k = kind(mut r)
+    if k == .KwDefault {
+        let d = tok(mut r, 0)
+        r.i += 1
+        let next = tok(mut r, 1)
+        let declares = match kind(mut r) {
+            .KwFunction | .KwClass | .At => true,
+            .KwAsync => next.kind == .KwFunction && !next.nl,
+            .KwAbstract => next.kind == .KwClass,
+            .KwInterface => next.kind.is_word() && !next.nl,
+            _ => false,
+        }
+        let op: Op = if declares { .Mark } else { .Text }
+        ps.push(Part { op, a: t.start, b: t.end })
+        ps.push(Part { op, a: d.start, b: d.end })
+        if declares {
+            if kind(mut r) == .KwInterface { let ignored: Vec<Part> = []; statement(mut r, mut ignored); return node(mut r, .Elided, pos, PRIMARY, []) }
+            return if kind(mut r) == .KwFunction || kind(mut r) == .KwAsync { function(mut r, pos, move ps) } else { class(mut r, pos, move ps) }
+        }
+        let e = assignment(mut r)
+        kid(mut ps, e, if r.nodes[leftmost(r, e)].shape == .Function { PARENTHESES } else { ASSIGNMENT })
+        semi(mut r, mut ps)
+        return node(mut r, .Optional, pos, PRIMARY, move ps)
+    }
+    ps.push(Part { op: .Text, a: t.start, b: t.end })
+    if k == .Equals {
+        any(mut r, mut ps, .Text)
+        kid(mut ps, expression(mut r), ASSIGNMENT)
+        semi(mut r, mut ps)
+        return node(mut r, .Optional, pos, PRIMARY, move ps)
+    }
+    if k == .KwAs {
+        r.i += 3
+        let _ = eat(mut r, .Semicolon)
+        return node(mut r, .Elided, pos, PRIMARY, [])
+    }
+    if k == .Asterisk {
+        if peek(mut r, 1) == .KwAs { kid(mut ps, star(mut r), COMMA) } else { any(mut r, mut ps, .Text) }
+    } else if k == .OpenBrace { kid(mut ps, specifiers(mut r), COMMA) }
+    if text(mut r, mut ps, .KwFrom) { module_specifier(mut r, mut ps) } else { semi(mut r, mut ps) }
+    node(mut r, if erased { .Elided } else { .Exports }, pos, PRIMARY, move ps)
+}

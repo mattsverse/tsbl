@@ -1,0 +1,545 @@
+/// Writes object rest and spread as `__rest` and `Object.assign`, ported from upstream's
+/// `estransforms/objectrestspread.go` and `transformers/destructuring.go`. It's a pass of `Tx.downlevel`.
+///
+/// Patterns are only taken apart as far as a rest property needs: `let { a, ...b } = c` becomes
+/// `let { a } = c, b = __rest(c, ["a"])`.
+namespace tsbl.emit
+
+/// There is an object rest or spread somewhere inside.
+const DOTS_INSIDE: u32 = 1
+/// There is one that no function or object literal in between takes care of.
+const DOTS_OBJECT: u32 = 2
+/// There is any `...`. Like in upstream, a default value with `[...a]` counts for the pattern around it too.
+const DOTS_ANY: u32 = 4
+const DOTS_UNKNOWN: u32 = 8
+
+struct Spread {
+    /// By node: what it contains, or 0 once it was visited.
+    dots: Vec<u32> = []
+    /// The variables being visited are exported, so temporary ones can't be declared among them.
+    exported: bool = false
+}
+
+/// What a pattern becomes: assignments in `exprs`, or declarations in `vars`.
+struct Flat {
+    declares: bool
+    /// Takes all patterns apart, not just those with an object rest.
+    whole: bool = false
+    /// Assigns temporary variables in `exprs` and declares them elsewhere.
+    hoists: bool = false
+    /// A variable stands for an earlier array element, so later ones with side effects have to wait too.
+    delayed: bool = false
+    exprs: Vec<u32> = []
+    vars: Vec<u32> = []
+}
+
+/// An element of a declared or assigned pattern. Absent parts are 0.
+@derive(Copy)
+struct Piece { target: u32, default: u32 = 0, key: u32 = 0, rest: bool = false }
+
+fn Tx.rewrite_spread(mut x: Tx, mut s: Down, l: u32) {
+    let found: u32 = 0
+    for n in x.t.items(l) { found = found | x.note_dots(mut s, n) }
+    if found & DOTS_INSIDE == 0 { return }
+    x.down_list(mut s, 0, l)
+    x.declare_temps(mut s, l)
+}
+
+// What nodes contain
+
+/// Notes what `n` contains, and returns what of that the node around it sees.
+fn Tx.note_dots(x: Tx, mut s: Down, n: u32) -> u32 {
+    if n == 0 || x.t.kind(n) == .NotEmitted { return 0 }
+    let i = n.to_u64()
+    let kind = x.t.kind(n)
+    while s.spread.dots.len() < x.t.nodes.len() { s.spread.dots.push(DOTS_UNKNOWN) }
+    if s.spread.dots[i] == DOTS_UNKNOWN {
+        let r: u32 = 0
+        for part in [x.t.at(n).a, x.t.at(n).b, x.t.at(n).c, x.t.at(n).d, x.t.at(n).e] { r = r | x.note_dots(mut s, part) }
+        for l in [x.t.at(n).mods, x.t.at(n).params, x.t.at(n).list] {
+            for item in x.t.items(l) {
+                let inner = x.note_dots(mut s, item)
+                if kind == .ObjectPattern && inner & DOTS_ANY != 0 { inner = DOTS_INSIDE | DOTS_OBJECT }
+                if kind == .ArrayPattern { inner = without(inner, DOTS_ANY) }
+                r = r | inner
+            }
+        }
+        if kind == .SpreadAssign { r = r | DOTS_INSIDE | DOTS_OBJECT }
+        if kind == .Spread || (kind == .BindingElement && x.t.at(n).b != 0) { r = r | DOTS_ANY }
+        if x.is_assignment(n) && x.has_object_rest(mut s, x.t.at(n).a) { r = r | DOTS_OBJECT }
+        s.spread.dots[i] = r
+    }
+    match kind {
+        .ObjectLit | .VarDeclList | .CatchClause | .FunctionDecl | .FunctionExpr | .ArrowFn | .Method | .Constructor | .GetAccessor | .SetAccessor => without(s.spread.dots[i], DOTS_OBJECT),
+        .ObjectPattern | .ArrayPattern => without(s.spread.dots[i], DOTS_ANY),
+        _ => s.spread.dots[i],
+    }
+}
+fn without(flags: u32, flag: u32) -> u32 { flags & (0xFFFFFFFF ^ flag) }
+/// Whether `n` itself contains one of `wanted`.
+fn Tx.has_dots(x: Tx, mut s: Down, n: u32, wanted: u32) -> bool {
+    let _ = x.note_dots(mut s, n)
+    n != 0 && x.t.kind(n) != .NotEmitted && s.spread.dots[n.to_u64()] & wanted != 0
+}
+/// Whether the target of an assignment is a pattern with an object rest, which can be in a nested one.
+fn Tx.has_object_rest(x: Tx, mut s: Down, n: u32) -> bool {
+    if !(x.t.kind(n) is .ObjectLit | .ArrayLit) { return false }
+    if x.has_dots(mut s, n, DOTS_OBJECT) { return true }
+    if !x.has_dots(mut s, n, DOTS_INSIDE) { return false }
+    for e in x.t.items(x.t.at(n).list) { if x.has_object_rest(mut s, x.piece(e).target) { return true } }
+    false
+}
+
+// Visiting
+
+/// Visits `n`. Nothing reads its value if `unused`.
+fn Tx.spread(mut x: Tx, mut s: Down, n: u32, unused: bool) -> u32 {
+    if !x.has_dots(mut s, n, DOTS_INSIDE) { return n }
+    let own = s.spread.dots[n.to_u64()]
+    // Parts of a pattern can come by again in the pattern that is made of them.
+    s.spread.dots[n.to_u64()] = 0
+    match x.t.kind(n) {
+        .ObjectLit => if own & DOTS_OBJECT != 0 { return x.spread_object(mut s, n) },
+        .Binary => {
+            if x.is_assignment(n) && x.has_object_rest(mut s, x.t.at(n).a) { return x.spread_assignment(mut s, n, unused) }
+            if x.t.at(n).op == .Comma {
+                x.spread_a(mut s, n, true)
+                let old = x.t.at(n).c
+                let new = x.spread(mut s, old, unused)
+                x.t.nodes[n.to_u64()].c = new
+                x.note(n, old, new)
+                return n
+            }
+        }
+        .ExprStmt => { x.spread_a(mut s, n, true); return n }
+        .Paren => { x.spread_a(mut s, n, unused); return n }
+        .VariableStmt => {
+            let outer = std.mem.replace(mut s.spread.exported, x.t.modified(n, .KwExport))
+            x.down_children(mut s, n)
+            s.spread.exported = outer
+            return n
+        }
+        .VarDeclList => { x.spread_variables(mut s, n); return n }
+        .CatchClause => if x.has_dots(mut s, x.pattern_of(x.t.at(n).a), DOTS_OBJECT) { x.spread_catch(mut s, n); return n },
+        .ForOf => if x.has_dots(mut s, x.t.at(n).a, DOTS_OBJECT) || x.has_object_rest(mut s, x.t.at(n).a) {
+            if x.t.kind(x.t.at(n).a) is .VarDeclList | .ObjectLit | .ArrayLit { x.spread_loop(mut s, n); return n }
+        },
+        .FunctionDecl | .FunctionExpr | .ArrowFn | .Method | .Constructor | .GetAccessor | .SetAccessor => { x.spread_function(mut s, n); return n }
+        .StaticBlock => { x.down_function(mut s, n); return n }
+        .Property => { x.down_property(mut s, n); return n }
+        _ => {}
+    }
+    x.down_children(mut s, n)
+    n
+}
+fn Tx.spread_a(mut x: Tx, mut s: Down, n: u32, unused: bool) {
+    let old = x.t.at(n).a
+    let new = x.spread(mut s, old, unused)
+    x.t.nodes[n.to_u64()].a = new
+    x.note(n, old, new)
+}
+/// The pattern that the variable `v` declares, or 0.
+fn Tx.pattern_of(x: Tx, v: u32) -> u32 { if x.t.kind(x.t.at(v).a) is .ObjectPattern | .ArrayPattern { x.t.at(v).a } else { 0 } }
+fn Tx.is_assignment(x: Tx, n: u32) -> bool { x.t.kind(n) == .Binary && x.t.at(n).op == .Eq }
+
+/// `{ a, ...b, c }` becomes `Object.assign(Object.assign({ a }, b), { c })`. Every call has two arguments, because
+/// evaluating the next one can change what was copied.
+fn Tx.spread_object(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    let objects: Vec<u32> = []
+    let chunk: Vec<u32> = []
+    for e in x.t.items(x.t.at(n).list).to_vec() {
+        let kind = x.t.kind(e)
+        if kind == .SpreadAssign {
+            if !chunk.is_empty() { objects.push(x.object(std.mem.replace(mut chunk, []))) }
+            objects.push(x.spread(mut s, x.t.at(e).a, false))
+        } else if kind == .PropAssign {
+            let c = x.spread(mut s, x.t.at(e).c, false)
+            chunk.push(x.make(Node { kind, a: x.t.at(e).a, c }, 0))
+        } else { chunk.push(x.spread(mut s, e, false)) }
+    }
+    if !chunk.is_empty() { objects.push(x.object(move chunk)) }
+    if x.t.kind(objects[0]) != .ObjectLit { let empty = x.object([]); objects = prepend(empty, objects) }
+    if objects.len() == 1 { return x.object_call("Object", "assign", move objects) }
+    let r = objects[0]
+    for i in 1..objects.len() { r = x.object_call("Object", "assign", [r, objects[i]]) }
+    r
+}
+fn Tx.spread_variables(mut x: Tx, mut s: Down, n: u32) {
+    let hoists = std.mem.replace(mut s.spread.exported, false)
+    let l = x.t.at(n).list
+    let out: Vec<u32> = []
+    for v in x.t.items(l).to_vec() {
+        if x.pattern_of(v) != 0 && x.has_dots(mut s, v, DOTS_OBJECT) {
+            for made in x.declarations(mut s, v, 0, Flat { declares: true, hoists }, false) { out.push(made) }
+            x.t.flag(n, UPDATED)
+        } else {
+            let new = x.spread(mut s, v, false)
+            x.note(n, v, new)
+            out.push(new)
+        }
+    }
+    x.set_items(l, move out)
+    s.spread.exported = hoists
+}
+/// `catch ({ a, ...b }) { }` becomes `catch (_a) { var { a } = _a, b = __rest(_a, ["a"]); }`.
+fn Tx.spread_catch(mut x: Tx, mut s: Down, n: u32) {
+    let v = x.t.at(n).a
+    let b = x.t.at(n).b
+    let name = x.placeholder(mut s)
+    let whole = x.copy_of(v)
+    x.t.nodes[whole.to_u64()].c = name
+    let vars = x.declarations(mut s, whole, 0, Flat { declares: true }, false)
+    x.t.nodes[v.to_u64()].a = name
+    x.t.flag(v, UPDATED)
+    let _ = x.spread(mut s, b, false)
+    if !vars.is_empty() {
+        let first = x.var_stmt(move vars, .KwVar, 0)
+        let list = x.t.at(b).list
+        x.set_items(list, prepend(first, x.t.items(list).to_vec()))
+        x.t.flag(b, UPDATED)
+    }
+    x.t.flag(n, UPDATED)
+}
+/// `for (const { ...a } of b) c;` becomes `for (let _a of b) { const a = __rest(_a, []); c; }`.
+fn Tx.spread_loop(mut x: Tx, mut s: Down, n: u32) {
+    let (a, b, body) = (x.t.at(n).a, x.t.at(n).b, x.t.at(n).c)
+    let item = x.placeholder(mut s)
+    let bind: u32 = 0
+    if x.t.kind(a) == .VarDeclList {
+        let v = x.copy_of(x.t.items(x.t.at(a).list)[0])
+        x.t.nodes[v.to_u64()].c = item
+        let list = x.make_list([v])
+        let vars = x.make(Node { kind: .VarDeclList, op: x.t.at(a).op, list }, 0)
+        let _ = x.settle(vars, a)
+        bind = x.make(Node { kind: .VariableStmt, a: vars }, 0)
+    } else {
+        let e = x.binary(a, .Eq, item, 0)
+        let _ = x.settle(e, a)
+        bind = x.make(Node { kind: .ExprStmt, a: e }, 0)
+    }
+    let _ = x.settle(bind, a)
+    let out: Vec<u32> = [x.spread(mut s, bind, false)]
+    let place = List { pos: x.t.at(body).pos, end: x.t.at(body).end }
+    if x.t.kind(body) == .Block {
+        let list = x.t.lists[x.t.at(body).list.to_u64()]
+        place = List { pos: list.pos, end: list.end }
+        for e in x.t.items(x.t.at(body).list).to_vec() { out.push(x.loop_statement(mut s, e)) }
+    } else { out.push(x.loop_statement(mut s, body)) }
+    let v = x.make(Node { kind: .VarDecl, a: item }, 0)
+    let list = x.make_list([v])
+    let vars = x.make(Node { kind: .VarDeclList, op: .KwLet, list }, 0)
+    x.t.nodes[n.to_u64()].a = x.settle(vars, a)
+    x.t.nodes[n.to_u64()].b = x.spread(mut s, b, false)
+    place.nodes = move out
+    let all = x.t.add_list(move place)
+    let block = x.make(Node { kind: .Block, list: all, flags: MULTILINE }, 0)
+    x.t.nodes[n.to_u64()].c = x.settle(block, body)
+    x.t.flag(n, UPDATED)
+}
+/// Visits a statement of a rewritten loop. Upstream only visits the parts of these, so the value of an assignment
+/// counts as used. It does the same for loops and functions, which then become invalid code: they are visited here.
+fn Tx.loop_statement(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    if x.t.kind(n) != .ExprStmt { return x.spread(mut s, n, false) }
+    x.spread_a(mut s, n, false)
+    n
+}
+fn Tx.spread_assignment(mut x: Tx, mut s: Down, n: u32, unused: bool) -> u32 {
+    let f = Flat { declares: false, hoists: true }
+    let like = n
+    let value = x.spread(mut s, x.t.at(n).c, false)
+    if (x.t.kind(value) == .Identifier && x.part_names(n, name_of(x.t, value))) || x.part_computes(n) { value = x.keep(mut s, mut f, value, false, like) }
+    else if !unused { value = x.keep(mut s, mut f, value, true, like) }
+    else if x.t.at(n).pos < 0 { like = value }
+    x.take(mut s, mut f, n, value, like, true)
+    if !unused { f.exprs.push(value) }
+    x.inline(f.exprs)
+}
+
+// Functions
+
+/// Visits a function. A parameter with an object rest gets a plain name, and the body starts by taking it apart.
+/// The parameters behind it are evaluated there too, to keep the order.
+fn Tx.spread_function(mut x: Tx, mut s: Down, n: u32) {
+    if x.t.at(n).mods != 0 { x.down_list(mut s, n, x.t.at(n).mods) }
+    x.down_a(mut s, n)
+    let moved: Vec<u32> = []
+    for q in x.t.items(x.t.at(n).params).to_vec() {
+        let first = moved.is_empty()
+        if first && !x.has_dots(mut s, q, DOTS_OBJECT) {
+            let _ = x.spread(mut s, q, false)
+            if x.t.has(q, UPDATED) { x.t.flag(n, UPDATED) }
+            continue
+        }
+        moved.push(x.copy_of(q))
+        let c = if first { x.spread(mut s, x.t.at(q).c, false) } else { 0 }
+        if first || x.pattern_of(q) != 0 { let name = x.placeholder(mut s); x.t.nodes[q.to_u64()].a = name }
+        x.t.nodes[q.to_u64()].c = c
+        x.t.nodes[q.to_u64()].mods = 0
+        x.t.flag(q, UPDATED)
+        x.t.flag(n, UPDATED)
+    }
+    let outer = std.mem.replace(mut s.vars, [])
+    x.down_c(mut s, n)
+    let vars = std.mem.replace(mut s.vars, [])
+    let made: Vec<u32> = []
+    let params = x.t.items(x.t.at(n).params).to_vec()
+    for i in 0..moved.len() { x.move_param(mut s, moved[i], x.t.at(params[params.len() - moved.len() + i]).a, i == 0, mut made) }
+    let later = std.mem.replace(mut s.vars, move outer)
+    let start: Vec<u32> = []
+    if !later.is_empty() { start.push(x.temps_stmt(later)) }
+    if !vars.is_empty() { start.push(x.temps_stmt(vars)) }
+    for e in made { x.t.flag(e, PROLOGUE); start.push(e) }
+    x.start_body(n, start)
+}
+/// Pushes the statement that does what the parameter `q` did, now that it's called `name`.
+fn Tx.move_param(mut x: Tx, mut s: Down, q: u32, name: u32, first: bool, mut out: Vec<u32>) {
+    let pattern = x.pattern_of(q)
+    if first || (pattern != 0 && x.t.count(x.t.at(pattern).list) > 0) {
+        let vars = x.declarations(mut s, q, name, Flat { declares: true, whole: !first }, first)
+        if !vars.is_empty() { out.push(x.var_stmt(move vars, .KwVar, 0)) }
+        return
+    }
+    if x.t.at(q).c == 0 { return }
+    let c = x.spread(mut s, x.t.at(q).c, false)
+    if pattern != 0 {
+        let e = x.binary(name, .Eq, c, 0)
+        out.push(x.expr_stmt(e, 0))
+        return
+    }
+    x.t.nodes[q.to_u64()].c = c
+    x.move_default(q, 0, mut out)
+    let check = out[out.len() - 1]
+    x.t.flag(check, NEW_LINE)
+    x.place(check, x.t.at(q).pos, -1)
+    x.place(x.t.at(x.t.at(check).a).a, -1, -1)
+}
+/// Puts `start` in front of the statements of the function `n`, behind what earlier passes put there. An expression
+/// becomes a block.
+fn Tx.start_body(mut x: Tx, n: u32, start: Vec<u32>) {
+    let c = x.t.at(n).c
+    if start.is_empty() || c == 0 { return }
+    let out: Vec<u32> = []
+    if x.t.kind(c) == .Block {
+        let l = x.t.at(c).list
+        let old = x.t.items(l).to_vec()
+        let i: u64 = 0
+        while i < old.len() && x.is_directive(old[i]) { out.push(old[i]); i += 1 }
+        while i < old.len() && x.t.has(old[i], HOISTED | PROLOGUE) { out.push(old[i]); i += 1 }
+        for e in start { out.push(e) }
+        for k in i..old.len() { out.push(old[k]) }
+        x.set_items(l, move out)
+        x.t.flag(c, UPDATED)
+    } else {
+        for e in start { out.push(e) }
+        let back = x.make(Node { kind: .Return, a: c }, 0)
+        out.push(x.settle(back, c))
+        let list = x.t.add_list(List { pos: x.t.at(c).pos, end: x.t.at(c).end, nodes: move out })
+        x.t.nodes[n.to_u64()].c = x.make(Node { kind: .Block, list, flags: MULTILINE }, 0)
+    }
+    x.t.flag(n, UPDATED)
+}
+
+// Taking patterns apart
+
+fn Tx.piece(x: Tx, e: u32) -> Piece {
+    let node = x.t.at(e)
+    match node.kind {
+        .BindingElement => Piece { target: node.a, default: node.c, key: x.written_key(if node.d != 0 { node.d } else { node.a }), rest: node.b != 0 },
+        .VarDecl | .Param => Piece { target: node.a, default: node.c },
+        .PropAssign => { let inner = x.piece(node.c); Piece { target: inner.target, default: inner.default, key: x.written_key(node.a) } }
+        .ShorthandAssign => Piece { target: node.a, default: node.c, key: node.a },
+        .SpreadAssign => Piece { target: x.piece(node.a).target, rest: true },
+        .Spread => { let inner = x.piece(node.a); Piece { target: inner.target, default: inner.default, rest: true } }
+        .Binary => if node.op == .Eq { Piece { target: x.piece(node.a).target, default: node.c } } else { Piece { target: e } },
+        _ => Piece { target: e },
+    }
+}
+/// The name of a property, or the literal in `["a"]`.
+fn Tx.written_key(x: Tx, key: u32) -> u32 {
+    if x.t.kind(key) == .ComputedName && x.t.kind(x.t.at(key).a) is .String | .NoSubst | .Number { x.t.at(key).a } else { key }
+}
+fn Tx.is_pattern(x: Tx, n: u32) -> bool { x.t.kind(n) is .ObjectPattern | .ArrayPattern | .ObjectLit | .ArrayLit }
+/// Whether the element `e` gives the variable `name` a value.
+fn Tx.part_names(x: Tx, e: u32, name: str) -> bool {
+    let target = x.piece(e).target
+    if !x.is_pattern(target) { return x.t.kind(target) == .Identifier && name_of(x.t, target) == name }
+    for inner in x.t.items(x.t.at(target).list) { if x.part_names(inner, name) { return true } }
+    false
+}
+/// Whether reading the element `e` runs the expression of a computed name.
+fn Tx.part_computes(x: Tx, e: u32) -> bool {
+    let p = x.piece(e)
+    if x.t.kind(p.key) == .ComputedName && !(x.t.kind(x.t.at(p.key).a) is .BigInt | .Regex) { return true }
+    if !x.is_pattern(p.target) { return false }
+    for inner in x.t.items(x.t.at(p.target).list) { if x.part_computes(inner) { return true } }
+    false
+}
+/// Whether nothing notices when the array element `e` is assigned.
+fn Tx.is_plain_part(x: Tx, e: u32) -> bool {
+    let p = x.piece(e)
+    if p.target == 0 || x.t.kind(p.target) == .Omitted { return true }
+    if x.t.kind(p.key) == .ComputedName || (p.default != 0 && !x.is_constant(p.default)) { return false }
+    if !x.is_pattern(p.target) { return x.t.kind(p.target) == .Identifier }
+    for inner in x.t.items(x.t.at(p.target).list) { if !x.is_plain_part(inner) { return false } }
+    true
+}
+
+/// The declarations that replace the variable or parameter `e`, which gets `value` if that's not 0. Its default value
+/// is ignored if it `has_value`.
+fn Tx.declarations(mut x: Tx, mut s: Down, e: u32, value: u32, move f: Flat, has_value: bool) -> Vec<u32> {
+    let c = x.t.at(e).c
+    if x.t.kind(e) == .VarDecl && c != 0 && ((x.t.kind(c) == .Identifier && x.part_names(e, name_of(x.t, c))) || x.part_computes(e)) {
+        let from = x.spread(mut s, c, false)
+        let held = x.keep(mut s, mut f, from, false, c)
+        x.t.nodes[e.to_u64()].c = held
+    }
+    x.take(mut s, mut f, e, value, e, has_value)
+    if !f.exprs.is_empty() {
+        let a = x.placeholder(mut s)
+        let last = x.inline(f.exprs)
+        let v = x.make(Node { kind: .VarDecl, a, c: last }, 0)
+        // Upstream gives it the start of the file.
+        x.place(v, 0, 0)
+        f.vars.push(v)
+    }
+    let Flat { vars, .. } = move f
+    vars
+}
+/// Gives `target` a value, in the place of `like`. `from` is the element or pattern it comes from, or 0.
+fn Tx.give(mut x: Tx, mut s: Down, mut f: Flat, target: u32, value: u32, like: u32, from: u32) {
+    if !f.declares {
+        let a = x.spread(mut s, target, false)
+        let e = x.binary(a, .Eq, value, 0)
+        // What an earlier pass made of a declaration has its place on the side.
+        if x.out.places.lookup(from) is .Some(place) { x.out.places.insert(e, place) }
+        f.exprs.push(x.settle(e, like))
+        return
+    }
+    let c = value
+    if !f.exprs.is_empty() {
+        f.exprs.push(c)
+        c = x.inline(std.mem.replace(mut f.exprs, []))
+    }
+    let v = x.make(Node { kind: .VarDecl, a: target, c }, 0)
+    f.vars.push(x.settle(v, like))
+}
+/// Keeps `value` in a temporary variable, unless it's already a variable and `reuse` allows that.
+fn Tx.keep(mut x: Tx, mut s: Down, mut f: Flat, value: u32, reuse: bool, like: u32) -> u32 {
+    if reuse && x.t.kind(value) == .Identifier { return value }
+    let id = x.placeholder(mut s)
+    if f.hoists {
+        s.vars.push(id)
+        let e = x.binary(id, .Eq, value, 0)
+        f.exprs.push(x.settle(e, like))
+    } else { x.give(mut s, mut f, id, value, like, 0) }
+    id
+}
+/// Takes the element `e` apart, reading from `value` if that's not 0.
+fn Tx.take(mut x: Tx, mut s: Down, mut f: Flat, e: u32, value: u32, like: u32, has_value: bool) {
+    let p = x.piece(e)
+    if p.target == 0 { return }
+    let from = value
+    if !has_value {
+        let c = x.spread(mut s, p.default, false)
+        if c != 0 && from != 0 {
+            from = x.keep(mut s, mut f, from, true, like)
+            from = x.or_default(from, c)
+            if x.is_pattern(p.target) && !x.is_copiable(c) { from = x.keep(mut s, mut f, from, true, like) }
+        } else if c != 0 { from = c }
+        else if from == 0 { from = x.nothing() }
+    }
+    match x.t.kind(p.target) {
+        .ObjectPattern | .ObjectLit => x.take_object(mut s, mut f, e, p.target, from, like),
+        .ArrayPattern | .ArrayLit => x.take_array(mut s, mut f, e, p.target, from, like),
+        _ => x.give(mut s, mut f, p.target, from, like, e),
+    }
+}
+/// An empty declared pattern still reads its value once.
+fn Tx.can_reuse(x: Tx, parent: u32, count: u64) -> bool { count > 0 || !(x.t.kind(parent) is .VarDecl | .Param | .BindingElement) }
+fn Tx.take_object(mut x: Tx, mut s: Down, mut f: Flat, parent: u32, pattern: u32, value: u32, like: u32) {
+    let list = x.t.items(x.t.at(pattern).list).to_vec()
+    let from = value
+    if list.len() != 1 { from = x.keep(mut s, mut f, from, x.can_reuse(parent, list.len()), like) }
+    let same: Vec<u32> = []
+    let keys: Vec<u32> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        let p = x.piece(e)
+        let kind = x.t.kind(p.key)
+        if p.rest {
+            // It's an error, but upstream still leaves out a property with the name of the variable.
+            if i + 1 < list.len() { if kind == .Identifier { keys.push(x.plain_key(p.key)) }; continue }
+            x.give_object(mut s, mut f, mut same, from, like, pattern)
+            let rest = x.rest_of(from, keys)
+            let _ = x.settle(x.t.items(x.t.at(rest).list)[1], pattern)
+            x.take(mut s, mut f, e, rest, e, false)
+            continue
+        }
+        if !f.whole && kind != .ComputedName && !x.has_dots(mut s, e, DOTS_ANY | DOTS_OBJECT) && !x.has_dots(mut s, p.target, DOTS_ANY | DOTS_OBJECT) {
+            keys.push(x.plain_key(p.key))
+            same.push(x.spread(mut s, e, false))
+            continue
+        }
+        x.give_object(mut s, mut f, mut same, from, like, pattern)
+        let part: u32 = 0
+        if kind == .ComputedName {
+            let key = x.spread(mut s, x.t.at(p.key).a, false)
+            key = x.keep(mut s, mut f, key, false, p.key)
+            keys.push(key)
+            part = x.make(Node { kind: .ElemAccess, a: from, c: key }, 0)
+        } else {
+            keys.push(x.plain_key(p.key))
+            part = if kind is .String | .NoSubst | .Number | .BigInt { x.make(Node { kind: .ElemAccess, a: from, c: p.key }, 0) } else { x.access(from, name_of(x.t, p.key), 0) }
+        }
+        x.take(mut s, mut f, e, part, e, false)
+    }
+    x.give_object(mut s, mut f, mut same, from, like, pattern)
+}
+/// A property name for `Tx.rest_of`, which takes made identifiers for variables.
+fn Tx.plain_key(mut x: Tx, key: u32) -> u32 { if x.t.kind(key) == .Identifier && x.t.has(key, GENERATED) { x.text(name_of(x.t, key)) } else { key } }
+/// Reads the collected elements that need no rewriting with a pattern of their own.
+fn Tx.give_object(mut x: Tx, mut s: Down, mut f: Flat, mut same: Vec<u32>, value: u32, like: u32, pattern: u32) {
+    if same.is_empty() { return }
+    let list = x.make_list(std.mem.replace(mut same, []))
+    let target = x.make(Node { kind: if f.declares { .ObjectPattern } else { .ObjectLit }, list }, 0)
+    x.give(mut s, mut f, target, value, like, pattern)
+}
+fn Tx.take_array(mut x: Tx, mut s: Down, mut f: Flat, parent: u32, pattern: u32, value: u32, like: u32) {
+    let list = x.t.items(x.t.at(pattern).list).to_vec()
+    let holes = true
+    for e in list { if x.t.kind(e) != .Omitted { holes = false } }
+    let from = value
+    if holes || (list.len() != 1 && f.whole) { from = x.keep(mut s, mut f, from, x.can_reuse(parent, list.len()), like) }
+    if f.whole {
+        for i in 0..list.len() {
+            let e = list[i]
+            let rest = x.piece(e).rest
+            if x.t.kind(e) == .Omitted || (rest && i + 1 < list.len()) { continue }
+            let args: Vec<u32> = if rest && i == 0 { [] } else { [x.constant(number(i.to_f64()))] }
+            let part = if rest { x.method_call(from, "slice", move args) } else { x.make(Node { kind: .ElemAccess, a: from, c: args[0] }, 0) }
+            x.take(mut s, mut f, e, part, e, false)
+        }
+        return
+    }
+    if list.is_empty() { return }
+    let same: Vec<u32> = []
+    let ids: Vec<u32> = []
+    let later: Vec<u32> = []
+    for e in list {
+        if !x.has_dots(mut s, e, DOTS_OBJECT) && (!f.delayed || x.is_plain_part(e)) {
+            // Upstream forgets to visit elements of declared patterns.
+            same.push(if f.declares { x.spread(mut s, e, false) } else { e })
+            continue
+        }
+        f.delayed = true
+        let id = x.placeholder(mut s)
+        if f.hoists { s.vars.push(id) }
+        ids.push(id)
+        later.push(e)
+        same.push(if f.declares { x.make(Node { kind: .BindingElement, a: id }, 0) } else { id })
+    }
+    let items = x.make_list(move same)
+    let target = x.make(Node { kind: if f.declares { .ArrayPattern } else { .ArrayLit }, list: items }, 0)
+    x.give(mut s, mut f, target, from, like, pattern)
+    for i in 0..ids.len() { x.take(mut s, mut f, later[i], ids[i], later[i], false) }
+}

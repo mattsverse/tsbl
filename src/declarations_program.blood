@@ -1,0 +1,932 @@
+/// Declaration files for a whole program. All files share one symbol table: imports lead to the
+/// declarations they name, and types are printed as the importing file can write them.
+namespace tsbl.declarations
+
+/// A file of the program and what printing it needs.
+struct Unit {
+    path: str
+    /// Its index in the program, which is also its index in the layout.
+    place: u64
+    /// Specifiers this file imports and the units they resolve to.
+    links: Map<str, u64>
+    /// Imports, by the start of their specifier in the file, that don't lead where `links` says.
+    /// The value is no unit if they lead nowhere.
+    overrides: Map<u64, u64>
+    esm: bool = false
+    /// The symbol that stands for the module.
+    symbol: u64 = 0
+    source: SourceFile
+}
+
+/// The declarations of a file, and the problems that writing them brings up.
+/// `marks` tells where the parts of the text come from, if `Options.maps` asks for it.
+pub struct Written { pub text: str = "", pub issues: Vec<tsbl.modules.Issue> = [], pub marks: Vec<tsbl.emit.Mark> = [] }
+
+/// The declaration file of every file in `files`, in the same order. Declaration files and JSON are
+/// only read for their types, so their entry is empty. `File.links` says where imports lead, and
+/// `File.path` whether a source is JSX or JavaScript. `layout` tells how files can name each other. An inferred type
+/// that no import can name from outside the project is an issue.
+pub fn emit_portable(files: Vec<tsbl.modules.File>, move layout: tsbl.modules.Layout, options: Options) -> Vec<Written> {
+    let out: Vec<Written> = []
+    if files.is_empty() { return out }
+    let c = new_checker(options)
+    c.start()
+    c.places.wanted = options.maps
+    let order: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < files.len() { if files[i].root { visit_file(files, i, mut seen, mut order) }; i += 1 }
+    i = 0
+    while i < files.len() { visit_file(files, i, mut seen, mut order); i += 1 }
+    let place: Vec<u64> = Vec.filled(files.len(), 0)
+    i = 0
+    while i < order.len() { place[order[i]] = i; i += 1 }
+    c.modules.node_formats = options.node_formats
+    c.modules.node_resolution = options.node_formats
+    c.modules.layout = move layout
+    for at in order { if files[at].esm { c.modules.node_formats = true }; c.add_unit(files[at], at, place) }
+    c.link()
+    if options.maps { c.mark_sign = unused_sign(c.source_text) }
+    i = 0
+    while i < files.len() {
+        if emits_declarations(files[i].path) {
+            c.enter_unit(place[i])
+            let (text, marks) = split_marks(c.print_file(), c.mark_sign)
+            c.check_whole_exports()
+            out.push(Written { text, issues: c.printer.issues.clone(), marks })
+        } else { out.push(Written {}) }
+        i += 1
+    }
+    out
+}
+
+fn is_declaration_path(path: str) -> bool {
+    tsbl.modules.declaration(path)
+}
+fn emits_declarations(path: str) -> bool { !is_declaration_path(path) && !path.ends_with(".json") }
+fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Imports come before the file that names them, as in the compiler's file order.
+fn visit_file(files: Vec<tsbl.modules.File>, at: u64, mut seen: Set<u64>, mut order: Vec<u64>) {
+    // Pairs of a file and how many of its links are done, so that long import chains need no stack.
+    let stack: Vec<TypeArgument> = []
+    if !seen.insert(at) { return }
+    stack.push(TypeArgument { param: at, value: 0 })
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let top = stack[last]
+        let links = files[top.param].links.values_view().to_vec()
+        for o in files[top.param].overrides { if o.target is .Some(to) { links.push(to) } }
+        if top.value >= links.len() { order.push(top.param); stack.truncate(last); continue }
+        let next = links[top.value]
+        stack[last] = TypeArgument { param: top.param, value: top.value + 1 }
+        if next < files.len() && seen.insert(next) { stack.push(TypeArgument { param: next, value: 0 }) }
+    }
+}
+
+fn Checker.add_unit(mut c: Checker, file: tsbl.modules.File, at: u64, place: Vec<u64>) {
+    let json = file.path.ends_with(".json")
+    c.file = SourceFile { js: tsbl.modules.javascript(file.path), declaration: is_declaration_path(file.path) }
+    c.forced_module = !is_declaration_path(file.path) && (file.path.ends_with(".mts") || file.path.ends_with(".cts") || file.path.ends_with(".mjs") || file.path.ends_with(".cjs"))
+    let base = c.source_text.len()
+    if !c.files.is_empty() { c.source_text.push("\n"); base += 1 }
+    c.source_text.push(file.text)
+    // A JSON file is a module whose `export =` is its value.
+    if json { c.load_json(file.text, file.tokens, base) }
+    else if c.file.js || file.path.ends_with(".tsx") { let list = jsx_tokens(file.text, file.tokens); c.load_file(file.text, list, base) }
+    else { c.load_file(file.text, file.tokens, base) }
+    c.modules.unit_paths.insert(std.path.normalize(file.path), c.files.len())
+    let links: Map<str, u64> = Map.new()
+    for spec in file.links.keys_view() { let to = file.links.lookup(spec) ?? 0; if to < place.len() { links.insert(spec.clone(), place[to]) } }
+    let overrides: Map<u64, u64> = Map.new()
+    for o in file.overrides { let to = o.target ?? place.len(); overrides.insert(o.start, if to < place.len() { place[to] } else { place.len() }) }
+    let sym: u64 = 0
+    if c.file.is_module {
+        c.symbols.push(Symbol { name: "\"${file.path}\"", declarations: [c.file.file_node], scope: 2, meaning: VALUE | NAMESPACE, exports: Map.new() })
+        sym = c.symbols.len() - 1
+        c.nodes[c.file.file_node].symbol = sym
+    }
+    c.files.push(Unit { path: file.path.clone(), place: at, links, overrides, esm: file.esm, symbol: sym, source: c.file.clone() })
+}
+
+fn Checker.load_json(mut c: Checker, source: str, tokens: Vec<tsbl.scan.Token>, base: u64) {
+    c.file.first_token = c.tokens.len()
+    c.file.text_start = base
+    c.file.text_end = c.source_text.len()
+    c.file.first_node = c.nodes.len()
+    c.load_tokens(source, tokens, base)
+    c.parser.cursor = c.file.first_token
+    let x = c.assign()
+    let made = c.add_node(Node { kind: .ExportAssign, first_token: c.file.first_token, first: x })
+    c.file.end_token = c.tokens.len()
+    c.user_tokens = c.file.end_token
+    c.file.source_end = c.file.end_token
+    c.file.is_module = true
+    c.file.file_node = c.add_node(Node { kind: .File, first_token: c.file.first_token, items: [made] })
+    c.file.top_scope = c.scope(2, c.file.file_node, 0)
+    c.bind_list([made], c.file.top_scope, c.file.top_scope, 0, false, c.file.file_node)
+}
+
+/// Makes file `at` the one that is printed.
+fn Checker.enter_unit(mut c: Checker, at: u64) {
+    c.current_file = at
+    c.file = c.files[at].source.clone()
+    c.printer = Printer {}
+    c.recursion = 0
+}
+
+/// The unit that node `i` was read from. Library nodes have none and give `files.len()`.
+fn Checker.unit_of(c: Checker, i: u64) -> u64 {
+    let a = c.nodes[i].first_token
+    if a >= c.user_tokens { return c.files.len() }
+    let from: u64 = 0
+    let to = c.files.len()
+    while from + 1 < to { let mid = (from + to) / 2; if c.files[mid].source.first_token <= a { from = mid } else { to = mid } }
+    from
+}
+fn Checker.in_module(c: Checker, i: u64) -> bool {
+    if !c.modules.linked { return c.file.is_module }
+    let f = c.unit_of(i)
+    f < c.files.len() && c.files[f].source.is_module
+}
+/// Whether a node comes from a file other than the one being printed.
+fn Checker.foreign_node(c: Checker, i: u64) -> bool { c.modules.linked && c.nodes[i].first_token < c.user_tokens && (c.nodes[i].first_token < c.file.first_token || c.nodes[i].first_token >= c.file.end_token) }
+
+// ---- Exports ----
+
+/// Whether an alias leads to `sym`, or passes a namespace of its own name on the way that is `sym`.
+fn Checker.stands(mut c: Checker, alias: u64, sym: u64) -> bool {
+    if c.resolve_alias(alias) == sym { return true }
+    if !c.modules.linked || c.modules.side_namespaces.len() == 0 { return false }
+    let s = alias
+    let steps: u64 = 0
+    while s != 0 && steps < 50 {
+        steps += 1
+        if (c.modules.side_namespaces.lookup(s) ?? 0) == sym { return true }
+        if c.symbols[s].meaning & ALIAS == 0 || c.symbols[s].meaning & (VALUE | TYPE | NAMESPACE) != 0 { return false }
+        let next = c.next_alias(s)
+        if next == s { return false }
+        s = next
+    }
+    false
+}
+/// The module that `import x = require()` loads, if it has an `export =` next to other exports.
+fn Checker.module_beside(c: Checker, s: u64) -> u64 {
+    let nd = c.symbols[s].declarations[0]
+    if c.kind(nd) != .ImportEq || c.nodes[nd].first != 0 { return 0 }
+    let m = c.module_at(nd, c.nodes[nd].second)
+    if m != 0 && c.modules.export_equals.contains(m) { m } else { 0 }
+}
+/// A member of a namespace that is declared next to one of the aliases on the way from `alias`.
+fn Checker.side_member(mut c: Checker, alias: u64, name: str, want: u64) -> u64 {
+    let s = alias
+    let steps: u64 = 0
+    while s != 0 && steps < 50 {
+        steps += 1
+        let side = c.modules.side_namespaces.lookup(s) ?? c.module_beside(s)
+        if side != 0 { let hit = c.symbols[side].exports.lookup(name) ?? 0; if hit != 0 && c.symbols[hit].meaning & (want | ALIAS) != 0 { return hit } }
+        if c.symbols[s].meaning & ALIAS == 0 || c.symbols[s].meaning & (VALUE | TYPE | NAMESPACE) != 0 { return 0 }
+        let next = c.next_alias(s)
+        if next == s { return 0 }
+        s = next
+    }
+    0
+}
+
+/// Fills the export tables of all modules once every file is bound.
+fn Checker.link(mut c: Checker) {
+    let own = c.tokens.len()
+    c.user_tokens = own
+    let f: u64 = 0
+    while f < c.files.len() {
+        let root = c.files[f].source.file_node
+        let xs = c.nodes[root].items.clone()
+        if c.files[f].source.is_module { let sym = c.files[f].symbol; c.list_exports(sym, xs, f) }
+        for x in xs {
+            if c.kind(x) == .Module && c.kind(c.nodes[x].name) == .Identifier && c.text_of(c.nodes[x].name) == "global" && c.nodes[x].symbol != 0 { c.join_globals(c.nodes[x].symbol, 2) }
+        }
+        f += 1
+    }
+    for key in c.modules.ambient_modules.keys_view().to_vec() {
+        let sym = c.modules.ambient_modules.lookup(key) ?? 0
+        for d in c.symbols[sym].declarations.clone() {
+            let f = c.unit_of(d)
+            let xs = c.nodes[d].items.clone()
+            c.list_exports(sym, xs, f)
+            for x in xs { if c.kind(x) == .Module && c.kind(c.nodes[x].name) == .Identifier && c.text_of(c.nodes[x].name) == "global" && c.nodes[x].symbol != 0 { c.join_globals(c.nodes[x].symbol, 2) } }
+            // Inside a module, `declare module "./other"` adds to that module.
+            if f < c.files.len() && c.files[f].source.is_module {
+                let to = c.files[f].links.lookup(key) ?? c.files.len()
+                if to < c.files.len() && c.files[to].source.is_module { let target = c.files[to].symbol; c.augment(sym, target) }
+            }
+        }
+    }
+    c.extend_library()
+    // Import types find their module by its text, which only now can be resolved.
+    c.modules.linked = true
+    c.file.js = true
+    c.drop_inherited()
+}
+
+/// Global interfaces that the library declares too add their members to it.
+fn Checker.extend_library(mut c: Checker) {
+    for name in c.scopes[2].names.keys_view().to_vec() {
+        let own = c.scopes[2].names.lookup(name) ?? 0
+        if own == 0 || !c.symbols[own].declarations.all({ d => c.kind(d) == .Interface }) { continue }
+        c.load_lib()
+        let known = c.scopes[1].names.lookup(name) ?? 0
+        if known == 0 && c.load_more(name) { known = c.scopes[1].names.lookup(name) ?? 0 }
+        if known == 0 || !c.symbols[known].declarations.any({ d => c.kind(d) == .Interface }) { continue }
+        c.merge_into(own, known)
+        c.scopes[2].names.insert(name.clone(), known)
+    }
+}
+/// Adds the declarations of a `global` block to the scope that all files see.
+fn Checker.join_globals(mut c: Checker, from: u64, scope: u64) {
+    for name in c.symbols[from].exports.keys_view().to_vec() {
+        let e = c.symbols[from].exports.lookup(name) ?? 0
+        let old = c.scopes[scope].names.lookup(name) ?? 0
+        if old == 0 { c.symbols[e].parent = 0; c.scopes[scope].names.insert(name.clone(), e) } else if old != e { c.merge_into(e, old) }
+    }
+}
+fn Checker.augment(mut c: Checker, from: u64, to: u64) {
+    for name in c.symbols[from].exports.keys_view().to_vec() {
+        let e = c.symbols[from].exports.lookup(name) ?? 0
+        let old = c.symbols[to].exports.lookup(name) ?? 0
+        if old == 0 { c.symbols[e].parent = 0; c.symbols[to].exports.insert(name.clone(), e) } else if old != e && c.symbols[old].meaning & ALIAS == 0 { c.merge_into(e, old) }
+    }
+}
+/// Makes the declarations of one symbol more declarations of another.
+fn Checker.merge_into(mut c: Checker, from: u64, to: u64) {
+    for d in c.symbols[from].declarations.clone() { c.symbols[to].declarations.push(d); c.nodes[d].symbol = to }
+    c.symbols[to].meaning = c.symbols[to].meaning | c.symbols[from].meaning
+    for name in c.symbols[from].exports.keys_view().to_vec() { if !c.symbols[to].exports.contains(name) { let e = c.symbols[from].exports.lookup(name) ?? 0; c.symbols[to].exports.insert(name.clone(), e) } }
+}
+
+fn Checker.put_export(mut c: Checker, sym: u64, name: str, e: u64) {
+    if e == 0 || name.is_empty() { return }
+    let old = c.symbols[sym].exports.lookup(name) ?? 0
+    if old == 0 { c.symbols[sym].exports.insert(name.clone(), e) }
+    else if old != e && c.symbols[old].meaning == ALIAS && c.symbols[e].meaning & NAMESPACE != 0 { c.modules.side_namespaces.insert(old, e) }
+}
+fn Checker.export_alias(mut c: Checker, sym: u64, name: str, nd: u64, fl: u64) {
+    if name.is_empty() { return }
+    let old = c.symbols[sym].exports.lookup(name) ?? 0
+    if old != 0 && !(fl == ALIAS && c.symbols[old].meaning & ALIAS == 0 && c.symbols[old].meaning & NAMESPACE != 0) { return }
+    c.symbols.push(Symbol { name: name.clone(), declarations: [nd], meaning: fl, exports: Map.new() })
+    let made = c.symbols.len() - 1
+    if c.kind(nd) == .Specifier && c.nodes[nd].symbol == 0 { c.nodes[nd].symbol = made }
+    if old != 0 { c.modules.side_namespaces.insert(made, old) }
+    c.symbols[sym].exports.insert(name.clone(), made)
+}
+
+fn Checker.list_exports(mut c: Checker, sym: u64, xs: Vec<u64>, f: u64) {
+    for x in xs {
+        let n = c.nodes[x].clone()
+        match n.kind {
+            .ExportDecl => {
+                if !has(n.flags, STAR) { for s in n.items { let name = c.key(c.nodes[s].name); c.export_alias(sym, name, s, ALIAS) } }
+                else if n.name != 0 { let name = c.key(n.name); c.export_alias(sym, name, x, ALIAS) }
+                else { let list = c.modules.star_exports.lookup(sym) ?? []; list.push(x); c.modules.star_exports.insert(sym, list) }
+            }
+            .ExportAssign => {
+                let fl = if c.is_entity(n.first) || c.kind(n.first) == .ClassExpression && c.nodes[n.first].symbol != 0 { ALIAS } else { VALUE }
+                if has(n.flags, DEFAULT) { c.export_alias(sym, "default", x, fl) }
+                else if !c.modules.export_equals.contains(sym) {
+                    c.symbols.push(Symbol { name: "export=", declarations: [x], meaning: fl, exports: Map.new() })
+                    c.modules.export_equals.insert(sym, c.symbols.len() - 1)
+                }
+            }
+            .ExportAs => {
+                let name = c.name_of(n.name)
+                if !c.scopes[2].names.contains(name) && f < c.files.len() {
+                    c.symbols.push(Symbol { name: name.clone(), declarations: [x], meaning: ALIAS, exports: Map.new() })
+                    c.scopes[2].names.insert(name, c.symbols.len() - 1)
+                }
+            }
+            .Var => if has(n.flags, EXPORT) {
+                for d in n.items {
+                    let list: Vec<u64> = []
+                    if c.kind(c.nodes[d].name) == .Identifier { list.push(d) } else { c.leaves(c.nodes[d].name, mut list) }
+                    for e in list { let name = c.name_of(c.nodes[e].name); c.put_export(sym, name, c.nodes[e].symbol) }
+                }
+            },
+            .FunctionDeclaration | .Class | .Interface | .Alias | .Enum | .Module | .ImportEq => if has(n.flags, EXPORT) {
+                let name = if has(n.flags, DEFAULT) { "default" } else { c.name_of(n.name) }
+                if n.symbol != 0 { c.put_export(sym, name, n.symbol) } else { c.export_alias(sym, name, x, VALUE) }
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Whether a symbol is a file or a `declare module "name"`.
+fn Checker.is_module_symbol(c: Checker, sym: u64) -> bool { sym != 0 && c.symbols[sym].name.starts_with("\"") }
+
+/// The module that `from`, a string in node `at`, names. 0 if the program has none.
+fn Checker.module_named(c: Checker, at: u64, from: str) -> u64 {
+    let f = c.unit_of(at)
+    if f < c.files.len() { if c.files[f].links.lookup(from) is .Some(to) { return if to < c.files.len() { c.files[to].symbol } else { 0 } } }
+    let hit = c.modules.ambient_modules.lookup(from) ?? 0
+    if hit != 0 { return hit }
+    // What a package's `exports` leaves out can't be imported, even if the file is loaded.
+    if f < c.files.len() && !(c.modules.node_formats && !from.starts_with(".")) { let to = c.loaded_file(f, from); if to < c.files.len() { return c.files[to].symbol } }
+    // `declare module "*.css"`: the longest matching prefix wins.
+    let best: u64 = 0
+    let size: u64 = 0
+    for key in c.modules.ambient_modules.keys_view() {
+        let parts = key.split("*")
+        if parts.len() != 2 || from.len() < parts[0].len() + parts[1].len() || !from.starts_with(parts[0]) || !from.ends_with(parts[1]) { continue }
+        if best == 0 || parts[0].len() > size { best = c.modules.ambient_modules.lookup(key) ?? 0; size = parts[0].len() }
+    }
+    best
+}
+/// The unit that a specifier in unit `f` names although `File.links` lacks it: the loader lists only
+/// some forms of import. It must be part of the program for another reason.
+fn Checker.loaded_file(c: Checker, f: u64, from: str) -> u64 {
+    let dir = std.path.parent(c.files[f].path) ?? "."
+    if is_relative(from) || from.starts_with("/") { return c.file_at(std.path.normalize(if from.starts_with("/") { from.clone() } else { std.path.join(dir, from) })) }
+    // A package has one meaning within the directories that share its `node_modules`.
+    loop {
+        let to = c.file_at(std.path.join(dir, "node_modules/$from"))
+        if to < c.files.len() { return to }
+        let up = std.path.parent(dir) ?? ""
+        if up == dir || up.is_empty() { break }
+        dir = up
+    }
+    let one = c.files.len()
+    for u in c.files { if u.links.lookup(from) is .Some(to) { if one < c.files.len() && one != to { return c.files.len() }; one = to } }
+    one
+}
+fn Checker.file_at(c: Checker, base: str) -> u64 {
+    let stem = base.clone()
+    let tails: Vec<str> = [".ts", ".tsx", ".d.ts", "/index.ts", "/index.tsx", "/index.d.ts", ".js", ".jsx", "/index.js", "/index.jsx"]
+    for pair in [(".js", ".ts .tsx .d.ts .js"), (".jsx", ".tsx .d.ts .jsx"), (".mjs", ".mts .d.mts .mjs"), (".cjs", ".cts .d.cts .cjs")] {
+        let (end, others) = pair
+        if base.ends_with(end) { stem = base[0..base.len() - end.len()].clone(); tails = others.split(" ") }
+    }
+    if c.modules.unit_paths.lookup(base) is .Some(f) { return f }
+    for tail in tails { if c.modules.unit_paths.lookup("$stem$tail") is .Some(f) { return f } }
+    // `./page.html` is described by `page.d.html.ts`.
+    let name = file_name(base)
+    let parts = name.split(".")
+    if parts.len() > 1 {
+        let ext = parts[parts.len() - 1].clone()
+        if c.modules.unit_paths.lookup("${base[0..base.len() - ext.len()]}d.$ext.ts") is .Some(f) { return f }
+    }
+    c.files.len()
+}
+fn Checker.module_at(c: Checker, at: u64, lit: u64) -> u64 {
+    if !(c.kind(lit) is .String | .PlainTemplate) { return 0 }
+    let f = c.unit_of(at)
+    if f < c.files.len() && c.files[f].overrides.len() > 0 && c.tokens[c.nodes[lit].first_token].start >= c.files[f].source.text_start {
+        if c.files[f].overrides.lookup(c.tokens[c.nodes[lit].first_token].start - c.files[f].source.text_start) is .Some(to) { return if to < c.files.len() { c.files[to].symbol } else { 0 } }
+    }
+    c.module_named(at, unquote(c.text_of(lit)))
+}
+
+/// What `import x = require()` and `import * as x` give: the module, or what its `export =` names.
+fn Checker.whole_module(mut c: Checker, m: u64) -> u64 {
+    if c.modules.export_equals.lookup(m) is .Some(e) { return c.follow(e) }
+    m
+}
+
+/// The type of an import or re-export that names a member of what the module's `export =` gives.
+fn Checker.exported_member(mut c: Checker, nd: u64) -> u64 {
+    let decl = c.nodes[nd].parent
+    if !(c.kind(decl) is .Import | .ExportDecl) || c.nodes[decl].first == 0 || has(c.nodes[nd].flags, STAR) { return ANY }
+    let m = c.module_at(decl, c.nodes[decl].first)
+    if m == 0 || !c.modules.export_equals.contains(m) { return ANY }
+    let name = c.key(if c.nodes[nd].first != 0 { c.nodes[nd].first } else { c.nodes[nd].name })
+    let whole = c.module_value(m)
+    if c.prop(whole, name) is .Some(p) { c.prop_type(p) } else { ANY }
+}
+
+/// The export `name` of a module, before following it.
+fn Checker.export_of(mut c: Checker, m: u64, name: str, want: u64) -> u64 {
+    let seen: Set<u64> = Set.new()
+    let hit = c.export_in(m, name, want, mut seen)
+    if hit != 0 { return hit }
+    // Members of what `export =` names.
+    let whole = c.whole_module(m)
+    if whole == m || c.is_module_symbol(whole) { return 0 }
+    let hit = c.symbols[whole].exports.lookup(name) ?? 0
+    if hit != 0 && c.symbols[hit].meaning & (want | ALIAS) != 0 { return hit }
+    0
+}
+fn Checker.export_in(mut c: Checker, m: u64, name: str, want: u64, mut seen: Set<u64>) -> u64 {
+    if !seen.insert(m) { return 0 }
+    let hit = c.symbols[m].exports.lookup(name) ?? 0
+    if hit != 0 && c.symbols[hit].meaning & (want | ALIAS) != 0 { return hit }
+    if name == "default" { return 0 }
+    for s in c.modules.star_exports.lookup(m) ?? [] {
+        let next = c.module_at(s, c.nodes[s].first)
+        if next == 0 { continue }
+        let hit = c.export_in(next, name, want, mut seen)
+        if hit != 0 { return hit }
+    }
+    0
+}
+/// Names a module exports, and their symbols.
+fn Checker.exports_list(mut c: Checker, m: u64, mut seen: Set<u64>, mut names: Vec<str>, mut syms: Vec<u64>, first: bool) {
+    if !seen.insert(m) { return }
+    for name in c.symbols[m].exports.keys_view() { if (first || name != "default") && !names.contains(name) { names.push(name.clone()); syms.push(c.symbols[m].exports.lookup(name) ?? 0) } }
+    for s in c.modules.star_exports.lookup(m) ?? [] { let next = c.module_at(s, c.nodes[s].first); if next != 0 { c.exports_list(next, mut seen, mut names, mut syms, false) } }
+}
+fn Checker.star_props(mut c: Checker, m: u64, mut out: Vec<Property>) {
+    let seen: Set<u64> = Set.new()
+    let names: Vec<str> = []
+    let syms: Vec<u64> = []
+    c.exports_list(m, mut seen, mut names, mut syms, true)
+    let i: u64 = 0
+    while i < names.len() {
+        if !c.symbols[m].exports.contains(names[i]) && c.exports_value(syms[i]) { let ty = c.value_of(syms[i]); out.push(Property { name: names[i].clone(), declarations: c.symbols[syms[i]].declarations.clone(), value_type: ty }) }
+        i += 1
+    }
+}
+/// Whether an export is more than a type.
+fn Checker.exports_value(mut c: Checker, e: u64) -> bool {
+    if !c.modules.linked || c.symbols[e].meaning & VALUE != 0 { return true }
+    let fl = c.symbols[c.follow(e)].meaning
+    fl & VALUE != 0 || fl & (TYPE | NAMESPACE) == 0
+}
+
+/// The symbol at the end of a chain of imports and re-exports, or the last one that could be found.
+fn Checker.follow(mut c: Checker, sym: u64) -> u64 {
+    if c.modules.alias_targets.lookup(sym) is .Some(s) { return s }
+    let s = sym
+    let steps: u64 = 0
+    while s != 0 && steps < 50 {
+        steps += 1
+        if c.symbols[s].meaning & ALIAS == 0 || c.symbols[s].meaning & (VALUE | TYPE | NAMESPACE) != 0 { break }
+        let next = c.next_alias(s)
+        if next == 0 || next == s { break }
+        s = next
+    }
+    c.modules.alias_targets.insert(sym, s)
+    s
+}
+fn Checker.next_alias(mut c: Checker, s: u64) -> u64 {
+    let nd = c.symbols[s].declarations[0]
+    let all = VALUE | TYPE | NAMESPACE
+    match c.kind(nd) {
+        .ImportEq => {
+            if c.nodes[nd].first != 0 { return c.resolve(c.nodes[nd].first, all) }
+            let m = c.module_at(nd, c.nodes[nd].second)
+            if m == 0 { 0 } else { c.whole_module(m) }
+        }
+        .ExportAssign => if c.kind(c.nodes[nd].first) == .ClassExpression { c.nodes[c.nodes[nd].first].symbol } else { c.resolve(c.nodes[nd].first, all) },
+        .ExportDecl => { let m = c.module_at(nd, c.nodes[nd].first); if m == 0 { 0 } else { c.whole_module(m) } }
+        .ExportAs => { let f = c.unit_of(nd); if f < c.files.len() && c.files[f].symbol != 0 { c.whole_module(c.files[f].symbol) } else { 0 } }
+        .Specifier => {
+            let decl = c.nodes[nd].parent
+            let name = if has(c.nodes[nd].flags, DEFAULT) { "default" } else if c.nodes[nd].first != 0 { c.key(c.nodes[nd].first) } else { c.key(c.nodes[nd].name) }
+            if c.kind(decl) == .ExportDecl && c.nodes[decl].first == 0 { return c.find(name, c.nodes[decl].scope, all) }
+            if !(c.kind(decl) is .Import | .ExportDecl) || has(c.nodes[decl].flags, SOURCE) { return 0 }
+            let m = c.module_at(decl, c.nodes[decl].first)
+            if m == 0 { return 0 }
+            if has(c.nodes[nd].flags, STAR) { return c.whole_module(m) }
+            if name == "default" && c.is_esm(c.unit_of(decl)) && c.is_commonjs(m) { return c.whole_module(m) }
+            let hit = c.export_of(m, name, all)
+            if hit != 0 || name != "default" { return hit }
+            // Modules without a default export of their own act as one.
+            if c.modules.export_equals.contains(m) { return c.whole_module(m) }
+            if c.lacks_default(m) { return m }
+            let f = c.unit_of(c.symbols[m].declarations[0])
+            if f < c.files.len() && c.files[f].source.js && c.files[f].source.commonjs { m } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+// ---- Types ----
+
+/// The type of a module as a value.
+fn Checker.module_value(mut c: Checker, m: u64) -> u64 {
+    if c.modules.export_equals.lookup(m) is .Some(e) { let to = c.follow(e); if to != m { return c.value_of(to) } }
+    c.intern_type(Type { kind: .Value, symbol: m })
+}
+/// What `import("m")` or `require("m")` loads.
+fn Checker.loaded_module(mut c: Checker, call: u64, dynamic: bool) -> u64 {
+    if c.nodes[call].items.is_empty() { return ANY }
+    let m = c.module_at(call, c.nodes[call].items[0])
+    if m == 0 { return ANY }
+    if dynamic && (c.is_commonjs(m) || !c.modules.node_formats && !c.is_json(m) && c.lacks_default(m)) { c.with_default(m, c.is_json(m)) } else { c.module_value(m) }
+}
+/// Whether a module that is only declared has neither a default export nor the mark of an ES module that
+/// was compiled. It can be CommonJS then, whose exports are the default.
+fn Checker.lacks_default(c: Checker, m: u64) -> bool {
+    let d = c.symbols[m].declarations[0]
+    if c.symbols[m].exports.contains("default") || c.symbols[m].exports.contains("__esModule") { return false }
+    let f = c.unit_of(d)
+    c.kind(d) == .Module || c.kind(d) == .File && f < c.files.len() && (c.files[f].path.ends_with(".d.ts") || c.files[f].path.ends_with(".d.cts") || c.files[f].path.ends_with(".d.mts"))
+}
+fn Checker.is_esm(c: Checker, f: u64) -> bool { f < c.files.len() && c.files[f].esm }
+/// Whether Node loads a module's file as CommonJS.
+fn Checker.is_commonjs(c: Checker, m: u64) -> bool {
+    if !c.modules.node_formats || c.kind(c.symbols[m].declarations[0]) != .File { return false }
+    !c.is_esm(c.unit_of(c.symbols[m].declarations[0]))
+}
+fn Checker.is_json(c: Checker, m: u64) -> bool { let f = c.unit_of(c.symbols[m].declarations[0]); f < c.files.len() && c.files[f].path.ends_with(".json") }
+/// A CommonJS module as `import` sees it: its exports, and all of them again as `default`. An ES
+/// module gets `only` the latter from JSON.
+fn Checker.with_default(mut c: Checker, m: u64, only: bool) -> u64 {
+    let key = "default/$m/$only"
+    if c.memo.aliases.lookup(key) is .Some(t) { return t }
+    let whole = c.module_value(m)
+    let ps: Vec<Property> = []
+    if !only { for p in c.props(whole) { if p.name != "default" { let ty = c.prop_type(p); ps.push(Property { name: p.name.clone(), name_node: p.name_node, declarations: p.declarations.clone(), value_type: ty, flags: p.flags & OPTIONAL }) } } }
+    ps.push(Property { name: "default", value_type: whole })
+    let t = c.intern_type(Type { kind: .Literal, properties: ps })
+    c.memo.aliases.insert(key, t)
+    t
+}
+/// The type of `x` in `import * as x` from JSON, which no module symbol stands for, or 0.
+fn Checker.json_namespace(mut c: Checker, alias: u64) -> u64 {
+    if !c.modules.linked || !c.modules.node_formats || c.symbols[alias].declarations.is_empty() { return 0 }
+    let nd = c.symbols[alias].declarations[0]
+    if c.kind(nd) != .Specifier || !has(c.nodes[nd].flags, STAR) { return 0 }
+    let decl = c.nodes[nd].parent
+    let m = c.module_at(decl, c.nodes[decl].first)
+    if m == 0 || !c.is_json(m) { 0 } else { c.with_default(m, c.is_esm(c.unit_of(decl))) }
+}
+/// `import("m")` for a module, to write the name of `sym`. A CommonJS file needs an attribute to
+/// reach an ES module.
+fn Checker.import_of(mut c: Checker, m: u64, sym: u64) -> str {
+    let file = c.kind(c.symbols[m].declarations[0]) == .File
+    let mode = if c.modules.node_formats && !c.is_esm(c.current_file) && file && !c.is_commonjs(m) { "import" } else { "" }
+    let from = c.specifier_for(m, mode)
+    if from.contains("/node_modules/") {
+        // The other module format may have a name for it.
+        let swapped = if c.is_esm(c.current_file) { "require" } else { "import" }
+        let other = if c.modules.node_resolution && file { c.specifier_for(m, swapped) } else { from.clone() }
+        if !other.contains("/node_modules/") { from = other; mode = swapped }
+        else if mode.is_empty() { c.unportable(from, c.symbols[if c.printer.sought != 0 { c.printer.sought } else { sym }].name) }
+    }
+    "import(${quote(from)}${if mode.is_empty() { "" } else { ", { with: { \"resolution-mode\": \"$mode\" } }" }})"
+}
+
+fn Checker.cyclic_type(mut c: Checker) {
+    let at = c.printer.subject
+    if at == 0 || c.foreign_node(at) { return }
+    let named = if c.kind(at) == .ExportAssign { "default" } else { c.text_of(at) }
+    let message = "The inferred type of '$named' references a type with a cyclic structure which cannot be trivially serialized. A type annotation is necessary."
+    let start = c.tokens[c.nodes[at].first_token].start - c.file.text_start
+    if !c.printer.issues.any({ i => i.start == start && i.code == 5088 }) { c.printer.issues.push(tsbl.modules.Issue { start, code: 5088, message }) }
+}
+
+/// Reports that a type can only be named by a path into a package.
+fn Checker.unportable(mut c: Checker, from: str, name: str) {
+    let at = c.printer.subject
+    if at == 0 || c.foreign_node(at) { return }
+    let named = if c.kind(at) == .ExportAssign { "default" } else { c.text_of(at) }
+    let message = "The inferred type of '$named' cannot be named without a reference to '$name' from '$from'. This is likely not portable. A type annotation is necessary."
+    let start = c.tokens[c.nodes[at].first_token].start - c.file.text_start
+    if !c.printer.issues.any({ i => i.start == start && i.message == message }) { c.printer.issues.push(tsbl.modules.Issue { start, code: 2883, message }) }
+}
+
+/// `import("m").A.B<C>`
+fn Checker.import_type_of(mut c: Checker, i: u64, m: u64) -> u64 {
+    let from = c.imported_by(i)
+    if from == 0 { return ANY }
+    let query = has(c.nodes[i].flags, TYPEOF)
+    let sym = if c.nodes[i].name == 0 { c.whole_module(from) } else { c.export_path(from, c.nodes[i].name, if query { VALUE } else { TYPE }) }
+    if sym == 0 { return ANY }
+    let args = c.types_of_nodes(c.nodes[i].type_params.clone(), m)
+    if !query { let to = c.follow(sym); return if c.symbols[to].meaning & TYPE == 0 { ANY } else { c.type_of_symbol(to, args, m) } }
+    let t = c.value_of(sym)
+    let t = c.regular(t)
+    if args.is_empty() { t } else { c.apply_args(t, args) }
+}
+fn Checker.imported_by(c: Checker, i: u64) -> u64 { let x = c.nodes[i].first; if c.kind(x) == .LiteralType { c.module_at(i, c.nodes[x].first) } else { 0 } }
+fn Checker.export_path(mut c: Checker, m: u64, x: u64, want: u64) -> u64 {
+    if c.kind(x) != .Member { return c.member_symbol(m, c.name_of(x), want) }
+    let left = c.export_path(m, c.nodes[x].first, NAMESPACE)
+    if left == 0 { return 0 }
+    let ns = c.follow(left)
+    c.member_symbol(ns, c.name_of(c.nodes[x].name), want)
+}
+
+// ---- Names across files ----
+
+/// The name by which a module or namespace exports `sym`, or "".
+fn Checker.exported_name(mut c: Checker, of: u64, sym: u64) -> str {
+    let quick = c.symbols[sym].name.clone()
+    let hit = if c.is_module_symbol(of) { c.export_of(of, quick, VALUE | TYPE | NAMESPACE) } else { c.symbols[of].exports.lookup(quick) ?? 0 }
+    if hit != 0 && c.stands(hit, sym) { return quick }
+    let seen: Set<u64> = Set.new()
+    let names: Vec<str> = []
+    let syms: Vec<u64> = []
+    c.exports_list(of, mut seen, mut names, mut syms, true)
+    let i: u64 = 0
+    let default_ = false
+    while i < names.len() {
+        if c.stands(syms[i], sym) { if names[i] == "default" { default_ = true } else if is_identifier(names[i]) { return names[i].clone() } }
+        i += 1
+    }
+    if default_ { "default" } else { "" }
+}
+
+/// Modules can't use the global names that `export as namespace` gives to other modules.
+fn Checker.is_hidden(c: Checker, alias: u64) -> bool { c.modules.linked && c.files[c.current_file].source.is_module && c.kind(c.symbols[alias].declarations[0]) == .ExportAs }
+
+/// Imports in scope that stand for a namespace: the alias and its local name.
+fn Checker.has_alias(mut c: Checker, sym: u64) -> bool {
+    let s = c.printer.scope
+    while s > 1 {
+        for k in c.scopes[s].names.keys_view().to_vec() { let a = c.scopes[s].names.lookup(k) ?? 0; if a != 0 && c.symbols[a].meaning & ALIAS != 0 && !c.is_hidden(a) && c.stands(a, sym) { return true } }
+        s = c.scopes[s].parent
+    }
+    false
+}
+
+/// Whether a declaration's own name is only a local one: its module exports it as `default`.
+fn Checker.is_default_export(c: Checker, sym: u64) -> bool {
+    c.modules.linked && c.symbols[sym].declarations.any({ d => has(c.nodes[d].flags, DEFAULT) && c.kind(d) is .Class | .FunctionDeclaration | .Interface })
+}
+
+/// Lists the aliases that a module or namespace exports. A default export has no name of its own.
+fn Checker.list_aliases(mut c: Checker, of: u64) {
+    if c.modules.exported_aliases.contains(of) { return }
+    let names: Vec<str> = []
+    let syms: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    c.exports_list(of, mut seen, mut names, mut syms, true)
+    let list: Vec<NamedSymbol> = []
+    let i: u64 = 0
+    while i < names.len() {
+        if names[i] != "default" && c.symbols[syms[i]].meaning & ALIAS != 0 { list.push(NamedSymbol { name: names[i].clone(), symbol: syms[i] }) }
+        i += 1
+    }
+    list.sort_by { a, b => std.Ord.cmp(c.declared_at(a.symbol), c.declared_at(b.symbol)) }
+    let out = ExportedAliases {}
+    for e in list {
+        for to in c.stood_for(e.symbol) {
+            if !out.names.contains(to) { out.names.insert(to, e.name.clone()) }
+            if is_identifier(e.name) && !out.identifiers.contains(to) { out.identifiers.insert(to, e.name.clone()) }
+        }
+        if c.is_namespace(c.follow(e.symbol)) { out.namespaces.push(e.clone()) }
+    }
+    c.modules.exported_aliases.insert(of, move out)
+}
+/// Everything that `alias` stands for, as `Checker.stands` has it.
+fn Checker.stood_for(mut c: Checker, alias: u64) -> Vec<u64> {
+    let out: Vec<u64> = [c.resolve_alias(alias)]
+    if !c.modules.linked || c.modules.side_namespaces.len() == 0 { return out }
+    let s = alias
+    let steps: u64 = 0
+    while s != 0 && steps < 50 {
+        steps += 1
+        if c.modules.side_namespaces.lookup(s) is .Some(side) { out.push(side) }
+        if c.symbols[s].meaning & ALIAS == 0 || c.symbols[s].meaning & (VALUE | TYPE | NAMESPACE) != 0 { break }
+        let next = c.next_alias(s)
+        if next == s { break }
+        s = next
+    }
+    out
+}
+fn Checker.declared_at(c: Checker, sym: u64) -> u64 { if c.symbols[sym].declarations.is_empty() { 0 } else { c.nodes[c.symbols[sym].declarations[0]].first_token } }
+
+/// The names that lead from the exports of `from` to `sym`, through as few namespaces as possible.
+/// Only a value can go by a name that is no identifier. Empty if there is no way.
+fn Checker.export_chain(mut c: Checker, from: u64, sym: u64, want: u64) -> Vec<str> {
+    let seen: Set<u64> = Set.new()
+    let own = if c.is_default_export(sym) { "default" } else { c.symbols[sym].name.clone() }
+    // Each way so far, as the namespace it ends at and the names up to there.
+    let ways: Vec<(u64, Vec<str>)> = [(from, [])]
+    while !ways.is_empty() {
+        let next: Vec<(u64, Vec<str>)> = []
+        for (of, path) in ways {
+            if !seen.insert(of) { continue }
+            let hit = if c.modules.linked && c.is_module_symbol(of) { c.export_of(of, own, VALUE | TYPE | NAMESPACE) } else { c.symbols[of].exports.lookup(own) ?? 0 }
+            if hit == sym { let out = path.clone(); out.push(own.clone()); return out }
+            c.list_aliases(of)
+            let name: Option<str> = .None
+            let onward: Vec<NamedSymbol> = []
+            if c.modules.exported_aliases.get_view(of) is .Some(aliases) {
+                name = if want & VALUE == 0 { aliases.identifiers.lookup(sym) } else { aliases.names.lookup(sym) }
+                if name.is_none() { onward = aliases.namespaces.clone() }
+            }
+            if name is .Some(k) { let out = path.clone(); out.push(k); return out }
+            for e in onward {
+                if want & VALUE == 0 && !is_identifier(e.name) { continue }
+                let to = c.follow(e.symbol)
+                if seen.contains(to) { continue }
+                let out = path.clone()
+                out.push(e.name.clone())
+                next.push((to, out))
+            }
+        }
+        ways = next
+    }
+    []
+}
+/// Whether the module that declares `sym` exports it.
+fn Checker.is_module_export(mut c: Checker, sym: u64) -> bool {
+    if !c.modules.linked || c.symbols[sym].declarations.is_empty() { return false }
+    let f = c.unit_of(c.symbols[sym].declarations[0])
+    f < c.files.len() && c.files[f].source.is_module && c.files[f].symbol != 0 && c.offers(c.files[f].symbol, sym)
+}
+fn Checker.is_namespace(c: Checker, sym: u64) -> bool {
+    sym != 0 && c.symbols[sym].meaning & NAMESPACE != 0 && !c.symbols[sym].declarations.is_empty() && c.kind(c.symbols[sym].declarations[0]) != .Enum
+}
+
+/// How `sym` is written through an alias in scope, or "". Aliases in nearer scopes come before those
+/// farther away, and there the shortest way wins. A scope that has `sym` itself needs no alias.
+fn Checker.alias_name(mut c: Checker, sym: u64, want: u64) -> str {
+    let left = if want == VALUE { VALUE } else { NAMESPACE }
+    let own = c.symbols[sym].name.clone()
+    let unnamed = c.is_default_export(sym)
+    let s = c.printer.scope
+    while s > 1 {
+        let ns = c.scopes[s].symbol
+        if !unnamed && (c.scopes[s].names.lookup(own) == .Some(sym) || ns != 0 && c.symbols[ns].exports.lookup(own) == .Some(sym)) { return "" }
+        let list: Vec<NamedSymbol> = []
+        for k in c.scopes[s].names.keys_view() { list.push(NamedSymbol { name: k.clone(), symbol: c.scopes[s].names.lookup(k) ?? 0 }) }
+        // Of what a namespace exports, only `import x = y` puts a name in scope.
+        if ns != 0 { for k in c.symbols[ns].exports.keys_view() { let a = c.symbols[ns].exports.lookup(k) ?? 0; if a != 0 && c.kind(c.symbols[a].declarations[0]) == .ImportEq { list.push(NamedSymbol { name: k.clone(), symbol: a }) } } }
+        let best: Option<NamedSymbol> = .None
+        let path: Vec<str> = []
+        for e in list {
+            let a = e.symbol
+            if a == 0 || c.symbols[a].meaning & ALIAS == 0 || c.is_hidden(a) { continue }
+            let way: Vec<str> = []
+            if !c.stands(a, sym) {
+                let to = c.follow(a)
+                if !c.is_namespace(to) || to == sym { continue }
+                way = c.export_chain(to, sym, want)
+                if way.is_empty() { continue }
+            }
+            // Something nearer can have the name. Then only a namespace around the alias can help.
+            if c.find(e.name, c.printer.scope, if way.is_empty() { want } else { left }) != a && !(c.symbols[a].exported && c.symbols[a].parent != 0 && !c.is_module_symbol(c.symbols[a].parent)) { continue }
+            let better = match best {
+                .None => true,
+                .Some(b) => way.len() < path.len() || way.len() == path.len() && c.declared_at(a) < c.declared_at(b.symbol),
+            }
+            if better { best = .Some(e.clone()); path = way }
+        }
+        if best is .Some(b) {
+            let out = b.name.clone()
+            let hidden = c.find(b.name, c.printer.scope, if path.is_empty() { want } else { left }) != b.symbol
+            // A module that exports the symbol comes before the namespace around a hidden alias.
+            if hidden && path.is_empty() && c.is_module_export(sym) { if c.module_name(sym) is .Some(text) { return text } }
+            c.mark(b.symbol)
+            if hidden { out = "${c.symbol_text(c.symbols[b.symbol].parent, left)}.${b.name}" }
+            for name in path { out.push(member_suffix(name)) }
+            return out
+        }
+        s = c.scopes[s].parent
+    }
+    ""
+}
+/// `name` as a member in an expression.
+fn member_suffix(name: str) -> str { if is_identifier(name) { ".$name" } else { "[${quote(name)}]" } }
+
+/// How a symbol that no name in scope stands for is written, if it can be reached at all through an
+/// imported namespace or an `import()` type.
+fn Checker.outside_name(mut c: Checker, sym: u64, want: u64) -> Option<str> {
+    let left = if want == VALUE { VALUE } else { NAMESPACE }
+    let s = c.printer.scope
+    while s > 1 {
+        for k in c.scopes[s].names.keys_view().to_vec() {
+            let a = c.scopes[s].names.lookup(k) ?? 0
+            if a == 0 || c.symbols[a].meaning & ALIAS == 0 || c.is_hidden(a) { continue }
+            // Something nearer can have the name.
+            if c.find(k, c.printer.scope, left) != a { continue }
+            let beside = c.module_beside(a)
+            if beside != 0 && c.symbols[beside].exports.lookup(c.symbols[sym].name) == .Some(sym) { c.mark(a); return .Some("$k.${c.symbols[sym].name}") }
+            let ns = c.follow(a)
+            if ns == sym || c.symbols[ns].meaning & NAMESPACE == 0 || c.kind(c.symbols[ns].declarations[0]) == .Enum { continue }
+            let name = c.exported_name(ns, sym)
+            if !name.is_empty() { c.mark(a); return .Some("$k.$name") }
+        }
+        s = c.scopes[s].parent
+    }
+    if c.is_module_symbol(sym) { return if c.kind(c.symbols[sym].declarations[0]) == .File { .Some(c.import_of(sym, sym)) } else { .None } }
+    if c.symbols[sym].parent != 0 || c.symbols[sym].declarations.is_empty() { return .None }
+    let f = c.unit_of(c.symbols[sym].declarations[0])
+    if f >= c.files.len() || f == c.current_file || !c.files[f].source.is_module || (c.scopes[2].names.lookup(c.symbols[sym].name) ?? 0) == sym { return .None }
+    c.module_name(sym)
+}
+/// How `sym` is written as an export of a module, if the one that declares it exports it.
+fn Checker.module_name(mut c: Checker, sym: u64) -> Option<str> {
+    let own = c.files[c.unit_of(c.symbols[sym].declarations[0])].symbol
+    if !c.offers(own, sym) { return .None }
+    // The declaring module, then modules this file imports that pass the symbol on, else any that do.
+    let list: Vec<u64> = [own]
+    let more: Vec<u64> = []
+    for to in c.files[c.current_file].links.values_view().to_vec() { let m = c.files[to].symbol; if m != 0 && !more.contains(m) && c.offers(m, sym) { more.push(m) } }
+    if more.is_empty() { let i: u64 = 0; while i < c.files.len() { let m = c.files[i].symbol; if m != 0 && c.offers(m, sym) { more.push(m) }; i += 1 } }
+    for m in more { if !list.contains(m) { list.push(m) } }
+    let best: u64 = 0
+    let text = ""
+    for m in list {
+        let one = c.specifier(m)
+        if best == 0 || nearer(one, text) { best = m; text = one }
+    }
+    if c.modules.export_equals.lookup(best) is .Some(e) { if c.follow(e) == sym { return .Some(c.import_of(best, sym)) } }
+    .Some("${c.import_of(best, sym)}.${c.exported_name(best, sym)}")
+}
+fn Checker.offers(mut c: Checker, m: u64, sym: u64) -> bool {
+    if c.modules.export_equals.lookup(m) is .Some(e) { if c.follow(e) == sym { return true } }
+    !c.exported_name(m, sym).is_empty()
+}
+fn is_relative(s: str) -> bool { s.starts_with("./") || s.starts_with("../") || s == "." || s == ".." }
+/// Package names beat relative paths, and short paths beat long ones.
+fn nearer(a: str, b: str) -> bool {
+    if is_relative(a) != is_relative(b) { return !is_relative(a) }
+    path_parts(a) < path_parts(b)
+}
+fn path_parts(s: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = if s.starts_with("./") { 2 } else { 0 }
+    let i = from
+    while i < s.len() { if s.byte(i) == '/' { n += 1 }; i += 1 }
+    n
+}
+
+/// The text of a written `import()` type's argument. A specifier from another file is redirected.
+fn Checker.specifier_text(mut c: Checker, i: u64) -> str {
+    if c.foreign_node(i) { let m = c.imported_by(i); if m != 0 { return quote(c.specifier(m)) } }
+    let argument = c.nodes[i].first
+    if c.kind(argument) != .LiteralType { return c.node_text(argument) }
+    c.placed(c.nodes[argument].first, c.published(c.text_of(c.nodes[argument].first)))
+}
+
+/// A written module specifier as the output has it, with its position.
+fn Checker.module_text(c: Checker, i: u64) -> str { c.placed(i, c.published(c.text_of(i))) }
+fn Checker.published(c: Checker, text: str) -> str {
+    let own = c.current_file
+    if !c.modules.linked || own >= c.files.len() || c.modules.layout.mappers.mappers.is_empty() || !text.starts_with("\"") && !text.starts_with("'") { return text.clone() }
+    let name = unquote(text)
+    let output = c.modules.layout.published(c.files[own].place, name)
+    if output == name { text.clone() } else { "${text[0..1]}$output${text[0..1]}" }
+}
+
+/// How the current file refers to a module, and how it does so with `import` or `require`.
+fn Checker.specifier(mut c: Checker, m: u64) -> str { c.specifier_for(m, "") }
+fn Checker.specifier_for(mut c: Checker, m: u64, mode: str) -> str {
+    let target = c.unit_of(c.symbols[m].declarations[0])
+    if c.kind(c.symbols[m].declarations[0]) != .File || target >= c.files.len() { return unquote(c.symbols[m].name) }
+    let key = "${c.current_file}/$target/$mode"
+    if c.modules.specifiers.lookup(key) is .Some(known) { return known }
+    let own = c.files[c.current_file].place
+    let found = c.modules.layout.published(own, c.modules.layout.specifier(own, c.files[target].place, mode))
+    c.modules.specifiers.insert(key, found.clone())
+    found
+}
+
+/// Computed property names require a value expression in scope. An import
+/// type alone cannot supply that expression in an inferred declaration.
+fn Checker.check_key_scope(mut c: Checker, key: u64) {
+    if !c.modules.linked || !c.foreign_node(key) { return }
+    let root = c.nodes[key].first
+    while c.kind(root) == .Member { root = c.nodes[root].first }
+    if c.kind(root) != .Identifier { return }
+    let sym = c.resolve(root, VALUE | NAMESPACE)
+    if sym == 0 || c.symbols[sym].declarations.is_empty() { return }
+    let decl = c.symbols[sym].declarations[0]
+    if c.kind(decl) == .Enum { return }
+    let unit = c.unit_of(decl)
+    if unit >= c.files.len() || unit == c.current_file || !c.files[unit].source.is_module { return }
+    let hit = c.find(c.text_of(root), c.printer.scope, VALUE | NAMESPACE)
+    if hit != 0 && (hit == sym || c.stands(hit, sym)) || c.has_alias(sym) { return }
+    c.unnameable_variable(unit, c.symbols[sym].name.clone())
+}
+
+fn Checker.unnameable_variable(mut c: Checker, unit: u64, name: str) {
+    let path = std.path.normalize(c.files[unit].path)
+    for ext in [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"] {
+        if path.ends_with(ext) { path = path[0..path.len()-ext.len()].clone(); break }
+    }
+    c.report_external_name(name, path)
+}
+
+/// A string-only export cannot be the right side of a qualified type
+/// name. Prefer any usable alias before diagnosing the missing spelling.
+fn Checker.check_external_type(mut c: Checker, sym: u64) {
+    if !c.modules.linked || c.symbols[sym].declarations.is_empty() { return }
+    let decl = c.symbols[sym].declarations[0]
+    if !c.foreign_node(decl) { return }
+    let unit = c.unit_of(decl)
+    if unit >= c.files.len() || !c.files[unit].source.is_module { return }
+    let module = c.files[unit].symbol
+    if module == 0 { return }
+    let sought = c.printer.sought
+    let name = c.symbols[sym].name.clone()
+    if sought != 0 && c.symbols[sought].parent == sym && c.kind(c.symbols[sought].declarations[0]) != .EnumMember {
+        name.push(".${c.symbols[sought].name}")
+    }
+    if !c.symbols[sym].exported && c.kind(decl) == .Interface && !c.has_alias(sym) {
+        c.unnameable_variable(unit, name)
+        return
+    }
+    for key in c.symbols[module].exports.keys_view().to_vec() {
+        if is_identifier(key) { continue }
+        let alias = c.symbols[module].exports.lookup(key) ?? 0
+        if alias != 0 && c.stands(alias, sym) { c.unnameable_variable(unit, name); return }
+    }
+}

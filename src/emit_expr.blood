@@ -1,0 +1,722 @@
+/// Expressions and JSX, the other half of `emit_parse.blood`.
+namespace tsbl.emit
+
+/// How tightly a binary operator binds, or -1. These are upstream's `OperatorPrecedence` values.
+fn binary_prec(k: K) -> i64 {
+    match k {
+        .QQ | .BarBar => 5,
+        .AmpAmp => 6,
+        .Bar => 7,
+        .Caret => 8,
+        .Amp => 9,
+        .EqEq | .NotEq | .EqEqEq | .NotEqEq => 10,
+        .Lt | .Gt | .LtEq | .GtEq | .KwInstanceof | .KwIn | .KwAs | .KwSatisfies => 11,
+        .Shl | .Shr | .Ushr => 12,
+        .Plus | .Minus => 13,
+        .Star | .Slash | .Percent => 14,
+        .StarStar => 15,
+        _ => -1,
+    }
+}
+fn binds_tighter(k: K, prec: i64, current: i64) -> bool { prec > current || (prec == current && k == .StarStar) }
+
+fn is_lhs_kind(k: K) -> bool {
+    k is .PropAccess | .ElemAccess | .New | .Call | .JsxElement | .JsxSelfClosing | .JsxFragment | .TaggedTemplate | .ArrayLit
+        | .Paren | .ObjectLit | .ClassExpr | .FunctionExpr | .Identifier | .PrivateIdentifier | .Regex | .Number | .BigInt
+        | .String | .NoSubst | .Template | .KwFalse | .KwNull | .KwThis | .KwTrue | .KwSuper | .NonNull | .ExprWithTypeArgs
+        | .MetaProperty | .KwImport
+}
+
+fn Parser.expr(mut p: Parser) -> u32 {
+    let old = p.set(DECORATOR, false)
+    let pos = p.pos()
+    let n = p.assign()
+    while p.c.kind == .Comma {
+        let b = p.token()
+        let c = p.assign()
+        n = p.fin(Node { kind: .Binary, pos, op: .Comma, a: n, b, c })
+    }
+    p.ctx = old
+    n
+}
+fn Parser.expr_in(mut p: Parser) -> u32 { p.within(NO_IN, false, Parser.expr) }
+fn Parser.assign(mut p: Parser) -> u32 { p.assign_with(true) }
+/// `arrow_type` is false in the middle of a conditional, where `a ? (b) : c => d` is ambiguous.
+fn Parser.assign_with(mut p: Parser, arrow_type: bool) -> u32 {
+    if p.c.kind == .KwYield && (p.in_ctx(YIELD) || p.look(Parser.next_operand_same_line)) {
+        let pos = p.pos()
+        p.next()
+        if p.c.newline || !(p.c.kind == .Star || p.starts_expr()) { return p.fin(Node { kind: .Yield, pos }) }
+        let b = p.opt_token(.Star)
+        let a = p.assign()
+        return p.fin(Node { kind: .Yield, pos, a, b })
+    }
+    let arrow = p.paren_arrow(arrow_type)
+    if arrow != 0 { return arrow }
+    let pos = p.pos()
+    if p.c.kind == .KwAsync && p.look(Parser.next_async_arrow) {
+        let mods = p.async_modifier()
+        let name = p.binary(0)
+        return p.simple_arrow(pos, name, mods, arrow_type)
+    }
+    let n = p.binary(0)
+    if p.t.kind(n) == .Identifier && p.c.kind == .Arrow { return p.simple_arrow(pos, n, 0, arrow_type) }
+    if is_lhs_kind(p.t.kind(n)) {
+        p.c = tsbl.scan.emit_rescan_gt(p.t.src, p.c)
+        if p.c.kind.is_assign() {
+            let op = p.c.kind
+            let b = p.token()
+            let c = p.assign_with(arrow_type)
+            return p.fin(Node { kind: .Binary, pos, op, a: n, b, c })
+        }
+    }
+    if p.c.kind != .Question { return n }
+    let b = p.token()
+    let old = p.set(NO_IN, false)
+    let c = p.assign_with(false)
+    p.ctx = old
+    let d = p.expect_token(.Colon)
+    let e = if p.t.at(d).end > p.t.at(d).pos { p.assign_with(arrow_type) } else { p.missing_id() }
+    p.fin(Node { kind: .Conditional, pos, a: n, b, c, d, e })
+}
+
+// Arrow functions
+
+@derive(Copy, Eq) enum Maybe { No, Yes, Unknown }
+
+fn Parser.paren_arrow(mut p: Parser, arrow_type: bool) -> u32 {
+    let k = p.c.kind
+    if !(k is .OpenParen | .Lt | .KwAsync | .Arrow) { return 0 }
+    let c = p.c
+    let guess: Maybe = if k == .Arrow { .Yes } else { p.next_paren_arrow() }
+    p.c = c
+    if guess == .No { return 0 }
+    if guess == .Yes { return p.arrow(true, true) }
+    if p.not_arrow.contains(c.start) { return 0 }
+    let depth = p.stack.len()
+    let ctx = p.ctx
+    let n = p.arrow(false, arrow_type)
+    if n == 0 {
+        p.not_arrow.insert(c.start)
+        p.c = c
+        p.ctx = ctx
+        p.stack.truncate(depth)
+    }
+    n
+}
+fn Parser.next_paren_arrow(mut p: Parser) -> Maybe {
+    if p.c.kind == .KwAsync {
+        p.next()
+        if p.c.newline || !(p.c.kind is .OpenParen | .Lt) { return .No }
+    }
+    let first = p.c.kind
+    let second = p.next()
+    if first == .Lt {
+        if !p.is_id() && second != .KwConst { return .No }
+        if !p.jsx { return .Unknown }
+        p.eat(.KwConst)
+        let third = p.next()
+        if third == .KwExtends { return if p.next() is .Eq | .Gt | .Slash { .No } else { .Yes } }
+        return if third is .Comma | .Eq { .Yes } else { .No }
+    }
+    if second == .CloseParen { return if p.next() is .Arrow | .Colon | .OpenBrace { .Yes } else { .No } }
+    if second is .OpenBracket | .OpenBrace { return .Unknown }
+    if second == .DotDotDot { return .Yes }
+    if second.is_modifier() && second != .KwAsync && p.look(Parser.next_id) { return if p.next() == .KwAs { .No } else { .Yes } }
+    if !p.is_id() && second != .KwThis { return .No }
+    let third = p.next()
+    if third == .Colon { return .Yes }
+    if third == .Question { return if p.next() is .Colon | .Comma | .Eq | .CloseParen { .Yes } else { .No } }
+    if third is .Comma | .Eq | .CloseParen { .Unknown } else { .No }
+}
+fn Parser.async_modifier(mut p: Parser) -> u32 {
+    if p.c.kind != .KwAsync { return 0 }
+    let n = p.token()
+    p.one(n)
+}
+priv fn Parser.arrow(mut p: Parser, sure: bool, arrow_type: bool) -> u32 {
+    let pos = p.pos()
+    let mods = p.async_modifier()
+    let flags = if mods != 0 { AWAIT } else { 0 }
+    p.type_params()
+    let params: u32 = 0
+    if !p.expect(.OpenParen) {
+        if !sure { return 0 }
+        params = p.missing_list()
+    } else {
+        params = p.parameter_list(flags, sure)
+        if params == 0 && !sure { return 0 }
+        if !p.expect(.CloseParen) && !sure { return 0 }
+    }
+    let colon = p.c.kind == .Colon
+    let d = p.return_type(.Colon, false)
+    if d != 0 && !sure && p.blocks_arrow(d) { return 0 }
+    let last = p.c.kind
+    if !sure && !(last is .Arrow | .OpenBrace) { return 0 }
+    let b = p.expect_token(.Arrow)
+    let c = if last is .Arrow | .OpenBrace { p.arrow_body(flags, arrow_type) } else { p.id() }
+    if !arrow_type && colon && p.c.kind != .Colon { return 0 }
+    p.fin(Node { kind: .ArrowFn, pos, mods, b, c, d, params })
+}
+/// Whether the return type is broken in a way that means this isn't an arrow function.
+fn Parser.blocks_arrow(p: Parser, n: u32) -> bool {
+    let t = p.t.at(n)
+    match t.kind {
+        .TypeRef => t.flags & MISSING != 0,
+        .FunctionType => t.flags & MISSING != 0 || (t.d != 0 && p.blocks_arrow(t.d)),
+        .ParenType => p.blocks_arrow(t.a),
+        _ => false,
+    }
+}
+fn Parser.arrow_body(mut p: Parser, flags: u32, arrow_type: bool) -> u32 {
+    let k = p.c.kind
+    if k == .OpenBrace { return p.function_body(flags) }
+    if !(k is .Semi | .KwFunction | .KwClass) && p.starts_statement() && !(k != .At && p.starts_expr()) { return p.function_body(flags | NO_BRACE) }
+    let old = p.set(AWAIT, flags != 0)
+    p.set(YIELD, false)
+    let n = p.assign_with(arrow_type)
+    p.ctx = old
+    n
+}
+fn Parser.next_async_arrow(mut p: Parser) -> bool {
+    p.next()
+    if p.c.newline || p.c.kind == .Arrow || !p.is_id() { return false }
+    p.next() == .Arrow && !p.c.newline
+}
+fn Parser.simple_arrow(mut p: Parser, pos: i64, name: u32, mods: u32, arrow_type: bool) -> u32 {
+    let start = p.t.at(name).pos
+    let param = p.fin(Node { kind: .Param, pos: start, a: name })
+    let params = p.one(param)
+    let b = p.expect_token(.Arrow)
+    let c = p.arrow_body(if mods != 0 { AWAIT } else { 0 }, arrow_type)
+    p.fin(Node { kind: .ArrowFn, pos, mods, b, c, params })
+}
+
+// Operators
+
+fn Parser.binary(mut p: Parser, prec: i64) -> u32 {
+    let pos = p.pos()
+    let left = p.unary()
+    p.binary_rest(prec, left, pos)
+}
+fn Parser.binary_rest(mut p: Parser, prec: i64, first: u32, pos: i64) -> u32 {
+    let left = first
+    let last = first
+    while true {
+        p.c = tsbl.scan.emit_rescan_gt(p.t.src, p.c)
+        let op = p.c.kind
+        let q = binary_prec(op)
+        if !binds_tighter(op, q, prec) { break }
+        if p.c.newline && p.c.escaped && p.t.at(left).end > p.t.at(left).pos { break }
+        if op == .KwIn && p.in_ctx(NO_IN) { break }
+        if op is .KwAs | .KwSatisfies {
+            if p.c.newline { break }
+            p.next()
+            let limit = if p.t.kind(last) == .Binary { binary_prec(p.t.at(last).op) } else { 100 }
+            let start = p.t.at(left).pos
+            let d = p.type_()
+            left = p.fin(Node { kind: if op == .KwAs { .As } else { .Satisfies }, pos: start, a: left, d })
+            p.c = tsbl.scan.emit_rescan_gt(p.t.src, p.c)
+            if binds_tighter(p.c.kind, binary_prec(p.c.kind), limit) { break }
+        } else {
+            let b = p.token()
+            let c = p.binary(q)
+            left = p.fin(Node { kind: .Binary, pos, op, a: left, b, c })
+            last = left
+        }
+    }
+    left
+}
+fn Parser.unary(mut p: Parser) -> u32 {
+    let k = p.c.kind
+    if !(k is .Plus | .Minus | .Tilde | .Bang | .KwDelete | .KwTypeof | .KwVoid | .KwAwait) && !(k == .Lt && !p.jsx) {
+        let pos = p.pos()
+        let n = p.update()
+        return if p.c.kind == .StarStar { p.binary_rest(15, n, pos) } else { n }
+    }
+    let n = p.simple_unary()
+    if p.c.kind == .StarStar { p.error() }
+    n
+}
+fn Parser.simple_unary(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let op = p.c.kind
+    if op is .Plus | .Minus | .Tilde | .Bang {
+        p.next()
+        let a = p.simple_unary()
+        return p.fin(Node { kind: .Prefix, pos, op, a })
+    }
+    if op is .KwDelete | .KwTypeof | .KwVoid || (op == .KwAwait && (p.in_ctx(AWAIT) || p.look(Parser.next_operand_same_line))) {
+        p.next()
+        let a = p.simple_unary()
+        return p.fin(Node { kind: if op == .KwDelete { .Delete } else if op == .KwTypeof { .TypeOf } else if op == .KwVoid { .Void } else { .Await }, pos, a })
+    }
+    if op == .Lt {
+        if p.jsx { return p.jsx_element(true, -1, 0, true) }
+        p.next()
+        let d = p.type_()
+        p.expect(.Gt)
+        let a = p.simple_unary()
+        return p.fin(Node { kind: .TypeAssertion, pos, a, d })
+    }
+    p.update()
+}
+fn Parser.update(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.c.kind is .PlusPlus | .MinusMinus {
+        let op = p.c.kind
+        p.next()
+        let a = p.lhs()
+        return p.fin(Node { kind: .Prefix, pos, op, a })
+    }
+    if p.jsx && p.c.kind == .Lt && p.look(Parser.next_name_or_gt) { return p.jsx_element(true, -1, 0, false) }
+    let a = p.lhs()
+    if p.c.kind is .PlusPlus | .MinusMinus && !p.c.newline {
+        let op = p.c.kind
+        p.next()
+        return p.fin(Node { kind: .Postfix, pos, op, a })
+    }
+    a
+}
+
+// Member access and calls
+
+fn Parser.lhs(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let n: u32 = 0
+    if p.c.kind == .KwImport {
+        if p.look(Parser.next_paren_or_lt) { n = p.token() }
+        else if p.look(Parser.next_dot) {
+            p.next()
+            p.next()
+            let a = p.name()
+            if p.t.at(a).text == "meta" { p.import_meta = true }
+            n = p.fin(Node { kind: .MetaProperty, pos, op: .KwImport, a })
+        } else { n = p.member_expr() }
+    } else if p.c.kind == .KwSuper { n = p.super_expr() }
+    else { n = p.member_expr() }
+    p.call_rest(pos, n)
+}
+fn Parser.super_expr(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let n = p.token()
+    if p.c.kind == .Lt {
+        let start = p.pos()
+        if p.try_type_args() {
+            if p.at_template() {
+                p.error()
+                let c = p.missing_id_at(start)
+                let a = p.t.add(Node { kind: .PropAccess, pos, end: start, a: n, c })
+                return p.tagged(pos, a, 0)
+            }
+            p.error()
+            n = p.fin(Node { kind: .ExprWithTypeArgs, pos, a: n })
+        }
+    }
+    if p.c.kind is .OpenParen | .Dot | .OpenBracket { return n }
+    p.error()
+    let c = p.right_of_dot(.Property)
+    p.fin(Node { kind: .PropAccess, pos, a: n, c })
+}
+fn Parser.at_template(p: Parser) -> bool { p.c.kind is .NoSubst | .TemplateHead }
+/// Consumes `<..>` if the token after it shows these are type arguments and not comparisons.
+fn Parser.try_type_args(mut p: Parser) -> bool {
+    if p.js { return false }
+    if !(p.c.kind is .Lt | .Shl) { return false }
+    let c = p.c
+    let start = p.pos()
+    p.c = tsbl.scan.emit_rescan_lt(p.c)
+    p.next()
+    p.delimited(.TypeArguments, Parser.type_)
+    if tsbl.scan.emit_rescan_gt(p.t.src, p.c).kind == .Gt {
+        p.next()
+        let k = p.c.kind
+        if k is .OpenParen | .NoSubst | .TemplateHead { p.typed_at = start; return true }
+        if !(k is .Lt | .Gt | .Plus | .Minus) && (p.c.newline || p.is_binary_op() || !p.starts_expr()) { p.typed_at = start; return true }
+    }
+    p.c = c
+    false
+}
+fn Parser.member_expr(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let n = p.primary()
+    p.member_rest(pos, n, true)
+}
+fn Parser.member_rest(mut p: Parser, pos: i64, first: u32, chains: bool) -> u32 {
+    let n = first
+    while true {
+        let b: u32 = 0
+        let access = false
+        if chains && p.c.kind == .QDot && p.look(Parser.next_optional_chain) {
+            b = p.token()
+            access = p.c.kind.is_name()
+        } else { access = p.eat(.Dot) }
+        if access {
+            let c = p.right_of_dot(.Property)
+            let flags = p.chain_flag(n, b)
+            n = p.fin(Node { kind: .PropAccess, pos, a: n, b, c, flags })
+            continue
+        }
+        if (b != 0 || !p.in_ctx(DECORATOR)) && p.eat(.OpenBracket) {
+            let c = if p.c.kind == .CloseBracket { p.error(); p.missing_id() } else { p.expr_in() }
+            p.expect(.CloseBracket)
+            let flags = p.chain_flag(n, b)
+            n = p.fin(Node { kind: .ElemAccess, pos, a: n, b, c, flags })
+            continue
+        }
+        if p.at_template() {
+            let tag = if b == 0 && p.t.kind(n) == .ExprWithTypeArgs { p.t.at(n).a } else { n }
+            n = p.tagged(pos, tag, b)
+            continue
+        }
+        if b == 0 {
+            if p.c.kind == .Bang && !p.c.newline {
+                p.next()
+                n = p.fin(Node { kind: .NonNull, pos, a: n })
+                continue
+            }
+            if p.try_type_args() { n = p.fin(Node { kind: .ExprWithTypeArgs, pos, a: n }); continue }
+        }
+        return n
+    }
+    n
+}
+/// `OPTIONAL_CHAIN` if this link continues a `?.` chain, also through `a?.b!`.
+fn Parser.chain_flag(mut p: Parser, n: u32, question: u32) -> u32 {
+    if question != 0 || p.t.has(n, OPTIONAL_CHAIN) { return OPTIONAL_CHAIN }
+    let e = n
+    while p.t.kind(e) == .NonNull && !p.t.has(e, OPTIONAL_CHAIN) { e = p.t.at(e).a }
+    if e == n || !p.t.has(e, OPTIONAL_CHAIN) { return 0 }
+    let m = n
+    while p.t.kind(m) == .NonNull { p.t.flag(m, OPTIONAL_CHAIN); m = p.t.at(m).a }
+    OPTIONAL_CHAIN
+}
+fn Parser.call_rest(mut p: Parser, pos: i64, first: u32) -> u32 {
+    let n = first
+    while true {
+        n = p.member_rest(pos, n, true)
+        let b = p.opt_token(.QDot)
+        let typed = false
+        if b != 0 {
+            typed = p.try_type_args()
+            if p.at_template() { n = p.tagged(pos, n, b); continue }
+        }
+        if typed || p.c.kind == .OpenParen {
+            if b == 0 && p.t.kind(n) == .ExprWithTypeArgs { n = p.t.at(n).a }
+            let list = p.arguments()
+            let flags = p.chain_flag(n, b)
+            n = p.fin(Node { kind: .Call, pos, a: n, b, list, flags })
+            continue
+        }
+        if b != 0 {
+            p.error()
+            let c = p.missing_id()
+            n = p.fin(Node { kind: .PropAccess, pos, a: n, b, c, flags: OPTIONAL_CHAIN })
+        }
+        break
+    }
+    n
+}
+fn Parser.arguments(mut p: Parser) -> u32 {
+    p.expect(.OpenParen)
+    let l = p.delimited(.Arguments, Parser.argument)
+    p.expect(.CloseParen)
+    l
+}
+fn Parser.argument(mut p: Parser) -> u32 { p.within(NO_IN | DECORATOR, false, Parser.element) }
+fn Parser.element(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.c.kind == .Comma { return p.fin(Node { kind: .Omitted, pos }) }
+    if !p.eat(.DotDotDot) { return p.assign() }
+    let a = p.assign()
+    p.fin(Node { kind: .Spread, pos, a })
+}
+fn Parser.tagged(mut p: Parser, pos: i64, a: u32, b: u32) -> u32 {
+    let c = if p.c.kind == .NoSubst { p.literal() } else { p.template() }
+    let flags = if b != 0 || p.t.has(a, OPTIONAL_CHAIN) { OPTIONAL_CHAIN } else { 0 }
+    p.fin(Node { kind: .TaggedTemplate, pos, a, b, c, flags })
+}
+fn Parser.template(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let a = p.literal()
+    let start = p.pos()
+    let nodes: Vec<u32> = []
+    while true {
+        let at = p.pos()
+        let e = p.expr_in()
+        let b = p.template_rest()
+        nodes.push(p.fin(Node { kind: .TemplateSpan, pos: at, a: e, b }))
+        if p.t.kind(b) != .TemplateMiddle { break }
+    }
+    let list = p.t.add_list(List { pos: start, end: p.pos(), nodes: move nodes })
+    p.fin(Node { kind: .Template, pos, a, list })
+}
+/// The template text after a `${..}`, up to the next one or the end.
+fn Parser.template_rest(mut p: Parser) -> u32 {
+    if p.c.kind == .CloseBrace { p.c = tsbl.scan.emit_template(p.t.src, p.c); return p.literal() }
+    p.error()
+    let pos = p.pos()
+    p.fin(Node { kind: .TemplateTail, pos, flags: MISSING })
+}
+
+fn Parser.primary(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    let k = p.c.kind
+    match k {
+        .NoSubst | .Number | .BigInt | .String => return p.literal(),
+        .KwThis | .KwSuper | .KwNull | .KwTrue | .KwFalse => return p.token(),
+        .OpenParen => {
+            p.next()
+            let a = p.expr_in()
+            p.expect(.CloseParen)
+            return p.fin(Node { kind: .Paren, pos, a })
+        }
+        .OpenBracket | .OpenBrace => {
+            p.next()
+            let flags = if p.c.newline { MULTILINE } else { 0 }
+            let array = k == .OpenBracket
+            let list = if array { p.delimited(.ArrayMembers, Parser.element) } else { p.delimited(.ObjectMembers, Parser.object_member) }
+            p.expect(if array { .CloseBracket } else { .CloseBrace })
+            return p.fin(Node { kind: if array { .ArrayLit } else { .ObjectLit }, pos, list, flags })
+        }
+        .KwAsync => if p.look(Parser.next_function_same_line) { return p.function_expr() },
+        .KwFunction => return p.function_expr(),
+        .At => {
+            let mods = p.modifiers(.Decorated)
+            if p.c.kind == .KwClass { return p.class(pos, mods, .ClassExpr) }
+            p.error()
+            return p.missing_id()
+        }
+        .KwClass => return p.class(pos, 0, .ClassExpr),
+        .KwNew => return p.new_expr(),
+        .Slash | .SlashEq => { p.c = tsbl.scan.emit_rescan_slash(p.t.src, p.c); return p.literal() }
+        .TemplateHead => return p.template(),
+        .PrivateIdentifier => return p.private_id(),
+        _ => {}
+    }
+    p.id()
+}
+fn Parser.new_expr(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.next()
+    if p.eat(.Dot) { let a = p.name(); return p.fin(Node { kind: .MetaProperty, pos, op: .KwNew, a }) }
+    let start = p.pos()
+    let first = p.primary()
+    let a = p.member_rest(start, first, false)
+    if p.t.kind(a) == .ExprWithTypeArgs { a = p.t.at(a).a }
+    if p.c.kind == .QDot { p.error() }
+    let list = if p.c.kind == .OpenParen { p.arguments() } else { 0 }
+    p.fin(Node { kind: .New, pos, a, list })
+}
+fn Parser.function_expr(mut p: Parser) -> u32 {
+    let old = p.set(DECORATOR, false)
+    let pos = p.pos()
+    let mods = p.modifiers(.Plain)
+    p.expect(.KwFunction)
+    let b = p.opt_token(.Star)
+    let flags = p.function_flags(b, mods)
+    let ctx = p.ctx
+    p.ctx = ctx | flags
+    let a = if p.is_binding_id() { p.binding_id() } else { 0 }
+    p.ctx = ctx
+    p.type_params()
+    let params = p.parameters(flags)
+    let d = p.return_type(.Colon, false)
+    let c = p.function_body(flags)
+    p.ctx = old
+    p.fin(Node { kind: .FunctionExpr, pos, mods, a, b, c, d, params })
+}
+fn Parser.object_member(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.eat(.DotDotDot) { let a = p.assign(); return p.fin(Node { kind: .SpreadAssign, pos, a }) }
+    let mods = p.modifiers(.Decorated)
+    if p.contextual_modifier(.KwGet) { return p.accessor(pos, mods, .GetAccessor, 0) }
+    if p.contextual_modifier(.KwSet) { return p.accessor(pos, mods, .SetAccessor, 0) }
+    let star = p.opt_token(.Star)
+    let short = p.is_id()
+    let a = p.property_name()
+    let e = p.opt_token(.Question)
+    if e == 0 { e = p.opt_token(.Bang) }
+    if star != 0 || p.c.kind is .OpenParen | .Lt { return p.method(pos, mods, star, a, e) }
+    if short && p.c.kind != .Colon {
+        let b = p.opt_token(.Eq)
+        let c = if b != 0 { p.within(NO_IN, false, Parser.assign) } else { 0 }
+        return p.fin(Node { kind: .ShorthandAssign, pos, mods, a, b, c, e })
+    }
+    p.expect(.Colon)
+    let c = p.within(NO_IN, false, Parser.assign)
+    p.fin(Node { kind: .PropAssign, pos, mods, a, c, e })
+}
+
+// JSX
+
+fn Parser.jsx_scan(mut p: Parser) -> K { p.c = tsbl.scan.emit_jsx_token(p.t.src, p.c); p.c.kind }
+fn Parser.same_tag(p: Parser, x: u32, y: u32) -> bool { tag_text(p.t, x) == tag_text(p.t, y) }
+/// `in_expr` says whether ordinary tokens follow the element, or JSX text does.
+priv fn Parser.jsx_element(mut p: Parser, in_expr: bool, top_bad: i64, parent: u32, unary: bool) -> u32 {
+    let pos = p.pos()
+    let open = p.jsx_open(in_expr)
+    let n: u32 = 0
+    let kind = p.t.kind(open)
+    if kind == .JsxSelfClosing { n = open }
+    else {
+        let list = p.jsx_children(open)
+        let close: u32 = 0
+        if kind == .JsxOpening {
+            let tag = p.t.at(open).a
+            let count = p.t.count(list)
+            let last = if count > 0 { p.t.items(list)[count - 1] } else { 0 }
+            if last != 0 && p.jsx_unclosed(last, tag) {
+                // The last child took this element's closing tag: give it an empty one of its own.
+                let end = p.t.lists[p.t.at(last).list.to_u64()].end
+                close = p.t.at(last).b
+                let name = p.missing_id_at(end)
+                p.t.nodes[last.to_u64()].b = p.t.add(Node { kind: .JsxClosing, pos: end, end, a: name })
+                p.t.nodes[last.to_u64()].end = end
+                p.t.lists[list.to_u64()].end = end
+            } else {
+                close = p.jsx_close(open, in_expr)
+                if !p.same_tag(tag, p.t.at(close).a) { p.error() }
+            }
+            n = p.fin(Node { kind: .JsxElement, pos, a: open, b: close, list })
+        } else {
+            let start = p.pos()
+            p.expect(.LtSlash)
+            if p.c.kind == .Gt { if in_expr { p.next() } else { p.jsx_scan() } } else { p.error() }
+            close = p.fin(Node { kind: .JsxClosingFragment, pos: start })
+            n = p.fin(Node { kind: .JsxFragment, pos, a: open, b: close, list })
+        }
+    }
+    if !unary && in_expr && p.c.kind == .Lt {
+        let top = if top_bad < 0 { pos } else { top_bad }
+        let c = p.jsx_element(true, top, 0, false)
+        let at = p.t.at(c).pos
+        let b = p.t.add(Node { kind: .Comma, pos: at, end: at })
+        p.error()
+        n = p.fin(Node { kind: .Binary, pos, op: .Comma, a: n, b, c })
+    }
+    n
+}
+/// Whether `n` is an element closed by the tag `outer`, not its own.
+fn Parser.jsx_unclosed(p: Parser, n: u32, outer: u32) -> bool {
+    if p.t.kind(n) != .JsxElement { return false }
+    let own = p.t.at(p.t.at(n).a).a
+    let close = p.t.at(p.t.at(n).b).a
+    !p.same_tag(own, close) && p.same_tag(outer, close)
+}
+fn Parser.jsx_children(mut p: Parser, open: u32) -> u32 {
+    let pos = p.pos()
+    let nodes: Vec<u32> = []
+    p.stack.push(.JsxChildren)
+    while true {
+        // Upstream only calls text blank if it was read as JSX text the first time.
+        let blank = p.c.kind == .JsxSpace
+        // The token after the last child was scanned before knowing it's JSX text.
+        p.c = tsbl.scan.emit_jsx_token(p.t.src, tsbl.scan.EmitCursor { pos: p.c.full, errors: p.c.errors })
+        let k = p.c.kind
+        let start = p.pos()
+        if k is .JsxText | .JsxSpace {
+            p.jsx_scan()
+            nodes.push(p.fin(Node { kind: .JsxText, pos: start, op: if blank { .JsxSpace } else { .JsxText } }))
+        } else if k == .OpenBrace { nodes.push(p.jsx_expr(false)) }
+        else if k == .Lt {
+            let child = p.jsx_element(false, -1, open, false)
+            nodes.push(child)
+            if p.t.kind(open) == .JsxOpening && p.jsx_unclosed(child, p.t.at(open).a) { break }
+        } else {
+            if k == .Eof { p.error() }
+            break
+        }
+    }
+    p.stack.truncate(p.stack.len() - 1)
+    p.t.add_list(List { pos, end: p.pos(), nodes: move nodes })
+}
+fn Parser.jsx_expr(mut p: Parser, in_expr: bool) -> u32 {
+    let pos = p.pos()
+    if !p.expect(.OpenBrace) { return 0 }
+    let a: u32 = 0
+    let b: u32 = 0
+    if p.c.kind != .CloseBrace {
+        if !in_expr { a = p.opt_token(.DotDotDot) }
+        b = p.expr()
+    }
+    if in_expr { p.expect(.CloseBrace) } else if p.c.kind == .CloseBrace { p.jsx_scan() } else { p.error() }
+    p.fin(Node { kind: .JsxExpr, pos, a, b })
+}
+fn Parser.jsx_close(mut p: Parser, open: u32, in_expr: bool) -> u32 {
+    let pos = p.pos()
+    p.expect(.LtSlash)
+    let a = p.jsx_tag()
+    if p.c.kind == .Gt { if in_expr || !p.same_tag(p.t.at(open).a, a) { p.next() } else { p.jsx_scan() } } else { p.error() }
+    p.fin(Node { kind: .JsxClosing, pos, a })
+}
+fn Parser.jsx_open(mut p: Parser, in_expr: bool) -> u32 {
+    let pos = p.pos()
+    p.expect(.Lt)
+    if p.c.kind == .Gt { p.jsx_scan(); return p.fin(Node { kind: .JsxOpeningFragment, pos }) }
+    let a = p.jsx_tag()
+    if !p.js { p.type_args() }
+    let start = p.pos()
+    let list = p.elements(.JsxAttributes, Parser.jsx_attribute)
+    let b = p.fin(Node { kind: .JsxAttributes, pos: start, list })
+    if p.c.kind == .Gt { p.jsx_scan(); return p.fin(Node { kind: .JsxOpening, pos, a, b }) }
+    p.expect(.Slash)
+    if p.c.kind == .Gt { if in_expr { p.next() } else { p.jsx_scan() } } else { p.error() }
+    p.fin(Node { kind: .JsxSelfClosing, pos, a, b })
+}
+fn Parser.jsx_id(mut p: Parser) -> u32 {
+    if p.c.kind == .PrivateIdentifier { p.error(); p.next(); return p.missing_id() }
+    p.name()
+}
+fn Parser.jsx_tag(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    p.c = tsbl.scan.emit_jsx_name(p.t.src, p.c)
+    let is_this = p.c.kind == .KwThis
+    let n = p.jsx_id()
+    if p.eat(.Colon) {
+        p.c = tsbl.scan.emit_jsx_name(p.t.src, p.c)
+        let b = p.jsx_id()
+        return p.fin(Node { kind: .JsxNamespacedName, pos, a: n, b })
+    }
+    if is_this { n = p.fin(Node { kind: .KwThis, pos }) }
+    while p.eat(.Dot) {
+        let c = p.right_of_dot(.Name)
+        n = p.fin(Node { kind: .PropAccess, pos, a: n, c })
+    }
+    n
+}
+fn Parser.jsx_attribute(mut p: Parser) -> u32 {
+    let pos = p.pos()
+    if p.eat(.OpenBrace) {
+        p.expect(.DotDotDot)
+        let a = p.expr()
+        p.expect(.CloseBrace)
+        return p.fin(Node { kind: .JsxSpreadAttribute, pos, a })
+    }
+    p.c = tsbl.scan.emit_jsx_name(p.t.src, p.c)
+    let a = p.jsx_id()
+    if p.eat(.Colon) {
+        p.c = tsbl.scan.emit_jsx_name(p.t.src, p.c)
+        let b = p.jsx_id()
+        a = p.fin(Node { kind: .JsxNamespacedName, pos, a, b })
+    }
+    let b: u32 = 0
+    if p.c.kind == .Eq {
+        p.c = tsbl.scan.emit_jsx_value(p.t.src, p.c)
+        if p.c.kind == .String { b = p.literal() }
+        else if p.c.kind == .OpenBrace { b = p.jsx_expr(true) }
+        else if p.c.kind == .Lt { b = p.jsx_element(true, -1, 0, true) }
+        else { p.error() }
+    }
+    p.fin(Node { kind: .JsxAttribute, pos, a, b })
+}
+/// A tag name as text, to compare opening and closing tags.
+fn tag_text(t: Tree, n: u32) -> str {
+    let x = t.at(n)
+    match x.kind {
+        .PropAccess => "${tag_text(t, x.a)}.${tag_text(t, x.c)}",
+        .JsxNamespacedName => "${tag_text(t, x.a)}:${tag_text(t, x.b)}",
+        .KwThis => "this",
+        _ => x.text.clone(),
+    }
+}

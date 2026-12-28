@@ -1,0 +1,554 @@
+namespace tsbl.checker
+
+/// Marks nodes that come from a tag: an assertion that checks its value against
+/// the declared type, and an alias whose name appears in messages.
+const DECLARED: u64 = 17179869184
+const MODIFIERS: str = "* get set async static accessor public private protected readonly override abstract declare"
+
+/// Statement lists that a tag can add declarations to. Zero is the file.
+@derive(Copy)
+priv struct DocRange { block: u64, first: u64, end: u64 }
+
+// JSDoc annotations are parsed into the same nodes as TypeScript syntax. Their
+// tokens follow the unit, so executable tokens keep their positions. Tags such
+// as @typedef declare something wherever they occur. The others apply to the
+// syntax that follows the comment, and only if it is the last one there.
+pub fn Checker.jsdoc(mut c: Checker, file: tsbl.modules.File, start: u64, first_node: u64, mut statements: Vec<u64>, mut exports: Map<str, str>) {
+    c.in_comment = true
+    defer { c.in_comment = false }
+    let end = c.n.len()
+    let blocks: Vec<DocRange> = []
+    for x in first_node..end {
+        if c.n[x].kind == .Block { blocks.push(DocRange { block: x, first: c.n[x].t, end: c.n[x].e }) }
+    }
+    let hosts: Map<u64, DocComment> = Map.new()
+    let namespaces: Vec<u64> = []
+    let previous: u64 = 0
+    for i in 0..=file.tokens.len() {
+        let stop = if i == file.tokens.len() { file.text.len() } else { file.tokens[i].start }
+        if previous+5 < stop && file.text[previous..stop].contains("/**") {
+            let owner: u64 = 0
+            let width = std.u64.MAX
+            for range in blocks {
+                if range.first < start+i && start+i < range.end && range.end - range.first < width {
+                    owner = range.block
+                    width = range.end - range.first
+                }
+            }
+            let overloads: Vec<u64> = []
+            let heritage: Vec<DocTag> = []
+            for comment in doc_comments(file.text, previous, stop, file.offset) {
+                c.check_doc_syntax(comment)
+                let doc = comment.clone()
+                doc.heritage = heritage.clone()
+                for tag in doc.tags { if one_of(tag.name, "extends augments") { heritage.push(tag.clone()) } }
+                for x in c.doc_declarations(mut doc) {
+                    if owner != 0 { c.n[owner].xs.push(x); continue }
+                    // The members of a namespace are bound when it is checked.
+                    if c.n[x].kind == .Namespace { namespaces.push(x); continue }
+                    statements.push(x)
+                    let name = c.n[x].s.clone()
+                    if c.n[x].kind == .TypeAlias && !exports.contains(name) { exports.insert(name.clone(), name) }
+                }
+                // Every comment before a function can add overloads to it.
+                for id in doc.overloads { overloads.push(id) }
+                doc.overloads = overloads.clone()
+                hosts.insert(start+i, move doc)
+            }
+        }
+        if i < file.tokens.len() { previous = file.tokens[i].end }
+    }
+    if hosts.len() == 0 { return }
+    if !namespaces.is_empty() {
+        for x in statements { namespaces.push(x) }
+        statements = move namespaces
+    }
+    defer { c.doc_import_types(end, mut statements) }
+    let checked: Set<u64> = Set.new()
+    for x in first_node..end {
+        let at = c.doc_start(x, start)
+        if at == std.u64.MAX { continue }
+        let .Some(doc) = hosts.lookup(at) else { continue }
+        c.apply_doc(x, doc, mut checked)
+        if doc.overloads.is_empty() { continue }
+        if c.n[x].kind == .FunctionDeclaration {
+            insert_before(mut statements, x, doc.overloads)
+            for range in blocks { insert_before(mut c.n[range.block].xs, x, doc.overloads) }
+            for id in doc.overloads { c.name_overload(x, id, .FunctionDeclaration) }
+        } else if c.n[x].kind == .Method {
+            for y in first_node..end {
+                if c.n[y].kind == .Class { insert_before(mut c.n[y].xs, x, doc.overloads) }
+            }
+            for id in doc.overloads { c.name_overload(x, id, .Method) }
+        }
+    }
+}
+
+priv fn insert_before(mut xs: Vec<u64>, x: u64, added: Vec<u64>) {
+    if !xs.contains(x) { return }
+    let result: Vec<u64> = []
+    for y in xs {
+        if y == x { for id in added { result.push(id) } }
+        result.push(y)
+    }
+    xs = move result
+}
+
+priv fn Checker.name_overload(mut c: Checker, implementation: u64, id: u64, kind: NodeKind) {
+    let name = c.n[implementation].s.clone()
+    let fl = c.n[implementation].fl & (STATIC | PRIV | PROT | EXPORTED | METHOD | CLASS_METHOD)
+    let signature = c.n[id].a
+    c.n[signature].s = name.clone()
+    c.n[signature].fl = c.n[c.n[implementation].a].fl & (STATIC | METHOD | CLASS_METHOD)
+    c.n[id].kind = kind
+    c.n[id].s = name
+    c.n[id].fl = fl
+}
+
+/// The first token of syntax that a documentation comment can describe.
+priv fn Checker.doc_start(c: Checker, x: u64, start: u64) -> u64 {
+    let n = c.n[x]
+    let prefix = match n.kind {
+        .VariableStatement => "export declare",
+        .FunctionDeclaration => "* function async default export declare",
+        .Class => "class abstract default export declare",
+        .Method => MODIFIERS,
+        .Property => MODIFIERS,
+        .PropertyAssignment => MODIFIERS,
+        .Variable => "",
+        .Parameter => "",
+        .Function => "",
+        .ExpressionStatement => "",
+        .ExportAssignment => "",
+        .Return => "",
+        .Parenthesized => "",
+        .Try => "",
+        _ => { return std.u64.MAX },
+    }
+    if n.kind == .Function && !has(n.fl, FUNCTION_EXPRESSION | ARROW) { return std.u64.MAX }
+    // The variable of a catch clause belongs to the statement.
+    if n.kind == .Try { return if n.xs.is_empty() { std.u64.MAX } else { c.n[n.xs[0]].t } }
+    let at = if n.kind == .Parameter && !n.xs.is_empty() { n.xs[0] } else { n.t }
+    if at < start { return std.u64.MAX }
+    while at > start && one_of(c.at(at-1), prefix) { at -= 1 }
+    at
+}
+
+/// The function whose signature the tags on `x` describe.
+priv fn Checker.doc_function(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    let f = match n.kind {
+        .Function => x,
+        .FunctionDeclaration => n.a,
+        .Method => n.a,
+        .PropertyAssignment => n.a,
+        .ExpressionStatement => n.a,
+        .ExportAssignment => n.a,
+        .Return => n.a,
+        .Variable => n.b,
+        .Property => n.b,
+        .VariableStatement => if n.xs.is_empty() { 0 } else { c.n[n.xs[0]].b },
+        _ => 0,
+    }
+    if n.kind == .ExpressionStatement { while c.n[f].kind == .Assignment { f = c.n[f].b } }
+    while c.n[f].kind == .Satisfies || c.n[f].kind == .As && has(c.n[f].fl, DECLARED) { f = c.n[f].a }
+    if c.n[f].kind == .Function { f } else { 0 }
+}
+
+priv fn Checker.apply_doc(mut c: Checker, x: u64, doc: DocComment, mut checked: Set<u64>) {
+    let function = c.doc_function(x)
+    let class_ = if c.n[x].kind == .Class { x } else { 0 }
+    if c.n[x].kind == .Method && c.n[x].s == "constructor" { c.check_doc_constructor(doc) }
+    let owner = if class_ != 0 { class_ } else { function }
+    // The type parameters of an alias in the same comment belong to it.
+    let templates = owner != 0 && c.n[owner].ys.is_empty() && !has_tag(doc, "typedef") && !has_tag(doc, "callback")
+    let params = if function != 0 { c.doc_params(doc) } else { [] }
+    // A whole signature excludes the tags that describe its parts after it.
+    let signed = false
+    if class_ != 0 { for tag in doc.heritage { c.apply_heritage(class_, tag) } }
+    for i in 0..doc.tags.len() {
+        let tag = doc.tags[i]
+        if tag.nested { continue }
+        if tag.name == "type" { signed = c.apply_type(x, function, tag) || signed }
+        else if tag.name == "template" && templates && !signed {
+            templates = false
+            c.n[owner].ys = c.doc_templates(doc, if class_ != 0 { .Class } else { .Function })
+        }
+        else if one_of(tag.name, "param arg argument") && !signed {
+            for j in 0..params.len() { if params[j].index == i { c.apply_param(function, params[j], j) } }
+        }
+        else if tag.name == "satisfies" { c.apply_satisfies(x, tag) }
+        else if one_of(tag.name, "readonly private protected public override") { c.apply_modifier(x, tag) }
+        else if class_ != 0 && one_of(tag.name, "implements extends augments") { c.apply_heritage(class_, tag) }
+        else if function != 0 && !signed && one_of(tag.name, "return returns") {
+            c.doc_tokens(tag)
+            let ty = c.doc_annotation(false)
+            if c.n[function].a == 0 && !(c.n[x].kind == .Method && c.n[x].s == "constructor") {
+                c.n[function].a = ty
+                if c.n[ty].kind == .TypePredicate { c.n[ty].c = function }
+            }
+        } else if function != 0 && tag.name == "this" { c.apply_this(function, tag) }
+    }
+    if !params.is_empty() && checked.insert(function) { c.check_doc_params(function, params) }
+}
+
+/// Tags that describe parts of a signature that constructors do not have.
+priv fn Checker.check_doc_constructor(mut c: Checker, doc: DocComment) {
+    for tag in doc.tags {
+        if tag.nested { continue }
+        c.doc_tokens(tag)
+        if tag.name == "template" {
+            c.err(c.p-2, 1092, "Type parameters cannot appear on a constructor declaration.")
+            return
+        }
+        if !one_of(tag.name, "return returns") { continue }
+        let ty = c.doc_annotation(false)
+        if ty != 0 { c.err(c.n[ty].t, 1093, "Type annotation cannot appear on a constructor declaration.") }
+        return
+    }
+}
+
+/// Parse the type of a tag that declares no parameter. An optional type also
+/// admits undefined.
+pub fn Checker.doc_annotation(mut c: Checker, bare: bool) -> u64 {
+    let found = c.doc_type(bare)
+    if !found.optional || !c.options.strict_nulls { return found.ty }
+    let t = c.n[found.ty].t
+    let missing = c.add(Node { kind: .TypeName, s: "undefined", t })
+    c.add(Node { kind: .UnionType, t, xs: [found.ty, missing] })
+}
+
+/// Give the syntax after a comment its declared type. Reports whether that is
+/// the signature of a function.
+priv fn Checker.apply_type(mut c: Checker, x: u64, function: u64, tag: DocTag) -> bool {
+    let n = c.node(x)
+    c.doc_tokens(tag)
+    let found = DocType {}
+    if n.kind == .Parameter { found = c.doc_type(true) } else { found.ty = c.doc_annotation(true) }
+    let ty = found.ty
+    if ty == 0 { return false }
+    if c.n[ty].kind == .TypePredicate { c.err(c.n[ty].t, 1228, "A type predicate is only allowed in return type position for functions and methods.") }
+    match n.kind {
+        .VariableStatement => {
+            for d in n.xs {
+                if c.n[d].a == 0 { c.n[d].a = ty; return false }
+            }
+        }
+        .Variable => { if n.a == 0 { c.n[x].a = ty } }
+        .Try => { if n.ys[0] == 0 { c.n[x].ys[0] = ty } }
+        .Property => {
+            if n.a == 0 {
+                c.n[x].a = ty
+                if has(n.fl, JS_ASSIGNMENT) { c.n[x].fl = n.fl | AMBIENT }
+            }
+        }
+        .Parameter => {
+            if n.a == 0 { c.n[x].a = ty }
+            if found.optional && n.b == 0 { c.n[x].fl = c.n[x].fl | OPT }
+        }
+        .PropertyAssignment => {
+            if n.fl == 0 && (c.n[n.a].kind != .Function || !has(c.n[n.a].fl, METHOD)) { c.n[x].a = c.wrap(n.a, ty, .As, n.t) }
+            else { return c.apply_signature(n.a, ty) }
+        }
+        .ExpressionStatement => {
+            if c.at(n.t) == "export" { c.n[x].a = c.wrap(n.a, ty, .As, c.n[n.a].t); return false }
+            let assignment = c.node(n.a)
+            if assignment.kind == .Assignment && assignment.s == "=" && c.n[assignment.a].kind == .PropertyAccess {
+                if c.n[c.n[assignment.a].a].kind != .This { c.n[n.a].b = c.wrap(assignment.b, ty, .As, assignment.t) }
+            }
+        }
+        .ExportAssignment => { c.n[x].a = c.wrap(n.a, ty, .As, n.t) }
+        .Return => { if n.a != 0 { c.n[x].a = c.cast(n.a, ty) } }
+        .Parenthesized => { c.n[x].a = c.cast(n.a, ty) }
+        .Method => {
+            if has(n.fl, GET) { if c.n[n.a].a == 0 { c.n[n.a].a = ty } }
+            else if function != 0 && !has(n.fl, REST) && n.s != "constructor" { return c.apply_signature(function, ty) }
+        }
+        _ => { return function != 0 && c.apply_signature(function, ty) }
+    }
+    false
+}
+
+priv fn Checker.wrap(mut c: Checker, value: u64, ty: u64, kind: NodeKind, t: u64) -> u64 {
+    let e = c.n[value].e
+    c.add(Node { kind, t, e, a: value, b: ty, fl: if kind == .As { DECLARED } else { 0 } })
+}
+
+/// A cast reports a mismatch at its type, not at the parenthesis.
+priv fn Checker.cast(mut c: Checker, value: u64, ty: u64) -> u64 {
+    let constant = c.n[ty].kind == .TypeName && c.n[ty].s == "const"
+    let e = c.n[value].e
+    c.add(Node { kind: .As, t: c.n[ty].t, e, a: value, b: if constant { 0 } else { ty } })
+}
+
+priv fn Checker.apply_satisfies(mut c: Checker, x: u64, tag: DocTag) {
+    c.doc_tokens(tag)
+    let at = c.p-1
+    let ty = c.doc_type(false).ty
+    if ty == 0 { return }
+    let n = c.node(x)
+    match n.kind {
+        .VariableStatement => {
+            for d in n.xs {
+                let value = c.n[d].b
+                if value == 0 { continue }
+                c.n[d].b = c.wrap(value, ty, .Satisfies, at)
+                return
+            }
+        }
+        .Variable => { if n.b != 0 { c.n[x].b = c.wrap(n.b, ty, .Satisfies, at) } }
+        .Property => { if n.b != 0 { c.n[x].b = c.wrap(n.b, ty, .Satisfies, at) } }
+        .PropertyAssignment => {
+            if n.fl == 0 && !has(c.n[n.a].fl, METHOD) { c.n[x].a = c.wrap(n.a, ty, .Satisfies, at) }
+        }
+        .Return => { if n.a != 0 { c.n[x].a = c.wrap(n.a, ty, .Satisfies, at) } }
+        .Parenthesized => { c.n[x].a = c.wrap(n.a, ty, .Satisfies, at) }
+        .ExportAssignment => { c.n[x].a = c.wrap(n.a, ty, .Satisfies, at) }
+        .ExpressionStatement => {
+            if c.at(n.t) == "export" { c.n[x].a = c.wrap(n.a, ty, .Satisfies, at); return }
+            let assignment = c.node(n.a)
+            if assignment.kind == .Assignment && c.n[assignment.a].kind == .PropertyAccess {
+                c.n[n.a].b = c.wrap(assignment.b, ty, .Satisfies, at)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Checker.apply_modifier(mut c: Checker, x: u64, tag: DocTag) {
+    if !(c.n[x].kind is .Property | .Method) { return }
+    if c.n[x].s.starts_with("#") && one_of(tag.name, "public private protected") {
+        c.err_at(tag.start-1, 18010, "An accessibility modifier cannot be used with a private identifier.")
+        return
+    }
+    let flag = match tag.name { "readonly" => RO, "private" => PRIV, "protected" => PROT, "override" => OVERRIDE, _ => 0 }
+    if flag == RO && c.n[x].kind == .Method {
+        // The error covers the tag, including its at sign.
+        c.err_at(tag.start-1, 1024, "'readonly' modifier can only appear on a property declaration or index signature.")
+        return
+    }
+    c.n[x].fl = c.n[x].fl | flag
+}
+
+/// Copy a function type onto an unannotated function. A named signature is
+/// projected later, since the alias cannot be resolved before binding.
+priv fn Checker.apply_signature(mut c: Checker, function: u64, ty: u64) -> bool {
+    let f = c.node(function)
+    if f.a != 0 || !f.ys.is_empty() || f.xs.any({ p => c.n[p].a != 0 }) { return false }
+    let sig = c.node(ty)
+    let arity = c.doc_arity(f)
+    if sig.kind == .TypeName && one_of(sig.s, "Function function") {
+        // Any function has this type, which describes no parameters.
+        c.n[function].a = c.add(Node { kind: .OtherType, s: "@return", t: sig.t, a: ty, b: arity })
+        return true
+    }
+    let plain = sig.kind == .Function && !sig.xs.any({ p => c.n[p].s == "this" }) && c.rest_position(sig) == c.rest_position(f)
+    if plain {
+        c.n[function].ys = sig.ys.clone()
+        c.n[function].a = sig.a
+        for i in 0..std.num.min(f.xs.len(), sig.xs.len()) {
+            c.n[f.xs[i]].a = c.n[sig.xs[i]].a
+            if c.n[f.xs[i]].b == 0 { c.n[f.xs[i]].fl = c.n[f.xs[i]].fl | c.n[sig.xs[i]].fl & OPT }
+        }
+        if arity > sig.xs.len() { c.signature_arity(ty) }
+        return true
+    }
+    for i in 0..f.xs.len() {
+        c.n[f.xs[i]].a = c.add(Node { kind: .OtherType, s: "@parameter", t: c.n[ty].t, a: ty, b: i, fl: c.n[f.xs[i]].fl & REST })
+    }
+    c.n[function].a = c.add(Node { kind: .OtherType, s: "@return", t: c.n[ty].t, a: ty, b: arity })
+    if has(f.fl, ARROW) { return true }
+    let receiver = c.add(Node { kind: .OtherType, s: "@this", t: c.n[ty].t, a: ty })
+    let params: Vec<u64> = [c.add(Node { kind: .Parameter, s: "this", t: c.n[ty].t, a: receiver })]
+    for x in f.xs { params.push(x) }
+    c.n[function].xs = move params
+    true
+}
+
+/// Which parameter of a function collects the remaining arguments, if any.
+priv fn Checker.rest_position(c: Checker, f: Node) -> u64 {
+    for i in 0..f.xs.len() { if has(c.n[f.xs[i]].fl, REST) { return i } }
+    std.u64.MAX
+}
+
+priv fn Checker.doc_arity(c: Checker, f: Node) -> u64 {
+    let count: u64 = 0
+    for p in f.xs {
+        if c.n[p].b != 0 || has(c.n[p].fl, OPT | REST) { break }
+        count += 1
+    }
+    count
+}
+
+priv fn Checker.signature_arity(mut c: Checker, ty: u64) {
+    c.err(c.n[ty].t, 8030, "A JSDoc '@type' tag on a function must have a signature with the correct number of arguments.")
+}
+
+/// The only call signature of a type.
+priv fn Checker.doc_signature_type(mut c: Checker, whole: u64) -> u64 {
+    if c.is_k(whole, .Union) { return c.context_signature(whole) }
+    let signatures = c.call_signatures(whole, "()")
+    if signatures.len() == 1 { signatures[0] } else { ANY }
+}
+
+/// The type that a comment gives a whole function, unless its parts were copied.
+pub fn Checker.written_context(mut c: Checker, function: Node) -> u64 {
+    let projection = c.node(function.a)
+    if projection.kind == .OtherType && projection.s == "@return" { c.resolve(projection.a) } else { 0 }
+}
+
+/// The signature that replaces the one a function declares itself.
+pub fn Checker.written_signature(mut c: Checker, function: Node) -> Option<u64> {
+    let whole = c.written_context(function)
+    if whole == 0 { return .None }
+    let signature = c.doc_signature_type(whole)
+    if c.is_k(signature, .Function) { .Some(signature) } else { .None }
+}
+
+/// Resolve one part of the signature that a JSDoc type gives a function.
+pub fn Checker.doc_projection(mut c: Checker, n: Node) -> u64 {
+    let whole = c.resolve(n.a)
+    let sig = c.t(c.doc_signature_type(whole))
+    if n.s == "@this" { return sig.this_ty }
+    if n.s == "@return" {
+        let rest = !sig.ps.is_empty() && has(sig.ps[sig.ps.len()-1].fl, REST)
+        if sig.kind != .Function || sig.kind == .Function && !rest && sig.ps.len() < n.b { c.signature_arity(n.a) }
+        // Without a single signature, the result is inferred.
+        return if sig.kind == .Function { sig.ret } else { 0 }
+    }
+    if sig.kind != .Function { return ANY }
+    if has(n.fl, REST) {
+        if n.b+1 == sig.ps.len() && has(sig.ps[n.b].fl, REST) { return sig.ps[n.b].ty }
+        return ANY
+    }
+    for i in 0..sig.ps.len() {
+        let p = sig.ps[i]
+        if has(p.fl, REST) && i <= n.b {
+            if c.is_k(p.ty, .Array) { return c.ty[p.ty].xs[0] }
+            return if c.is_k(p.ty, .Tuple) && n.b-i < c.ty[p.ty].xs.len() { c.ty[p.ty].xs[n.b-i] } else { ANY }
+        }
+        if i == n.b { return if has(p.fl, OPT) { c.union([p.ty, UNDEF]) } else { p.ty } }
+    }
+    ANY
+}
+
+/// Evaluate a value whose type is declared by the comment before it.
+pub fn Checker.declared_value(mut c: Checker, n: Node) -> u64 {
+    let ty = c.resolve(n.b)
+    let value = c.ex(n.a, ty)
+    c.assignable(n.a, value, ty, n.t, false)
+    ty
+}
+
+priv fn Checker.apply_this(mut c: Checker, function: u64, tag: DocTag) {
+    let xs = c.n[function].xs.clone()
+    if !xs.is_empty() && c.n[xs[0]].s == "this" { return }
+    c.doc_tokens(tag)
+    let at = c.p-1
+    let ty = c.doc_type(true).ty
+    let params: Vec<u64> = [c.add(Node { kind: .Parameter, s: "this", t: at, a: ty })]
+    for x in xs { params.push(x) }
+    c.n[function].xs = move params
+}
+
+/// The heritage node of a class keeps the @extends tag for checking, when the
+/// base class is known: its type, name and position.
+priv fn Checker.apply_heritage(mut c: Checker, x: u64, tag: DocTag) {
+    c.doc_tokens(tag)
+    let at = c.p-1
+    c.eat("{")
+    let name = c.p
+    let heritage = c.n[x].b
+    if tag.name != "implements" { c.n[heritage].c = at }
+    if !c.wordy(name) { return }
+    let ty = c.type_expr()
+    // A base class is a value, which keeps its own type.
+    c.n[ty].fl = 0
+    if tag.name == "implements" { c.n[heritage].xs.push(ty); return }
+    let tags = c.doc_extends.lookup(heritage) ?? []
+    tags.push(at)
+    tags.push(ty)
+    c.doc_extends.insert(heritage, move tags)
+    let base = c.n[x].a
+    let args = c.n[ty].xs.clone()
+    let fits = !c.dotted_name(base) || c.entity_text(base) == c.doc_entity(ty)
+    if fits && c.n[base].kind != .Null && c.n[heritage].ys.is_empty() { c.n[heritage].ys = move args }
+}
+
+/// Whether `x` is a name that could also refer to a type.
+/// The whole entity name in a type reference.
+priv fn Checker.doc_entity(c: Checker, ty: u64) -> str {
+    let text = ""
+    for i in c.n[ty].t..=c.doc_name_token(ty) { text.push(c.at(i)) }
+    text
+}
+
+/// The last part of the entity name in a type reference.
+priv fn Checker.doc_name(c: Checker, ty: u64) -> str {
+    if ty == 0 { return "" }
+    c.at(c.doc_name_token(ty))
+}
+
+priv fn Checker.doc_name_token(c: Checker, ty: u64) -> u64 {
+    let last = c.n[ty].t
+    while c.at(last+1) == "." && c.wordy(last+2) { last += 2 }
+    last
+}
+
+/// Every @extends tag must describe the class that the declaration extends.
+pub fn Checker.check_doc_extends(mut c: Checker, class_: Node) {
+    let heritage = c.node(class_.b)
+    if class_.a == 0 { return }
+    let base = c.node(class_.a)
+    let entity = c.dotted_name(class_.a)
+    let tags = c.doc_extends.lookup(class_.b) ?? []
+    if tags.is_empty() {
+        if heritage.c != 0 && entity { c.err_at(c.tok[heritage.c].end, 8023, "JSDoc '@${c.at(heritage.c)} ' does not match the 'extends ${base.s}' clause.") }
+        return
+    }
+    let clause = if entity { base.s.clone() } else { c.base_text(class_) }
+    let target = c.base_of(class_, false)
+    for i in 0..tags.len() / 2 {
+        let ty = tags[i*2+1]
+        let name = c.doc_name(ty)
+        let source = c.resolve(ty)
+        if entity && base.s == name { continue }
+        if source == ANY || target == ANY { if !entity { continue } }
+        else if if entity { c.identical(source, target) } else { c.ok(target, source) } { continue }
+        c.err_at(c.tok[c.doc_name_token(ty)].start, 8023, "JSDoc '@${c.at(tags[i*2])} $name' does not match the 'extends $clause' clause.")
+    }
+}
+
+/// The source text of the expression that a class extends.
+priv fn Checker.base_text(c: Checker, class_: Node) -> str {
+    let i = class_.t
+    while c.at(i) != "extends" { i += 1 }
+    i += 1
+    let text = ""
+    while i < c.tok.len() && !one_of(c.at(i), "{ implements") {
+        let end = if one_of(c.at(i), "( [ {") { c.skip_group(i) } else { i+1 }
+        while i < end { text.push(c.at(i)); i += 1 }
+    }
+    text
+}
+
+/// Associate a leading deprecation tag with the declaration, so references
+/// to a different binding of the same name remain unaffected.
+pub fn Checker.mark_deprecated(mut c: Checker, file: tsbl.modules.File, start: u64, first: u64) {
+    for x in first..c.n.len() {
+        let k = c.n[x].kind
+        if !(k is .VariableStatement | .Function | .Class | .Enum | .Namespace) { continue }
+        let t = c.n[x].t
+        while t > start && one_of(c.at(t-1), "export declare default abstract async") { t -= 1 }
+        if t < start || t-start >= file.tokens.len() { continue }
+        let from = if t == start { 0 } else { file.tokens[t-start-1].end }
+        let to = file.tokens[t-start].start
+        if from >= to { continue }
+        for doc in doc_comments(file.text, from, to, file.offset) {
+            if !has_tag(doc, "deprecated") { continue }
+            if k == .VariableStatement {
+                for d in c.n[x].xs { c.deprecated.insert(d) }
+            } else { c.deprecated.insert(x) }
+        }
+    }
+}

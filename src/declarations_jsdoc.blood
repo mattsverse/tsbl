@@ -1,0 +1,1637 @@
+/// JavaScript: JSDoc tags and CommonJS exports become the TypeScript syntax they stand for, before
+/// names are bound. Tags are turned into source text for the ordinary parser.
+namespace tsbl.declarations
+
+/// `@name {ty} id rest`, with `[id]` or `{ty=}` as `opt`.
+/// `placed_type` is the type with its positions, for `Checker.feed_context`. What `@typedef` declares, the
+/// result of `@callback` and the bounds of `@template` keep fewer of them: `placed_alias`.
+struct Tag { name: str, type_text: str = "", placed_type: str = "", placed_alias: str = "", id: str = "", optional: bool = false, rest: str = "", list: bool = false, typed: bool = false, note: str = "", at: TagPlaces = TagPlaces {} }
+
+/// Offsets in the source.
+struct TagPlaces {
+    /// From the `@` to the next tag or the end of the comment.
+    whole: Place = Place { start: 0, end: 0 }
+    /// The end of the name behind the `@`.
+    word_end: u64 = 0
+    id: u64 = 0
+    id_end: u64 = 0
+    /// Where `rest` starts.
+    rest: u64 = 0
+    /// Where the type starts and ends, and behind its braces.
+    type_at: u64 = 0
+    type_stop: u64 = 0
+    type_end: u64 = 0
+}
+
+/// A comment without its stars, where it stands in the source, and the sign for `from_source`.
+struct Doc { text: str, at: u64, sign: str, loose: bool = false }
+
+/// How to write the names that mean something else in JSDoc, such as `String` and `Object<K, V>`.
+/// They stay as they are unless they are `meant`. In `loose` code, without `noImplicitAny`, some more
+/// of them mean `any`.
+@derive(Copy)
+struct Wording { meant: bool = true, loose: bool = false }
+
+/// Stands for a star that leads a line. It is blank for the scanner, but TypeScript doesn't skip it when
+/// it looks for the start of a node.
+const STAR_BLANK: u8 = 11
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == STAR_BLANK }
+
+/// Where a node starts whose first token is at `at`, behind blanks that start at `from`.
+fn star_before(s: str, from: u64, at: u64) -> u64 {
+    let p = from
+    while p < at { if s.byte(p) == STAR_BLANK { return p }; p += 1 }
+    at
+}
+
+/// The text of `/** ... */`, with blanks for the stars that lead its lines, so that offsets stay.
+fn clean_doc(raw: str) -> str {
+    let out = ""
+    let body: str = raw[3..raw.len() - 2].clone()
+    let first = true
+    for line in body.split("\n") {
+        let p: u64 = 0
+        if !first {
+            out.push("\n")
+            while p < line.len() && is_blank(line.byte(p)) { p += 1 }
+            if p < line.len() && line.byte(p) == '*' { p += 1 } else { p = 0 }
+        }
+        first = false
+        let blank: u64 = 1
+        while blank < p { out.push(" "); blank += 1 }
+        if p > 0 { out.push_scalar(STAR_BLANK.to_u32()) }
+        out.push(line[p..line.len()])
+    }
+    out
+}
+
+/// The offset after the bracket that closes the one at `p`.
+fn after_bracket(s: str, p0: u64) -> u64 {
+    let p = p0
+    let depth: u64 = 0
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '"' || b == '\'' || b == '`' { p += 1; while p < s.len() && s.byte(p) != b { p += 1 } }
+        else if b == '{' || b == '[' || b == '(' { depth += 1 }
+        else if b == '}' || b == ']' || b == ')' { depth -= 1; if depth == 0 { return p + 1 } }
+        p += 1
+    }
+    s.len()
+}
+
+fn blanks(s: str, p0: u64) -> u64 { let p = p0; while p < s.len() && is_blank(s.byte(p)) { p += 1 }; p }
+
+fn read_tags(doc: Doc) -> Vec<Tag> {
+    let s = doc.text.clone()
+    let starts: Vec<u64> = []
+    let p: u64 = 0
+    let fenced = false
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '`' && p + 2 < s.len() && s.byte(p + 1) == '`' && s.byte(p + 2) == '`' { fenced = !fenced; p += 3; continue }
+        if b == '{' && !starts.is_empty() && !fenced { p = after_bracket(s, p); continue }
+        if b == '@' && !fenced && (p == 0 || is_blank(s.byte(p - 1))) && p + 1 < s.len() && name_byte(s.byte(p + 1)) { starts.push(p) }
+        p += 1
+    }
+    let out: Vec<Tag> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] } else { s.len() }
+        out.push(read_tag(s[starts[i] + 1..end], doc.at + starts[i] + 1, doc.sign, doc.loose, i + 1 == starts.len()))
+        i += 1
+    }
+    // A tag for a parameter or property holds those for its members.
+    i = 0
+    while i < out.len() {
+        let j = i + 1
+        let to = members_end(out, i)
+        while j < to { if out[j].name != "template" { out[i].at.whole.end = out[j].at.whole.end }; j += 1 }
+        i += 1
+    }
+    out
+}
+
+/// Reads the tag `s`, whose name stands at `at` in the source. The `last` one ends with its comment.
+priv fn read_tag(s: str, at: u64, sign: str, loose: bool, last: bool) -> Tag {
+    let p: u64 = 0
+    while p < s.len() && name_byte(s.byte(p)) { p += 1 }
+    let name = s[0..p].clone()
+    let name = match name { "arg" | "argument" => "param", "prop" => "property", "return" => "returns", "extends" => "augments", _ => name }
+    let ty = ""
+    let id = ""
+    let opt = false
+    let typed = false
+    let word_end = at + p
+    let type_at = at
+    let type_end = at
+    p = blanks(s, p)
+    let whole = Place { start: at - 1, end: at + s.len() }
+    // The braces of an import hold names, not a type.
+    if name == "import" { let rest = trim_blanks(s[p..s.len()]); return Tag { name, at: TagPlaces { whole: Place { start: at - 1, end: at + p + rest.len() }, word_end, rest: at + p }, rest } }
+    if type_brace_at(s, p) {
+        let e = after_type(s, p)
+        ty = type_between(s, p, e)
+        typed = true
+        type_at = at + p + 1
+        type_end = at + e
+        p = blanks(s, e)
+    }
+    let rest_at = at + p
+    let id_at = at + p
+    let id_end = at + p
+    let rest = trim_blanks(s[p..s.len()])
+    if p < s.len() && s.byte(p) == '[' && name != "template" {
+        let e = after_bracket(s, p)
+        opt = true
+        let from = blanks(s, p + 1)
+        let (name, to) = read_name(s, from)
+        id = name
+        id_at = at + from
+        id_end = at + to
+        p = e
+        // Blanks between the bracket and the end of the comment are no part of the tag.
+        if last && blanks(s, e) == s.len() { whole = Place { start: at - 1, end: at + e } }
+    } else {
+        let quoted = p < s.len() && s.byte(p) == '`'
+        if quoted { p += 1 }
+        id_at = at + p
+        let (name, to) = read_name(s, p)
+        id = name
+        id_end = at + to
+        p = if quoted && to < s.len() && s.byte(to) == '`' { to + 1 } else { to }
+    }
+    if !typed && among(name, " param property ") {
+        let from = blanks(s, p)
+        if type_brace_at(s, from) { let e = after_type(s, from); ty = type_between(s, from, e); typed = true; type_at = at + from + 1; type_end = at + e; p = e }
+    }
+    let note = if p < s.len() { plain_blanks(s[p..s.len()].clone()).trim().clone() } else { "" }
+    let trimmed = trim_blanks(ty)
+    if trimmed.ends_with("=") { opt = true }
+    let list = trimmed.starts_with("...")
+    // A star before the type counts for where it starts.
+    let lead = star_before(ty, 0, blanks(ty, 0))
+    let shown: str = ty[lead..lead + (blanks(ty, 0) - lead) + trimmed.len()].clone()
+    type_at += lead
+    // Of `...T=`, the list is optional and not what is in it.
+    if list && shown.ends_with("=") { shown = shown[0..shown.len() - 1].clone() }
+    let ty = plain_type(trimmed)
+    Tag { name, typed, placed_type: placed_type(shown, type_at, sign, Wording { loose }), placed_alias: placed_type(shown, type_at, sign, Wording { meant: false, loose }), type_text: ty, id, optional: opt, rest, list, note, at: TagPlaces { whole, word_end, id: id_at, id_end, rest: rest_at, type_at, type_stop: type_at + shown.len(), type_end } }
+}
+fn trim_blanks(s: str) -> str {
+    let from = blanks(s, 0)
+    let to = s.len()
+    while to > from && is_blank(s.byte(to - 1)) { to -= 1 }
+    s[from..to].clone()
+}
+fn plain_blanks(s: str) -> str {
+    let star = ""
+    star.push_scalar(STAR_BLANK.to_u32())
+    s.replace(star, " ")
+}
+
+/// The tokens of a type. Each of the signs that JSDoc puts around a type is one of its own.
+fn type_tokens(s: str) -> Vec<tsbl.scan.Token> {
+    let out: Vec<tsbl.scan.Token> = []
+    for t in tsbl.scan.scan(s) {
+        if t.end > t.start + 1 && among(s[t.start..t.end], " ?? ??= ?. *= ** **= != !== == === &= |= ") {
+            let p = t.start
+            while p < t.end { out.push(tsbl.scan.Token { start: p, end: p + 1, kind: t.kind }); p += 1 }
+        } else { out.push(t) }
+    }
+    out
+}
+/// Whether a type can start with `w`, the token behind a `?`.
+fn starts_type(w: str) -> bool { !(w.is_empty() || among(w, " } ) , > ] = : ; ")) }
+
+/// Whether the `{` of a type stands at `p`, and not one of an inline `{@link}`.
+fn type_brace_at(s: str, p: u64) -> bool {
+    if p >= s.len() || s.byte(p) != '{' { return false }
+    let q = blanks(s, p + 1)
+    !s[q..s.len()].starts_with("@link")
+}
+/// The offset behind the type in the braces at `p`. What can't belong to the type ends it early.
+fn after_type(s: str, p: u64) -> u64 {
+    let e = after_bracket(s, p)
+    let inner = type_between(s, p, e)
+    let end = type_end(inner)
+    if blanks(inner, end) == inner.len() { e } else { p + 1 + end }
+}
+/// The text of the type in the braces at `p`, up to `e` or to the closing brace in front of it.
+fn type_between(s: str, p: u64, e: u64) -> str {
+    let to = if e > p + 1 && s.byte(e - 1) == '}' && after_bracket(s, p) == e { e - 1 } else { e }
+    s[p + 1..to].clone()
+}
+/// Where the type at the start of `s` ends.
+fn type_end(s: str) -> u64 {
+    let list = type_tokens(s)
+    let i: u64 = 0
+    let end: u64 = 0
+    // Whether the next token starts an operand.
+    let open = true
+    // How many conditional types miss their `?` or their `:`.
+    let tests: u64 = 0
+    let branches: u64 = 0
+    let last = ""
+    while i < list.len() {
+        let t = list[i]
+        let w: str = s[t.start..t.end].clone()
+        let next: str = if i + 1 < list.len() { s[list[i + 1].start..list[i + 1].end].clone() } else { "" }
+        let stop = t.end
+        let word = name_byte(w.byte(0)) || w.byte(0) == '"' || w.byte(0) == '\''
+        if open {
+            if w == "?" { open = starts_type(next) }
+            else if among(w, " | & ! ... - ") || among(w, " keyof typeof readonly unique infer new abstract asserts ") && starts_type(next) && !among(next, " | & . < ? ! is ") {}
+            else if w == "(" { stop = after_bracket(s, t.start); open = false }
+            else if w == "[" || w == "{" { stop = after_bracket(s, t.start); open = false }
+            else if w == "<" { stop = after_angle(s, list, i) }
+            else if w == "import" && next == "(" { stop = after_bracket(s, list[i + 1].start); open = false }
+            else if w == "*" || word { open = false }
+            else if w.starts_with("`") { stop = after_template(s, t.start); open = false }
+            else { return end }
+        }
+        else if w == "=>" && last == "(" || w == "is" || w == "|" || w == "&" { open = true }
+        else if w == "extends" { open = true; tests += 1 }
+        else if w == "?" && starts_type(next) { if tests == 0 { return end }; tests -= 1; branches += 1; open = true }
+        else if w == ":" && branches > 0 { branches -= 1; open = true }
+        else if w == "." { if next == "<" { stop = after_angle(s, list, i + 1) } else if next.is_empty() || !name_byte(next.byte(0)) { return end } else { stop = list[i + 1].end } }
+        else if w == "<" && !among(last, KEYWORD_TYPES) { stop = after_angle(s, list, i) }
+        else if w == "[" { stop = after_bracket(s, t.start) }
+        else if w == "?" || w == "!" {}
+        else { return if w == "=" { t.end } else { end } }
+        end = stop
+        last = w
+        while i < list.len() && list[i].start < stop { i += 1 }
+    }
+    end
+}
+/// Types that take no arguments.
+const KEYWORD_TYPES: str = " any unknown string number bigint symbol boolean void undefined null never object "
+/// The offset behind the `>` for the `<` at token `i`.
+fn after_angle(s: str, list: Vec<tsbl.scan.Token>, i: u64) -> u64 {
+    let depth: u64 = 0
+    let j = i
+    while j < list.len() {
+        let w: str = s[list[j].start..list[j].end].clone()
+        if among(w, " ( [ { ") { let to = after_bracket(s, list[j].start); while j < list.len() && list[j].start < to { j += 1 }; continue }
+        if w == "<" { depth += 1 }
+        for b in std.bytes.of_str(w) { if b == '>' && w != "=>" { if depth <= 1 { return list[j].end }; depth -= 1 } }
+        j += 1
+    }
+    s.len()
+}
+/// The offset behind the template that starts at `p`.
+fn after_template(s: str, p: u64) -> u64 {
+    let q = p + 1
+    while q < s.len() && s.byte(q) != '`' { if s.byte(q) == '$' && q + 1 < s.len() && s.byte(q + 1) == '{' { q = after_bracket(s, q + 1) } else { q += 1 } }
+    if q < s.len() { q + 1 } else { q }
+}
+
+/// The name at `p`, whose parts have dots between them, and the offset behind it. Escapes are resolved, and
+/// the brackets of `list[].name` are left out.
+fn read_name(s: str, p0: u64) -> (str, u64) {
+    let out = ""
+    let p = p0
+    let end = p0
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '[' && p + 1 < s.len() && s.byte(p + 1) == ']' && !out.is_empty() { p += 2; continue }
+        let from = p
+        if b == '\\' && p + 2 < s.len() && s.byte(p + 1) == 'u' {
+            let braces = s.byte(p + 2) == '{'
+            p += if braces { 3 } else { 2 }
+            let code: u32 = 0
+            let digits: u64 = 0
+            while p < s.len() && digits < (if braces { 6 } else { 4 }) && hex_value(s.byte(p)) < 16 { code = code * 16 + hex_value(s.byte(p)); p += 1; digits += 1 }
+            if braces && p < s.len() && s.byte(p) == '}' { p += 1 }
+            if digits == 0 || code > 0x10FFFF || code >= 0xD800 && code < 0xE000 { p = from; break }
+            out.push_scalar(code)
+        }
+        else if name_byte(b) || (b == '.' || b == '-') && !out.is_empty() { p += 1; while p < s.len() && s.byte(p) >= 128 { p += 1 }; out.push(s[from..p]) }
+        else { break }
+        end = p
+    }
+    (out, end)
+}
+fn hex_value(b: u8) -> u32 { if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 } else { 16 } }
+
+/// `text`, which stands for the type `written`, as one operand of a union that JSDoc makes.
+fn in_union(text: str, written: str, sign: str, from: u64, to: u64) -> str { if is_union(written) { from_unplaced(sign, "($text)", from, to) } else { text.clone() } }
+/// Whether the JSDoc type `s` is a union that no brackets enclose.
+fn is_union(s: str) -> bool {
+    let depth: u64 = 0
+    for t in type_tokens(s) {
+        let w: str = s[t.start..t.end].clone()
+        if among(w, " ( [ { < ") { depth += 1 } else if among(w, " ) ] } > ") && depth > 0 { depth -= 1 } else if depth == 0 && (w == "|" || w == "?") { return true }
+    }
+    false
+}
+/// Whether the token in front of the offset `at` is a `|` or `&`.
+fn ends_in_operator(s: str, list: Vec<tsbl.scan.Token>, at: u64) -> bool {
+    let w = ""
+    for t in list { if t.start >= at { break }; if t.end <= at { w = s[t.start..t.end].clone() } }
+    w == "|" || w == "&"
+}
+
+/// Where the operand of a prefix that starts at token `i` ends, or `i` if there is none.
+fn operand_end(s: str, list: Vec<tsbl.scan.Token>, i: u64) -> u64 {
+    if i >= list.len() || among(s[list[i].start..list[i].end], " | & ) , > ] } = ") { return i }
+    let j = bare_end(s, list, i)
+    // The signs behind it belong to it as well.
+    while j < list.len() && among(s[list[j].start..list[j].end], " ? ! ") && !(j + 1 < list.len() && starts_type(s[list[j + 1].start..list[j + 1].end].clone())) { j += 1 }
+    j
+}
+fn bare_end(s: str, list: Vec<tsbl.scan.Token>, i: u64) -> u64 {
+    let j = i
+    let depth: u64 = 0
+    // Prefixes and operators belong to the operand after them.
+    while j < list.len() && among(s[list[j].start..list[j].end], " ? ! readonly keyof typeof ") { j += 1 }
+    while j < list.len() {
+        let w: str = s[list[j].start..list[j].end].clone()
+        if among(w, " ( [ { < ") { depth += 1 }
+        if among(w, " ) ] } > ") { if depth == 0 { return j }; depth -= 1 }
+        j += 1
+        if depth > 0 || w == "." { continue }
+        if j < list.len() && among(s[list[j].start..list[j].end], " . [ < ") { continue }
+        return j
+    }
+    j
+}
+
+/// Whether the parenthesis at token `i` starts the parameters of a function type.
+fn parameters_at(s: str, list: Vec<tsbl.scan.Token>, i: u64) -> bool {
+    let to = after_bracket(s, list[i].start)
+    for t in list { if t.start >= to { return s[t.start..t.end] == "=>" } }
+    false
+}
+/// Whether an index signature or the parameter of a mapped type starts at token `i`.
+fn index_at(s: str, list: Vec<tsbl.scan.Token>, i: u64) -> bool {
+    let j = if i < list.len() && s[list[i].start..list[i].end] == "readonly" { i + 1 } else { i }
+    j + 2 < list.len() && s[list[j].start..list[j].end] == "[" && among(s[list[j + 2].start..list[j + 2].end], " : in ")
+}
+
+/// A JSDoc type in TypeScript syntax: `?T`, `!T`, `T=`, `...T`, `*` and `Array.<T>` are rewritten.
+fn plain_type(s: str) -> str { placed_type(s, 0, "", Wording {}) }
+/// The same for a type at `at` in the source, with its positions. What stands for a rewritten type
+/// has one of its own only if it is `meant`, or the type of a member or parameter.
+fn placed_type(s: str, at: u64, doc_sign: str, names: Wording) -> str {
+    if blanks(s, 0) == s.len() { return "" }
+    let keep = names.meant
+    let list = type_tokens(s)
+    let sign: str = if s.contains(doc_sign) { "" } else { doc_sign.clone() }
+    // Where the innermost operands start, in `out` and in `s`.
+    let units: Vec<Place> = [Place { start: 0, end: 0 }]
+    // Whether each of them is in braces, and whether it is `kept`.
+    let braces: Vec<bool> = [false]
+    let keeps: Vec<bool> = [keep]
+    let kept = keep
+    let out = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    let prev = ""
+    while i < list.len() {
+        let t = list[i]
+        let w = s[t.start..t.end].clone()
+        let next: str = if i + 1 < list.len() { s[list[i + 1].start..list[i + 1].end].clone() } else { "" }
+        // `A.<B>` is `A<B>`.
+        if next == "." && i + 2 < list.len() && s[list[i + 2].start..list[i + 2].end] == "<" { next = if i + 3 < list.len() && s[list[i + 3].start..list[i + 3].end] == ">" { ">" } else { "<" } }
+        let start = prev.is_empty() || among(prev, " ( | & , < : [ => ... ? ! readonly ")
+        let gap = s[last..t.start].clone()
+        let from = star_before(s, last, t.start)
+        last = t.end
+        i += 1
+        if start { units[units.len() - 1] = Place { start: out.len() + gap.len(), end: from } }
+        if w == "..." && prev.is_empty() { continue }
+        if (w == "?" || w == "!") && start && next != ":" {
+            // The operand is one type with what follows it, such as `[]` and `<T>`.
+            let nullable = w == "?"
+            let e = operand_end(s, list, i)
+            let operand: str = if e == i { from_source(sign, "any", at + t.end, at + t.end) } else { placed_type(s[list[i].start..list[e - 1].end], at + list[i].start, sign, Wording { meant: kept, loose: names.loose }) }
+            let to = at + if e > i { list[e - 1].end } else { t.end }
+            let one = if nullable { "${if e > i { in_union(operand, s[list[i].start..list[e - 1].end], sign, at + list[i].start, at + list[e - 1].end) } else { operand }} | null" } else { operand }
+            if e > i { one = if kept { from_source(sign, one, at + from, to) } else { from_unplaced(sign, one, at + from, to) } }
+            let after: str = if e < list.len() { s[list[e].start..list[e].end].clone() } else { "" }
+            out.push(gap)
+            out.push(if nullable && (among(prev, " | & readonly ") || among(after, " | & ")) { from_unplaced(sign, "($one)", at + from, to) } else { one })
+            if e > i { last = list[e - 1].end }
+            i = e
+            prev = ")"
+            continue
+        }
+        if w == "?" && next == "|" { break }
+        if w == "!" {
+            let unit = units[units.len() - 1]
+            if kept && !start { let inner: str = out[unit.start..out.len()].clone(); out = "${out[0..unit.start]}${from_source(sign, inner, at + unit.end, at + t.end)}" }
+            continue
+        }
+        if w == "=" && next.is_empty() { out = "${in_union(out, s[0..t.start], sign, at + list[0].start, at + t.start)} | undefined"; if kept { out = from_source(sign, out, at + list[0].start, at + t.end) }; continue }
+        if w == "." && next == "<" {
+            // Empty type arguments are none.
+            if i + 1 < list.len() && s[list[i + 1].start..list[i + 1].end] == ">" { last = list[i + 1].end; i += 2 }
+            continue
+        }
+        if w == "?" && !start && (next.is_empty() || among(next, " ) | & , > = ; } ")) {
+            let unit = units[units.len() - 1]
+            let before: str = out[0..unit.start].clone()
+            let inner: str = "${in_union(out[unit.start..out.len()].clone(), s[unit.end..t.start], sign, at + unit.end, at + t.start)} | null"
+            if kept { inner = from_source(sign, inner, at + unit.end, at + t.end) }
+            out = "$before${if among(next, " | & ") || ends_in_operator(s, list, unit.end) { from_unplaced(sign, "($inner)", at + unit.end, at + t.end) } else { inner }}"
+            continue
+        }
+        out.push(gap)
+        if among(w, " ) ] } > ") && units.len() > 1 {
+            units.truncate(units.len() - 1)
+            braces.truncate(units.len())
+            keeps.truncate(units.len())
+        }
+        let written = placed_word(sign, s, w, Place { start: last - w.len() - gap.len(), end: t.start }, at, t.end)
+        if prev == ":" && from < t.start && (w is "," | "}" | ";") {
+            // A comment star on its own line is trivia to the scanner.
+            // A missing property type starts there and ends at the colon.
+            written = from_source(sign, w, at + from, at + t.end)
+        }
+        if w == "*" && start { out.push(if kept { from_source(sign, "any", at + from, at + t.end) } else { "any" }) }
+        else if kept && next == "<" && prev != "." && (w == "Array" || w == "Promise") && i + 1 < list.len() && s.byte(list[i + 1].start) == '>' {
+            out.push(from_remapped(sign, if w == "Array" { "any[]" } else { "Promise<any>" }, at + from, at + list[i + 1].end))
+            last = list[i + 1].end
+            i += 2
+            prev = ">"
+            continue
+        }
+        else if kept && next == "<" && prev != "." && !remapped_name(w).is_empty() {
+            // The arguments of a `Record` are made anew with it. Nothing else takes any.
+            let e = operand_end(s, list, i - 1)
+            let arguments: str = s[t.end..list[e - 1].end].clone()
+            let text = if w == "Object" { record_type(arguments, names.loose) } else { remapped_name(w) }
+            if w == "Object" && text == "Object$arguments" {
+                // Invalid generic arity leaves the written reference intact.
+                out.push(written)
+                out.push(placed_tokens(arguments, at + t.end, sign))
+            } else { out.push(from_remapped(sign, text, at + from, at + list[e - 1].end)) }
+            last = list[e - 1].end
+            i = e
+            prev = ">"
+            continue
+        }
+        else if prev != "." && next != "." && next != "?" && next != ":" && next != "<" {
+            let other = if !kept { "" } else {
+                match w {
+                    "Array" => "any[]", "Promise" => "Promise<any>", "array" if names.loose => "any[]", "promise" if names.loose => "Promise<any>",
+                    "Object" => if names.loose { "any" } else { "" }, _ => remapped_name(w),
+                }
+            }
+            out.push(if other.is_empty() { written } else { from_remapped(sign, other, at + from, at + t.end) })
+        } else { out.push(written) }
+        if among(w, " ( [ { < ") {
+            units.push(Place { start: out.len(), end: t.end })
+            braces.push(w == "{")
+            keeps.push(kept || w == "(" && parameters_at(s, list, i - 1))
+        }
+        let top = units.len() - 1
+        if braces[top] && among(w, " { ; , ") { keeps[top] = keeps[top - 1] || !index_at(s, list, i) }
+        kept = keeps[top]
+        prev = w.clone()
+    }
+    out
+}
+
+/// What a name in JSDoc means that can't take type arguments, or `Object`, which takes two.
+fn remapped_name(w: str) -> str {
+    match w {
+        "String" => "string", "Number" => "number", "Boolean" => "boolean", "BigInt" => "bigint", "Void" => "void", "Undefined" => "undefined", "Null" => "null",
+        "function" | "Function" => "Function", "Object" => "Object", _ => "",
+    }
+}
+/// `Object` with the type `arguments`, which are in angle brackets.
+fn record_type(arguments: str, loose: bool) -> str {
+    let list = type_tokens(arguments)
+    let depth: u64 = 0
+    let commas: u64 = 0
+    // Up to the first comma.
+    let key: u64 = 0
+    for t in list {
+        let w: str = arguments[t.start..t.end].clone()
+        if among(w, " ( [ { < ") { depth += 1 } else if among(w, " ) ] } > ") { depth -= 1 } else if w == "," && depth == 1 { if commas == 0 { key = t.start }; commas += 1 }
+    }
+    if commas != 1 { return if loose { "any" } else { "Object$arguments" } }
+    // Only types that can be keys make a record.
+    let first = plain_type(arguments[(if arguments.starts_with(".") { 2 } else { 1 })..key].trim())
+    if among(first, " any unknown boolean bigint object void undefined null never true false Function ") || first.contains(" | ") || first.starts_with("{") || first.starts_with("(") || first.starts_with("[") || first.ends_with("]") || first.starts_with("\"") || first.starts_with("'") { return "any" }
+    "Record${plain_type(arguments)}"
+}
+
+fn is_object_type(s: str) -> bool { let t = s.trim(); t == "object" || t == "Object" || t == "object[]" || t == "Object[]" || t.is_empty() }
+
+/// `text` as one member or parameter, with the range of the tag it comes from.
+fn placed_tag(tag: Tag, sign: str, text: str) -> str { from_source(sign, text, tag.at.whole.start, tag.at.whole.end) }
+/// The `?` or `...` that a tag stands for.
+fn tag_mark(tag: Tag, sign: str, shown: bool, mark: str) -> str { if shown { placed_tag(tag, sign, mark) } else { "" } }
+
+/// The index behind the tags for the members of tag `i`. One without a name belongs to the tag before it.
+fn members_end(tags: Vec<Tag>, i: u64) -> u64 {
+    let j = i + 1
+    if !among(tags[i].name, " param property ") || !is_object_type(tags[i].type_text) || tags[i].id.is_empty() { return j }
+    let prefix = "${tags[i].id}."
+    while j < tags.len() && (tags[j].name == "template" || tags[j].name == tags[i].name && (tags[j].id.starts_with(prefix) || tags[j].name == "property" && tags[j].id.is_empty())) { j += 1 }
+    j
+}
+
+/// The type a tag gives, with the `@param a.b` or `@property` tags after it as members.
+fn tag_type(tags: Vec<Tag>, i: u64, sign: str) -> str {
+    let tag = tags[i].clone()
+    if is_object_type(tag.type_text) {
+        let prefix = "${tag.id}."
+        let rows = ""
+        let from: u64 = 0
+        let to: u64 = 0
+        let j = i + 1
+        let end = members_end(tags, i)
+        while j < end {
+            if tags[j].name == "template" { j += 1; continue }
+            let rest: str = if tags[j].id.is_empty() { "\"\"" } else { tags[j].id[prefix.len()..tags[j].id.len()].clone() }
+            if !rest.contains(".") {
+                let t = tag_type(tags, j, sign)
+                let one = tags[j].clone()
+                let name = from_source(sign, rest, if one.id.is_empty() { one.at.id } else { one.at.id_end - rest.len() }, one.at.id_end)
+                rows.push(" ${placed_tag(one, sign, "$name${tag_mark(one, sign, one.optional, "?")}: ${if t.is_empty() { "any" } else { t }}")};")
+                if from == 0 { from = one.at.whole.start }
+            }
+            to = tags[j].at.whole.end
+            j += 1
+        }
+        if !rows.is_empty() {
+            let shape = from_source(sign, "{$rows }", from, to)
+            return if tag.type_text.ends_with("[]") { from_source(sign, "$shape[]", from, to) } else { shape }
+        }
+    }
+    let ty = tag.placed_type.clone()
+    if tag.list && !tag.type_text.is_empty() {
+        let plain = if tag.optional && tag.type_text.ends_with(" | undefined") { tag.type_text[0..tag.type_text.len() - 12].clone() } else { tag.type_text.clone() }
+        let array = from_source(sign, list_of(ty, plain), tag.at.type_at, tag.at.type_stop)
+        return if tag.optional { from_source(sign, "$array | undefined", tag.at.type_at, tag.at.type_stop) } else { array }
+    }
+    ty
+}
+
+/// The list of the type `ty`, whose text without positions is `plain`.
+fn list_of(ty: str, plain: str) -> str { if is_union(plain) || ends_open(plain) { "($ty)[]" } else { "$ty[]" } }
+/// Whether `s` is a function type that no brackets enclose.
+fn ends_open(s: str) -> bool {
+    let depth: u64 = 0
+    for t in type_tokens(s) {
+        let w: str = s[t.start..t.end].clone()
+        if among(w, " ( [ { < ") { depth += 1 } else if among(w, " ) ] } > ") && depth > 0 { depth -= 1 } else if depth == 0 && w == "=>" { return true }
+    }
+    false
+}
+
+/// `(a: A, b?: B)` from the `@param` tags after `from`, and what `@returns` says.
+fn signature_text(tags: Vec<Tag>, from: u64, arrow: str, sign: str) -> str {
+    let alias = arrow == " => "
+    let ps: Vec<str> = []
+    let ret = ""
+    let i = from
+    while i < tags.len() && !among(tags[i].name, " overload callback typedef ") {
+        let t = tags[i].clone()
+        if t.name == "param" && !t.id.contains(".") {
+            let ty = if t.list { t.placed_type.clone() } else { tag_type(tags, i, sign) }
+            let name = from_source(sign, valid_name(t.id, ps.len()), t.at.id, t.at.id_end)
+            ps.push(placed_tag(t, sign, "${tag_mark(t, sign, t.list, "...")}$name${tag_mark(t, sign, t.optional && !t.list, "?")}${if ty.is_empty() { "" } else { ": $ty" }}"))
+        }
+        if t.name == "this" { ps.push(placed_tag(t, sign, "${placed_tag(t, sign, "this")}: ${t.placed_type}")) }
+        // Tags below the result describe the function itself.
+        if t.name == "returns" { ret = if alias { t.placed_alias.clone() } else { t.placed_type.clone() }; break }
+        i += 1
+    }
+    "(${std.text.join(ps, ", ")})$arrow${if ret.is_empty() { "any" } else { ret }}"
+}
+fn valid_name(s: str, at: u64) -> str {
+    if s.is_empty() { "_$at" } else { s.replace("-", "_") }
+}
+
+/// The offset of the name behind the modifiers of a type parameter at `p`.
+fn after_modifiers(s: str, p0: u64) -> u64 {
+    let p = p0
+    loop {
+        let e = p
+        while e < s.len() && name_byte(s.byte(e)) { e += 1 }
+        let next = blanks(s, e)
+        if !among(s[p..e], " const in out private public protected readonly ") || next >= s.len() || !name_byte(s.byte(next)) { return p }
+        p = next
+    }
+}
+
+/// `<T extends C, U = D>` from the `@template` tags.
+priv fn templates(tags: Vec<Tag>, alias: bool, sign: str, loose: bool) -> str {
+    let out: Vec<str> = []
+    // Between a tag that declares something and its result, tags belong to that declaration.
+    let inner = false
+    for t in tags {
+        if !alias && among(t.name, " typedef callback ") { return "" }
+        if among(t.name, " typedef callback overload ") { inner = true } else if t.name == "returns" { inner = false }
+        if t.name != "template" || inner { continue }
+        let first = true
+        let p: u64 = 0
+        let s = t.rest.clone()
+        loop {
+            p = blanks(s, p)
+            if p >= s.len() { break }
+            let one = ""
+            let from = p
+            let at = t.at.rest
+            if s.byte(p) == '[' {
+                let e = after_bracket(s, p)
+                let inner = s[p + 1..e - 1].clone()
+                p = e
+                let whole: str = inner.split("=")[0].clone()
+                let bound = if first && !t.type_text.is_empty() { " extends ${t.placed_alias}" } else { "" }
+                let name = placed_tokens(whole.trim(), at + from + 1 + blanks(whole, 0), sign)
+                one = if whole.len() < inner.len() { let value: str = inner[whole.len() + 1..inner.len()].clone(); "$name$bound = ${placed_type(value.trim(), at + from + 2 + whole.len() + blanks(value, 0), sign, Wording { meant: false, loose })}" } else { "$name$bound = " }
+            } else {
+                let e = after_modifiers(s, p)
+                let name_from = e
+                while e < s.len() && name_byte(s.byte(e)) { e += 1 }
+                if e == name_from { break }
+                let written: str = s[p..e].clone()
+                one = placed_tokens(written, at + from, sign)
+                p = e
+                if first && !t.type_text.is_empty() { one.push(" extends ${t.placed_alias}") }
+            }
+            // A default that is missing would make `=>` of the end.
+            out.push(if one.ends_with("= ") { "${from_source(sign, one[0..one.len() - 1].clone(), at + from, at + p)} " } else { from_source(sign, one, at + from, at + p) })
+            first = false
+            p = blanks(s, p)
+            if p < s.len() && s.byte(p) == ',' { p += 1 } else { break }
+        }
+    }
+    if out.is_empty() { "" } else { "<${std.text.join(out, ", ")}>" }
+}
+
+/// Makes the tokens of `text` the next ones to parse. They sit at no place in the source.
+fn Checker.feed_context(mut c: Checker, text: str) {
+    c.parser.cursor = c.tokens.len()
+    let from = c.tokens.len()
+    c.load_placed(text, c.file.doc_sign)
+    let i = from
+    while i < c.tokens.len() { c.tokens[i].start = c.source_text.len(); c.tokens[i].end = c.source_text.len(); i += 1 }
+}
+fn Checker.feed_type(mut c: Checker, text: str) -> u64 { if text.is_empty() { return 0 }; c.feed_context(text); c.parse_type() }
+
+/// The `/** */` comments in front of token `a`.
+fn Checker.docs_at(c: Checker, a: u64) -> Vec<Doc> {
+    let at = c.doc_spans(a)
+    let out: Vec<Doc> = []
+    let i: u64 = 0
+    while i < at.len() { out.push(Doc { text: clean_doc(c.source_text[at[i]..at[i + 1]]), at: at[i] + 3, sign: c.file.doc_sign.clone(), loose: c.implicit_any }); i += 2 }
+    out
+}
+/// Those of `docs` in front of token `a` that are on a line below the token before. What is on the same line
+/// belongs to that token, unless an expression or a parameter starts there.
+fn Checker.docs_below(c: Checker, a: u64, docs: Vec<Doc>) -> Vec<Doc> {
+    let from = c.gap(a)
+    if from <= c.file.text_start { return docs.clone() }
+    [d.clone() for d in docs if c.source_text[from..d.at].contains("\n")]
+}
+fn Checker.docs_after(c: Checker) -> Vec<str> {
+    let at = c.doc_spans(c.file.source_end)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    if c.file.js && c.file.source_end <= c.file.first_token {
+        // Without a statement, comments at the top that a blank line follows get lost.
+        let k: u64 = 0
+        while k < at.len() {
+            let end = if k + 2 < at.len() { at[k + 2] } else { c.file.text_end }
+            let lines: u64 = 0
+            for b in std.bytes.of_str(c.source_text[at[k + 1]..end]) { if b == '\n' { lines += 1 } }
+            k += 2
+            if lines > 1 { i = k; break }
+        }
+    }
+    // A comment on the line of the last token belongs to what ends there.
+    let from = c.gap(c.file.source_end)
+    if c.file.source_end > c.file.first_token { while i < at.len() && !c.source_text[from..at[i]].contains("\n") { i += 2 } }
+    while i < at.len() { out.push(c.comment_place(at[i], at[i + 1])); i += 2 }
+    out
+}
+fn Checker.doc_spans(c: Checker, a: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if a > c.file.source_end { return out }
+    let from = c.gap(a)
+    let end = if a < c.file.source_end { c.tokens[a].start } else { c.file.text_end }
+    let p = from
+    while p + 1 < end {
+        if c.source_text.byte(p) == '/' && c.source_text.byte(p + 1) == '/' { while p < end && c.source_text.byte(p) != '\n' { p += 1 }; continue }
+        if c.source_text.byte(p) == '/' && c.source_text.byte(p + 1) == '*' {
+            let e = p + 2
+            while e + 1 < end && !(c.source_text.byte(e) == '*' && c.source_text.byte(e + 1) == '/') { e += 1 }
+            e += 2
+            if e > end { return out }
+            if e - p > 5 && c.source_text.byte(p + 2) == '*' { out.push(p); out.push(e) }
+            p = e
+            continue
+        }
+        p += 1
+    }
+    out
+}
+
+/// The function a comment on `i` describes, or 0.
+fn Checker.doc_function(c: Checker, i: u64) -> u64 {
+    let f = match c.kind(i) {
+        .Var => if c.nodes[i].items.is_empty() { 0 } else { c.nodes[c.nodes[i].items[0]].first },
+        .PropertyAssignment | .PropertyDeclaration | .Return | .ExportAssign => c.nodes[i].first,
+        .ExpressionStatement => { let x = c.nodes[i].first; while c.kind(x) == .Binary && c.nodes[x].operator == "=" { x = c.nodes[x].second }; x }
+        _ => i,
+    }
+    if c.kind(f) is .FunctionDeclaration | .FunctionExpression | .Arrow | .Method | .Constructor | .Get | .Set { f } else { 0 }
+}
+
+/// The first of `list` that ends after token `at`, or 0.
+fn Checker.statement_after(c: Checker, list: Vec<u64>, at: u64) -> u64 {
+    for s in list { if c.nodes[s].end_token > at { return s } }
+    0
+}
+
+/// Reads the JSDoc of the whole file into the tree and returns the file's statements.
+fn Checker.read_jsdoc(mut c: Checker, xs0: Vec<u64>) -> Vec<u64> {
+    let count = c.nodes.len()
+    let o = c.file.first_node
+    while o < count { if c.kind(o) == .Object { for x in c.nodes[o].items { let _ = c.in_object.insert(x) } }; o += 1 }
+    let before: Map<u64, Vec<u64>> = Map.new()
+    let xs = xs0.clone()
+    // Keeps made-up tokens apart from the last comment.
+    c.feed_context(";")
+    // Types that comments declare go before the statement that holds the comment.
+    let lists: Vec<u64> = []
+    let i = c.file.first_node
+    while i < count { if c.kind(i) is .Block | .Module && has(c.nodes[i].flags, HAS_BODY) || c.kind(i) == .Block { lists.push(i) }; i += 1 }
+    let module = false
+    for x in xs { if has(c.nodes[x].flags, EXPORT) || c.kind(x) is .Import | .ExportDecl | .ExportAssign { module = true } }
+    if c.commonjs(count) { module = true }
+    let own: Map<u64, Vec<u64>> = Map.new()
+    let tail: Vec<u64> = []
+    let a = c.file.first_token
+    while a <= c.user_tokens {
+        for doc in c.docs_at(a) {
+            let tags = read_tags(doc)
+            let j: u64 = 0
+            while j < tags.len() {
+                let made = c.declared_by(tags, j, module)
+                j += 1
+                if made == 0 { continue }
+                // The innermost statement list around the comment.
+                let home: u64 = 0
+                for l in lists { if c.nodes[l].first_token < a && a < c.nodes[l].end_token && (home == 0 || c.nodes[l].first_token >= c.nodes[home].first_token) { home = l } }
+                let host = if home == 0 { c.statement_after(xs, a) } else { c.statement_after(c.nodes[home].items, a) }
+                if host == 0 { if home == 0 { tail.push(made) } else { c.nodes[home].items.push(made) }; continue }
+                // Those inside the statement come before those of the statement itself.
+                let more = (if a == c.nodes[host].first_token { own } else { before }).lookup(host) ?? []
+                more.push(made)
+                if a == c.nodes[host].first_token { own.insert(host, more) } else { before.insert(host, more) }
+            }
+        }
+        a += 1
+    }
+    for host in own.keys() {
+        let more = before.lookup(host) ?? []
+        for x in own.lookup(host) ?? [] { more.push(x) }
+        before.insert(host, more)
+    }
+    // Tags that describe the node they stand at.
+    i = c.file.first_node
+    while i < count {
+        if c.kind(i) is .Var | .Declarator | .FunctionDeclaration | .Class | .ClassExpression | .PropertyDeclaration | .Method | .Constructor | .Get | .Set | .PropertyAssignment | .ShorthandProperty | .Param | .ExpressionStatement | .Return | .Paren | .ExportAssign | .FunctionExpression | .Arrow {
+            let docs = c.docs_at(c.nodes[i].first_token)
+            if !(c.kind(i) is .Param | .FunctionExpression | .Arrow | .Paren | .Declarator) { docs = c.docs_below(c.nodes[i].first_token, docs) }
+            if !docs.is_empty() {
+                if c.kind(i) is .FunctionDeclaration | .Method | .Constructor && !c.in_object.contains(i) {
+                    let list: Vec<u64> = []
+                    for doc in docs { let tags = read_tags(doc); let j: u64 = 0; while j < tags.len() { if tags[j].name == "overload" { let o = c.overload(i, tags, j); if o != 0 { list.push(o) } }; j += 1 } }
+                    if !list.is_empty() { let old = before.lookup(i) ?? []; for o in list { old.push(o) }; before.insert(i, old) }
+                }
+                let tags = read_tags(docs[docs.len() - 1])
+                if !tags.is_empty() { c.host_tags(i, tags) }
+            }
+        }
+        i += 1
+    }
+    i = c.file.first_node
+    while i < count {
+        if c.kind(i) is .Block | .Module | .Class | .ClassExpression {
+            let now: Vec<u64> = []
+            let changed = false
+            for x in c.nodes[i].items { if before.lookup(x) is .Some(more) { for m in more { now.push(m) }; changed = true }; now.push(x) }
+            if changed { c.nodes[i].items = move now }
+        }
+        i += 1
+    }
+    let out: Vec<u64> = []
+    for x in xs { if before.lookup(x) is .Some(more) { for m in more { out.push(m) } }; out.push(x) }
+    for x in tail { out.push(x) }
+    out
+}
+
+/// The type or import that tag `j` declares, or 0.
+fn Checker.declared_by(mut c: Checker, tags: Vec<Tag>, j: u64, module: bool) -> u64 {
+    let t = tags[j].clone()
+    let head = if module { "export type" } else { "type" }
+    if t.name == "import" {
+        if t.rest.starts_with("defer ") { return 0 }
+        let sign = c.file.doc_sign.clone()
+        c.feed_context("import ${from_source(sign, "type", t.at.rest, t.at.rest)} ${placed_tokens(t.rest, t.at.rest, sign)}")
+        let i = c.statement()
+        c.place_node(i, t.at.whole)
+        if c.kind(i) != .Import || c.nodes[i].first == 0 { return 0 }
+        // A name that another tag has imported already is an error, and isn't imported again.
+        if !c.nodes[i].items.is_empty() && c.nodes[i].name == 0 && c.nodes[i].items.all({ x => c.tag_imports.contains(c.text_of(c.nodes[x].name)) }) { return 0 }
+        for x in c.nodes[i].items { let _ = c.tag_imports.insert(c.text_of(c.nodes[x].name)) }
+        return i
+    }
+    if !(t.name == "typedef" || t.name == "callback") { return 0 }
+    let nameless = t.id.is_empty()
+    if t.name == "typedef" && !t.typed && !(j + 1 < tags.len() && among(tags[j + 1].name, " property type this ")) { return 0 }
+    let sign = c.file.doc_sign.clone()
+    let generics = templates(tags, true, sign, c.implicit_any)
+    let whole = c.declaring_place(tags, j)
+    let from: u64 = 0
+    let to: u64 = 0
+    let notes: Vec<str> = []
+    // Which members have no name.
+    let blank: Vec<u64> = []
+    let body = ""
+    if t.name == "callback" {
+        from = if j + 1 < tags.len() { tags[j + 1].at.whole.start } else { whole.end }
+        body = from_source(sign, signature_text(tags, j + 1, " => ", sign), from, whole.end)
+    }
+    else {
+        body = t.placed_alias.clone()
+        if is_object_type(t.type_text) {
+            let rows = ""
+            let i = j + 1
+            while i < tags.len() && among(tags[i].name, " property type template this ") {
+                let p = tags[i].clone()
+                if p.name == "this" { if rows.is_empty() && t.type_text.is_empty() { body = from_source(sign, "{}", p.at.whole.start, whole.end) }; break }
+                if p.name == "type" && !is_object_type(p.type_text) { body = p.placed_alias.clone(); rows = ""; break }
+                if p.name == "property" && !p.id.contains(".") {
+                    if p.id.is_empty() { blank.push(notes.len()) }
+                    let ty = tag_type(tags, i, sign)
+                    notes.push(p.note.clone())
+                    let name = from_source(sign, if p.id.is_empty() { "_${notes.len()}" } else if is_identifier(p.id) { p.id.clone() } else { quote(p.id) }, p.at.id, p.at.id_end)
+                    rows.push(" ${placed_tag(p, sign, "$name${tag_mark(p, sign, p.optional, "?")}: ${if ty.is_empty() { "any" } else { ty }}")};")
+                    if from == 0 { from = p.at.whole.start }
+                }
+                to = if p.name == "type" { p.at.type_end } else { p.at.whole.end }
+                i = if p.name == "property" { members_end(tags, i) } else { i + 1 }
+            }
+            if !rows.is_empty() {
+                body = from_source(sign, "{$rows }", from, to)
+                if t.type_text.ends_with("[]") { body = from_source(sign, "$body[]", from, to) }
+            }
+            if body.is_empty() { body = "any" }
+        }
+    }
+    // `A.<B>` counts as `A.A`.
+    let path: Vec<str> = if nameless { "_".split(".") } else { t.id.split(".") }
+    if path.len() > 1 && path[path.len() - 1].is_empty() { path[path.len() - 1] = path[path.len() - 2].clone() }
+    let name = path[path.len() - 1].clone()
+    let name_end = declared_end(t)
+    let name = from_source(sign, name, if nameless { t.at.id } else if t.id.ends_with(".") { t.at.id } else { t.at.id_end - name.len() }, name_end)
+    // Only the outer one of nested namespaces shows that it is exported.
+    let nested = ""
+    let k: u64 = 0
+    let part_at = t.at.id
+    while k + 1 < path.len() {
+        nested.push("${if k > 0 { "export " } else { "" }}namespace ${from_source(sign, path[k], part_at, part_at + path[k].len())} ${from_source(sign, "{", part_at, t.at.id_end)} ")
+        part_at += path[k].len() + 1
+        k += 1
+    }
+    c.feed_context(if path.len() == 1 { "$head $name$generics = $body;" } else { "${if module { "export " } else { "" }}${nested}export type $name$generics = $body;${" }".repeat(path.len() - 1)}" })
+    let i = c.statement()
+    let made = i
+    while c.kind(made) == .Module { if c.nodes[made].first != 0 { made = c.nodes[made].first } else if c.nodes[made].items.is_empty() { return 0 } else { made = c.nodes[made].items[0] } }
+    if c.kind(made) != .Alias { return 0 }
+    c.place_node(made, whole)
+    if nameless { let called = c.nodes[made].name; c.clear_name(called); c.place_node(called, Place { start: t.at.id, end: name_end }) }
+    let outer = i
+    part_at = t.at.id
+    k = 0
+    while outer != made && k + 1 < path.len() {
+        c.place_node(outer, Place { start: part_at, end: t.at.id_end })
+        part_at += path[k].len() + 1
+        k += 1
+        outer = if c.nodes[outer].first != 0 { c.nodes[outer].first } else { c.nodes[outer].items[0] }
+    }
+    let shape = c.nodes[made].type_node
+    if c.kind(shape) == .ArrayType { shape = c.nodes[shape].first }
+    if c.kind(shape) == .ObjectType && c.nodes[shape].items.len() == notes.len() {
+        for b in blank { c.clear_name(c.nodes[c.nodes[shape].items[b]].name) }
+        let k: u64 = 0
+        while k < notes.len() { if !notes[k].is_empty() { c.member_notes.insert(c.nodes[shape].items[k], notes[k].clone()) }; k += 1 }
+    }
+    i
+}
+
+/// Leaves out the text of a name that JSDoc misses.
+fn Checker.clear_name(mut c: Checker, i: u64) { let a = c.nodes[i].first_token; c.tokens[a].text = "" }
+
+/// The signature an `@overload` tag adds before the function `f`.
+fn Checker.overload(mut c: Checker, f: u64, tags: Vec<Tag>, j: u64) -> u64 {
+    let sign = c.file.doc_sign.clone()
+    let text = "${templates(tags, false, sign, c.implicit_any)}${signature_text(tags, j + 1, ": ", sign)}"
+    let place = Place { start: tags[j].at.whole.start + 1, end: tags[j].at.word_end }
+    let fl = c.nodes[f].flags & (HAS_BODY * 2 - 1 - HAS_BODY) & (AMBIENT - 1 - ASYNC - STAR)
+    if c.kind(f) == .FunctionDeclaration {
+        let name = c.text_of(c.nodes[f].name)
+        c.feed_context("function ${if name.is_empty() { "_" } else { name }}$text;")
+        let i = c.statement()
+        if c.kind(i) != .FunctionDeclaration { return 0 }
+        c.nodes[i].name = if name.is_empty() { 0 } else { c.again(c.nodes[f].name) }
+        c.place_node(i, place)
+        c.nodes[i].flags = fl
+        if has(fl, DEFAULT) { c.nodes[i].first_token = c.nodes[f].first_token }
+        return i
+    }
+    let name = if c.kind(f) == .Constructor { "constructor" } else if c.kind(c.nodes[f].name) == .Computed { return 0 } else { c.text_of(c.nodes[f].name) }
+    c.feed_context("class _ { $name$text; }")
+    let i = c.statement()
+    if c.kind(i) != .Class || c.nodes[i].items.is_empty() { return 0 }
+    let m = c.nodes[i].items[0]
+    c.nodes[m].flags = fl
+    if c.kind(f) != .Constructor { c.nodes[m].name = c.again(c.nodes[f].name) }
+    c.place_node(m, place)
+    // Every signature of a method repeats the comments.
+    if c.kind(f) != .Constructor { c.nodes[m].first_token = c.nodes[f].first_token }
+    m
+}
+
+/// The place of a node of the file, with its semicolon.
+fn Checker.written_place(c: Checker, i: u64) -> Place { Place { start: c.tokens[c.nodes[i].first_token].start, end: c.tokens[c.nodes[i].end_token - 1].end } }
+/// The name or literal `i` for `feed_context`.
+fn Checker.written_with_place(c: Checker, i: u64, sign: str) -> str {
+    let place = c.written_place(i)
+    from_source(sign, c.text_of(i), place.start, place.end)
+}
+
+/// Gives a node made from a comment or from CommonJS a position.
+fn Checker.place_node(mut c: Checker, i: u64, place: Place) { if c.places.wanted { c.places.nodes.insert(i, place) } }
+
+/// Where the name that the tag declares ends. It is behind the type if there is none.
+fn declared_end(t: Tag) -> u64 { if t.id.is_empty() && t.typed { t.at.type_end } else if t.id.ends_with(".") { t.at.id_end - 1 } else { t.at.id_end } }
+
+/// The part of the source that the type declared by tag `j` takes up.
+fn Checker.declaring_place(c: Checker, tags: Vec<Tag>, j: u64) -> Place {
+    let t = tags[j].clone()
+    let k = j + 1
+    if t.name == "callback" {
+        while k < tags.len() && among(tags[k].name, " param template this ") { k += 1 }
+        if k < tags.len() && tags[k].name == "returns" { k += 1 }
+        return Place { start: t.at.whole.start, end: tags[k - 1].at.whole.end }
+    }
+    if is_object_type(t.type_text) {
+        let shaped = false
+        while k < tags.len() && among(tags[k].name, " property type template this ") {
+            if tags[k].name == "type" && !shaped && !is_object_type(tags[k].type_text) { return Place { start: t.at.whole.start, end: tags[k].at.type_end } }
+            if tags[k].name == "property" { shaped = true }
+            k += 1
+        }
+        if k > j + 1 { return Place { start: t.at.whole.start, end: if tags[k - 1].name == "type" { tags[k - 1].at.type_end } else { tags[k - 1].at.whole.end } } }
+    }
+    let name_end = declared_end(t)
+    Place { start: t.at.whole.start, end: if t.note.trim().is_empty() { name_end } else { t.at.whole.end } }
+}
+
+/// Applies the tags of the comment on `i`.
+fn Checker.host_tags(mut c: Checker, i: u64, tags: Vec<Tag>) {
+    let k = c.kind(i)
+    let f = c.doc_function(i)
+    let j: u64 = 0
+    let at: u64 = 0
+    let full = false
+    // The tags below a type or an overload belong to it.
+    let owned = false
+    let signed = false
+    while j < tags.len() {
+        let t = tags[j].clone()
+        if among(t.name, " typedef callback overload ") { owned = true; signed = t.name != "typedef"; j += 1; continue }
+        if owned && (among(t.name, " param returns property type this template ") && (signed || !among(t.name, " param returns "))) { if t.name == "returns" { owned = false }; j += 1; continue }
+        owned = false
+        match t.name {
+            "type" => {
+                let ty = if t.typed && t.type_text.is_empty() { from_source(c.file.doc_sign, "any", t.at.type_at, t.at.type_at) } else if t.type_text.is_empty() { let line = t.rest.split("\n"); if line.is_empty() { "" } else { placed_type(line[0].trim(), t.at.rest, c.file.doc_sign, Wording { loose: c.implicit_any }) } } else { t.placed_type.clone() }
+                if ty.is_empty() { j += 1; continue }
+                if k == .Var { for d in c.nodes[i].items.clone() { if c.nodes[d].type_node == 0 { let n = c.feed_type(ty); c.nodes[d].type_node = n; break } } }
+                else if k is .Declarator | .PropertyDeclaration | .Param | .Get | .PropertyAssignment | .ShorthandProperty | .ExportAssign && c.nodes[i].type_node == 0 {
+                    let n = c.feed_type(ty)
+                    c.nodes[i].type_node = n
+                    if k == .Param && t.optional { c.nodes[i].flags = c.nodes[i].flags | OPTIONAL }
+                    if k == .Param && t.list { c.nodes[i].flags = c.nodes[i].flags | REST }
+                }
+                else if k == .ExpressionStatement && c.kind(c.nodes[i].first) == .Binary { let n = c.feed_type(ty); let b = c.nodes[i].first; c.nodes[b].type_node = n }
+                else if k == .Paren || k == .Return && c.nodes[i].first != 0 {
+                    let n = c.feed_type(ty)
+                    let a = c.nodes[i].first_token
+                    let konst = c.kind(n) == .TypeReference && c.text_of(c.nodes[n].name) == "const" && c.nodes[n].type_params.is_empty()
+                    let x = c.add_node(Node { kind: .As, first_token: a, first: c.nodes[i].first, type_node: n, flags: if konst { CONST } else { STAR } })
+                    c.nodes[i].first = x
+                }
+                else if f != 0 && c.nodes[f].type_node == 0 && c.nodes[f].type_params.is_empty() {
+                    let plain = true
+                    for p in c.nodes[f].params { if c.nodes[p].type_node != 0 { plain = false } }
+                    if plain { let n = c.feed_type(ty); c.sign_function(f, n); full = true }
+                }
+            }
+            "satisfies" => {
+                let ty = if t.type_text.is_empty() { let line = t.rest.split("\n"); if line.is_empty() { "" } else { plain_type(line[0].trim()) } } else { t.placed_type.clone() }
+                if ty.is_empty() { j += 1; continue }
+                let host = if k == .Var && !c.nodes[i].items.is_empty() { c.nodes[i].items[0] } else { i }
+                if c.kind(host) is .Declarator | .PropertyDeclaration | .PropertyAssignment | .Return | .Paren | .ExportAssign && c.nodes[host].first != 0 {
+                    let n = c.feed_type(ty)
+                    let a = c.nodes[c.nodes[host].first].first_token
+                    let x = c.add_node(Node { kind: .Satisfies, first_token: a, first: c.nodes[host].first, type_node: n })
+                    c.nodes[host].first = x
+                }
+            }
+            "template" => {
+                let host = if k is .Class | .ClassExpression { i } else { f }
+                if host != 0 && !full && c.nodes[host].type_params.is_empty() {
+                    let text = templates(tags, false, c.file.doc_sign, c.implicit_any)
+                    if !text.is_empty() { c.feed_context(text); let ts = c.type_parameters(); c.nodes[host].type_params = move ts }
+                }
+            }
+            "param" => {
+                if f != 0 && !full && !t.id.contains(".") {
+                    let hit: u64 = 0
+                    let n: u64 = 0
+                    for p in c.nodes[f].params {
+                        if c.kind(c.nodes[p].name) == .Identifier { if hit == 0 && (c.text_of(c.nodes[p].name) == t.id || n == at && t.id.is_empty()) { hit = p } }
+                        else if n == at && hit == 0 { hit = p }
+                        n += 1
+                    }
+                    if hit != 0 {
+                        let ty = tag_type(tags, j, c.file.doc_sign)
+                        if c.nodes[hit].type_node == 0 && !ty.is_empty() { let n = c.feed_type(ty); c.nodes[hit].type_node = n }
+                        if t.optional && !has(c.nodes[hit].flags, OPTIONAL) && (t.list || !has(c.nodes[hit].flags, REST)) { c.places.questions.insert(c.nodes[hit].name, t.at.whole) }
+                        if t.optional && c.nodes[hit].first == 0 && (t.list || !has(c.nodes[hit].flags, REST)) { c.nodes[hit].flags = c.nodes[hit].flags | OPTIONAL }
+                    }
+                }
+                if !t.id.contains(".") { at += 1 }
+            }
+            "returns" => { if f != 0 && !full && c.nodes[f].type_node == 0 && !t.type_text.is_empty() { c.feed_context(t.placed_type); let n = c.signature_node_return(); c.nodes[f].type_node = n } }
+            "this" => {
+                if f != 0 && (c.nodes[f].params.is_empty() || c.text_of(c.nodes[c.nodes[f].params[0]].name) != "this") {
+                    let ty = if t.type_text.is_empty() { placed_type(t.rest, t.at.rest, c.file.doc_sign, Wording { loose: c.implicit_any }) } else { t.placed_type.clone() }
+                    c.feed_context("(this: ${if ty.is_empty() { from_source(c.file.doc_sign, "any", t.at.rest, 0) } else { ty }})")
+                    let ps = c.params()
+                    if !ps.is_empty() { c.place_node(ps[0], Place { start: t.at.whole.start + 1, end: t.at.word_end }) }
+                    for p in c.nodes[f].params { ps.push(p) }
+                    c.nodes[f].params = move ps
+                }
+            }
+            "private" | "protected" | "public" | "readonly" | "override" => {
+                let host = if k == .ExpressionStatement { c.nodes[i].first } else { i }
+                if k is .PropertyDeclaration | .Method | .Get | .Set | .Constructor | .ExpressionStatement && !c.in_object.contains(i) {
+                    let _ = c.places.modified.insert(host)
+                    c.nodes[host].flags = c.nodes[host].flags | modifier_flag(t.name)
+                }
+            }
+            "implements" | "augments" => {
+                if k is .Class | .ClassExpression {
+                    let sign = c.file.doc_sign.clone()
+                    let text = if t.type_text.is_empty() { let line = t.rest.split("\n"); if line.is_empty() { "" } else { placed_tokens(line[0].trim(), t.at.rest, sign) } } else { t.placed_alias.clone() }
+                    if !text.is_empty() {
+                        c.feed_context("${if t.name == "implements" { from_source(sign, "implements", if t.type_text.is_empty() { t.at.rest } else { t.at.type_at }, t.at.rest) } else { "extends" }} $text")
+                        let hs = c.heritage()
+                        if !hs.is_empty() {
+                            if t.name == "implements" { c.nodes[i].params.push(hs[0]) }
+                            else { for h in c.nodes[i].params.clone() { if c.kind(h) == .Extends && c.nodes[h].type_params.is_empty() && (!(c.kind(c.nodes[h].first) is .Identifier | .Member) || c.source_of(c.nodes[h].first) == c.source_of(c.nodes[hs[0]].first)) { c.nodes[h].type_params = c.nodes[hs[0]].type_params.clone() } } }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        j += 1
+    }
+}
+
+/// Gives the function `f` the signature of the type `t` as a whole.
+fn Checker.sign_function(mut c: Checker, f: u64, t: u64) {
+    c.full_signatures.insert(f, t)
+    if c.kind(t) == .FunctionType { c.nodes[f].type_params = c.nodes[t].type_params.clone() }
+}
+/// The signature that a comment gives the function `f`. Overloads give it none.
+fn Checker.full_signature(mut c: Checker, f: u64) -> Option<Signature> {
+    let .Some(nd) = c.full_signatures.lookup(f) else { return .None }
+    let t = c.type_of_node(nd, 0)
+    let list = c.call_signatures(t)
+    if list.len() == 1 { .Some(list[0].clone()) } else { .None }
+}
+/// What the full signature of its function says about the parameter `nd`. A parameter behind the
+/// last one can be anything.
+fn Checker.signed_param(mut c: Checker, nd: u64, sig: Signature) -> u64 {
+    let at: u64 = 0
+    for p in c.nodes[c.nodes[nd].parent].params { if p == nd { break }; if c.text_of(c.nodes[p].name) != "this" { at += 1 } }
+    let ps = [p.clone() for p in c.signature_params(sig) if p.name != "this"]
+    if has(c.nodes[nd].flags, REST) {
+        let xs: Vec<u64> = []
+        let fs: Vec<u64> = []
+        // A single rest parameter keeps its type, even if that is a union of tuples.
+        if at + 1 == ps.len() && has(ps[at].flags, REST) { return ps[at].value_type }
+        while at < ps.len() { xs.push(ps[at].value_type); fs.push(ps[at].flags & (REST | OPTIONAL)); at += 1 }
+        return c.tuple(xs, fs, "", 0)
+    }
+    if at < ps.len() && !has(ps[at].flags, REST) { return if has(ps[at].flags, OPTIONAL) { c.optional(ps[at].value_type) } else { ps[at].value_type } }
+    if !ps.is_empty() && has(ps[ps.len() - 1].flags, REST) { c.element_type(ps[ps.len() - 1].value_type) } else { ANY }
+}
+
+// ---- CommonJS ----
+
+fn Checker.is_exports(c: Checker, x: u64) -> bool { c.kind(x) == .Identifier && c.text_of(x) == "exports" || c.is_module_exports(x) }
+fn Checker.is_module_exports(c: Checker, x: u64) -> bool {
+    c.kind(x) == .Member && c.kind(c.nodes[x].first) == .Identifier && c.text_of(c.nodes[x].first) == "module" && c.text_of(c.nodes[x].name) == "exports"
+        || c.kind(x) == .Index && c.kind(c.nodes[x].first) == .Identifier && c.text_of(c.nodes[x].first) == "module" && c.kind(c.nodes[x].second) == .String && unquote(c.text_of(c.nodes[x].second)) == "exports"
+}
+fn Checker.is_require(c: Checker, x: u64) -> bool { c.kind(x) == .Call && c.kind(c.nodes[x].first) == .Identifier && c.text_of(c.nodes[x].first) == "require" && c.nodes[x].items.len() == 1 && c.kind(c.nodes[x].items[0]) is .String | .PlainTemplate }
+
+/// Whether the file uses `require` or assigns to `exports`.
+fn Checker.commonjs(c: Checker, count: u64) -> bool {
+    let i = c.file.first_node
+    while i < count {
+        if c.kind(i) == .Call && c.kind(c.nodes[i].first) == .Identifier && c.text_of(c.nodes[i].first) == "require" && c.nodes[i].items.len() == 1 || c.exports_by(i) { return true }
+        i += 1
+    }
+    false
+}
+/// Whether `b` is an assignment to `module.exports` or to a property of it.
+fn Checker.exports_by(c: Checker, b: u64) -> bool { c.assigns_whole(b) || c.kind(b) == .Binary && c.nodes[b].operator == "=" && !c.export_name(c.nodes[b].first).is_empty() }
+fn Checker.assigns_whole(c: Checker, b: u64) -> bool {
+    c.kind(b) == .Binary && c.nodes[b].operator == "=" && c.is_module_exports(c.nodes[b].first) && !(c.kind(c.nodes[b].second) == .Identifier && c.text_of(c.nodes[b].second) == "exports")
+}
+
+/// Makes `x["name"] = <descriptor>` of each `Object.defineProperty(x, "name", descriptor)`. The value is a
+/// member whose operator is `descriptor`.
+fn Checker.read_definitions(mut c: Checker) {
+    let i = c.file.first_node
+    let count = c.nodes.len()
+    while i < count {
+        let x = c.nodes[i].first
+        if c.kind(i) == .ExpressionStatement && c.kind(x) == .Call && c.kind(c.nodes[x].first) == .Member && c.nodes[x].items.len() == 3 {
+            let f = c.nodes[x].first
+            let args = c.nodes[x].items.clone()
+            if c.kind(c.nodes[f].first) == .Identifier && c.text_of(c.nodes[f].first) == "Object" && c.text_of(c.nodes[f].name) == "defineProperty" && c.kind(args[1]) is .String | .PlainTemplate | .Number && c.is_entity(args[0]) {
+                let from = c.nodes[args[0]].first_token
+                let left = c.add_node(Node { kind: .Index, first_token: from, first: args[0], second: args[1] })
+                let value = c.add_node(Node { kind: .Member, first_token: c.nodes[args[2]].first_token, first: args[2], operator: "descriptor" })
+                let made = c.add_node(Node { kind: .Binary, first_token: from, first: left, second: value, operator: "=" })
+                c.nodes[i].first = made
+            }
+        }
+        i += 1
+    }
+}
+/// The type of the property that the descriptor `x` defines.
+fn Checker.described_type(mut c: Checker, x: u64) -> u64 {
+    let t = c.type_of_expression(x, 0)
+    if c.prop(t, "value") is .Some(p) { return c.prop_type(p) }
+    for (name, reads) in [("get", true), ("set", false)] {
+        let .Some(p) = c.prop(t, name) else { continue }
+        let f = c.prop_type(p)
+        let list = c.call_signatures(f)
+        if list.len() != 1 { continue }
+        if reads { return c.signature_return(list[0]) }
+        let ps = c.signature_params(list[0])
+        return if ps.is_empty() { ANY } else { ps[0].value_type }
+    }
+    ANY
+}
+/// Whether that property can't be written to.
+fn Checker.describes_readonly(mut c: Checker, x: u64) -> bool {
+    let t = c.type_of_expression(x, 0)
+    if c.prop(t, "value") is .None { return c.prop(t, "set") is .None }
+    if c.prop(t, "writable") is .Some(p) {
+        if p.declarations.len() == 1 && c.kind(p.declarations[0]) == .PropertyAssignment { return c.kind(c.skip_parens(c.nodes[p.declarations[0]].first)) == .False }
+        let w = c.prop_type(p)
+        return c.type_kind(w) == .False
+    }
+    true
+}
+
+/// A second node for the name `i`, so that each has one parent.
+fn Checker.again(mut c: Checker, i: u64) -> u64 { let n = c.nodes[i].clone(); c.nodes.push(move n); c.nodes.len() - 1 }
+
+/// An assignment to `exports`, or to `module.exports` if there is no `name`.
+struct Exported {
+    node: u64
+    name: str = ""
+    value: u64
+    /// The statement whose expression starts with this assignment, or 0. It is one of the file.
+    statement: u64 = 0
+    /// The value leaves its place in the source. Otherwise a function or another assignment holds it.
+    moved: bool = false
+}
+
+/// The assignments to `exports` anywhere in the file, in the order they were written.
+fn Checker.exported_values(c: Checker, xs: Vec<u64>, count: u64) -> Vec<Exported> {
+    // Those of a statement that does nothing else.
+    let statements: Map<u64, u64> = Map.new()
+    let moved: Set<u64> = Set.new()
+    for x in xs {
+        if c.kind(x) != .ExpressionStatement { continue }
+        let list: Vec<u64> = []
+        let b = c.nodes[x].first
+        let only = true
+        while c.kind(b) == .Binary && c.nodes[b].operator == "=" {
+            if !c.exports_by(b) && !c.is_exports(c.nodes[b].first) { only = false }
+            list.push(b)
+            b = c.nodes[b].second
+        }
+        if list.is_empty() { continue }
+        statements.insert(list[0], x)
+        if only { for t in list { let _ = moved.insert(t) } }
+    }
+    let out: Vec<Exported> = []
+    let i = c.file.first_node
+    while i < count {
+        if c.exports_by(i) {
+            let v = c.nodes[i].second
+            while c.kind(v) == .Binary && c.nodes[v].operator == "=" { v = c.nodes[v].second }
+            out.push(Exported { node: i, name: if c.assigns_whole(i) { "" } else { c.export_name(c.nodes[i].first) }, value: v, statement: statements.lookup(i) ?? 0, moved: moved.contains(i) })
+        }
+        i += 1
+    }
+    out.sort_by { a, b => std.Ord.cmp(c.nodes[a.node].first_token, c.nodes[b.node].first_token) }
+    out
+}
+
+/// Turns `require` and assignments to `exports` into imports and exports, exports first.
+fn Checker.read_commonjs(mut c: Checker, xs: Vec<u64>) -> Vec<u64> {
+    for x in xs { if has(c.nodes[x].flags, EXPORT) && c.kind(x) != .Alias || c.kind(x) is .ExportDecl | .ExportAssign || c.kind(x) == .Import && c.nodes[x].first_token < c.user_tokens { return xs.clone() } }
+    if !c.commonjs(c.nodes.len()) { return xs.clone() }
+    c.file.is_module = true
+    c.file.commonjs = true
+    let acts = c.exported_values(xs, c.nodes.len())
+    if !acts.is_empty() { c.file.scope_marked = true }
+    for act in acts { if act.name.is_empty() { c.file.whole_exports.push(act.node) } }
+    let whole: u64 = 0
+    let last_whole = acts.len()
+    let exported: u64 = 0
+    // What each exported name declares, in the order the names appear.
+    let groups: Vec<Vec<u64>> = []
+    let slots: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    let decls: Vec<u64> = []
+    let globals: Set<str> = Set.new()
+    for x in xs {
+        if c.kind(x) == .Var { for d in c.nodes[x].items { if c.kind(c.nodes[d].name) == .Identifier { let _ = globals.insert(c.text_of(c.nodes[d].name)) } } }
+        else if c.kind(x) is .FunctionDeclaration | .Class { let _ = globals.insert(c.text_of(c.nodes[x].name)) }
+    }
+    let counts: Map<str, u64> = Map.new()
+    // The first assignment to a name gives it its position.
+    let lefts: Map<str, u64> = Map.new()
+    let k: u64 = 0
+    for act in acts {
+        if act.name.is_empty() { last_whole = k }
+        else {
+            counts.insert(act.name.clone(), (counts.lookup(act.name) ?? 0) + 1)
+            if !lefts.contains(act.name) { lefts.insert(act.name.clone(), c.nodes[act.node].first) }
+        }
+        k += 1
+    }
+    // Statements and values that moved into an export.
+    let gone: Set<u64> = Set.new()
+    let used: Set<u64> = Set.new()
+    k = 0
+    for act in acts {
+        k += 1
+        let t = act.node
+        let v = act.value
+        let direct = act.statement != 0
+        let first_of = if act.moved { for x in xs { if c.kind(x) == .ExpressionStatement && c.nodes[x].first_token <= c.nodes[t].first_token && c.nodes[t].first_token < c.nodes[x].end_token { break x } } else { 0 } } else { 0 }
+        let right = c.skip_parens(c.nodes[t].second)
+        if act.name.is_empty() {
+            if k != last_whole + 1 { continue }
+            let named = c.kind(v) == .Identifier && !direct
+            let value = if act.moved && !used.insert(v) { c.again(v) } else { v }
+            if first_of != 0 { let _ = gone.insert(first_of) }
+            let from = if act.moved && first_of != 0 && c.nodes[first_of].first == t { first_of } else { c.holder(t) }
+            whole = c.add_node(Node { kind: .ExportAssign, first_token: c.nodes[if first_of != 0 { first_of } else { from }].first_token, first: value, type_node: c.nodes[t].type_node, operator: if named { "named" } else { "" } })
+            c.place_node(whole, c.written_place(from))
+            if !act.moved { let _ = c.elsewhere.insert(whole) }
+            continue
+        }
+        let name = act.name.clone()
+        let left = lefts.lookup(name) ?? c.nodes[t].first
+        let count = counts.lookup(name) ?? 0
+        let slot = slots.lookup(name) ?? groups.len()
+        if slot == groups.len() { groups.push([]); slots.insert(name.clone(), slot) }
+        if first_of != 0 { let _ = gone.insert(first_of) }
+        // `exports.a = void 0` only announces the name.
+        if c.kind(v) == .Void && count > 1 { continue }
+        let value = if act.moved && !used.insert(v) { c.again(v) } else { v }
+        let at_name = names.len()
+        let j: u64 = 0
+        while j < names.len() { if names[j] == name { at_name = j }; j += 1 }
+        if at_name < names.len() {
+            let d = decls[at_name]
+            if d != 0 {
+                if c.kind(right) != .Identifier { let _ = c.renamed.remove(d) }
+                let more = c.assigned.lookup(d) ?? []
+                more.push(value)
+                c.assigned.insert(d, more)
+                if act.moved { c.nodes[d].items.push(value) }
+                if c.nodes[d].type_node == 0 && act.moved { c.nodes[d].type_node = c.nodes[t].type_node }
+            }
+            continue
+        }
+        names.push(name.clone())
+        let sign = c.file.doc_sign.clone()
+        // Keywords in quotes keep them, but for `default`.
+        let bare = is_identifier(name) && (c.kind(left) == .Member || name == "default" || !among(name, RESERVED))
+        let shown = if bare { name.clone() } else { quote(name) }
+        // A name in quotes that needs none is made anew.
+        let at = if c.kind(left) == .Member { c.nodes[left].name } else if c.kind(c.nodes[left].second) == .String && !bare { c.nodes[left].second } else { 0 }
+        if at != 0 { let place = c.written_place(at); shown = from_source(sign, shown, place.start, place.end) }
+        if direct && c.kind(right) == .Identifier && count == 1 {
+            let source = c.text_of(right)
+            let from = c.written_place(right)
+            c.feed_context("export { ${if source == name && bare { "" } else { "${from_source(sign, source, from.start, from.end)} as " }}$shown };")
+            let made = c.statement()
+            groups[slot].push(made)
+            decls.push(0)
+            continue
+        }
+        if c.kind(right) == .ClassExpression {
+            let own = if c.nodes[right].name == 0 { "" } else { c.text_of(c.nodes[right].name) }
+            let made = c.again(right)
+            c.nodes[made].kind = .Class
+            c.nodes[made].operator = "exports"
+            c.nodes[made].flags = c.nodes[made].flags | EXPORT
+            c.nodes[made].first_token = c.nodes[if first_of != 0 { first_of } else { t }].first_token
+            decls.push(0)
+            if own.is_empty() || own == name {
+                let called = if is_identifier(name) { name.clone() } else { c.free_name("_class") }
+                let n = if c.kind(left) == .Member && own.is_empty() { c.again(c.nodes[left].name) } else { c.feed_context(called); c.add_leaf(.Identifier) }
+                c.nodes[made].name = n
+                groups[slot].push(made)
+                if !is_identifier(name) {
+                    c.nodes[made].flags = c.nodes[right].flags
+                    c.feed_context("export { $called as $shown };")
+                    let link = c.statement()
+                    groups[slot].push(link)
+                }
+                continue
+            }
+            // A class with a name of its own gets a namespace, where that name can't get in the way.
+            let space = c.free_name("_ns")
+            c.feed_context(own)
+            c.nodes[made].name = c.add_leaf(.Identifier)
+            c.feed_context("namespace $space { }")
+            let around = c.statement()
+            c.nodes[around].items = [made]
+            c.nodes[around].flags = c.nodes[around].flags | HAS_BODY
+            let short = c.free_name(if is_identifier(name) { "_$name" } else { "_exported" })
+            c.feed_context("import $short = $space.$own; export { $short as $shown };")
+            groups[slot].push(around)
+            let link = c.statement()
+            groups[slot].push(link)
+            let more = c.statement()
+            groups[slot].push(more)
+            continue
+        }
+        let plain = is_identifier(name) && name != "default" && !globals.contains(name) && !among(name, RESERVED)
+        let local = if plain { name.clone() } else if name == "default" { "_default" } else { "_exported${if exported == 0 { "" } else { "_$exported" }}" }
+        if !plain && name != "default" { exported += 1 }
+        c.feed_context(if plain { "export var $local;" } else if name == "default" { "const $local; export default $local;" } else { "const $local; export { $local as $shown };" })
+        let made = c.statement()
+        let d = c.nodes[made].items[0]
+        c.nodes[d].first = value
+        c.nodes[d].type_node = c.nodes[t].type_node
+        c.nodes[d].operator = "exports"
+        if !act.moved { let _ = c.elsewhere.insert(d) }
+        if plain && c.kind(left) == .Member { c.nodes[d].name = c.again(c.nodes[left].name) }
+        // Tags describe the first of several targets.
+        if first_of != 0 && c.nodes[first_of].first != t { let _ = c.places.derived.insert(d) }
+        c.assigned.insert(d, [value])
+        if c.kind(right) == .Identifier { let _ = c.renamed.insert(d) }
+        decls.push(d)
+        groups[slot].push(made)
+        if !plain { let more = c.statement(); groups[slot].push(more) }
+    }
+    let rest: Vec<u64> = []
+    for x in xs { if c.kind(x) == .Var { for made in c.split_requires(x) { rest.push(made) } } else if !gone.contains(x) { rest.push(x) } }
+    let out: Vec<u64> = []
+    if whole != 0 { out.push(whole) }
+    let value = c.nodes[whole].first
+    let apart = whole != 0 && (c.kind(value) != .Identifier || c.nodes[whole].operator == "named")
+    for g in groups {
+        if !apart || g.is_empty() { for x in g { out.push(x) }; continue }
+        // The exports next to a value go into namespaces of the same name.
+        c.feed_context("namespace _exports {}")
+        let made = c.statement()
+        c.nodes[made].items = g.clone()
+        c.nodes[made].flags = c.nodes[made].flags | HAS_BODY
+        c.file.export_namespaces.insert(made, whole)
+        out.push(made)
+    }
+    for x in rest { out.push(x) }
+    out
+}
+/// The node right around `t`.
+fn Checker.holder(c: Checker, t: u64) -> u64 {
+    let i = t + 1
+    while i < c.nodes.len() {
+        let n: view Node = c.nodes[i]
+        if n.first == t || n.second == t || n.third == t || n.items.contains(t) || n.params.contains(t) { return i }
+        i += 1
+    }
+    t
+}
+/// `base`, or `base_1` and so on, that nothing in the file is called.
+fn Checker.free_name(mut c: Checker, base: str) -> str {
+    let s = base.clone()
+    let i: u64 = 0
+    while !c.taken_names.insert(s.clone()) { i += 1; s = "${base}_$i" }
+    s
+}
+/// The name of the declaration for the value that the statement `i` exports.
+fn Checker.whole_name(mut c: Checker, i: u64) -> str {
+    let n = c.nodes[i].clone()
+    let v = c.skip_parens(n.first)
+    let own = if c.kind(v) is .FunctionExpression | .ClassExpression && c.nodes[v].name != 0 { c.text_of(c.nodes[v].name) } else if n.operator == "named" { c.text_of(v) } else { "" }
+    if own.is_empty() || own == "default" { return c.fresh_name(i, if c.file.js && !has(n.flags, DEFAULT) { "_exports" } else { "_default" }) }
+    let up = c.nodes[i].scope
+    if c.find(own, up, VALUE | TYPE | NAMESPACE) == 0 { own } else { let _ = c.file.used_names.insert(own.clone()); c.fresh_name(i, own) }
+}
+
+/// The name in `exports.name`, `module.exports.name` or `exports["name"]`.
+fn Checker.export_name(c: Checker, left: u64) -> str {
+    if !(c.kind(left) is .Member | .Index) || !c.is_exports(c.nodes[left].first) { return "" }
+    if c.kind(left) == .Member { return if c.kind(c.nodes[left].name) == .Private { "" } else { c.text_of(c.nodes[left].name) } }
+    if c.kind(c.nodes[left].second) is .String | .PlainTemplate | .Number { c.key(c.nodes[left].second) } else { "" }
+}
+
+/// `const a = require("a")` becomes an import of its own.
+fn Checker.split_requires(mut c: Checker, v: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Whole imports precede the imports split out of remaining variables.
+    let partial: Vec<u64> = []
+    let keep: Vec<u64> = []
+    for d in c.nodes[v].items.clone() {
+        let x = c.nodes[d].first
+        if !c.is_require(x) || c.kind(c.nodes[d].name) == .ArrayPattern { keep.push(d); continue }
+        let sign = c.file.doc_sign.clone()
+        let from = c.written_with_place(c.nodes[x].items[0], sign)
+        let n = c.nodes[d].name
+        if c.kind(n) == .Identifier { c.feed_context("import ${c.written_with_place(n, sign)} = require($from);") }
+        else {
+            let list: Vec<str> = []
+            // Bindings that an import can't have stay variables, each with a type of its own.
+            let others: Vec<u64> = []
+            for e in c.nodes[n].items {
+                let property = c.nodes[e].second
+                let dynamic = c.kind(property) == .Computed && !(c.kind(c.nodes[property].first) is .String | .PlainTemplate) && !c.is_number(c.nodes[property].first)
+                if c.kind(e) != .BindingElement || c.kind(c.nodes[e].name) != .Identifier || has(c.nodes[e].flags, REST) || dynamic { others.push(e); continue }
+                let local = c.written_with_place(c.nodes[e].name, sign)
+                let key = c.nodes[e].second
+                // Names other than identifiers and strings are made anew.
+                list.push(if key == 0 { local } else { "${if c.kind(key) == .Identifier || c.kind(key) == .String && !is_identifier(c.key(key)) { c.written_with_place(key, sign) } else { c.import_key(key) }} as $local" })
+            }
+            if !others.is_empty() {
+                let _ = c.split_patterns.insert(n)
+                c.nodes[n].items = move others
+                keep.push(d)
+                if list.is_empty() { continue }
+            }
+            c.feed_context("import { ${std.text.join(list, ", ")} } from $from;")
+        }
+        let made = c.statement()
+        if c.split_patterns.contains(n) { partial.push(made) } else { out.push(made) }
+    }
+    for made in partial { out.push(made) }
+    if out.is_empty() { return [v] }
+    if !keep.is_empty() {
+        // Source maps use the end of the original declaration list, even
+        // when the trailing declarators became imports.
+        let last = c.nodes[v].items[c.nodes[v].items.len()-1]
+        c.split_list_ends.insert(v, last)
+        c.nodes[v].items = move keep
+        out.push(v)
+    }
+    out
+}
+
+fn Checker.import_key(c: Checker, i: u64) -> str { if c.kind(i) == .Identifier { return c.text_of(i) }; let s = c.key(i); if is_identifier(s) { s } else { quote(s) } }
+
+// ---- `this.x = value` ----
+
+/// Forgets assigned properties that a base class already has.
+fn Checker.drop_inherited(mut c: Checker) {
+    let i: u64 = 1
+    let count = c.nodes.len()
+    while i < count {
+        if c.kind(i) is .Class | .ClassExpression {
+            let made = false
+            for m in c.nodes[i].items { if c.kind(m) == .PropertyDeclaration && c.nodes[m].operator.starts_with("this") { made = true } }
+            let sup = false
+            for h in c.nodes[i].params { if c.kind(h) == .Extends && c.kind(c.nodes[h].first) != .Null { sup = true } }
+            if made && sup {
+                let bases = c.bases(c.nodes[i].symbol)
+                let value = c.base_value(i)
+                let keep: Vec<u64> = []
+                for m in c.nodes[i].items.clone() {
+                    let drop = false
+                    if c.kind(m) == .PropertyDeclaration && c.nodes[m].operator.starts_with("this") {
+                        let name = c.key(c.nodes[m].name)
+                        if has(c.nodes[m].flags, STATIC) { drop = c.overrides(value, name, true) && c.nodes[m].operator != "this static" } else { for b in bases { if c.overrides(b, name, c.nodes[m].operator == "this ctor") { drop = true } } }
+                    }
+                    if !drop { keep.push(m) }
+                }
+                c.nodes[i].items = move keep
+            }
+        }
+        i += 1
+    }
+    c.memo.properties = Map.new()
+}
+
+/// Whether assigning `name` writes to a member of the base `t`. A constructor declares fields anew.
+fn Checker.overrides(mut c: Checker, t: u64, name: str, ctor: bool) -> bool {
+    for p in c.props(t) {
+        if p.name != name { continue }
+        if !ctor || p.declarations.is_empty() { return true }
+        for d in p.declarations { if c.kind(d) is .Method | .Get | .Set { return true } }
+        return false
+    }
+    false
+}
+
+/// Declares the properties that a class's own code assigns to `this`.
+fn Checker.read_assigned(mut c: Checker, class: u64) {
+    let seen: Set<str> = Set.new()
+    for m in c.nodes[class].items { if c.nodes[m].name != 0 { let _ = seen.insert("${has(c.nodes[m].flags, STATIC)}${c.key(c.nodes[m].name)}") } }
+    let made: Map<str, u64> = Map.new()
+    let list: Vec<u64> = []
+    for m in c.nodes[class].items.clone() {
+        let stat = c.kind(m) == .StaticBlock || has(c.nodes[m].flags, STATIC)
+        let hits: Vec<u64> = []
+        if c.kind(m) is .Constructor | .Method | .Get | .Set | .StaticBlock | .PropertyDeclaration { c.this_writes(c.nodes[m].first, 0, mut hits) }
+        let i: u64 = 0
+        while i < hits.len() {
+            let b = hits[i]
+            let host = hits[i + 1]
+            i += 2
+            let left = c.nodes[b].first
+            let name = if c.kind(left) == .Member { c.nodes[left].name } else { c.nodes[left].second }
+            let key = "$stat${if c.kind(left) == .Index && c.kind(name) is .Identifier | .Member { "[${c.source_of(name)}]" } else { c.key(name) }}"
+            if c.kind(left) == .Index && !is_literal(c.kind(name)) || seen.contains(key) || key == "${stat}constructor" || c.kind(name) == .Private || key == "$stat" { continue }
+            // What the constructor assigns decides, if it assigns anything.
+            if made.lookup(key) is .Some(d) { let more = c.assigned.lookup(d) ?? []; let first = c.kind(m) == .Constructor && c.nodes[d].operator == "this"; if first { more = [] }; if first || c.kind(m) == .Constructor || c.nodes[d].operator == "this" { more.push(c.nodes[b].second) }; if c.kind(m) == .Constructor { c.nodes[d].operator = "this ctor" }; c.assigned.insert(d, more); if c.nodes[d].type_node == 0 && c.nodes[b].type_node != 0 { c.nodes[d].type_node = c.nodes[b].type_node }; continue }
+            let n = c.again(name)
+            if c.kind(left) == .Index && c.kind(name) is .Identifier | .Member { n = c.add_node(Node { kind: .Computed, first_token: c.nodes[name].first_token, first: n }) }
+            let fl = c.nodes[b].flags & (PUBLIC | PRIVATE | PROTECTED | READONLY | OVERRIDE)
+            let d = c.add_node(Node { kind: .PropertyDeclaration, first_token: if host != 0 { c.nodes[host].first_token } else { c.user_tokens }, name: n, type_node: c.nodes[b].type_node, flags: if stat { fl | STATIC } else { fl }, operator: if c.kind(m) == .Constructor { "this ctor" } else if c.kind(m) == .StaticBlock { "this static" } else { "this" } })
+            c.assigned.insert(d, [c.nodes[b].second])
+            made.insert(key, d)
+            list.push(d)
+        }
+    }
+    if list.is_empty() { return }
+    for m in c.nodes[class].items { list.push(m) }
+    c.nodes[class].items = move list
+}
+fn Checker.this_writes(c: Checker, i: u64, host: u64, mut out: Vec<u64>) {
+    if i == 0 { return }
+    let k = c.kind(i)
+    if k is .FunctionExpression | .FunctionDeclaration | .Class | .ClassExpression | .Method | .Get | .Set { return }
+    if k == .Binary && c.nodes[i].operator == "=" && c.kind(c.nodes[i].first) is .Member | .Index && c.kind(c.nodes[c.nodes[i].first].first) == .This { out.push(i); out.push(host) }
+    let next: u64 = if k == .ExpressionStatement { i } else { 0 }
+    for x in [c.nodes[i].first, c.nodes[i].second, c.nodes[i].third] { c.this_writes(x, next, mut out) }
+    for x in c.nodes[i].items { c.this_writes(x, next, mut out) }
+}
+
+/// What several assignments make of a property or an export.
+fn Checker.assigned_type(mut c: Checker, nd: u64, list: Vec<u64>) -> u64 {
+    if c.renamed.contains(nd) {
+        // Another name for a variable has that variable's type, even if that is `undefined`.
+        let named: Vec<u64> = []
+        for x in list { let t = c.type_of_expression(x, 0); named.push(c.widen_literals(t)) }
+        let t = c.union(named)
+        return if t == UNDEFINED { t } else { let t = c.widen(t); c.regular(t) }
+    }
+    let s = c.nodes[nd].operator.clone()
+    let out: Vec<u64> = []
+    let nothing = true
+    for x in list {
+        let t = c.type_of_expression(x, 0)
+        if s == "exports" && t == UNDEFINED && list.len() > 1 && x == list[0] { continue }
+        let t = if s == "exports" { t } else { c.widen_literals(t) }
+        if c.kind(x) == .Array && c.nodes[x].items.is_empty() { t = c.array(ANY) }
+        if t != NULL && t != UNDEFINED { nothing = false }
+        out.push(t)
+    }
+    if nothing { return ANY }
+    let t = c.union(out)
+    let t = c.widen(t)
+    let t = c.regular(t)
+    if s is "this" | "this static" && c.strict_nulls { c.optional(t) } else { t }
+}

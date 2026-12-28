@@ -1,0 +1,548 @@
+namespace tsbl.checker
+
+/// Even positions are literal text, odd positions are interpolated types.
+/// Keep unresolved interpolations so generic calls can instantiate them.
+pub fn Checker.template_type(mut c: Checker, n: Node) -> u64 {
+    if n.ys.len() != n.xs.len() + 1 { return ANY }
+    let parts: Vec<u64> = []
+    for i in 0..n.ys.len() {
+        let .Some(text) = template_text(c.at(n.ys[i])) else { return ANY }
+        parts.push(c.lit(.StringLiteral, text))
+        if i < n.xs.len() { parts.push(c.resolve(n.xs[i])) }
+    }
+    c.combined_template(n.t, parts)
+}
+
+/// The type of a template expression. Its interpolations only matter where the
+/// value is known or where the context asks for a literal or a pattern.
+pub fn Checker.template_value(mut c: Checker, x: u64, n: Node, want: u64, constant: bool) -> u64 {
+    let types: Vec<u64> = []
+    for expression in n.xs { types.push(c.ex(expression, 0)) }
+    let known = c.known_value(x)
+    if known != ANY { return known }
+    if !constant && !c.parts(want).any({ part => c.template_context(part) }) { return STR }
+    let allowed = c.union([STR, NUM, BOOL, BIG, NULL, UNDEF])
+    let .Some(first) = template_text(c.at(n.t)) else { return STR }
+    let parts = [c.lit(.StringLiteral, first)].to_vec()
+    for i in 0..types.len() {
+        // The text after an expression starts at its closing brace.
+        let .Some(text) = template_text(c.at(c.n[n.xs[i]].e)) else { return STR }
+        parts.push(if c.ok(types[i], allowed) { types[i] } else { STR })
+        parts.push(c.lit(.StringLiteral, text))
+    }
+    c.combined_template(n.t, parts)
+}
+
+/// Whether a contextual type keeps the shape of a template expression.
+priv fn Checker.template_context(mut c: Checker, t: u64) -> bool {
+    if t == 0 { return false }
+    if c.ty[t].kind is .StringLiteral | .TemplateLiteral { return true }
+    if !c.deferred(t) && !c.is_k(t, .StringMapping) || c.is_k(t, .Mapped) { return false }
+    if c.ty[t].kind is .Keys | .StringMapping { return true }
+    if c.scalar_intersection(t) { return c.ty[t].xs.clone().any({ part => c.template_context(part) }) }
+    let limit = c.apparent(t)
+    limit != 0 && limit != t && c.parts(limit).any({ part =>
+        part == STR || (c.ty[part].kind is .StringLiteral | .TemplateLiteral | .StringMapping | .Keys)
+    })
+}
+
+/// The text of one piece of a template, spelled as in a string literal. Gives
+/// nothing for a piece that is not terminated.
+pub fn template_text(piece: str) -> Option<str> {
+    if !piece.starts_with("`") && !piece.starts_with("}") { return .None }
+    let end: u64 = if piece.ends_with("$${") { 2 } else if piece.ends_with("`") { 1 } else { return .None }
+    if piece.len() <= end { return .None }
+    let source = tsbl.scan.join_literal_lines(piece[1..piece.len()-end].clone())
+    if !source.contains("\n") && !source.contains("\r") && !source.contains("\\") { return .Some(source) }
+    let text = ""
+    let i: u64 = 0
+    while i < source.len() {
+        let next = text_step(source, i)
+        let item: view str = source[i..next]
+        // A carriage return in the source, alone or before a line feed, is a line feed.
+        if item == "\r" {
+            text.push("\\n")
+            if source[next..source.len()].starts_with("\n") { next += 1 }
+        } else if item == "\n" { text.push("\\n") }
+        else if item == "\\`" || item == "\\$$" || item == "\\{" { text.push(item[1..2]) }
+        else { text.push(item) }
+        i = next
+    }
+    .Some(text)
+}
+
+/// The end of the character at `i` in literal text, where an escape is one character.
+priv fn text_step(text: str, i: u64) -> u64 {
+    let end = i + 1
+    if text.byte(i) == '\\' && end < text.len() {
+        let width: u64 = if text.byte(end) == 'u' { 5 } else if text.byte(end) == 'x' { 3 } else { 1 }
+        end = std.num.min(end + width, text.len())
+    }
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    end
+}
+
+/// One alternative of a template while its interpolations are filled in.
+priv struct TemplateSpans {
+    /// Texts and types that are complete, in turn.
+    parts: Vec<u64> = []
+    /// The text since the last type.
+    tail: str = ""
+}
+
+pub fn Checker.expand_template(mut c: Checker, parts: Vec<u64>) -> u64 { c.template_union(parts) ?? ANY }
+
+priv fn Checker.combined_template(mut c: Checker, token: u64, parts: Vec<u64>) -> u64 {
+    if c.template_union(parts) is .Some(t) { return t }
+    c.err(token, 2590, "Expression produces a union type that is too complex to represent.")
+    ANY
+}
+
+/// Distributes a template over the unions in it. Gives nothing if there are too
+/// many combinations.
+priv fn Checker.template_union(mut c: Checker, parts: Vec<u64>) -> Option<u64> {
+    let choices: Vec<Vec<u64>> = []
+    let size: u64 = 1
+    for i in 0..parts.len() / 2 {
+        let options: Vec<u64> = []
+        for part in c.parts(parts[2*i+1]) {
+            if part == BOOL { options.push(FALSE); options.push(TRUE) }
+            else if c.is_k(part, .Enum) { options.append_move(c.units(part)) }
+            else if part != NEVER { options.push(part) }
+        }
+        if options.is_empty() { return .Some(NEVER) }
+        size *= options.len()
+        if size >= 100000 { return .None }
+        choices.push(move options)
+    }
+    let states = [TemplateSpans { tail: c.ty[parts[0]].name.clone() }].to_vec()
+    let whole = false
+    for i in 0..choices.len() {
+        let rest = c.ty[parts[2*i+2]].name.clone()
+        let next: Vec<TemplateSpans> = []
+        for state in states {
+            for choice in choices[i] {
+                let spans = state.clone()
+                if !c.add_span(mut spans, choice) { whole = true; continue }
+                spans.tail.push(rest)
+                next.push(move spans)
+            }
+        }
+        states = move next
+    }
+    let types: Vec<u64> = []
+    for state in states { types.push(c.finish_template(state)) }
+    if whole { types.push(STR) }
+    .Some(c.union(types))
+}
+
+/// Adds an interpolated type, or fails if it does not describe any text.
+priv fn Checker.add_span(mut c: Checker, mut spans: TemplateSpans, t: u64) -> bool {
+    let value = if c.is_k(t, .EnumLiteral) { c.enum_value(t) } else { t }
+    if (c.ty[value].kind is .StringLiteral | .NumberLiteral) || value == TRUE || value == FALSE || value == NULL || value == UNDEF {
+        spans.tail.push(c.ty[value].name)
+    } else if c.is_k(value, .BigIntLiteral) {
+        let digits = c.ty[value].name
+        spans.tail.push(digits[0..digits.len()-1])
+    } else if c.is_k(value, .TemplateLiteral) {
+        let inner = c.ty[value].xs.clone()
+        spans.tail.push(c.ty[inner[0]].name)
+        for i in 0..inner.len() / 2 {
+            c.push_hole(mut spans, inner[2*i+1])
+            spans.tail.push(c.ty[inner[2*i+2]].name)
+        }
+    } else if c.generic(value) || c.placeholder(value) || c.is_k(value, .StringMapping) { c.push_hole(mut spans, value) }
+    else { return false }
+    true
+}
+priv fn Checker.push_hole(mut c: Checker, mut spans: TemplateSpans, t: u64) {
+    let text = std.mem.replace(mut spans.tail, "")
+    spans.parts.push(c.lit(.StringLiteral, text))
+    spans.parts.push(t)
+}
+
+priv fn Checker.finish_template(mut c: Checker, spans: TemplateSpans) -> u64 {
+    let last = c.lit(.StringLiteral, spans.tail)
+    if spans.parts.is_empty() { return last }
+    let parts = spans.parts.clone()
+    parts.push(last)
+    if c.only_holes(parts) {
+        let holes = c.holes(parts)
+        if holes.all({ t => t == STR }) { return STR }
+        if holes.len() == 1 && c.pattern(holes[0]) { return holes[0] }
+    }
+    c.mk(Ty { kind: .TemplateLiteral, xs: move parts })
+}
+
+/// The types in a template, without its texts.
+priv fn Checker.holes(c: Checker, parts: Vec<u64>) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for i in 0..parts.len() / 2 { r.push(parts[2*i+1]) }
+    r
+}
+/// The texts in a template, without its types.
+priv fn Checker.texts(c: Checker, parts: Vec<u64>) -> Vec<str> {
+    let r: Vec<str> = []
+    for i in 0..parts.len() / 2 + 1 { r.push(c.ty[parts[2*i]].name.clone()) }
+    r
+}
+/// Orders templates in a union by their texts.
+pub fn Checker.template_key(c: Checker, t: u64) -> str { std.text.join(c.texts(c.ty[t].xs), "\u{0}") }
+priv fn Checker.only_holes(c: Checker, parts: Vec<u64>) -> bool {
+    for i in 0..parts.len() / 2 + 1 { if !c.ty[parts[2*i]].name.is_empty() { return false } }
+    true
+}
+
+/// Whether a type stands for a set of texts that does not depend on a type parameter.
+priv fn Checker.placeholder(c: Checker, t: u64) -> bool {
+    if c.is_k(t, .Object) && !c.ty[t].xs.is_empty() {
+        // A primitive can carry object types as tags.
+        let seen = false
+        for part in c.ty[t].xs {
+            if part == NULL || part == UNDEF || part == TRUE || part == FALSE || (c.ty[part].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral) || c.placeholder(part) { seen = true }
+            else if !(c.ty[part].kind is .Object | .Reference | .Array | .Tuple | .Function) { return false }
+        }
+        return seen
+    }
+    t == ANY || t == STR || t == NUM || t == BIG || c.pattern(t)
+}
+/// Whether `t` is a template or a string mapping without type parameters.
+pub fn Checker.pattern(c: Checker, t: u64) -> bool {
+    if c.is_k(t, .StringMapping) { return c.placeholder(c.ty[t].xs[0]) }
+    if !c.is_k(t, .TemplateLiteral) { return false }
+    c.holes(c.ty[t].xs).all({ hole => c.placeholder(hole) })
+}
+
+/// What a template or string mapping can be, given the constraints of the type
+/// parameters in it. A pattern has nothing more general than itself or `string`.
+pub fn Checker.pattern_constraint(mut c: Checker, t: u64) -> u64 {
+    if c.is_k(t, .StringMapping) {
+        let inner = c.ty[t].xs[0]
+        let limit = c.hole_constraint(inner)
+        return if limit == 0 || limit == inner { STR } else { c.string_mapping(c.ty[t].name.clone(), limit) }
+    }
+    let parts = c.ty[t].xs.clone()
+    for i in 0..parts.len() / 2 {
+        let limit = c.hole_constraint(parts[2*i+1])
+        if limit == 0 { return STR }
+        parts[2*i+1] = limit
+    }
+    c.expand_template(parts)
+}
+priv fn Checker.hole_constraint(mut c: Checker, t: u64) -> u64 {
+    if c.ty[t].kind is .TemplateLiteral | .StringMapping { return c.pattern_constraint(t) }
+    if c.scalar_intersection(t) {
+        for part in c.ty[t].xs.clone() { if !c.deferred(part) { return part } }
+        return t
+    }
+    if !c.deferred(t) { return t }
+    if c.is_k(t, .Keys) { return c.union([STR, NUM, SYMB]) }
+    let limit = if c.is_k(t, .TypeParameter) { c.base_constraint(t) } else { c.apparent(t) }
+    // The declaration of the parameter can still be in progress.
+    if limit == ANY || limit == t { return STR }
+    limit
+}
+
+/// Applies an intrinsic string type such as `Uppercase`.
+pub fn Checker.string_mapping(mut c: Checker, name: str, t: u64) -> u64 {
+    if t == NEVER { return t }
+    if c.is_k(t, .Union) {
+        let values: Vec<u64> = []
+        for choice in c.parts(t) { values.push(c.string_mapping(name, choice)) }
+        return c.union(values)
+    }
+    if c.is_k(t, .StringLiteral) { return c.lit(.StringLiteral, mapped_text(name, c.ty[t].name.clone())) }
+    if c.is_k(t, .EnumLiteral) && c.is_k(c.enum_value(t), .StringLiteral) { return c.string_mapping(name, c.enum_value(t)) }
+    if c.is_k(t, .TemplateLiteral) {
+        let parts = c.ty[t].xs.clone()
+        // Only the first piece changes for `Capitalize` and `Uncapitalize`.
+        let first_only = name == "Capitalize" || name == "Uncapitalize"
+        let start: u64 = if first_only && c.ty[parts[0]].name.is_empty() { 1 } else { 0 }
+        let end = if first_only { start + 1 } else { parts.len() }
+        for i in start..end { parts[i] = c.string_mapping(name, parts[i]) }
+        return c.expand_template(parts)
+    }
+    if c.is_k(t, .StringMapping) && c.ty[t].name == name { return t }
+    let inner = t
+    if t != ANY && t != STR && !c.is_k(t, .StringMapping) && !c.generic(t) {
+        if !c.placeholder(t) { return t }
+        let empty = c.lit(.StringLiteral, "")
+        inner = c.expand_template([empty, t, empty])
+    }
+    c.mk(Ty { kind: .StringMapping, name: name.clone(), xs: [inner] })
+}
+
+pub fn string_mapping_name(name: str) -> bool { one_of(name, "Uppercase Lowercase Capitalize Uncapitalize") }
+
+priv fn mapped_text(name: str, text: str) -> str {
+    let upper = name == "Uppercase" || name == "Capitalize"
+    let first_only = name == "Capitalize" || name == "Uncapitalize"
+    let out = ""
+    let previous_cased = false
+    let escaped: u64 = 0
+    let i: u64 = 0
+    for ch in text.chars() {
+        if escaped != 0 { escaped -= 1; continue }
+        if first_only && i != 0 { out.push(text[i..text.len()]); break }
+        let scalar = ""
+        std.text.push_char(mut scalar, ch)
+        i += scalar.len()
+        if ch == '\\' && text[i..text.len()].starts_with("u") && i+5 <= text.len() {
+            out.push(text[i-1..i+5])
+            i += 5
+            escaped = 5
+            previous_cased = false
+            continue
+        }
+        if ch == '\\' && i < text.len() {
+            // Other escapes, such as a line feed, have no case.
+            out.push(text[i-1..i+1])
+            i += 1
+            escaped = 1
+            previous_cased = false
+            continue
+        }
+        let expanded = if upper { full_upper(ch) } else { full_lower(ch) }
+        if !expanded.is_empty() { out.push(expanded) }
+        else if !upper && ch == 0x3A3 && previous_cased && !starts_cased(text[i..text.len()]) { out.push("ς") }
+        else { out.push(if upper { scalar.upper() } else { scalar.lower() }) }
+        previous_cased = scalar.upper() != scalar.lower()
+    }
+    out
+}
+
+/// Relates a type to a template, by what the interpolations match in it.
+pub fn Checker.matches_template(mut c: Checker, source: u64, target: u64) -> bool {
+    if c.comparable && c.is_k(source, .TemplateLiteral) { return !c.templates_disjoint(source, target) }
+    let .Some(pieces) = c.template_pieces(source, target) else { return false }
+    for i in 0..pieces.len() { if !c.fills(pieces[i], c.ty[target].xs[2*i+1]) { return false } }
+    true
+}
+
+/// Two templates have no text in common if they start or end differently.
+priv fn Checker.templates_disjoint(c: Checker, a: u64, b: u64) -> bool {
+    let left = c.texts(c.ty[a].xs)
+    let right = c.texts(c.ty[b].xs)
+    let first: view str = left[0]
+    let second: view str = right[0]
+    let last: view str = left[left.len()-1]
+    let other: view str = right[right.len()-1]
+    !first.starts_with(second) && !second.starts_with(first) || !last.ends_with(other) && !other.ends_with(last)
+}
+
+/// Whether text or a pattern can take the place of an interpolated type.
+priv fn Checker.fills(mut c: Checker, source: u64, target: u64) -> bool {
+    if c.is_k(target, .Object) && !c.ty[target].xs.is_empty() {
+        return c.ty[target].xs.clone().all({ part =>
+            c.is_k(part, .Object) && c.ty[part].ps.is_empty() && c.ty[part].xs.is_empty() || c.fills(source, part)
+        })
+    }
+    if target == STR || c.ok(source, target) { return true }
+    if c.is_k(source, .TemplateLiteral) {
+        let parts = c.ty[source].xs.clone()
+        return parts.len() == 3 && c.only_holes(parts) && c.ok(parts[1], target)
+    }
+    if !c.is_k(source, .StringLiteral) { return false }
+    let text = c.ty[source].name.clone()
+    if target == NUM { return number_text(text) }
+    if target == BIG { return bigint_text(text) }
+    (target == TRUE || target == FALSE || target == NULL || target == UNDEF) && c.ty[target].name == text
+}
+
+/// Whether applying a string mapping would leave `source` as it is, and what
+/// the mapping applies to accepts it too.
+pub fn Checker.in_mapping(mut c: Checker, source: u64, target: u64) -> bool {
+    if target == ANY { return true }
+    if target == STR || c.is_k(target, .TemplateLiteral) { return c.ok(source, target) }
+    if !c.is_k(target, .StringMapping) { return false }
+    let names: Vec<str> = []
+    let inner = target
+    while c.is_k(inner, .StringMapping) {
+        names.push(c.ty[inner].name.clone())
+        inner = c.ty[inner].xs[0]
+    }
+    let mapped = source
+    for i in 0..names.len() { mapped = c.string_mapping(names[names.len()-1-i], mapped) }
+    mapped == source && c.in_mapping(source, inner)
+}
+
+/// What each interpolation of the template `target` stands for in a string
+/// literal or another template, if the texts between them line up.
+pub fn Checker.template_pieces(mut c: Checker, from: u64, target: u64) -> Option<Vec<u64>> {
+    let source = if c.is_k(from, .EnumLiteral) { c.enum_value(from) } else { from }
+    if !(c.ty[source].kind is .StringLiteral | .TemplateLiteral) { return .None }
+    let parts: Vec<u64> = if c.is_k(source, .TemplateLiteral) { c.ty[source].xs.clone() } else { [source].to_vec() }
+    let texts = c.texts(parts)
+    let holes = c.holes(parts)
+    let wanted = c.texts(c.ty[target].xs)
+    if texts == wanted {
+        let pieces: Vec<u64> = []
+        for i in 0..holes.len() { pieces.push(c.aligned_piece(holes[i], c.ty[target].xs[2*i+1])) }
+        return .Some(pieces)
+    }
+    let last = texts.len() - 1
+    let start: view str = wanted[0]
+    let end: view str = wanted[wanted.len()-1]
+    if last == 0 && texts[0].len() < start.len() + end.len() || !texts[0].starts_with(start) || !texts[last].ends_with(end) { return .None }
+    texts[last] = texts[last][0..texts[last].len()-end.len()].clone()
+    let at = TextPosition { segment: 0, offset: start.len() }
+    let pieces: Vec<u64> = []
+    for i in 1..wanted.len()-1 {
+        let separator: view str = wanted[i]
+        let next = at
+        if !separator.is_empty() {
+            let .Some(found) = find_text(texts, at, separator) else { return .None }
+            next = found
+        } else if at.offset < texts[at.segment].len() { next.offset = text_step(texts[at.segment], at.offset) }
+        else if at.segment < last { next = TextPosition { segment: at.segment + 1, offset: 0 } }
+        else { return .None }
+        pieces.push(c.template_slice(texts, holes, at, next))
+        at = TextPosition { segment: next.segment, offset: next.offset + separator.len() }
+    }
+    pieces.push(c.template_slice(texts, holes, at, TextPosition { segment: last, offset: texts[last].len() }))
+    .Some(pieces)
+}
+
+/// The type in the same place of two templates with equal texts. One that does
+/// not relate to the other still describes text.
+priv fn Checker.aligned_piece(mut c: Checker, source: u64, target: u64) -> u64 {
+    let from = c.hole_constraint(source)
+    let to = c.hole_constraint(target)
+    if c.ok(if from == 0 { source } else { from }, if to == 0 { target } else { to }) { return source }
+    if source == ANY || source == STR || (c.ty[source].kind is .StringLiteral | .TemplateLiteral | .StringMapping) { return source }
+    let empty = c.lit(.StringLiteral, "")
+    c.expand_template([empty, source, empty])
+}
+
+@derive(Copy)
+priv struct TextPosition { segment: u64, offset: u64 }
+
+priv fn find_text(texts: Vec<str>, from: TextPosition, separator: str) -> Option<TextPosition> {
+    let offset = from.offset
+    for segment in from.segment..texts.len() {
+        let found = texts[segment].find_from(separator, offset) ?? std.u64.MAX
+        if found != std.u64.MAX { return .Some(TextPosition { segment, offset: found }) }
+        offset = 0
+    }
+    .None
+}
+
+/// The part of a template between two positions in its texts.
+priv fn Checker.template_slice(mut c: Checker, texts: Vec<str>, holes: Vec<u64>, start: TextPosition, end: TextPosition) -> u64 {
+    if start.segment == end.segment { return c.lit(.StringLiteral, texts[start.segment][start.offset..end.offset]) }
+    let first: view str = texts[start.segment]
+    let parts = [c.lit(.StringLiteral, first[start.offset..first.len()])].to_vec()
+    for i in start.segment..end.segment {
+        parts.push(holes[i])
+        let text: view str = texts[i+1]
+        parts.push(c.lit(.StringLiteral, if i + 1 == end.segment { text[0..end.offset] } else { text[0..text.len()] }))
+    }
+    c.expand_template(parts)
+}
+
+priv fn decimal_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The value of text that JavaScript converts to a finite number.
+priv fn text_number(text: str) -> Option<f64> {
+    if text.is_empty() { return .None }
+    let digits = text.trim()
+    if digits.is_empty() { return .Some(0.0) }
+    if digits.len() > 2 && digits.byte(0) == '0' && (digits.byte(1) is 'x' | 'X' | 'o' | 'O' | 'b' | 'B') {
+        let radix: u32 = if digits.byte(1) is 'x' | 'X' { 16 } else if digits.byte(1) is 'o' | 'O' { 8 } else { 2 }
+        for i in 2..digits.len() { if tsbl.scan.emit_hex_digit(digits.byte(i)).to_u64() >= radix.to_u64() { return .None } }
+        return .Some(tsbl.numeric.read_number(digits))
+    }
+    for i in 0..digits.len() { if !decimal_digit(digits.byte(i)) && !(digits.byte(i) is '.' | 'e' | 'E' | '+' | '-') { return .None } }
+    let unsigned = if digits.starts_with("-") || digits.starts_with("+") { digits[1..digits.len()].clone() } else { digits.clone() }
+    if unsigned.is_empty() || !decimal_digit(unsigned.byte(0)) && unsigned.byte(0) != '.' || unsigned == "." || unsigned.starts_with(".e") || unsigned.starts_with(".E") { return .None }
+    if unsigned.ends_with(".") { unsigned.push("0") }
+    if unsigned.starts_with(".") { unsigned = "0$unsigned" }
+    let value = std.num.parse_f64(unsigned.replace(".e", ".0e").replace(".E", ".0e")) catch { std.Malformed { .. } => return .None }
+    if value > 1.7976931348623157e308 { return .None }
+    .Some(if digits.starts_with("-") { -value } else { value })
+}
+priv fn number_text(text: str) -> bool { text_number(text).is_some() }
+
+/// Whether text is a bigint literal without its suffix.
+priv fn bigint_text(text: str) -> bool {
+    let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    if digits.len() > 2 && digits.byte(0) == '0' && !decimal_digit(digits.byte(1)) { return number_text(digits) && !digits.contains(".") && !(digits.byte(1) is 'e' | 'E') }
+    if digits.is_empty() || digits.len() > 1 && digits.starts_with("0") { return false }
+    for i in 0..digits.len() { if !decimal_digit(digits.byte(i)) { return false } }
+    true
+}
+
+/// The type that a piece of text stands for under the constraint of the type
+/// parameter in its place.
+priv fn Checker.template_piece(mut c: Checker, bound: u64, piece: u64) -> u64 {
+    if bound == 0 || bound == ANY || !c.is_k(piece, .StringLiteral) { return piece }
+    let text = c.ty[piece].name.clone()
+    let options = c.parts(bound)
+    if options.contains(STR) || options.contains(piece) { return piece }
+    if options.any({ t => c.is_k(t, .TemplateLiteral) && c.matches_template(piece, t) || c.is_k(t, .StringMapping) && c.in_mapping(piece, t) }) { return piece }
+    // Text only stands for a number that prints the same way.
+    if text_number(text) is .Some(value) && tsbl.numeric.show_number(value) == text {
+        let number = c.lit(.NumberLiteral, text)
+        if options.contains(NUM) || options.contains(number) || options.any({ t => c.is_k(t, .Enum) || c.is_k(t, .EnumLiteral) && c.enum_value(t) == number }) { return number }
+    }
+    if bigint_text(text) && text != "-0" && !text.contains("x") && !text.contains("X") && !text.contains("o") && !text.contains("b") {
+        let number = c.lit(.BigIntLiteral, "${text}n")
+        if options.contains(BIG) || options.contains(number) { return number }
+    }
+    if text == "true" && (options.contains(BOOL) || options.contains(TRUE)) { return TRUE }
+    if text == "false" && (options.contains(BOOL) || options.contains(FALSE)) { return FALSE }
+    if text == "undefined" && options.contains(UNDEF) { return UNDEF }
+    if text == "null" && options.contains(NULL) { return NULL }
+    piece
+}
+
+/// What the text or template `source` has in place of each interpolation of
+/// `target`. A template without any text of its own matches by character, so
+/// a source that is too short leaves nothing for its interpolations.
+pub fn Checker.inferred_pieces(mut c: Checker, source: u64, target: u64) -> Vec<Relation> {
+    let parts = c.ty[target].xs.clone()
+    let found = c.template_pieces(source, target)
+    if found.is_none() && !c.only_holes(parts) { return [] }
+    let r: Vec<Relation> = []
+    for i in 0..parts.len() / 2 {
+        let hole = parts[2*i+1]
+        let piece = if found is .Some(pieces) { if c.is_k(hole, .TypeParameter) { c.template_piece(c.constraint_of(hole), pieces[i]) } else { pieces[i] } } else { NEVER }
+        r.push(Relation { source: piece, target: hole })
+    }
+    r
+}
+
+/// Declares the `infer` names inside a template of an `extends` clause by what
+/// `value` has in their place. Fails if a name does not fit its constraint.
+pub fn Checker.match_template(mut c: Checker, n: Node, value: u64) -> bool {
+    if n.ys.len() != n.xs.len() + 1 { return true }
+    let parts: Vec<u64> = []
+    for i in 0..n.ys.len() {
+        parts.push(c.lit(.StringLiteral, template_text(c.at(n.ys[i])) ?? ""))
+        if i < n.xs.len() { parts.push(if c.n[n.xs[i]].kind == .InferType { c.type_key(n.xs[i]) } else { c.resolve(n.xs[i]) }) }
+    }
+    let pieces: Vec<Relation> = []
+    for target in c.parts(c.expand_template(parts)) {
+        if !c.is_k(target, .TemplateLiteral) { continue }
+        for source in c.parts(value) { pieces.append_move(c.inferred_pieces(source, target)) }
+    }
+    for x in n.xs {
+        if c.n[x].kind != .InferType { continue }
+        let bound = if c.n[x].a == 0 { 0 } else { c.resolve(c.n[x].a) }
+        let hole = c.type_key(x)
+        let found: Vec<u64> = []
+        for piece in pieces { if piece.target == hole { found.push(c.template_piece(bound, piece.source)) } }
+        // Without a candidate, the name is as general as its constraint.
+        if !c.match_pattern(x, if !found.is_empty() { c.union(found) } else if bound == 0 { STR } else { bound }) { return false }
+    }
+    true
+}
+
+priv fn starts_cased(text: str) -> bool {
+    for ch in text.chars() {
+        let first = ""
+        std.text.push_char(mut first, ch)
+        return first.upper() != first.lower()
+    }
+    false
+}

@@ -1,0 +1,169 @@
+/// Erases TypeScript syntax and prints JavaScript in the layout `tsc` 7.1.2 uses with
+/// `--module esnext --target esnext --jsx preserve`. A `.cts` file becomes CommonJS, as it does there,
+/// except under `--module preserve`.
+namespace tsbl.emit
+
+fn is_js(path: str) -> bool { path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs") }
+fn is_common(path: str) -> bool { path.ends_with(".cts") || path.ends_with(".cjs") }
+fn is_declaration(path: str) -> bool { tsbl.modules.declaration(path) }
+fn reads_jsx(path: str) -> bool { is_js(path) || path.ends_with(".tsx") }
+fn parse_file(path: str, source: str) -> Parsed { parse_tags(path, source, false) }
+fn parse_tags(path: str, source: str, tags: bool) -> Parsed {
+    let p = parse_as(source, Reading { jsx: reads_jsx(path), js: is_js(path), tags })
+    if path.ends_with(".mts") || path.ends_with(".cts") { p.module = true }
+    p
+}
+
+pub struct Options {
+    pub crlf: bool = false
+    pub rewrite_extensions: bool = false
+    /// The mappers whose output extensions replace those of imports.
+    pub mappers: tsbl.mappers.Registry = tsbl.mappers.Registry {}
+    pub preserve_extension_jsx: bool = false
+    pub disable_dynamic_rewrite: bool = false
+    pub remove_comments: bool = false
+    /// `es`, `preserve`, `node` or `commonjs`, after `--module`.
+    pub mode: str = "es"
+    /// Node 20 and later can require ES modules with a named module.exports export.
+    pub require_esm: bool = false
+    /// `moduleDetection`: which files are modules without an import or export. Node's modes force it by default.
+    pub detection: str = ""
+    pub import_helpers: bool = false
+    pub no_emit_helpers: bool = false
+    /// Record where the output comes from, for source maps.
+    pub mappings: bool = false
+    /// `preserve`, `react-native`, `react`, `react-jsx` or `react-jsxdev`.
+    pub jsx: str = "preserve"
+    pub jsx_factory: str = ""
+    pub jsx_fragment_factory: str = ""
+    pub jsx_import_source: str = ""
+    pub react_namespace: str = ""
+    /// Merge JSX attributes with `Object.assign`, for targets before ES2018.
+    pub jsx_assign: bool = false
+    /// The year of the ECMAScript version to write. Syntax that is newer gets rewritten, as far as `emit_downlevel.blood` knows it.
+    pub target: u64 = 9999
+    /// `useDefineForClassFields`, which follows the target if it's not set.
+    pub define_fields: Option<bool> = .None
+    /// `experimentalDecorators`.
+    pub legacy_decorators: bool = false
+    /// `emitDecoratorMetadata`, which needs what `check_files` knows about the names in types.
+    pub metadata: bool = false
+    pub references: Map<u64, tsbl.checker.Reference> = Map.new()
+    pub strict_nulls: bool = true
+    /// `verbatimModuleSyntax`: only what says `type` goes.
+    pub verbatim: bool = false
+    /// `isolatedModules`, or `verbatim`: code reads const enums at run time.
+    pub isolated: bool = false
+    /// `preserveConstEnums`, or `isolated`: const enums are written like other enums.
+    pub preserve_const_enums: bool = false
+    /// The absolute directory that relative paths start from. `react-jsxdev` writes the files' names.
+    pub cwd: str = ""
+}
+
+/// The module a file's JSX calls come from, or "" if it needs none. Load it like an import of the file,
+/// so that the emitter can tell an unused `React`.
+pub fn jsx_runtime(path: str, source: str, options: Options) -> str {
+    if !reads_jsx(path) || !has_jsx_tag(path, source) { return "" }
+    jsx_plan(path, source, options).runtime()
+}
+fn has_jsx_tag(path: str, source: str) -> bool {
+    let Parsed { tree, root, .. } = parse_file(path, source)
+    has_jsx(tree, root)
+}
+
+/// Emits the program. With `options.mappings`, each file has its mappings.
+pub fn emit_mapped_program(files: Vec<tsbl.modules.File>, options: Options) -> Vec<Mapped> {
+    let mode = options.mode
+    let units: Vec<Tx> = []
+    let roots: Vec<u32> = []
+    let facts = Facts.new(files.len())
+    for i in 0..files.len() {
+        let json = files[i].path.ends_with(".json")
+        let Parsed { tree, root, module, .. } = parse_tags(files[i].path, if json { "" } else { files[i].text }, is_automatic(options.jsx))
+        let list = tree.at(root).list
+        let links: Map<str, u64> = Map.new()
+        for (name, to) in files[i].links.entries() { if !files[to].path.ends_with(".json") { links.insert(name.clone(), to) } }
+        let path = files[i].path
+        let forced = !json && !is_declaration(path) && match options.detection {
+            "force" => true,
+            "legacy" => false,
+            "auto" => files[i].esm,
+            _ => mode == "node",
+        }
+        let x = bind_file(move tree, root, module || forced, is_js(path), links)
+        for entry in files[i].overrides {
+            if entry.target is .Some(to) && files[to].path.ends_with(".json") { continue }
+            x.overrides.push(entry)
+        }
+        x.cjs = mode != "preserve" && (is_common(path) || !path.ends_with(".mts") && !path.ends_with(".mjs") &&
+            (mode == "commonjs" && !files[i].import_format || mode == "node" && !files[i].esm))
+        x.requires_helpers = is_common(path)
+        x.strict = mode == "commonjs"
+        x.interop = Interop.of(mode)
+        x.target = options.target
+        x.define_fields = options.define_fields ?? (options.target >= 2022)
+        x.legacy_decorators = options.legacy_decorators
+        x.writes_metadata = options.metadata
+        x.strict_nulls = options.strict_nulls
+        x.verbatim = options.verbatim
+        x.isolated = options.isolated || options.verbatim
+        x.preserves = options.preserve_const_enums || x.isolated
+        // Upstream needs its checker to drop imports, and to rewrite JSX and metadata. Otherwise it reads each file alone.
+        x.alone = x.isolated && (x.verbatim || x.js) && !options.metadata && !(reads_jsx(path) && options.jsx.starts_with("react") && options.jsx != "react-native")
+        x.facts = move facts
+        x.publish(list, i, is_declaration(files[i].path))
+        facts = std.mem.replace(mut x.facts, Facts.new(0))
+        units.push(move x)
+        roots.push(root)
+    }
+    for (at, reference) in options.references.entries() {
+        let i = files.len() - 1
+        while files[i].offset > at { i -= 1 }
+        units[i].references.insert(at - files[i].offset, reference)
+    }
+    facts.merge_aliases()
+    // Imported files mostly come after the ones that import them.
+    for round in 0u64..8 {
+        let changed = false
+        for k in 0..units.len() {
+            let i = units.len() - 1 - k
+            units[i].facts = move facts
+            if round == 0 { units[i].link(files, options.require_esm) }
+            if units[i].publish_values() { changed = true }
+            facts = std.mem.replace(mut units[i].facts, Facts.new(0))
+        }
+        if !changed { break }
+    }
+    let out: Vec<Mapped> = []
+    let i: u64 = 0
+    for x in move units {
+        let unit = move x
+        let path = files[i].path
+        let foreign = !files[i].root && (path.starts_with("node_modules/") || path.contains("/node_modules/"))
+        let wanted = !foreign && !is_declaration(path) && !path.ends_with(".json")
+        i += 1
+        if !wanted { out.push(Mapped { text: "" }); continue }
+        unit.facts = move facts
+        if options.rewrite_extensions && (unit.module || unit.cjs) {
+            unit.rewriting = .Some(Rewrite {
+                jsx: options.preserve_extension_jsx, dynamic: !options.disable_dynamic_rewrite,
+                path: std.path.normalize(std.path.join(options.cwd, files[i - 1].name())), mappers: options.mappers.clone()
+            })
+        }
+        unit.t.crlf = options.crlf
+        unit.import_helpers = options.import_helpers && unit.module
+        let root = roots[i - 1]
+        let spans: Map<u32, Span> = Map.new()
+        let plan = jsx_plan(path, files[i - 1].text, options)
+        let runtime = plan.runtime()
+        let found = reads_jsx(path) && has_runtime(files, i - 1, runtime, unit.facts.ambient.contains(runtime))
+        unit.jsx_name = if found { "" } else { plan.name.clone() }
+        unit.jsx_fragment = if found || plan.fragment_name == "null" { "" } else { plan.fragment_name.clone() }
+        if options.mappings { spans = unit.transform_mapped(root, plan) } else { unit.transform_with(root, plan) }
+        if unit.import_helpers || options.no_emit_helpers { unit.t.helpers = [] }
+        facts = std.mem.replace(mut unit.facts, Facts.new(0))
+        let Tx { t, .. } = move unit
+        out.push(if options.mappings { print_with_mappings(move t, root, move spans, options.remove_comments) } else { Mapped { text: print(move t, root, options.remove_comments) } })
+    }
+    out
+}

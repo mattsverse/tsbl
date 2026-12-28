@@ -1,0 +1,3499 @@
+/// The syntax pass: the parser of TypeScript 7.1.2, ported from `internal/parser/parser.go` to
+/// report the same errors after the same recovery. It keeps no tree, only the facts about a node
+/// that later errors depend on.
+namespace tsbl.syntax
+
+/// The syntax errors of `source`, in order, or if there are none, the errors inside its regular
+/// expressions. Without a file name, it's a `.tsx` file if it's only valid as one, or if it's
+/// invalid either way and has tags. Callers that know the path should use `check_file`.
+priv fn check(source: str, tokens: Vec<tsbl.scan.Token>) -> Vec<tsbl.checker.Diagnostic> {
+    let errors = check_source(source, false)
+    if errors.is_empty() { return check_regexes(source, false) }
+    let as_jsx = check_source(source, true)
+    if as_jsx.is_empty() { return check_regexes(source, true) }
+    if looks_like_jsx(source, tokens) { as_jsx } else { errors }
+}
+
+/// The syntax errors of `source`, in order. `jsx` is for `.tsx` files, where `<` starts an element
+/// instead of a type assertion.
+priv fn check_source(source: str, jsx: bool) -> Vec<tsbl.checker.Diagnostic> {
+    let p = Parser.new(source, jsx)
+    p.syntax_errors()
+}
+
+/// The syntax errors of `source`, in order, parsed as the kind of file that `path` names. JSON has
+/// its own syntax, so it's never reported here.
+priv fn check_file(source: str, path: str) -> Vec<tsbl.checker.Diagnostic> {
+    if path.ends_with(".json") { return [] }
+    let p = Parser.for_path(source, path)
+    p.syntax_errors()
+}
+
+/// The errors inside the regular expressions of `source`, or nothing if it has syntax errors.
+/// TypeScript's checker reports these, so they shouldn't replace its other errors, and
+/// `@ts-ignore` applies to them.
+priv fn check_regexes(source: str, jsx: bool) -> Vec<tsbl.checker.Diagnostic> {
+    // Parsing again costs more than looking for a slash.
+    if !source.contains("/") { return [] }
+    let p = Parser.new(source, jsx)
+    p.regex_errors(source)
+}
+
+/// Like `check_regexes`, for the kind of file that `path` names.
+pub fn check_file_regexes(source: str, path: str) -> Vec<tsbl.checker.Diagnostic> {
+    if path.ends_with(".json") || !source.contains("/") { return [] }
+    let p = Parser.for_path(source, path)
+    p.regex_errors(source)
+}
+
+/// Scans `source` as the kind of file that `path` names. Only the grammar can tell an element from
+/// a generic signature, so the parser finds the elements of a `.tsx` or JavaScript file first.
+pub fn tokens(source: str, path: str) -> Vec<tsbl.scan.Token> {
+    let p = Parser.for_path(source, path)
+    // Without a closing tag, parsing a JavaScript file again finds nothing.
+    let tags = if path.ends_with(".tsx") || path.ends_with(".jsx") { source.contains("<") } else { source.contains("</") || source.contains("/>") }
+    if !p.jsx || !tags { return tsbl.scan.scan(source) }
+    p.source_file()
+    p.elements.sort_by_key({ element => element.start })
+    tsbl.scan.scan_jsx(source, p.elements)
+}
+
+/// Keep grammar findings separate from parse errors. Invalid parameter
+/// expressions still yield an AST, and directives apply to the grammar check.
+priv fn Parser.parameter_keyword(mut p: Parser, word: str, code: u64) {
+    let start = p.lx.st.start
+    p.ts_errors.push(tsbl.scan.LexError { start, end: start+word.len(), code, message: "'$word' expressions cannot be used in a parameter initializer." })
+}
+
+pub fn file_diagnostics(source: str, path: str) -> (Vec<tsbl.checker.Diagnostic>, Vec<tsbl.checker.Diagnostic>) {
+    if path.ends_with(".json") { return ([], []) }
+    let p = Parser.for_path(source, path)
+    p.parse_diagnostics()
+}
+
+priv fn Parser.parse_diagnostics(mut p: Parser) -> (Vec<tsbl.checker.Diagnostic>, Vec<tsbl.checker.Diagnostic>) {
+    p.source_file()
+    p.reference_directives()
+    let grammar: Vec<tsbl.checker.Diagnostic> = []
+    let pending = std.mem.take(mut p.ts_errors)
+    for e in pending {
+        if e.code == 2523 || e.code == 2524 {
+            grammar.push(tsbl.checker.Diagnostic { start: e.start, code: e.code, message: e.message.clone() })
+        } else { p.lx.errors.push(e.clone()) }
+    }
+    (p.diagnostics(), move grammar)
+}
+
+priv fn Parser.syntax_errors(mut p: Parser) -> Vec<tsbl.checker.Diagnostic> {
+    let (errors, _) = p.parse_diagnostics()
+    errors
+}
+
+priv fn Parser.regex_errors(mut p: Parser, source: str) -> Vec<tsbl.checker.Diagnostic> {
+    p.source_file()
+    if !p.lx.errors.is_empty() { return [] }
+    let starts: Vec<u64> = std.mem.take(mut p.regexes)
+    for start in starts { for e in tsbl.scan.regex_errors(source, start) { p.lx.errors.push(e.clone()) } }
+    p.diagnostics()
+}
+
+/// The errors in order, without duplicates.
+fn Parser.diagnostics(mut p: Parser) -> Vec<tsbl.checker.Diagnostic> {
+    let errors: Vec<tsbl.scan.LexError> = std.mem.take(mut p.lx.errors)
+    errors.sort()
+    let out: Vec<tsbl.checker.Diagnostic> = []
+    for i in 0..errors.len() {
+        if i > 0 && errors[i] == errors[i - 1] { continue }
+        let e = errors[i]
+        out.push(tsbl.checker.Diagnostic { start: e.start, code: e.code, message: e.message.clone() })
+    }
+    out
+}
+
+/// Whether there's a closing tag, `</`, or a self-closing one, `/>`. Neither is valid outside JSX.
+priv fn looks_like_jsx(source: str, tokens: Vec<tsbl.scan.Token>) -> bool {
+    for i in 1..tokens.len() {
+        let a = tokens[i - 1]
+        let b = tokens[i]
+        if a.end != b.start { continue }
+        if source.byte(a.start) == '<' && a.end == a.start + 1 && source.byte(b.start) == '/' { return true }
+        if source.byte(a.start) == '/' && a.end == a.start + 1 && source.byte(b.start) == '>' { return true }
+    }
+    false
+}
+
+// Contexts
+
+/// Grammar contexts, as bits of `Parser.ctx`.
+priv const NO_IN: u32 = 1
+priv const YIELD: u32 = 2
+priv const AWAIT: u32 = 4
+priv const DECORATOR: u32 = 8
+priv const NO_CONDITIONAL: u32 = 16
+priv const IN_PARAMETERS: u32 = 32
+
+/// Flags for signatures and bodies.
+priv const SIG_YIELD: u32 = 1
+priv const SIG_AWAIT: u32 = 2
+priv const SIG_TYPE: u32 = 4
+priv const SIG_NO_BRACE: u32 = 8
+
+/// The lists that can be open at once, for recovery.
+@derive(Copy, Eq)
+priv enum List {
+    SourceElements, BlockStatements, SwitchClauses, SwitchClauseStatements, TypeMembers, ClassMembers,
+    EnumMembers, HeritageElements, Variables, ObjectBinding, ArrayBinding, Arguments, ObjectLiteral,
+    JsxAttributes, JsxChildren, ArrayLiteral, Parameters, TypeParameters, TypeArguments, TupleElements,
+    HeritageClauses, Specifiers, ImportAttributes,
+}
+
+priv const LISTS: [List; 23] = [
+    .SourceElements, .BlockStatements, .SwitchClauses, .SwitchClauseStatements, .TypeMembers, .ClassMembers,
+    .EnumMembers, .HeritageElements, .Variables, .ObjectBinding, .ArrayBinding, .Arguments, .ObjectLiteral,
+    .JsxAttributes, .JsxChildren, .ArrayLiteral, .Parameters, .TypeParameters, .TypeArguments, .TupleElements,
+    .HeritageClauses, .Specifiers, .ImportAttributes,
+]
+
+priv fn List.bit(k: List) -> u32 {
+    let bit: u32 = 1
+    for other in LISTS {
+        if other == k { return bit }
+        bit = bit * 2
+    }
+    0
+}
+
+/// Variants of a list's elements.
+priv const PLAIN: u32 = 0
+/// Variables that can have a `!`.
+priv const DEFINITE: u32 = 1
+/// Import specifiers, whose local names can't be reserved words.
+priv const IMPORT: u32 = 1
+/// Parameters of a function that is itself in an `await` context.
+priv const OUTER_AWAIT: u32 = 1
+/// Parameters of a possible arrow function: give up instead of recovering.
+priv const TENTATIVE: u32 = 2
+
+// Nodes
+
+@derive(Copy, Eq)
+priv enum Shape {
+    /// An expression that can't be assigned to, or anything that isn't an expression.
+    Other,
+    Identifier,
+    /// Another expression that can be assigned to, called or accessed.
+    LeftHandSide,
+    NonNull,
+    /// `f<T>` without a call.
+    Instantiation,
+    TaggedTemplate,
+    /// `op` is the operator of these three.
+    Unary,
+    TypeAssertion,
+    Binary,
+    FunctionType,
+    ConstructorType,
+}
+
+/// A parsed node. `start` includes the trivia before it, so a node is missing if it's empty.
+@derive(Copy)
+priv struct Node {
+    start: u64,
+    end: u64,
+    shape: Shape = .Other,
+    op: tsbl.scan.Kind = .Unknown,
+    /// Whether it's part of an optional chain, and for `x!`, whether `x` is.
+    chain: bool = false,
+    inner_chain: bool = false,
+    /// The end of what an instantiation expression instantiates.
+    inner_end: u64 = 0,
+    /// The type arguments of an instantiation, or a tagged template's template.
+    part: Span = Span { start: 0, end: 0 },
+    /// For a type, whether it's too broken to be the return type of an arrow function.
+    broken: bool = false,
+    /// For a statement, whether it makes the file a module.
+    module: bool = false,
+}
+
+@derive(Copy)
+priv struct Span { start: u64, end: u64 }
+
+priv fn Node.missing(n: Node) -> bool { n.start == n.end }
+
+/// Whether an access on `n` continues an optional chain.
+priv fn Node.continues_chain(n: Node) -> bool { n.chain || (n.shape == .NonNull && n.inner_chain) }
+
+priv fn Node.is_left_hand_side(n: Node) -> bool {
+    match n.shape {
+        .Identifier | .LeftHandSide | .NonNull | .Instantiation | .TaggedTemplate => true,
+        _ => false,
+    }
+}
+
+/// Modifiers and decorators. `first` is the span of the first one.
+@derive(Copy)
+priv struct Modifiers { first: Span, any: bool, is_async: bool, declared: bool, exported: bool, is_default: bool }
+
+priv const NO_MODIFIERS: Modifiers = Modifiers { first: Span { start: 0, end: 0 }, any: false, is_async: false, declared: false, exported: false, is_default: false }
+
+/// A JSX tag name.
+priv struct Tag { start: u64, end: u64, name: str }
+
+/// A JSX element. `stray` is the name of its closing tag, if that doesn't match.
+priv struct Element { node: Node, stray: Option<str> }
+
+/// Why the children of an element stopped: `Closed` is when a child took its closing tag.
+@derive(Copy, Eq)
+priv enum ChildrenEnd { ClosingTag, Closed, EndOfFile }
+
+@derive(Copy, Eq)
+priv enum Maybe { Yes, No, Unknown }
+
+/// During error recovery the semantic parser may interpret a skipped token
+/// as a reference or a binding. Retain the syntax parser's committed sites.
+@derive(Copy)
+priv enum SiteKind { Reference, Parameter, Name }
+@derive(Copy)
+priv struct Site { start: u64, kind: SiteKind }
+
+struct Parser {
+    track_sites: bool = false
+    sites: Vec<Site> = []
+    ts_errors: Vec<tsbl.scan.LexError> = []
+    lx: tsbl.scan.Lexer,
+    /// The current token. JSX rescans can leave it behind the scanner's.
+    tok: tsbl.scan.Kind,
+    jsx: bool,
+    /// Whether it's a JavaScript file, where `<` never starts type arguments.
+    js: bool,
+    /// What makes the file a module: `Some(true)` if its extension does, `None` if its statements do.
+    /// `Some(false)` is for declaration files, where `await` is never parsed again.
+    module: Option<bool>,
+    ctx: u32,
+    lists: u32,
+    /// Whether the statement used `await` as a name.
+    await_name: bool,
+    import_meta: bool,
+    /// Where a parenthesis turned out not to start an arrow function.
+    not_arrow: Set<u64>,
+    /// Where regular expressions start.
+    regexes: Vec<u64>,
+    /// The JSX elements, except those that are children of another one.
+    elements: Vec<tsbl.scan.Element> = [],
+}
+
+priv struct Mark { sites: u64, ts_errors: u64, st: tsbl.scan.LexState, tok: tsbl.scan.Kind, ctx: u32, errors: u64, regexes: u64, elements: u64, await_name: bool, import_meta: bool }
+
+fn Parser.new(source: str, jsx: bool) -> Parser {
+    Parser { lx: tsbl.scan.Lexer.new(source, jsx), tok: .Unknown, jsx, js: false, module: .None, ctx: 0, lists: 0, await_name: false, import_meta: false, not_arrow: Set.new<u64>(), regexes: [] }
+}
+
+priv fn Parser.for_path(source: str, path: str) -> Parser {
+    let js = path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs")
+    let declares = path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+    let format = path.ends_with(".mts") || path.ends_with(".cts") || path.ends_with(".mjs") || path.ends_with(".cjs")
+    let module: Option<bool> = if declares { .Some(false) } else if format { .Some(true) } else { .None }
+    Parser { js, module, ..Parser.new(source, js || path.ends_with(".tsx")) }
+}
+
+// Keep JavaScript grammar diagnostics separate from parse recovery.
+priv fn Parser.ts_only(mut p: Parser, at: u64, code: u64, text: str) {
+    if !p.js { return }
+    let pos = tsbl.scan.skip_trivia(p.lx.src, at)
+    p.ts_errors.push(tsbl.scan.LexError { start: pos, end: pos, code, message: "$text in TypeScript files." })
+}
+
+priv fn Parser.mark(p: Parser) -> Mark {
+    Mark { sites: p.sites.len(), ts_errors: p.ts_errors.len(), st: p.lx.st, tok: p.tok, ctx: p.ctx, errors: p.lx.errors.len(), regexes: p.regexes.len(), elements: p.elements.len(), await_name: p.await_name, import_meta: p.import_meta }
+}
+
+priv fn Parser.rewind(mut p: Parser, m: Mark) {
+    p.lx.st = m.st
+    p.tok = m.tok
+    p.ctx = m.ctx
+    p.lx.errors.truncate(m.errors)
+    p.ts_errors.truncate(m.ts_errors)
+    p.regexes.truncate(m.regexes)
+    p.elements.truncate(m.elements)
+    p.sites.truncate(m.sites)
+    p.await_name = m.await_name
+    p.import_meta = m.import_meta
+}
+
+/// The answer of `f`, without moving.
+fn Parser.look(mut p: Parser, f: (mut Parser) -> bool) -> bool {
+    let m = p.mark()
+    let answer = f(mut p)
+    p.rewind(m)
+    answer
+}
+
+/// Runs `f` with `flags` on or off.
+priv fn Parser.within(mut p: Parser, flags: u32, on: bool, f: (mut Parser) -> Node) -> Node {
+    let saved = p.ctx
+    p.set(flags, on)
+    let node = f(mut p)
+    p.ctx = saved
+    node
+}
+
+priv fn Parser.set(mut p: Parser, flags: u32, on: bool) {
+    p.ctx = if on { p.ctx | flags } else { p.ctx & ~flags }
+}
+
+priv fn Parser.has(p: Parser, flag: u32) -> bool { (p.ctx & flag) != 0 }
+
+// Tokens and errors
+
+fn Parser.next(mut p: Parser) -> tsbl.scan.Kind {
+    if p.tok.is_keyword() && p.lx.has_escape() { p.error(1260) }
+    p.tok = p.lx.scan()
+    p.tok
+}
+
+/// The start of the next node.
+fn Parser.here(p: Parser) -> u64 { p.lx.st.full_start }
+fn Parser.new_line(p: Parser) -> bool { p.lx.line_break_before() }
+
+priv fn Parser.finish(p: Parser, start: u64, shape: Shape) -> Node { Node { start, end: p.here(), shape } }
+
+priv fn Parser.missing(p: Parser) -> Node { p.finish(p.here(), .Identifier) }
+
+/// The source of `n`, or nothing if it's missing.
+fn Parser.source(p: Parser, start: u64, end: u64) -> str {
+    let from = tsbl.scan.skip_trivia(p.lx.src, start)
+    if start == end || from >= end { return "" }
+    p.lx.src[from..end].clone()
+}
+
+/// The name of an identifier.
+priv fn Parser.name(p: Parser, n: Node) -> str {
+    let from = tsbl.scan.skip_trivia(p.lx.src, n.start)
+    if n.missing() || from >= n.end { return "" }
+    tsbl.scan.name_value(p.lx.src, from, n.end)
+}
+
+/// The messages that have no arguments.
+priv fn message(code: u64) -> str {
+    match code {
+        1003 => "Identifier expected.",
+        1011 => "An element access expression should take an argument.",
+        1034 => "'super' must be followed by an argument list or member access.",
+        1069 => "Unexpected token. A type parameter name was expected without curly braces.",
+        1068 => "Unexpected token. A constructor, method, accessor, or property was expected.",
+        1084 => "Invalid 'reference' directive syntax.",
+        1109 => "Expression expected.",
+        1110 => "Type expected.",
+        1128 => "Declaration or statement expected.",
+        1129 => "Statement expected.",
+        1130 => "'case' or 'default' expected.",
+        1131 => "Property or signature expected.",
+        1132 => "Enum member expected.",
+        1134 => "Variable declaration expected.",
+        1135 => "Argument expression expected.",
+        1136 => "Property assignment expected.",
+        1137 => "Expression or comma expected.",
+        1138 => "Parameter declaration expected.",
+        1139 => "Type parameter declaration expected.",
+        1140 => "Type argument expected.",
+        1142 => "Line break not permitted here.",
+        1144 => "'{' or ';' expected.",
+        1145 => "'{' or JSX element expected.",
+        1146 => "Declaration expected.",
+        1179 => "Unexpected token. '{' expected.",
+        1180 => "Property destructuring pattern expected.",
+        1181 => "Array element destructuring pattern expected.",
+        1228 => "A type predicate is only allowed in return type position for functions and methods.",
+        1260 => "Keywords cannot contain escape characters.",
+        1357 => "An enum member name must be followed by a ',', '=', or '}'.",
+        1385 => "Function type notation must be parenthesized when used in a union type.",
+        1386 => "Constructor type notation must be parenthesized when used in a union type.",
+        1387 => "Function type notation must be parenthesized when used in an intersection type.",
+        1388 => "Constructor type notation must be parenthesized when used in an intersection type.",
+        1433 => "Neither decorators nor modifiers may be applied to 'this' parameters.",
+        1434 => "Unexpected keyword or identifier.",
+        1436 => "Decorators must precede the name and all keywords of property declarations.",
+        1437 => "Namespace must be given a name.",
+        1438 => "Interface must be given a name.",
+        1439 => "Type alias must be given a name.",
+        1440 => "Variable declaration not allowed at this location.",
+        1441 => "Cannot start a function call in a type annotation.",
+        1442 => "Expected '=' for property initializer.",
+        1443 => "Module declaration names may only use ' or \" quoted strings.",
+        1453 => "`resolution-mode` should be either `require` or `import`.",
+        1472 => "'catch' or 'finally' expected.",
+        1477 => "An instantiation expression cannot be followed by a property access.",
+        1478 => "Identifier or string literal expected.",
+        2657 => "JSX expressions must have one parent element.",
+        2754 => "'super' may not use type arguments.",
+        2809 => "Declaration or statement expected. This '=' follows a block of statements, so if you intended to write a destructuring assignment, you might need to wrap the whole assignment in parentheses.",
+        2880 => "Import assertions have been replaced by import attributes. Use 'with' instead of 'assert'.",
+        17007 => "A type assertion expression is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses.",
+        17014 => "JSX fragment has no corresponding closing tag.",
+        17015 => "Expected corresponding closing tag for JSX fragment.",
+        17021 => "Unicode escape sequence cannot appear here.",
+        18009 => "Private identifiers cannot be used as parameters.",
+        18016 => "Private identifiers are not allowed outside class bodies.",
+        18029 => "Private identifiers are not allowed in variable declarations.",
+        18030 => "An optional chain cannot contain private identifiers.",
+        _ => "",
+    }
+}
+
+priv fn Parser.error_at(mut p: Parser, start: u64, end: u64, code: u64) { p.lx.error(start, end, code, message(code)) }
+
+/// Reports `code` at the current token.
+fn Parser.error(mut p: Parser, code: u64) { p.error_at(p.lx.st.start, p.lx.st.pos, code) }
+fn Parser.error_with(mut p: Parser, code: u64, text: str) { p.lx.error(p.lx.st.start, p.lx.st.pos, code, text) }
+/// Reports `code` right after the last token.
+priv fn Parser.error_before(mut p: Parser, code: u64) { p.error_at(p.here(), p.here(), code) }
+
+priv fn expected_message(k: tsbl.scan.Kind) -> str {
+    let text = k.text()
+    "'$text' expected."
+}
+
+priv fn reserved_message(word: str) -> str { "Identifier expected. '$word' is a reserved word that cannot be used here." }
+priv fn name_not_allowed_message(word: str, what: str) -> str { "'$word' is not allowed as a $what name." }
+priv fn suggestion_message(fix: str) -> str { "Unknown keyword or identifier. Did you mean '$fix'?" }
+priv fn exponent_message(op: str) -> str {
+    "An unary expression with the '$op' operator is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses."
+}
+priv fn new_chain_message(callee: str) -> str { "Invalid optional chain from new expression. Did you mean to call '$callee()'?" }
+priv fn unclosed_message(tag: str) -> str { "JSX element '$tag' has no corresponding closing tag." }
+priv fn mismatch_message(tag: str) -> str { "Expected corresponding JSX closing tag for '$tag'." }
+priv fn invalid_name_message(what: str, name: str) -> str { "$what name cannot be '$name'." }
+
+fn Parser.expected(mut p: Parser, k: tsbl.scan.Kind) {
+    let text = expected_message(k)
+    p.error_with(1005, text)
+}
+
+/// Moves past `k` or reports that it's missing.
+fn Parser.expect(mut p: Parser, k: tsbl.scan.Kind) -> bool {
+    if p.tok == k {
+        p.next()
+        return true
+    }
+    p.expected(k)
+    false
+}
+
+/// Reports a missing `k`, with `code` if that isn't 0, without moving past it.
+priv fn Parser.expect_here(mut p: Parser, k: tsbl.scan.Kind, code: u64) -> bool {
+    if p.tok == k { return true }
+    if code != 0 { p.error(code) } else { p.expected(k) }
+    false
+}
+
+fn Parser.eat(mut p: Parser, k: tsbl.scan.Kind) -> bool {
+    if p.tok != k { return false }
+    p.next()
+    true
+}
+
+priv fn Parser.can_end_statement(p: Parser) -> bool {
+    p.tok == .Semicolon || p.tok == .CloseBrace || p.tok == .EndOfFile || p.new_line()
+}
+
+priv fn Parser.try_semicolon(mut p: Parser) -> bool {
+    if !p.can_end_statement() { return false }
+    p.eat(.Semicolon)
+    true
+}
+
+priv fn Parser.semicolon(mut p: Parser) { if !p.try_semicolon() { p.expected(.Semicolon) } }
+
+/// Ends a type member, which can also end with a comma.
+priv fn Parser.member_end(mut p: Parser) { if !p.eat(.Comma) { p.semicolon() } }
+
+// The file
+
+priv fn Parser.source_file(mut p: Parser) {
+    p.next()
+    let statements: Vec<Node> = []
+    // Top-level statements that use `await` as a name, as pairs of indexes: from, to.
+    let awaits: Vec<u64> = []
+    p.lists = p.lists | List.SourceElements.bit()
+    while p.tok != .EndOfFile {
+        if p.is_element(.SourceElements, false) {
+            p.await_name = false
+            let i = statements.len()
+            statements.push(p.statement())
+            if p.await_name {
+                if awaits.is_empty() || awaits[awaits.len() - 1] != i {
+                    awaits.push(i)
+                    awaits.push(i + 1)
+                } else { awaits[awaits.len() - 1] = i + 1 }
+            }
+        } else if p.skip_or_stop(.SourceElements) { break }
+    }
+    // Statements are parsed again on their own, which changes how they recover.
+    p.lists = 0
+    if awaits.is_empty() { return }
+    let module = p.import_meta
+    for s in statements { if s.module { module = true } }
+    if p.module is .Some(known) { module = known }
+    if module { p.reparse_awaits(statements, awaits) }
+}
+
+/// The index of the first error from `pos` on, no earlier than `from`.
+priv fn first_error(errors: Vec<tsbl.scan.LexError>, from: u64, pos: u64) -> u64 {
+    let i = from
+    while i < errors.len() && errors[i].start < pos { i = i + 1 }
+    i
+}
+
+/// In a module, `await` at the top level is an operator. That's only known once the file is
+/// parsed, so parses the statements that used it as a name again. Errors in the others stay.
+priv fn Parser.reparse_awaits(mut p: Parser, statements: Vec<Node>, awaits: Vec<u64>) {
+    let saved: Vec<tsbl.scan.LexError> = std.mem.take(mut p.lx.errors)
+    let after: u64 = 0
+    let i: u64 = 0
+    while i < awaits.len() {
+        let first = awaits[i]
+        let a = first_error(saved, 0, statements[after].start)
+        let b = first_error(saved, a, statements[first].start)
+        for k in a..b { p.lx.errors.push(saved[k].clone()) }
+        let m = p.mark()
+        p.set(AWAIT, true)
+        p.lx.reset(statements[first].start)
+        p.next()
+        after = awaits[i + 1]
+        while p.tok != .EndOfFile {
+            let start = p.here()
+            let end = p.statement().end
+            if start == p.here() { p.next() }
+            if after < statements.len() {
+                let last = statements[after - 1].end
+                if end == last { break }
+                if end > last {
+                    // This went into the next statement, so parse that again too.
+                    i = i + 2
+                    after = if i < awaits.len() { awaits[i + 1] } else { statements.len() }
+                }
+            }
+        }
+        p.rewind(Mark { sites: p.sites.len(), ts_errors: p.ts_errors.len(), errors: p.lx.errors.len(), regexes: p.regexes.len(), ..m })
+        i = i + 2
+    }
+    if after < statements.len() {
+        for k in first_error(saved, 0, statements[after].start)..saved.len() { p.lx.errors.push(saved[k].clone()) }
+    }
+}
+
+// Lists
+
+/// Parses elements up to the end of the list.
+priv fn Parser.list(mut p: Parser, k: List) {
+    let saved = p.lists
+    p.lists = p.lists | k.bit()
+    while !p.ends_list(k) {
+        if p.is_element(k, false) { p.list_element(k, PLAIN) }
+        else if p.skip_or_stop(k) { break }
+    }
+    p.lists = saved
+}
+
+/// Parses elements with commas in between. Returns false if a tentative element failed.
+priv fn Parser.comma_list(mut p: Parser, k: List, variant: u32) -> bool {
+    let saved = p.lists
+    p.lists = p.lists | k.bit()
+    while true {
+        if p.is_element(k, false) {
+            let start = p.here()
+            if !p.list_element(k, variant) {
+                p.lists = saved
+                return false
+            }
+            if p.eat(.Comma) { continue }
+            if p.ends_list(k) { break }
+            if k == .EnumMembers { p.error(1357) } else { p.expected(.Comma) }
+            // A semicolon instead of the comma was just reported.
+            if (k == .ObjectLiteral || k == .ImportAttributes) && p.tok == .Semicolon && !p.new_line() { p.next() }
+            if start == p.here() { p.next() }
+            continue
+        }
+        if p.ends_list(k) || p.skip_or_stop(k) { break }
+    }
+    p.lists = saved
+    true
+}
+
+/// Parses a comma list in brackets. Returns whether the opening one was there.
+fn Parser.bracketed(mut p: Parser, k: List, variant: u32, open: tsbl.scan.Kind, close: tsbl.scan.Kind) -> bool {
+    if !p.expect(open) { return false }
+    p.comma_list(k, variant)
+    p.expect(close)
+    true
+}
+
+/// Parses an element of `k`. Only a tentative parameter can return false.
+priv fn Parser.list_element(mut p: Parser, k: List, variant: u32) -> bool {
+    match k {
+        .SourceElements | .BlockStatements | .SwitchClauseStatements => { p.statement() }
+        .SwitchClauses => { p.switch_clause() }
+        .TypeMembers => { p.type_member() }
+        .ClassMembers => { p.class_member() }
+        .EnumMembers => {
+            p.property_name()
+            p.within(NO_IN, false, Parser.initializer)
+        }
+        .HeritageElements => { p.heritage_element() }
+        .Variables => { p.variable(variant == DEFINITE) }
+        .ObjectBinding => { p.object_binding_element() }
+        .ArrayBinding => {
+            if p.tok != .Comma {
+                p.eat(.DotDotDot)
+                p.binding(0)
+                p.initializer()
+            }
+        }
+        .Arguments => { p.within(NO_IN | DECORATOR, false, Parser.spread_or_assignment) }
+        .ArrayLiteral => { p.spread_or_assignment() }
+        .ObjectLiteral => { p.object_member() }
+        .JsxAttributes => { p.jsx_attribute() }
+        .JsxChildren => {}
+        .Parameters => { return p.parameter(variant) }
+        .TypeParameters => { p.type_parameter() }
+        .TypeArguments => { p.type_node() }
+        .TupleElements => { p.tuple_element() }
+        .HeritageClauses => {
+            if p.tok == .KwImplements { p.ts_only(p.here(), 8005, "'implements' clauses can only be used") }
+            p.next()
+            p.comma_list(.HeritageElements, PLAIN)
+        }
+        .Specifiers => { p.specifier(variant == IMPORT) }
+        .ImportAttributes => { p.import_attribute() }
+    }
+    true
+}
+
+/// Reports a token that doesn't fit in the list. Returns true if an open list can use it, and
+/// skips it otherwise.
+priv fn Parser.skip_or_stop(mut p: Parser, k: List) -> bool {
+    p.list_error(k)
+    for open in LISTS {
+        if (p.lists & open.bit()) != 0 && (p.is_element(open, true) || p.ends_list(open)) { return true }
+    }
+    p.next()
+    false
+}
+
+priv fn Parser.not_allowed(mut p: Parser, code: u64, what: str) {
+    let text = name_not_allowed_message(p.tok.text(), what)
+    p.error_with(code, text)
+}
+
+priv fn Parser.list_error(mut p: Parser, k: List) {
+    match k {
+        .SourceElements => { if p.tok == .KwDefault { p.expected(.KwExport) } else { p.error(1128) } }
+        .BlockStatements => { p.error(1128) }
+        .SwitchClauses => { p.error(1130) }
+        .SwitchClauseStatements => { p.error(1129) }
+        .TypeMembers => { p.error(1131) }
+        .ClassMembers => { p.error(1068) }
+        .EnumMembers => { p.error(1132) }
+        .HeritageElements => { p.error(1109) }
+        .Variables => { if p.tok.is_keyword() { p.not_allowed(1389, "variable declaration") } else { p.error(1134) } }
+        .ObjectBinding => { p.error(1180) }
+        .ArrayBinding => { p.error(1181) }
+        .Arguments => { p.error(1135) }
+        .ObjectLiteral => { p.error(1136) }
+        .ArrayLiteral => { p.error(1137) }
+        .Parameters => { if p.tok.is_keyword() { p.not_allowed(1390, "parameter") } else { p.error(1138) } }
+        .TypeParameters => { p.error(1139) }
+        .TypeArguments => { p.error(1140) }
+        .TupleElements => { p.error(1110) }
+        .HeritageClauses => { p.error(1179) }
+        .Specifiers => { if p.tok == .KwFrom { p.expected(.CloseBrace) } else { p.error(1003) } }
+        .JsxAttributes | .JsxChildren => { p.error(1003) }
+        .ImportAttributes => { p.error(1478) }
+    }
+}
+
+/// Whether an element of `k` starts here. `recovering` is stricter, for lists further out.
+priv fn Parser.is_element(mut p: Parser, k: List, recovering: bool) -> bool {
+    match k {
+        .SourceElements | .BlockStatements | .SwitchClauseStatements => !(p.tok == .Semicolon && recovering) && p.starts_statement(),
+        .SwitchClauses => p.tok == .KwCase || p.tok == .KwDefault,
+        .TypeMembers => p.look(Parser.scan_type_member),
+        .ClassMembers => p.look(Parser.scan_class_member) || (p.tok == .Semicolon && !recovering),
+        .EnumMembers => p.tok == .OpenBracket || p.is_literal_name(),
+        .ObjectLiteral => p.tok == .OpenBracket || p.tok == .Asterisk || p.tok == .DotDotDot || p.tok == .Dot || p.is_literal_name(),
+        .ObjectBinding => p.tok == .OpenBracket || p.tok == .DotDotDot || p.is_literal_name(),
+        .ImportAttributes => p.tok.is_word() || p.tok == .StringLiteral,
+        .HeritageElements => {
+            // `{ .. }` is only an expression here if it can't be the class body.
+            if p.tok == .OpenBrace { p.look(Parser.next_is_heritage_object) }
+            else if recovering { p.is_identifier() && !p.is_heritage_keyword_before_expression() }
+            else { p.starts_left_hand_side() && !p.is_heritage_keyword_before_expression() }
+        }
+        .Variables => p.starts_binding(),
+        .ArrayBinding => p.tok == .Comma || p.tok == .DotDotDot || p.starts_binding(),
+        .TypeParameters => p.tok == .KwIn || p.tok == .KwConst || p.is_identifier(),
+        .ArrayLiteral => p.tok == .Comma || p.tok == .Dot || p.tok == .DotDotDot || p.starts_expression(),
+        .Arguments => p.tok == .DotDotDot || p.starts_expression(),
+        .Parameters => p.starts_parameter(),
+        .TypeArguments | .TupleElements => p.tok == .Comma || p.starts_type(false),
+        .HeritageClauses => p.is_heritage_keyword(),
+        .Specifiers => !(p.tok == .KwFrom && p.look(Parser.next_is_string)) && (p.tok == .StringLiteral || p.tok.is_word()),
+        .JsxAttributes => p.tok.is_word() || p.tok == .OpenBrace,
+        .JsxChildren => true,
+    }
+}
+
+priv fn Parser.ends_list(mut p: Parser, k: List) -> bool {
+    if p.tok == .EndOfFile { return true }
+    match k {
+        .SourceElements => false,
+        .BlockStatements | .SwitchClauses | .TypeMembers | .ClassMembers | .EnumMembers | .ObjectLiteral | .ObjectBinding
+            | .Specifiers | .ImportAttributes => p.tok == .CloseBrace,
+        .SwitchClauseStatements => p.tok == .CloseBrace || p.tok == .KwCase || p.tok == .KwDefault,
+        .HeritageElements => p.tok == .OpenBrace || p.is_heritage_keyword(),
+        .Variables => p.can_end_statement() || p.tok == .KwIn || p.tok == .KwOf || p.tok == .EqualsGreaterThan,
+        .TypeParameters => p.tok == .GreaterThan || p.tok == .OpenParen || p.tok == .OpenBrace || p.is_heritage_keyword(),
+        .Arguments => p.tok == .CloseParen || p.tok == .Semicolon,
+        .ArrayLiteral | .TupleElements | .ArrayBinding => p.tok == .CloseBracket,
+        .Parameters => p.tok == .CloseParen || p.tok == .CloseBracket,
+        .TypeArguments => p.tok != .Comma,
+        .HeritageClauses => p.tok == .OpenBrace || p.tok == .CloseBrace,
+        .JsxAttributes => p.tok == .GreaterThan || p.tok == .Slash,
+        .JsxChildren => p.tok == .LessThan && p.look(Parser.next_is_slash),
+    }
+}
+
+// What can start here
+
+priv fn Parser.is_literal_name(p: Parser) -> bool {
+    p.tok.is_word() || p.tok == .StringLiteral || p.tok == .NumericLiteral || p.tok == .BigIntLiteral
+}
+
+priv fn Parser.is_binding_identifier(p: Parser) -> bool { p.tok == .Identifier || p.tok > .KwWith }
+
+fn Parser.is_identifier(p: Parser) -> bool {
+    if (p.tok == .KwYield && p.has(YIELD)) || (p.tok == .KwAwait && p.has(AWAIT)) { return false }
+    p.is_binding_identifier()
+}
+
+priv fn Parser.starts_binding(p: Parser) -> bool {
+    p.tok == .OpenBrace || p.tok == .OpenBracket || p.tok == .PrivateIdentifier || p.is_binding_identifier()
+}
+
+priv fn Parser.is_heritage_keyword(p: Parser) -> bool { p.tok == .KwExtends || p.tok == .KwImplements }
+priv fn Parser.is_heritage_keyword_before_expression(mut p: Parser) -> bool { p.is_heritage_keyword() && p.look(Parser.next_starts_expression) }
+priv fn Parser.next_starts_expression(mut p: Parser) -> bool {
+    p.next()
+    p.starts_expression()
+}
+
+priv fn Parser.next_is_heritage_object(mut p: Parser) -> bool {
+    if p.next() != .CloseBrace { return true }
+    let after = p.next()
+    after == .Comma || after == .OpenBrace || after == .KwExtends || after == .KwImplements
+}
+
+priv fn Parser.next_is_string(mut p: Parser) -> bool { p.next() == .StringLiteral }
+priv fn Parser.next_is_slash(mut p: Parser) -> bool { p.next() == .Slash }
+priv fn Parser.next_is_dot(mut p: Parser) -> bool { p.next() == .Dot }
+priv fn Parser.next_is_not_dot(mut p: Parser) -> bool { p.next() != .Dot }
+priv fn Parser.next_is_open_brace(mut p: Parser) -> bool { p.next() == .OpenBrace }
+priv fn Parser.next_is_open_paren(mut p: Parser) -> bool { p.next() == .OpenParen }
+priv fn Parser.next_is_new(mut p: Parser) -> bool { p.next() == .KwNew }
+priv fn Parser.next_is_import(mut p: Parser) -> bool { p.next() == .KwImport }
+priv fn Parser.next_is_call(mut p: Parser) -> bool {
+    p.next()
+    p.tok == .OpenParen || p.tok == .LessThan
+}
+priv fn Parser.next_is_call_or_dot(mut p: Parser) -> bool { p.next_is_call() || p.tok == .Dot }
+priv fn Parser.next_is_number(mut p: Parser) -> bool {
+    p.next()
+    p.tok == .NumericLiteral || p.tok == .BigIntLiteral
+}
+priv fn Parser.next_is_word(mut p: Parser) -> bool { p.next().is_word() }
+priv fn Parser.next_is_word_or_greater_than(mut p: Parser) -> bool { p.next_is_word() || p.tok == .GreaterThan }
+priv fn Parser.next_is_word_on_line(mut p: Parser) -> bool { p.next_is_word() && !p.new_line() }
+priv fn Parser.next_is_operand_on_line(mut p: Parser) -> bool {
+    p.next()
+    p.is_literal_name() && !p.new_line()
+}
+priv fn Parser.next_is_class_on_line(mut p: Parser) -> bool { p.next() == .KwClass && !p.new_line() }
+priv fn Parser.next_is_function_on_line(mut p: Parser) -> bool { p.next() == .KwFunction && !p.new_line() }
+priv fn Parser.next_is_identifier(mut p: Parser) -> bool {
+    p.next()
+    p.is_identifier()
+}
+priv fn Parser.next_is_identifier_on_line(mut p: Parser) -> bool { p.next_is_identifier() && !p.new_line() }
+priv fn Parser.next_is_identifier_then_close(mut p: Parser) -> bool { p.next_is_identifier() && p.next() == .CloseParen }
+priv fn Parser.next_starts_type(mut p: Parser) -> bool {
+    p.next()
+    p.starts_type(false)
+}
+
+priv fn Parser.is_let_declaration(mut p: Parser) -> bool { p.look(Parser.next_starts_let_binding) }
+priv fn Parser.next_starts_let_binding(mut p: Parser) -> bool {
+    p.next()
+    p.is_binding_identifier() || p.tok == .OpenBrace || p.tok == .OpenBracket
+}
+
+/// `using` starts a declaration before a name or `{`. `using[x]` is an element access.
+priv fn Parser.is_using_declaration(mut p: Parser) -> bool { p.look(Parser.next_starts_using_binding) }
+priv fn Parser.next_starts_using_binding(mut p: Parser) -> bool {
+    p.next()
+    (p.is_binding_identifier() || p.tok == .OpenBrace) && !p.new_line()
+}
+/// In `for (using of ..)`, `of` is only a name before `=`, `;` or `:`.
+priv fn Parser.next_starts_for_using_binding(mut p: Parser) -> bool {
+    p.next()
+    if p.tok == .KwOf {
+        p.next()
+        return p.tok == .Equals || p.tok == .Semicolon || p.tok == .Colon
+    }
+    (p.is_binding_identifier() || p.tok == .OpenBrace) && !p.new_line()
+}
+priv fn Parser.is_await_using_declaration(mut p: Parser) -> bool { p.look(Parser.next_is_using_declaration) }
+priv fn Parser.next_is_using_declaration(mut p: Parser) -> bool { p.next() == .KwUsing && p.next_starts_using_binding() }
+
+priv fn Parser.starts_statement(mut p: Parser) -> bool {
+    match p.tok {
+        // `catch` and `finally` don't start one, but recover better this way.
+        .At | .Semicolon | .OpenBrace | .KwVar | .KwLet | .KwUsing | .KwFunction | .KwClass | .KwEnum | .KwIf | .KwDo
+            | .KwWhile | .KwFor | .KwContinue | .KwBreak | .KwReturn | .KwWith | .KwSwitch | .KwThrow | .KwTry
+            | .KwDebugger | .KwCatch | .KwFinally => true,
+        .KwImport => p.starts_declaration() || p.look(Parser.next_is_call_or_dot),
+        .KwConst | .KwExport => p.starts_declaration(),
+        .KwAsync | .KwDeclare | .KwInterface | .KwModule | .KwNamespace | .KwType | .KwGlobal | .KwDefer | .KwSource => true,
+        .KwAccessor | .KwPublic | .KwPrivate | .KwProtected | .KwStatic | .KwReadonly => p.starts_declaration() || !p.look(Parser.next_is_word_on_line),
+        _ => p.starts_expression(),
+    }
+}
+
+priv fn Parser.starts_declaration(mut p: Parser) -> bool { p.look(Parser.scan_declaration) }
+
+priv fn Parser.scan_declaration(mut p: Parser) -> bool {
+    while true {
+        match p.tok {
+            .KwVar | .KwLet | .KwConst | .KwFunction | .KwClass | .KwEnum => { return true }
+            .KwUsing => { return p.is_using_declaration() }
+            .KwAwait => { return p.is_await_using_declaration() }
+            // These are only keywords before a name on the same line.
+            .KwInterface | .KwType | .KwDefer | .KwSource => { return p.next_is_identifier_on_line() }
+            .KwModule | .KwNamespace => {
+                p.next()
+                return (p.is_identifier() || p.tok == .StringLiteral) && !p.new_line()
+            }
+            .KwAbstract | .KwAccessor | .KwAsync | .KwDeclare | .KwPrivate | .KwProtected | .KwPublic | .KwReadonly => {
+                let declared = p.tok == .KwDeclare
+                p.next()
+                if p.new_line() { return false }
+                if declared && p.tok == .KwType { return true }
+            }
+            .KwGlobal => {
+                p.next()
+                return p.tok == .OpenBrace || p.tok == .Identifier || p.tok == .KwExport
+            }
+            .KwImport => {
+                p.next()
+                return p.tok == .StringLiteral || p.tok == .Asterisk || p.tok == .OpenBrace || p.tok.is_word()
+            }
+            .KwExport => {
+                p.next()
+                match p.tok {
+                    .Equals | .Asterisk | .OpenBrace | .KwDefault | .KwAs | .At => { return true }
+                    .KwType => {
+                        p.next()
+                        return p.tok == .Asterisk || p.tok == .OpenBrace || (p.is_identifier() && !p.new_line())
+                    }
+                    _ => {}
+                }
+            }
+            .KwStatic => { p.next() }
+            _ => { return false }
+        }
+    }
+    false
+}
+
+priv fn Parser.starts_expression(mut p: Parser) -> bool {
+    if p.starts_left_hand_side() { return true }
+    match p.tok {
+        .Plus | .Minus | .Tilde | .Exclamation | .KwDelete | .KwTypeOf | .KwVoid | .PlusPlus | .MinusMinus | .LessThan
+            | .KwAwait | .KwYield | .PrivateIdentifier | .At => true,
+        // A binary operator, so that its missing left side gets reported.
+        _ => p.is_binary_operator(),
+    }
+}
+
+priv fn Parser.starts_left_hand_side(mut p: Parser) -> bool {
+    match p.tok {
+        .KwThis | .KwSuper | .KwNull | .KwTrue | .KwFalse | .NumericLiteral | .BigIntLiteral | .StringLiteral
+            | .NoSubstitutionTemplateLiteral | .TemplateHead | .OpenParen | .OpenBracket | .OpenBrace | .KwFunction
+            | .KwClass | .KwNew | .Slash | .SlashEquals => true,
+        .KwImport => p.look(Parser.next_is_call_or_dot),
+        _ => p.is_identifier(),
+    }
+}
+
+priv fn Parser.starts_type(mut p: Parser, in_parameter: bool) -> bool {
+    match p.tok {
+        .KwAny | .KwUnknown | .KwString | .KwNumber | .KwBigInt | .KwBoolean | .KwReadonly | .KwSymbol | .KwUnique
+            | .KwVoid | .KwUndefined | .KwNull | .KwThis | .KwTypeOf | .KwNever | .OpenBrace | .OpenBracket | .LessThan
+            | .Bar | .Ampersand | .KwNew | .StringLiteral | .NumericLiteral | .BigIntLiteral | .KwTrue | .KwFalse
+            | .KwObject | .Asterisk | .Question | .Exclamation | .DotDotDot | .KwInfer | .KwImport | .KwAsserts
+            | .NoSubstitutionTemplateLiteral | .TemplateHead => true,
+        .KwFunction => !in_parameter,
+        .Minus => !in_parameter && p.look(Parser.next_is_number),
+        .OpenParen => !in_parameter && p.look(Parser.next_is_parenthesized_type),
+        _ => p.is_identifier(),
+    }
+}
+
+priv fn Parser.next_is_parenthesized_type(mut p: Parser) -> bool {
+    p.next()
+    p.tok == .CloseParen || p.starts_parameter() || p.starts_type(false)
+}
+
+priv fn Parser.starts_parameter(mut p: Parser) -> bool {
+    p.tok == .DotDotDot || p.starts_binding() || p.tok.is_modifier() || p.tok == .At || p.starts_type(true)
+}
+
+priv fn Parser.scan_type_member(mut p: Parser) -> bool {
+    if p.tok == .OpenParen || p.tok == .LessThan || p.tok == .KwGet || p.tok == .KwSet { return true }
+    let named = false
+    while p.tok.is_modifier() {
+        named = true
+        p.next()
+    }
+    if p.tok == .OpenBracket { return true }
+    if p.is_literal_name() {
+        named = true
+        p.next()
+    }
+    named && (p.tok == .OpenParen || p.tok == .LessThan || p.tok == .Question || p.tok == .Colon || p.tok == .Comma || p.can_end_statement())
+}
+
+priv fn Parser.scan_class_member(mut p: Parser) -> bool {
+    if p.tok == .At { return true }
+    let name: tsbl.scan.Kind = .Unknown
+    while p.tok.is_modifier() {
+        name = p.tok
+        match name {
+            .KwPublic | .KwPrivate | .KwProtected | .KwReadonly | .KwStatic | .KwOverride | .KwAccessor => { return true }
+            _ => { p.next() }
+        }
+    }
+    if p.tok == .Asterisk { return true }
+    if p.is_literal_name() {
+        name = p.tok
+        p.next()
+    }
+    if p.tok == .OpenBracket { return true }
+    if name == .Unknown { return false }
+    if !name.is_keyword() || name == .KwSet || name == .KwGet { return true }
+    // A keyword is a name only if what follows fits one.
+    match p.tok {
+        .OpenParen | .LessThan | .Exclamation | .Colon | .Equals | .Question => true,
+        _ => p.can_end_statement(),
+    }
+}
+
+// Names
+
+/// Parses a name if `ok`, or reports `code`, or for `#x`, `private_code`. 0 picks the usual error.
+priv fn Parser.identifier_if(mut p: Parser, ok: bool, code: u64, private_code: u64) -> Node {
+    if ok || p.tok == .PrivateIdentifier {
+        if !ok { p.error(if private_code != 0 { private_code } else { 18016 }) }
+        let start = p.here()
+        if p.tok == .KwAwait { p.await_name = true }
+        if p.track_sites { p.sites.push(Site { start: p.lx.st.start, kind: .Name }) }
+        // Not `next`: a keyword with an escape is a fine name.
+        p.tok = p.lx.scan()
+        return p.finish(start, .Identifier)
+    }
+    let reserved = reserved_message(p.source(p.lx.st.start, p.lx.st.pos))
+    if p.tok == .EndOfFile { p.error_before(if code != 0 { code } else { 1003 }) }
+    else if code != 0 { p.error(code) }
+    else if p.tok.is_reserved() { p.error_with(1359, reserved) }
+    else { p.error(1003) }
+    p.missing()
+}
+
+fn Parser.identifier(mut p: Parser) -> Node { p.identifier_if(p.is_identifier(), 0, 0) }
+/// Parses a name that can be a reserved word.
+priv fn Parser.word(mut p: Parser) -> Node { p.identifier_if(p.tok.is_word(), 0, 0) }
+priv fn Parser.word_without_escapes(mut p: Parser) -> Node {
+    if p.lx.has_escape() { p.error(17021) }
+    p.word()
+}
+
+/// Parses a declared name. `await` isn't a problem there until the checker runs.
+priv fn Parser.binding_identifier(mut p: Parser, private_code: u64) -> Node {
+    let saved = p.await_name
+    let name = p.identifier_if(p.is_binding_identifier(), 0, private_code)
+    p.await_name = saved
+    name
+}
+
+priv fn Parser.optional_binding_identifier(mut p: Parser) -> Node {
+    if p.is_binding_identifier() { p.binding_identifier(0) } else { p.missing() }
+}
+
+priv fn Parser.private_identifier(mut p: Parser) -> Node {
+    let start = p.here()
+    p.next()
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.literal(mut p: Parser) -> Node {
+    let start = p.here()
+    p.next()
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.property_name(mut p: Parser) -> Node {
+    let saved = p.await_name
+    let name = p.property_name_worker()
+    p.await_name = saved
+    name
+}
+
+priv fn Parser.property_name_worker(mut p: Parser) -> Node {
+    match p.tok {
+        .StringLiteral | .NumericLiteral | .BigIntLiteral => p.literal(),
+        .OpenBracket => {
+            let start = p.here()
+            p.next()
+            p.expression_with_in()
+            p.expect(.CloseBracket)
+            p.finish(start, .Other)
+        }
+        .PrivateIdentifier => p.private_identifier(),
+        _ => p.word(),
+    }
+}
+
+/// Parses `a.b.c`. `code` is the error if there's no name at all.
+priv fn Parser.entity_name(mut p: Parser, reserved: bool, private: bool, code: u64) -> Node {
+    let start = p.here()
+    let valid = if reserved { p.tok.is_word() } else { p.is_identifier() }
+    if p.track_sites && valid { p.sites.push(Site { start: p.lx.st.start, kind: .Reference }) }
+    let name = p.identifier_if(valid, code, 0)
+    while p.eat(.Dot) {
+        // `a.<T>` is from JSDoc. The checker reports it.
+        if p.tok == .LessThan { break }
+        p.right_of_dot(reserved, private, true)
+        name = p.finish(start, .Other)
+    }
+    name
+}
+
+priv fn Parser.right_of_dot(mut p: Parser, reserved: bool, private: bool, escapes: bool) -> Node {
+    // In `a.` before a line that starts with two words, the name is missing.
+    if p.new_line() && p.tok.is_word() && p.look(Parser.next_is_word_on_line) {
+        p.error_before(1003)
+        return p.missing()
+    }
+    if p.tok == .PrivateIdentifier {
+        let name = p.private_identifier()
+        if private { return Node { op: .PrivateIdentifier, ..name } }
+        p.error_before(1003)
+        return p.missing()
+    }
+    if reserved { return if escapes { p.word() } else { p.word_without_escapes() } }
+    let saved = p.await_name
+    let name = p.identifier()
+    p.await_name = saved
+    name
+}
+
+// Statements
+
+priv fn Parser.statement(mut p: Parser) -> Node {
+    match p.tok {
+        .Semicolon => {
+            let start = p.here()
+            p.next()
+            return p.finish(start, .Other)
+        }
+        .OpenBrace => { return p.block(false, 0) }
+        .KwVar => { return p.variable_statement(p.here()) }
+        .KwLet => { if p.is_let_declaration() { return p.variable_statement(p.here()) } }
+        .KwAwait => { if p.is_await_using_declaration() { return p.variable_statement(p.here()) } }
+        .KwUsing => { if p.is_using_declaration() { return p.variable_statement(p.here()) } }
+        .KwFunction => { return p.function_declaration(p.here(), NO_MODIFIERS) }
+        .KwClass => { return p.class_like(p.here(), NO_MODIFIERS) }
+        .KwIf | .KwDo | .KwWhile | .KwFor | .KwContinue | .KwBreak | .KwReturn | .KwWith | .KwSwitch | .KwThrow
+            | .KwTry | .KwCatch | .KwFinally | .KwDebugger => { return p.keyword_statement() }
+        .At => { return p.declaration() }
+        .KwAsync | .KwInterface | .KwType | .KwModule | .KwNamespace | .KwDeclare | .KwConst | .KwEnum | .KwExport
+            | .KwImport | .KwPrivate | .KwProtected | .KwPublic | .KwAbstract | .KwAccessor | .KwStatic | .KwReadonly
+            | .KwGlobal => { if p.starts_declaration() { return p.declaration() } }
+        _ => {}
+    }
+    p.expression_statement()
+}
+
+priv fn Parser.expression_statement(mut p: Parser) -> Node {
+    let start = p.here()
+    let e = p.expression()
+    if e.shape == .Identifier && p.eat(.Colon) { p.statement() }
+    else if !p.try_semicolon() { p.missing_semicolon(e) }
+    p.finish(start, .Other)
+}
+
+priv fn Parser.keyword_statement(mut p: Parser) -> Node {
+    let start = p.here()
+    let keyword = p.tok
+    // A stray `catch` or `finally` is a `try` statement without its start.
+    if keyword == .KwCatch || keyword == .KwFinally { p.expected(.KwTry) } else { p.next() }
+    match keyword {
+        .KwIf => {
+            p.condition()
+            p.statement()
+            if p.eat(.KwElse) { p.statement() }
+        }
+        .KwDo => {
+            p.statement()
+            p.expect(.KwWhile)
+            p.condition()
+            p.eat(.Semicolon)
+        }
+        .KwWhile | .KwWith => {
+            p.condition()
+            p.statement()
+        }
+        .KwFor => { p.for_rest() }
+        .KwContinue | .KwBreak => {
+            if !p.can_end_statement() { p.identifier() }
+            p.semicolon()
+        }
+        .KwReturn => {
+            if !p.can_end_statement() { p.expression_with_in() }
+            p.semicolon()
+        }
+        .KwSwitch => {
+            p.condition()
+            p.expect(.OpenBrace)
+            p.list(.SwitchClauses)
+            p.expect(.CloseBrace)
+        }
+        .KwThrow => {
+            // The checker reports a line break here.
+            let e = if p.new_line() { p.missing() } else { p.expression_with_in() }
+            if !p.try_semicolon() { p.missing_semicolon(e) }
+        }
+        .KwDebugger => { p.semicolon() }
+        _ => { p.try_rest() }
+    }
+    p.finish(start, .Other)
+}
+
+priv fn Parser.condition(mut p: Parser) {
+    p.expect(.OpenParen)
+    p.expression_with_in()
+    let _ = p.expect(.CloseParen)
+}
+
+priv fn Parser.for_rest(mut p: Parser) {
+    let awaits = p.eat(.KwAwait)
+    p.expect(.OpenParen)
+    if p.tok != .Semicolon {
+        if p.tok == .KwVar || p.tok == .KwLet || p.tok == .KwConst
+            || (p.tok == .KwUsing && p.look(Parser.next_starts_for_using_binding))
+            || (p.tok == .KwAwait && p.is_await_using_declaration()) { p.variable_list(true) }
+        else { p.within(NO_IN, true, Parser.expression) }
+    }
+    let of = if awaits { p.expect(.KwOf) } else { p.eat(.KwOf) }
+    if of { p.within(NO_IN, false, Parser.assignment) }
+    else if p.eat(.KwIn) { p.expression_with_in() }
+    else {
+        p.expect(.Semicolon)
+        if p.tok != .Semicolon && p.tok != .CloseParen { p.expression_with_in() }
+        p.expect(.Semicolon)
+        if p.tok != .CloseParen { p.expression_with_in() }
+    }
+    p.expect(.CloseParen)
+    let _ = p.statement()
+}
+
+priv fn Parser.try_rest(mut p: Parser) {
+    p.block(false, 0)
+    let caught = p.tok == .KwCatch
+    if caught {
+        p.next()
+        if p.eat(.OpenParen) {
+            p.variable(false)
+            p.expect(.CloseParen)
+        }
+        p.block(false, 0)
+    }
+    if !caught || p.tok == .KwFinally {
+        if p.expect_here(.KwFinally, 1472) { let _ = p.next() }
+        let _ = p.block(false, 0)
+    }
+}
+
+priv fn Parser.switch_clause(mut p: Parser) {
+    if p.eat(.KwCase) { p.expression_with_in() } else { p.expect(.KwDefault) }
+    p.expect(.Colon)
+    p.list(.SwitchClauseStatements)
+}
+
+/// Parses a block. `code` is the error for a missing `{`, or 0. `no_brace` parses on without it.
+priv fn Parser.block(mut p: Parser, no_brace: bool, code: u64) -> Node {
+    let start = p.here()
+    let open = p.expect_here(.OpenBrace, code)
+    if open { p.next() }
+    if !open && !no_brace { return p.finish(start, .Other) }
+    p.list(.BlockStatements)
+    p.expect(.CloseBrace)
+    let node = p.finish(start, .Other)
+    if p.tok == .Equals {
+        p.error(2809)
+        p.next()
+    }
+    node
+}
+
+/// Reports what's wrong when `e` ends a statement and more follows on the same line.
+priv fn Parser.missing_semicolon(mut p: Parser, e: Node) {
+    if e.shape == .TaggedTemplate {
+        // module `M` {
+        let start = tsbl.scan.skip_trivia(p.lx.src, e.part.start)
+        p.error_at(start, e.part.end, 1443)
+        return
+    }
+    let name = if e.shape == .Identifier { p.name(e) } else { "" }
+    if name.is_empty() {
+        p.expected(.Semicolon)
+        return
+    }
+    let start = tsbl.scan.skip_trivia(p.lx.src, e.start)
+    match name {
+        "const" | "let" | "var" => { p.error_at(start, e.end, 1440) }
+        // A declaration that failed to parse has its own errors.
+        "declare" => {}
+        "interface" => { p.invalid_name(2427, "Interface", 1438, .OpenBrace) }
+        "is" => { p.error_at(start, p.lx.st.start, 1228) }
+        "module" | "namespace" => { p.invalid_name(2819, "Namespace", 1437, .OpenBrace) }
+        "type" => { p.invalid_name(2457, "Type alias", 1439, .Equals) }
+        _ => {
+            let fix = suggestion(name)
+            if !fix.is_empty() {
+                let text = suggestion_message(fix)
+                p.lx.error(start, e.end, 1435, text)
+            } else if p.tok != .Unknown { p.error_at(start, e.end, 1434) }
+        }
+    }
+}
+
+priv fn Parser.invalid_name(mut p: Parser, code: u64, what: str, blank: u64, after: tsbl.scan.Kind) {
+    if p.tok == after {
+        p.error(blank)
+        return
+    }
+    let text = invalid_name_message(what, p.lx.value())
+    p.error_with(code, text)
+}
+
+/// The keyword `name` was probably meant to be, or that it starts with.
+priv fn suggestion(name: str) -> str {
+    let best = closest_keyword(name)
+    if !best.is_empty() { return best }
+    // The longest one comes last. TypeScript picks one at random.
+    let split = ""
+    for k in tsbl.scan.KEYWORD_SUGGESTIONS {
+        if name.len() > k.len() + 2 && name.starts_with(k) {
+            let rest = name[k.len()..]
+            split = "$k $rest"
+        }
+    }
+    split
+}
+
+priv fn closest_keyword(name: str) -> str {
+    let letters = tsbl.scan.code_points(name)
+    let n = letters.len()
+    // Distances are in tenths.
+    let best = n * 4 / 10 * 10 + 9
+    let spread = std.num.max(2, n * 34 / 100)
+    let found = ""
+    for k in tsbl.scan.KEYWORD_SUGGESTIONS {
+        if name == k { continue }
+        if std.num.max(k.len(), n) - std.num.min(k.len(), n) > spread { continue }
+        let d = distance(letters, k)
+        if d < best || (d == best && found.is_empty()) {
+            best = d
+            found = k.clone()
+        }
+    }
+    found
+}
+
+/// The edit distance to `keyword`, in tenths: a change of case is 1, an insertion or deletion 10
+/// and a substitution 20.
+priv fn distance(name: Vec<u32>, keyword: str) -> u64 {
+    let target = tsbl.scan.code_points(keyword)
+    let row: Vec<u64> = []
+    for j in 0..target.len() + 1 { row.push(j * 10) }
+    for i in 0..name.len() {
+        let diagonal = row[0]
+        row[0] = (i + 1) * 10
+        for j in 0..target.len() {
+            let c = target[j]
+            let d = if name[i] == c { diagonal } else {
+                let swap = diagonal + (if name[i] >= 'A' && name[i] <= 'Z' && name[i] + 32 == c { 1 } else { 20 })
+                std.num.min(swap, std.num.min(row[j], row[j + 1]) + 10)
+            }
+            diagonal = row[j + 1]
+            row[j + 1] = d
+        }
+    }
+    row[target.len()]
+}
+
+// Declarations
+
+priv fn Parser.declaration(mut p: Parser) -> Node {
+    let start = p.here()
+    let mods = p.modifiers(true, false, false)
+    let node = p.declaration_worker(start, mods)
+    Node { module: node.module || mods.exported, ..node }
+}
+
+priv fn Parser.declaration_worker(mut p: Parser, start: u64, mods: Modifiers) -> Node {
+    match p.tok {
+        .KwVar | .KwLet | .KwConst | .KwUsing => { return p.variable_statement(start) }
+        .KwAwait => { if p.is_await_using_declaration() { return p.variable_statement(start) } }
+        .KwFunction => { return p.function_declaration(start, mods) }
+        .KwClass => { return p.class_like(start, mods) }
+        .KwInterface => {
+            p.next()
+            p.ts_only(p.here(), 8006, "'interface' declarations can only be used")
+            p.identifier()
+            p.type_parameters()
+            p.heritage_clauses()
+            p.type_members()
+            return p.finish(start, .Other)
+        }
+        .KwType => {
+            p.next()
+            if p.new_line() { p.error(1142) }
+            p.ts_only(p.here(), 8008, "Type aliases can only be used")
+            p.identifier()
+            p.type_parameters()
+            p.expect(.Equals)
+            if p.tok == .KwIntrinsic && p.look(Parser.next_is_not_dot) { p.next() } else { p.type_node() }
+            p.semicolon()
+            return p.finish(start, .Other)
+        }
+        .KwEnum => { return p.enum_declaration(start) }
+        .KwGlobal | .KwModule | .KwNamespace => { return p.module_declaration(start) }
+        .KwImport => { return p.import_declaration(start) }
+        .KwExport => {
+            p.next()
+            if p.tok == .Equals { p.ts_only(start, 8003, "'export =' can only be used") }
+            return p.export_rest(start)
+        }
+        _ => {}
+    }
+    p.error_before(1146)
+    p.finish(start, .Other)
+}
+
+priv fn Parser.variable_statement(mut p: Parser, start: u64) -> Node {
+    p.variable_list(false)
+    p.semicolon()
+    p.finish(start, .Other)
+}
+
+priv fn Parser.variable_list(mut p: Parser, in_for: bool) {
+    // await using x = ..
+    if p.tok == .KwAwait { p.next() }
+    p.next()
+    // `for (let of xs)` declares nothing. The checker reports that.
+    if p.tok == .KwOf && p.look(Parser.next_is_identifier_then_close) { return }
+    let saved = p.ctx
+    p.set(NO_IN, in_for)
+    p.comma_list(.Variables, if in_for { PLAIN } else { DEFINITE })
+    p.ctx = saved
+}
+
+priv fn Parser.variable(mut p: Parser, definite: bool) {
+    let name = p.binding(18029)
+    if definite && name.shape == .Identifier && p.tok == .Exclamation && !p.new_line() { p.next() }
+    p.type_annotation()
+    if p.tok != .KwIn && p.tok != .KwOf { let _ = p.initializer() }
+}
+
+/// Parses a declared name or pattern. `private_code` is the error for `#x`, or 0.
+priv fn Parser.binding(mut p: Parser, private_code: u64) -> Node {
+    if p.tok != .OpenBracket && p.tok != .OpenBrace { return p.binding_identifier(private_code) }
+    let start = p.here()
+    let array = p.tok == .OpenBracket
+    p.next()
+    let saved = p.ctx
+    p.set(NO_IN, false)
+    p.comma_list(if array { .ArrayBinding } else { .ObjectBinding }, PLAIN)
+    p.ctx = saved
+    p.expect(if array { .CloseBracket } else { .CloseBrace })
+    p.finish(start, .Other)
+}
+
+priv fn Parser.object_binding_element(mut p: Parser) {
+    p.eat(.DotDotDot)
+    let short = p.is_binding_identifier()
+    p.property_name()
+    if !short || p.tok == .Colon {
+        p.expect(.Colon)
+        p.binding(0)
+    }
+    let _ = p.initializer()
+}
+
+priv fn Parser.initializer(mut p: Parser) -> Node {
+    if !p.eat(.Equals) { return p.missing() }
+    p.assignment()
+}
+
+/// Parses `: T` if it's there.
+priv fn Parser.type_annotation(mut p: Parser) -> bool {
+    if p.tok == .Colon { p.ts_only(p.lx.st.pos, 8010, "Type annotations can only be used") }
+    if !p.eat(.Colon) { return false }
+    p.type_node()
+    true
+}
+
+priv fn signature_flags(generator: bool, is_async: bool) -> u32 {
+    (if generator { SIG_YIELD } else { 0 }) | (if is_async { SIG_AWAIT } else { 0 })
+}
+
+priv fn Parser.function_declaration(mut p: Parser, start: u64, mods: Modifiers) -> Node {
+    p.expect(.KwFunction)
+    let flags = signature_flags(p.eat(.Asterisk), mods.is_async)
+    // `export default function` can leave out the name.
+    if !mods.is_default || p.is_binding_identifier() {
+        let name = p.binding_identifier(0)
+        if p.track_sites && name.missing() { p.sites.push(Site { start: name.start, kind: .Name }) }
+    }
+    p.type_parameters()
+    let saved = p.ctx
+    if mods.exported { p.set(AWAIT, true) }
+    p.parameters(flags)
+    p.return_type(false)
+    if p.tok == .Semicolon { p.ts_only(start, 8017, "Signature declarations can only be used") }
+    p.body_or_semicolon(flags, 1144)
+    p.ctx = saved
+    p.finish(start, .Other)
+}
+
+/// Parses `{ .. }`, or the end of a signature without a body. `code` is as in `block`.
+priv fn Parser.body_or_semicolon(mut p: Parser, flags: u32, code: u64) {
+    if p.tok != .OpenBrace {
+        if (flags & SIG_TYPE) != 0 {
+            p.member_end()
+            return
+        }
+        if p.try_semicolon() { return }
+    }
+    let _ = p.body(flags, code)
+}
+
+priv fn Parser.body(mut p: Parser, flags: u32, code: u64) -> Node {
+    let saved = p.ctx
+    let await_name = p.await_name
+    p.set(YIELD, (flags & SIG_YIELD) != 0)
+    p.set(AWAIT, (flags & SIG_AWAIT) != 0)
+    p.set(DECORATOR | IN_PARAMETERS, false)
+    let node = p.block((flags & SIG_NO_BRACE) != 0, code)
+    p.ctx = saved
+    p.await_name = await_name
+    node
+}
+
+priv fn Parser.class_like(mut p: Parser, start: u64, mods: Modifiers) -> Node {
+    let saved = p.ctx
+    let await_name = p.await_name
+    p.expect(.KwClass)
+    // In `class implements I`, there's no name.
+    if p.is_binding_identifier() && !(p.tok == .KwImplements && p.look(Parser.next_is_word)) { p.binding_identifier(0) }
+    p.type_parameters()
+    let nested = List.BlockStatements.bit() | List.SwitchClauseStatements.bit()
+    if mods.exported && (p.lists & List.SourceElements.bit()) != 0 && (p.lists & nested) == 0 { p.set(AWAIT, true) }
+    p.heritage_clauses()
+    if p.expect(.OpenBrace) {
+        p.list(.ClassMembers)
+        p.expect(.CloseBrace)
+    }
+    p.ctx = saved
+    if mods.declared { p.await_name = await_name }
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.heritage_clauses(mut p: Parser) { if p.is_heritage_keyword() { p.list(.HeritageClauses) } }
+
+priv fn Parser.heritage_element(mut p: Parser) {
+    let e = p.left_hand_side()
+    if e.shape == .Instantiation { return }
+    let at = p.lx.st.pos
+    if p.type_arguments() { p.ts_only(at, 8011, "Type arguments can only be used") }
+}
+
+priv fn Parser.class_member(mut p: Parser) {
+    if p.eat(.Semicolon) { return }
+    let start = p.here()
+    let mods = p.modifiers(true, true, true)
+    if p.tok == .KwStatic && p.look(Parser.next_is_open_brace) {
+        p.next()
+        let saved = p.ctx
+        p.set(YIELD, false)
+        p.set(AWAIT, true)
+        p.block(false, 0)
+        p.ctx = saved
+        return
+    }
+    if p.contextual_modifier(.KwGet) || p.contextual_modifier(.KwSet) {
+        p.accessor(0)
+        return
+    }
+    if p.tok == .KwConstructor || (p.tok == .StringLiteral && p.lx.value() == "constructor" && p.look(Parser.next_is_open_paren)) {
+        p.next()
+        p.type_parameters()
+        p.parameters(0)
+        p.return_type(false)
+        if p.tok == .Semicolon { p.ts_only(start, 8017, "Signature declarations can only be used") }
+        p.body_or_semicolon(0, 1144)
+        return
+    }
+    if p.is_index_signature() {
+        p.index_signature()
+        return
+    }
+    if p.is_literal_name() || p.tok == .Asterisk || p.tok == .OpenBracket {
+        let generator = p.eat(.Asterisk)
+        let name = p.property_name()
+        if p.track_sites && generator && name.missing() { p.sites.push(Site { start: name.start, kind: .Name }) }
+        if p.tok == .Question { p.ts_only(p.here(), 8009, "The '?' modifier can only be used") }
+        let question = p.eat(.Question)
+        if generator || p.tok == .OpenParen || p.tok == .LessThan { p.method_rest(signature_flags(generator, mods.is_async), 1144, start) }
+        else { p.property_rest(name, question) }
+        return
+    }
+    // Only modifiers, so a property without a name.
+    p.error_before(1146)
+    p.property_rest(p.missing(), false)
+}
+
+priv fn Parser.method_rest(mut p: Parser, flags: u32, code: u64, start: u64) {
+    p.type_parameters()
+    p.parameters(flags)
+    p.return_type(false)
+    if p.tok == .Semicolon { p.ts_only(start, 8017, "Signature declarations can only be used") }
+    p.body_or_semicolon(flags, code)
+}
+
+priv fn Parser.accessor(mut p: Parser, flags: u32) {
+    p.property_name()
+    p.type_parameters()
+    p.parameters(0)
+    p.return_type(false)
+    p.body_or_semicolon(flags, 0)
+}
+
+priv fn Parser.property_rest(mut p: Parser, name: Node, question: bool) {
+    if !question && !p.new_line() { p.eat(.Exclamation) }
+    let typed = p.type_annotation()
+    let initialized = p.tok == .Equals
+    p.within(YIELD | AWAIT | NO_IN, false, Parser.initializer)
+    if p.tok == .At && !p.new_line() {
+        p.error(1436)
+        return
+    }
+    if p.tok == .OpenParen {
+        p.error(1441)
+        let _ = p.next()
+        return
+    }
+    if typed && !initialized && !p.can_end_statement() {
+        p.error(1442)
+        return
+    }
+    if p.try_semicolon() { return }
+    if initialized { p.expected(.Semicolon) } else { p.missing_semicolon(name) }
+}
+
+priv fn Parser.enum_declaration(mut p: Parser, start: u64) -> Node {
+    let await_name = p.await_name
+    p.expect(.KwEnum)
+    p.ts_only(p.here(), 8006, "'enum' declarations can only be used")
+    p.identifier()
+    let saved = p.ctx
+    p.set(YIELD | AWAIT, false)
+    p.bracketed(.EnumMembers, PLAIN, .OpenBrace, .CloseBrace)
+    p.ctx = saved
+    p.await_name = await_name
+    p.finish(start, .Other)
+}
+
+priv fn Parser.module_declaration(mut p: Parser, start: u64) -> Node {
+    let await_name = p.await_name
+    let global = p.tok == .KwGlobal
+    let module = p.tok == .KwModule
+    if global { p.identifier() } else { p.next() }
+    if !global { p.ts_only(p.here(), 8006, if module { "'module' declarations can only be used" } else { "'namespace' declarations can only be used" }) }
+    if global || (module && p.tok == .StringLiteral) {
+        if !global {
+            p.next()
+            if p.eat(.KwWith) { p.type_members() }
+        }
+        if p.tok == .OpenBrace { p.module_block() } else { p.semicolon() }
+    } else {
+        p.identifier()
+        while p.eat(.Dot) { p.word() }
+        p.module_block()
+    }
+    p.await_name = await_name
+    p.finish(start, .Other)
+}
+
+priv fn Parser.module_block(mut p: Parser) {
+    if !p.expect(.OpenBrace) { return }
+    p.list(.BlockStatements)
+    let _ = p.expect(.CloseBrace)
+}
+
+// Imports and exports
+
+priv fn Parser.import_declaration(mut p: Parser, start: u64) -> Node {
+    p.expect(.KwImport)
+    // The name isn't checked for `await` until the checker runs.
+    let await_name = p.await_name
+    let phase = p.is_phase_modifier()
+    let named = p.is_identifier()
+    let is_type = false
+    if named {
+        let id = p.identifier()
+        let name = p.name(id)
+        if name == "type" && (p.tok != .KwFrom || (p.is_identifier() && p.look(Parser.next_is_from_or_equals)))
+            && (p.is_identifier() || p.tok == .Asterisk || p.tok == .OpenBrace) { is_type = true }
+        else if phase && p.tok != .Comma && p.tok != .Equals && !(p.tok == .KwFrom && p.look(Parser.next_is_string)) {}
+        else { phase = false }
+        if is_type {
+            p.ts_only(start, 8006, "'import type' declarations can only be used")
+            phase = false
+        }
+        if is_type || phase {
+            named = p.is_identifier()
+            if named { p.identifier() }
+        }
+    } else { phase = false }
+    if named && p.tok != .Comma && p.tok != .KwFrom && !phase {
+        if p.tok == .Equals { p.ts_only(start, 8002, "'import ... =' can only be used") }
+        p.expect(.Equals)
+        let external = p.tok == .KwRequire && p.look(Parser.next_is_open_paren)
+        if external {
+            p.next()
+            p.next()
+            p.module_specifier()
+            p.expect(.CloseParen)
+        } else { p.entity_name(false, false, 0) }
+        p.semicolon()
+        p.await_name = await_name
+        return Node { module: external, ..p.finish(start, .Other) }
+    }
+    if named || p.tok == .Asterisk || p.tok == .OpenBrace {
+        if !named || p.eat(.Comma) {
+            if p.eat(.Asterisk) {
+                p.expect(.KwAs)
+                p.identifier()
+            } else { p.bracketed(.Specifiers, IMPORT, .OpenBrace, .CloseBrace) }
+        }
+        p.expect(.KwFrom)
+    }
+    p.await_name = await_name
+    p.module_specifier()
+    if p.tok == .KwWith || (p.tok == .KwAssert && !p.new_line()) { p.import_attributes() }
+    p.semicolon()
+    Node { module: true, ..p.finish(start, .Other) }
+}
+
+/// Whether the current token is `defer` or `source`, without escapes.
+priv fn Parser.is_phase_modifier(p: Parser) -> bool {
+    (p.tok == .KwDefer || p.tok == .KwSource) && !p.lx.has_escape()
+}
+
+priv fn Parser.next_is_from_or_equals(mut p: Parser) -> bool {
+    p.next()
+    p.tok == .KwFrom || p.tok == .Equals
+}
+
+/// Parses the module's name. The checker reports it if it isn't a string.
+fn Parser.module_specifier(mut p: Parser) { if !p.eat(.StringLiteral) { let _ = p.expression() } }
+
+fn Parser.import_attributes(mut p: Parser) {
+    if p.tok == .KwAssert { p.error(2880) }
+    p.next()
+    let _ = p.bracketed(.ImportAttributes, PLAIN, .OpenBrace, .CloseBrace)
+}
+
+priv fn Parser.import_attribute(mut p: Parser) {
+    if p.tok.is_word() || p.tok == .StringLiteral {
+        if !p.eat(.StringLiteral) { p.word() }
+        p.expect(.Colon)
+    } else { p.error(1478) }
+    let _ = p.assignment()
+}
+
+priv fn Parser.starts_export_name(p: Parser) -> bool { p.tok.is_word() || p.tok == .StringLiteral }
+
+/// Parses a name in an import or export, which can be a string.
+priv fn Parser.export_name(mut p: Parser) -> Node { if p.tok == .StringLiteral { p.literal() } else { p.word() } }
+
+/// Parses `a`, `a as b` or either after `type`. Imports can't declare reserved words or strings.
+priv fn Parser.specifier(mut p: Parser, import: bool) {
+    let bad = import && p.tok.is_keyword() && !p.is_identifier()
+    let start = p.here()
+    let name = p.export_name()
+    let done = false
+    let next = false
+    if name.shape == .Identifier && p.name(name) == "type" {
+        if p.tok == .KwAs {
+            // `type as` imports `as`, `type as as` renames `type`, and `type as as x` renames `as`.
+            let first = p.word()
+            if p.tok == .KwAs {
+                let second = p.word()
+                done = true
+                if p.starts_export_name() { next = true } else { name = second }
+            } else if p.starts_export_name() {
+                done = true
+                next = true
+            } else { name = first }
+        } else if p.starts_export_name() { next = true }
+    }
+    if next {
+        p.ts_only(start, 8006, if import { "'import...type' declarations can only be used" } else { "'export...type' declarations can only be used" })
+    }
+    if next {
+        bad = import && p.tok.is_keyword() && !p.is_identifier()
+        name = p.export_name()
+    }
+    if !import && p.track_sites && name.shape == .Identifier {
+        p.sites.push(Site { start: tsbl.scan.skip_trivia(p.lx.src, name.start), kind: .Reference })
+    }
+    if !done && p.eat(.KwAs) {
+        bad = import && p.tok.is_keyword() && !p.is_identifier()
+        name = p.export_name()
+    }
+    if bad || (import && name.shape != .Identifier) {
+        let start = tsbl.scan.skip_trivia(p.lx.src, name.start)
+        p.error_at(start, name.end, 1003)
+    }
+}
+
+/// Parses an export after its `export`.
+priv fn Parser.export_rest(mut p: Parser, start: u64) -> Node {
+    let saved = p.ctx
+    let await_name = p.await_name
+    let module = true
+    if p.tok == .KwAs {
+        // export as namespace N;
+        p.next()
+        p.expect(.KwNamespace)
+        p.identifier()
+        module = false
+    } else {
+        p.set(AWAIT, true)
+        if p.tok == .KwDefault || p.tok == .Equals {
+            p.next()
+            p.assignment()
+        } else { p.export_clause(start) }
+    }
+    p.semicolon()
+    p.ctx = saved
+    p.await_name = await_name
+    Node { module, ..p.finish(start, .Other) }
+}
+
+priv fn Parser.export_clause(mut p: Parser, start: u64) {
+    if p.eat(.KwType) { p.ts_only(start, 8006, "'export type' declarations can only be used") }
+    if p.eat(.Asterisk) {
+        if p.eat(.KwAs) { p.export_name() }
+    } else {
+        p.bracketed(.Specifiers, PLAIN, .OpenBrace, .CloseBrace)
+        // A string on the same line means `from` was forgotten.
+        if p.tok != .KwFrom && (p.tok != .StringLiteral || p.new_line()) { return }
+    }
+    p.expect(.KwFrom)
+    p.module_specifier()
+    if (p.tok == .KwWith || p.tok == .KwAssert) && !p.new_line() { p.import_attributes() }
+}
+
+// Modifiers
+
+/// Parses the modifiers of a type parameter in a comment.
+fn Parser.tag_modifiers(mut p: Parser) { let _ = p.modifiers(false, true, false) }
+
+/// Parses modifiers, and decorators if `decorators`. `consts` allows `const`, and `blocks` leaves
+/// the `static` of a static block.
+priv fn Parser.modifiers(mut p: Parser, decorators: bool, consts: bool, blocks: bool) -> Modifiers {
+    let out = NO_MODIFIERS
+    let leading = false
+    let decorated_after = false
+    let trailing = false
+    let is_static = false
+    while true {
+        let start = p.here()
+        let k = p.tok
+        if decorators && k == .At && !trailing {
+            p.next()
+            p.within(DECORATOR, true, Parser.decorator_expression)
+            if leading { decorated_after = true }
+        } else {
+            if !p.modifier(is_static, consts, blocks) { break }
+            if p.js { p.js_modifier(k, start) }
+            match k {
+                .KwStatic => { is_static = true }
+                .KwAsync => { out.is_async = true }
+                .KwDeclare => { out.declared = true }
+                .KwExport => { out.exported = true }
+                .KwDefault => { out.is_default = true }
+                _ => {}
+            }
+            if decorated_after { trailing = true } else { leading = true }
+        }
+        if !out.any {
+            out.any = true
+            out.first = Span { start, end: p.here() }
+        }
+    }
+    out
+}
+
+priv fn Parser.modifier(mut p: Parser, is_static: bool, consts: bool, blocks: bool) -> bool {
+    if p.tok == .KwConst && consts {
+        if !p.look(Parser.next_can_follow_modifier_on_line) { return false }
+        p.next()
+        return true
+    }
+    if p.tok == .KwStatic && (is_static || (blocks && p.look(Parser.next_is_open_brace))) { return false }
+    if !p.tok.is_modifier() { return false }
+    let k = p.tok
+    p.contextual_modifier(k)
+}
+
+/// Moves past `k` if it's a modifier here and not a name.
+priv fn Parser.contextual_modifier(mut p: Parser, k: tsbl.scan.Kind) -> bool {
+    if p.tok != k { return false }
+    let m = p.mark()
+    if p.next_can_follow_this_modifier() { return true }
+    p.rewind(m)
+    false
+}
+
+priv fn Parser.next_can_follow_this_modifier(mut p: Parser) -> bool {
+    match p.tok {
+        // const enum E {}
+        .KwConst => p.next() == .KwEnum,
+        .KwExport => {
+            p.next()
+            if p.tok == .KwDefault { p.look(Parser.next_can_follow_default) }
+            else if p.tok == .KwType { p.look(Parser.next_can_follow_export) }
+            else { p.can_follow_export() }
+        }
+        .KwDefault => p.next_can_follow_default(),
+        .KwStatic => {
+            p.next()
+            p.can_follow_modifier()
+        }
+        .KwGet | .KwSet => {
+            p.next()
+            p.tok == .OpenBracket || p.is_literal_name()
+        }
+        _ => p.next_can_follow_modifier_on_line(),
+    }
+}
+
+priv fn Parser.next_can_follow_modifier_on_line(mut p: Parser) -> bool {
+    p.next()
+    !p.new_line() && p.can_follow_modifier()
+}
+
+priv fn Parser.can_follow_modifier(p: Parser) -> bool {
+    p.tok == .OpenBracket || p.tok == .OpenBrace || p.tok == .Asterisk || p.tok == .DotDotDot || p.is_literal_name()
+}
+
+priv fn Parser.can_follow_export(p: Parser) -> bool {
+    p.tok == .At || (p.tok != .Asterisk && p.tok != .KwAs && p.tok != .OpenBrace && p.can_follow_modifier())
+}
+
+priv fn Parser.next_can_follow_export(mut p: Parser) -> bool {
+    p.next()
+    p.can_follow_export()
+}
+
+priv fn Parser.next_can_follow_default(mut p: Parser) -> bool {
+    match p.next() {
+        .KwClass | .KwFunction | .KwInterface | .At => true,
+        .KwAbstract => p.look(Parser.next_is_class_on_line),
+        .KwAsync => p.look(Parser.next_is_function_on_line),
+        _ => false,
+    }
+}
+
+priv fn Parser.decorator_expression(mut p: Parser) -> Node {
+    if !p.has(AWAIT) || p.tok != .KwAwait { return p.left_hand_side() }
+    // `@await` can't be used here. Skip it as a missing name.
+    let start = p.here()
+    let name = p.identifier_if(p.is_identifier(), 1109, 0)
+    p.next()
+    let e = p.member_rest(start, name, true)
+    p.call_rest(start, e)
+}
+
+// Signatures
+
+priv fn Parser.type_parameters(mut p: Parser) {
+    if p.tok == .LessThan { p.ts_only(p.lx.st.pos, 8004, "Type parameter declarations can only be used") }
+    if p.tok == .LessThan { let _ = p.bracketed(.TypeParameters, PLAIN, .LessThan, .GreaterThan) }
+}
+
+priv fn Parser.type_parameter(mut p: Parser) {
+    p.modifiers(false, true, false)
+    p.identifier()
+    if p.eat(.KwExtends) {
+        // The checker reports an expression here.
+        if p.starts_type(false) || !p.starts_expression() { p.type_node() } else { p.unary() }
+    }
+    if p.eat(.Equals) { let _ = p.type_node() }
+}
+
+/// Parses `( .. )`. Returns whether the `(` was there.
+priv fn Parser.parameters(mut p: Parser, flags: u32) -> bool {
+    if !p.expect(.OpenParen) { return false }
+    p.parameter_list(flags, PLAIN)
+    p.expect(.CloseParen)
+    true
+}
+
+/// Parses the parameters themselves. Returns false if they're tentative and one failed.
+priv fn Parser.parameter_list(mut p: Parser, flags: u32, tentative: u32) -> bool {
+    let saved = p.ctx
+    let outer = if p.has(AWAIT) { OUTER_AWAIT } else { 0 }
+    p.set(YIELD, (flags & SIG_YIELD) != 0)
+    p.set(AWAIT, (flags & SIG_AWAIT) != 0)
+    p.set(IN_PARAMETERS, true)
+    let ok = p.comma_list(.Parameters, tentative | outer)
+    p.ctx = saved
+    ok
+}
+
+priv fn Parser.parameter(mut p: Parser, variant: u32) -> bool {
+    // Decorators are outside of the function.
+    let saved = p.ctx
+    p.set(AWAIT, (variant & OUTER_AWAIT) != 0)
+    let saved_errors = p.ts_errors.len()
+    let mods = p.modifiers(true, false, false)
+    if p.ts_errors.len() > saved_errors {
+        p.ts_errors.truncate(saved_errors)
+        p.ts_only(mods.first.start, 8012, "Parameter modifiers can only be used")
+    }
+    p.ctx = saved
+    if p.tok == .KwThis {
+        p.tok = p.lx.scan()
+        p.type_annotation()
+        if mods.any { p.error_at(mods.first.start, mods.first.end, 1433) }
+        return true
+    }
+    p.eat(.DotDotDot)
+    if (variant & TENTATIVE) != 0 && !p.is_binding_identifier() && p.tok != .OpenBracket && p.tok != .OpenBrace { return false }
+    if p.track_sites && p.is_binding_identifier() { p.sites.push(Site { start: p.lx.st.start, kind: .Parameter }) }
+    let name = p.binding(18009)
+    // A modifier that isn't a name would stay here forever, as in `function f(const)`.
+    if name.missing() && !mods.any && p.tok.is_modifier() { p.next() }
+    if p.tok == .Question { p.ts_only(p.here(), 8009, "The '?' modifier can only be used") }
+    p.eat(.Question)
+    p.type_annotation()
+    p.initializer()
+    true
+}
+
+/// Parses `: T` after a signature. Types also accept `=>`, with an error.
+priv fn Parser.return_type(mut p: Parser, in_type: bool) -> Option<Node> {
+    if !p.eat(.Colon) {
+        if !in_type || p.tok != .EqualsGreaterThan { return .None }
+        p.expected(.Colon)
+        p.next()
+    }
+    if !in_type { p.ts_only(p.here(), 8010, "Type annotations can only be used") }
+    .Some(p.within(NO_CONDITIONAL, false, Parser.type_or_predicate))
+}
+
+priv fn Parser.is_index_signature(mut p: Parser) -> bool { p.tok == .OpenBracket && p.look(Parser.next_is_index_signature) }
+
+/// Besides `[id:`, this accepts mistakes that can't be a computed name, like `[id,` and `[]`.
+priv fn Parser.next_is_index_signature(mut p: Parser) -> bool {
+    p.next()
+    if p.tok == .DotDotDot || p.tok == .CloseBracket { return true }
+    if p.tok.is_modifier() {
+        p.next()
+        if p.is_identifier() { return true }
+    } else {
+        if !p.is_identifier() { return false }
+        p.next()
+    }
+    if p.tok == .Colon || p.tok == .Comma { return true }
+    if p.tok != .Question { return false }
+    p.next()
+    p.tok == .Colon || p.tok == .Comma || p.tok == .CloseBracket
+}
+
+priv fn Parser.index_signature(mut p: Parser) {
+    p.bracketed(.Parameters, PLAIN, .OpenBracket, .CloseBracket)
+    p.type_annotation()
+    p.member_end()
+}
+
+// Types
+
+priv fn Parser.type_node(mut p: Parser) -> Node {
+    let saved = p.ctx
+    p.set(YIELD | AWAIT, false)
+    let node = p.type_worker()
+    p.ctx = saved
+    node
+}
+
+priv fn Parser.type_worker(mut p: Parser) -> Node {
+    if p.starts_function_type() { return p.function_type() }
+    let start = p.here()
+    let node = p.union_type()
+    if p.has(NO_CONDITIONAL) || p.new_line() || !p.eat(.KwExtends) { return node }
+    p.within(NO_CONDITIONAL, true, Parser.type_node)
+    p.expect(.Question)
+    p.within(NO_CONDITIONAL, false, Parser.type_node)
+    p.expect(.Colon)
+    p.within(NO_CONDITIONAL, false, Parser.type_node)
+    p.finish(start, .Other)
+}
+
+/// Parses a type or `x is T`.
+fn Parser.type_or_predicate(mut p: Parser) -> Node {
+    if p.is_identifier() {
+        let start = p.here()
+        let m = p.mark()
+        p.identifier()
+        if p.tok == .KwIs && !p.new_line() {
+            p.next()
+            p.type_node()
+            return p.finish(start, .Other)
+        }
+        p.rewind(m)
+    }
+    p.type_node()
+}
+
+priv fn Parser.union_type(mut p: Parser) -> Node { p.type_list(.Bar) }
+
+/// Parses types with `|` or `&` in between, and optionally in front.
+priv fn Parser.type_list(mut p: Parser, operator: tsbl.scan.Kind) -> Node {
+    let start = p.here()
+    let leading = p.eat(operator)
+    let node = p.type_list_part(operator, leading)
+    if !leading && p.tok != operator { return node }
+    while p.eat(operator) { p.type_list_part(operator, true) }
+    p.finish(start, .Other)
+}
+
+priv fn Parser.type_list_part(mut p: Parser, operator: tsbl.scan.Kind, after_operator: bool) -> Node {
+    let union = operator == .Bar
+    if after_operator && p.starts_function_type() {
+        let node = p.function_type()
+        let constructor = node.shape == .ConstructorType
+        let code: u64 = if union { if constructor { 1386 } else { 1385 } } else if constructor { 1388 } else { 1387 }
+        p.error_at(node.start, node.end, code)
+        return node
+    }
+    if union { p.type_list(.Ampersand) } else { p.type_operator() }
+}
+
+priv fn Parser.type_operator(mut p: Parser) -> Node {
+    let start = p.here()
+    let prefix = p.tok == .KwKeyOf || p.tok == .KwUnique || p.tok == .KwReadonly || p.tok == .KwInfer
+    // A dot after one of these makes it the start of a name.
+    if !prefix || p.look(Parser.next_is_dot) { return p.within(NO_CONDITIONAL, false, Parser.postfix_type) }
+    if p.tok != .KwInfer {
+        p.next()
+        p.type_operator()
+        return p.finish(start, .Other)
+    }
+    p.next()
+    p.identifier()
+    let m = p.mark()
+    if p.eat(.KwExtends) {
+        p.within(NO_CONDITIONAL, true, Parser.type_node)
+        if p.has(NO_CONDITIONAL) || p.tok != .Question { return p.finish(start, .Other) }
+    }
+    // The `extends` belongs to a conditional type.
+    p.rewind(m)
+    p.finish(start, .Other)
+}
+
+priv fn Parser.postfix_type(mut p: Parser) -> Node {
+    let start = p.here()
+    let node = p.primary_type()
+    while !p.new_line() {
+        match p.tok {
+            .Exclamation => { p.next() }
+            .Question => {
+                // A type after the `?` means this is a conditional type.
+                if p.look(Parser.next_starts_type) { return node }
+                p.next()
+            }
+            .OpenBracket => {
+                p.next()
+                if p.starts_type(false) { p.type_node() }
+                p.expect(.CloseBracket)
+            }
+            _ => { return node }
+        }
+        node = p.finish(start, .Other)
+    }
+    node
+}
+
+priv fn Parser.primary_type(mut p: Parser) -> Node {
+    let start = p.here()
+    match p.tok {
+        .KwAny | .KwUnknown | .KwString | .KwNumber | .KwBigInt | .KwSymbol | .KwBoolean | .KwUndefined | .KwNever
+            | .KwObject => {
+            let m = p.mark()
+            p.next()
+            if p.tok != .Dot { return p.finish(start, .Other) }
+            p.rewind(m)
+            return p.type_reference()
+        }
+        // JSDoc types, which the checker reports.
+        .Asterisk | .AsteriskEquals => {
+            if p.tok == .AsteriskEquals { p.lx.rescan_first() }
+            p.next()
+        }
+        .Question | .QuestionQuestion | .Exclamation => {
+            if p.tok == .QuestionQuestion { p.lx.rescan_first() }
+            p.next()
+            p.type_operator()
+        }
+        .NoSubstitutionTemplateLiteral | .StringLiteral | .NumericLiteral | .BigIntLiteral | .KwTrue | .KwFalse
+            | .KwNull | .KwVoid => { p.next() }
+        .Minus => {
+            if !p.look(Parser.next_is_number) { return p.type_reference() }
+            p.next()
+            p.next()
+        }
+        .KwThis => {
+            p.next()
+            if p.tok == .KwIs && !p.new_line() {
+                p.next()
+                p.type_node()
+            }
+        }
+        .KwTypeOf => {
+            if p.look(Parser.next_is_import) { return p.import_type() }
+            p.next()
+            p.entity_name(true, true, 0)
+            if !p.new_line() { p.type_arguments() }
+        }
+        .KwImport => { return p.import_type() }
+        .OpenBrace => { if p.look(Parser.next_is_mapped_type) { p.mapped_type() } else { p.type_members() } }
+        .OpenBracket => { p.bracketed(.TupleElements, PLAIN, .OpenBracket, .CloseBracket) }
+        .OpenParen => {
+            p.next()
+            let inner = p.type_node()
+            p.expect(.CloseParen)
+            return Node { broken: inner.broken, ..p.finish(start, .Other) }
+        }
+        .KwAsserts => {
+            if !p.look(Parser.next_is_word_on_line) { return p.type_reference() }
+            p.next()
+            if !p.eat(.KwThis) { p.identifier() }
+            if p.eat(.KwIs) { p.type_node() }
+        }
+        .TemplateHead => { p.template(false, Parser.type_node) }
+        _ => { return p.type_reference() }
+    }
+    p.finish(start, .Other)
+}
+
+priv fn Parser.type_reference(mut p: Parser) -> Node {
+    let start = p.here()
+    let name = p.entity_name(true, false, 1110)
+    p.type_reference_arguments()
+    Node { broken: name.missing(), ..p.finish(start, .Other) }
+}
+
+priv fn Parser.type_reference_arguments(mut p: Parser) {
+    if p.new_line() { return }
+    p.tok = p.lx.rescan_less_than()
+    let _ = p.type_arguments()
+}
+
+fn Parser.type_arguments(mut p: Parser) -> bool {
+    p.tok == .LessThan && p.bracketed(.TypeArguments, PLAIN, .LessThan, .GreaterThan)
+}
+
+priv fn Parser.import_type(mut p: Parser) -> Node {
+    let start = p.here()
+    p.eat(.KwTypeOf)
+    p.expect(.KwImport)
+    p.expect(.OpenParen)
+    p.type_node()
+    if p.eat(.Comma) {
+        p.expect(.OpenBrace)
+        if p.tok == .KwWith || p.tok == .KwAssert {
+            if p.tok == .KwAssert { p.error(2880) }
+            p.next()
+        } else { p.expected(.KwWith) }
+        p.expect(.Colon)
+        p.bracketed(.ImportAttributes, PLAIN, .OpenBrace, .CloseBrace)
+        p.eat(.Comma)
+        p.expect(.CloseBrace)
+    }
+    p.expect(.CloseParen)
+    if p.eat(.Dot) { p.entity_name(true, false, 1110) }
+    p.type_reference_arguments()
+    p.finish(start, .Other)
+}
+
+priv fn Parser.next_is_mapped_type(mut p: Parser) -> bool {
+    p.next()
+    if p.tok == .Plus || p.tok == .Minus { return p.next() == .KwReadonly }
+    if p.tok == .KwReadonly { p.next() }
+    p.tok == .OpenBracket && p.next_is_identifier() && p.next() == .KwIn
+}
+
+priv fn Parser.mapped_type(mut p: Parser) {
+    p.expect(.OpenBrace)
+    if p.eat(.Plus) || p.eat(.Minus) { p.expect(.KwReadonly) } else { p.eat(.KwReadonly) }
+    p.expect(.OpenBracket)
+    p.word()
+    p.expect(.KwIn)
+    p.type_node()
+    if p.eat(.KwAs) { p.type_node() }
+    p.expect(.CloseBracket)
+    if p.eat(.Plus) || p.eat(.Minus) { p.expect(.Question) } else { p.eat(.Question) }
+    p.type_annotation()
+    p.semicolon()
+    p.list(.TypeMembers)
+    let _ = p.expect(.CloseBrace)
+}
+
+priv fn Parser.type_members(mut p: Parser) {
+    if !p.expect(.OpenBrace) { return }
+    p.list(.TypeMembers)
+    let _ = p.expect(.CloseBrace)
+}
+
+priv fn Parser.type_member(mut p: Parser) {
+    let constructs = p.tok == .KwNew && p.look(Parser.next_is_call)
+    if constructs { p.next() }
+    if constructs || p.tok == .OpenParen || p.tok == .LessThan {
+        p.type_signature()
+        p.member_end()
+        return
+    }
+    p.modifiers(false, false, false)
+    if p.contextual_modifier(.KwGet) || p.contextual_modifier(.KwSet) {
+        p.accessor(SIG_TYPE)
+        return
+    }
+    if p.is_index_signature() {
+        p.index_signature()
+        return
+    }
+    p.property_name()
+    p.eat(.Question)
+    if p.tok == .OpenParen || p.tok == .LessThan { p.type_signature() } else {
+        p.type_annotation()
+        p.initializer()
+    }
+    p.member_end()
+}
+
+priv fn Parser.type_signature(mut p: Parser) {
+    p.type_parameters()
+    p.parameters(SIG_TYPE)
+    let _ = p.return_type(true)
+}
+
+priv fn Parser.tuple_element(mut p: Parser) {
+    let named = p.look(Parser.next_is_named_element)
+    p.eat(.DotDotDot)
+    if named {
+        p.word()
+        p.eat(.Question)
+        p.expect(.Colon)
+        p.eat(.DotDotDot)
+    }
+    let _ = p.type_node()
+}
+
+/// `a:`, `a?:` or either after `...`.
+priv fn Parser.next_is_named_element(mut p: Parser) -> bool {
+    p.eat(.DotDotDot)
+    if !p.tok.is_word() { return false }
+    p.next()
+    p.tok == .Colon || (p.tok == .Question && p.next() == .Colon)
+}
+
+priv fn Parser.starts_function_type(mut p: Parser) -> bool {
+    p.tok == .LessThan || p.tok == .KwNew || (p.tok == .OpenParen && p.look(Parser.next_is_function_type))
+        || (p.tok == .KwAbstract && p.look(Parser.next_is_new))
+}
+
+priv fn Parser.next_is_function_type(mut p: Parser) -> bool {
+    p.next()
+    if p.tok == .CloseParen || p.tok == .DotDotDot { return true }
+    if !p.skip_parameter_start() { return false }
+    p.tok == .Colon || p.tok == .Comma || p.tok == .Question || p.tok == .Equals || (p.tok == .CloseParen && p.next() == .EqualsGreaterThan)
+}
+
+priv fn Parser.skip_parameter_start(mut p: Parser) -> bool {
+    if p.tok.is_modifier() { p.modifiers(false, false, false) }
+    p.eat(.DotDotDot)
+    if p.is_identifier() || p.tok == .KwThis {
+        p.next()
+        return true
+    }
+    if p.tok != .OpenBracket && p.tok != .OpenBrace { return false }
+    let before = p.lx.errors.len()
+    p.binding(0)
+    before == p.lx.errors.len()
+}
+
+priv fn Parser.function_type(mut p: Parser) -> Node {
+    let start = p.here()
+    p.eat(.KwAbstract)
+    let constructor = p.eat(.KwNew)
+    p.type_parameters()
+    let ok = p.parameters(SIG_TYPE)
+    p.expect(.EqualsGreaterThan)
+    let result = p.within(NO_CONDITIONAL, false, Parser.type_or_predicate)
+    Node { broken: !ok || result.broken, ..p.finish(start, if constructor { .ConstructorType } else { .FunctionType }) }
+}
+
+// Expressions
+
+fn Parser.expression(mut p: Parser) -> Node {
+    let saved = p.ctx
+    p.set(DECORATOR, false)
+    let start = p.here()
+    let node = p.assignment()
+    while p.eat(.Comma) {
+        p.assignment()
+        node = Node { op: .Comma, ..p.finish(start, .Binary) }
+    }
+    p.ctx = saved
+    node
+}
+
+priv fn Parser.expression_with_in(mut p: Parser) -> Node { p.within(NO_IN, false, Parser.expression) }
+
+priv fn Parser.spread_or_assignment(mut p: Parser) -> Node {
+    if p.tok == .Comma { return p.missing() }
+    p.eat(.DotDotDot)
+    p.assignment()
+}
+
+priv fn Parser.assignment(mut p: Parser) -> Node { p.assignment_or_arrow(true) }
+
+/// Parses an expression without commas. `colon` is false between `?` and `:`, where an arrow
+/// function can't have a return type unless another `:` follows.
+priv fn Parser.assignment_or_arrow(mut p: Parser, colon: bool) -> Node {
+    let start = p.here()
+    if p.tok == .KwYield && (p.has(YIELD) || p.look(Parser.next_is_operand_on_line)) {
+        if p.has(IN_PARAMETERS) && p.has(YIELD) { p.parameter_keyword("yield", 2523) }
+        p.next()
+        if !p.new_line() && (p.tok == .Asterisk || p.starts_expression()) {
+            p.eat(.Asterisk)
+            p.assignment()
+        }
+        return p.finish(start, .Other)
+    }
+    if p.parenthesized_arrow(colon) is .Some(arrow) { return arrow }
+    if p.tok == .KwAsync && p.look(Parser.next_is_async_arrow) {
+        p.next()
+        if p.is_identifier() { p.arrow_parameter(p.lx.st.start) }
+        p.binary(0)
+        p.expect(.EqualsGreaterThan)
+        p.arrow_body(true, colon)
+        return p.finish(start, .Other)
+    }
+    let e = p.binary(0)
+    if e.shape == .Identifier && p.tok == .EqualsGreaterThan {
+        p.arrow_parameter(e.start)
+        p.next()
+        p.arrow_body(false, colon)
+        return p.finish(start, .Other)
+    }
+    if e.is_left_hand_side() {
+        p.tok = p.lx.rescan_greater_than()
+        if p.tok.is_assignment() {
+            let op = p.tok
+            p.next()
+            p.assignment_or_arrow(colon)
+            return Node { op, ..p.finish(start, .Binary) }
+        }
+    }
+    if !p.eat(.Question) { return e }
+    let saved = p.ctx
+    p.set(NO_IN, false)
+    p.assignment_or_arrow(false)
+    p.ctx = saved
+    if p.expect(.Colon) { p.assignment_or_arrow(colon) }
+    p.finish(start, .Other)
+}
+
+// Arrow functions
+
+/// Commits the name at `start` as the only parameter of an arrow function without parentheses.
+priv fn Parser.arrow_parameter(mut p: Parser, start: u64) {
+    if p.track_sites { p.sites.push(Site { start, kind: .Parameter }) }
+}
+
+priv fn Parser.is_parenthesized_arrow(mut p: Parser) -> Maybe {
+    // A stray `=>` is most likely an arrow function without its parameters.
+    if p.tok == .EqualsGreaterThan { return .Yes }
+    if p.tok != .OpenParen && p.tok != .LessThan && p.tok != .KwAsync { return .No }
+    let m = p.mark()
+    let answer = p.next_is_parenthesized_arrow()
+    p.rewind(m)
+    answer
+}
+
+priv fn Parser.next_is_parenthesized_arrow(mut p: Parser) -> Maybe {
+    if p.tok == .KwAsync {
+        p.next()
+        if p.new_line() || (p.tok != .OpenParen && p.tok != .LessThan) { return .No }
+    }
+    let first = p.tok
+    let second = p.next()
+    if first == .LessThan {
+        if !p.is_identifier() && p.tok != .KwConst { return .No }
+        if !p.jsx { return .Unknown }
+        // Not an element if it's `<T extends U`, `<T,` or `<T =`.
+        p.eat(.KwConst)
+        let third = p.next()
+        if third == .KwExtends {
+            let fourth = p.next()
+            return if fourth == .Equals || fourth == .GreaterThan || fourth == .Slash { .No } else { .Yes }
+        }
+        return if third == .Comma || third == .Equals { .Yes } else { .No }
+    }
+    if second == .CloseParen {
+        let third = p.next()
+        return if third == .EqualsGreaterThan || third == .Colon || third == .OpenBrace { .Yes } else { .No }
+    }
+    if second == .OpenBracket || second == .OpenBrace { return .Unknown }
+    if second == .DotDotDot { return .Yes }
+    // (public x
+    if second.is_modifier() && second != .KwAsync && p.look(Parser.next_is_identifier) {
+        return if p.next() == .KwAs { .No } else { .Yes }
+    }
+    if !p.is_identifier() && second != .KwThis { return .No }
+    match p.next() {
+        .Colon => .Yes,
+        .Question => {
+            p.next()
+            if p.tok == .Colon || p.tok == .Comma || p.tok == .Equals || p.tok == .CloseParen { .Yes } else { .No }
+        }
+        .Comma | .Equals | .CloseParen => .Unknown,
+        _ => .No,
+    }
+}
+
+priv fn Parser.parenthesized_arrow(mut p: Parser, colon: bool) -> Option<Node> {
+    let answer = p.is_parenthesized_arrow()
+    if answer == .No { return .None }
+    if answer == .Yes { return p.arrow_function(false, true) }
+    let at = p.lx.st.start
+    if p.not_arrow.contains(at) { return .None }
+    let m = p.mark()
+    let arrow = p.arrow_function(true, colon)
+    if arrow is .None {
+        p.not_arrow.insert(at)
+        p.rewind(m)
+    }
+    arrow
+}
+
+/// Parses `async <T>(..): R => ..`. If it's `tentative`, returns nothing as soon as it can't be an
+/// arrow function.
+priv fn Parser.arrow_function(mut p: Parser, tentative: bool, colon: bool) -> Option<Node> {
+    let start = p.here()
+    let is_async = p.eat(.KwAsync)
+    let flags = signature_flags(false, is_async)
+    p.type_parameters()
+    if p.expect(.OpenParen) {
+        if !p.parameter_list(flags, if tentative { TENTATIVE } else { PLAIN }) { return .None }
+        if !p.expect(.CloseParen) && tentative { return .None }
+    } else if tentative { return .None }
+    let has_colon = p.tok == .Colon
+    if p.return_type(false) is .Some(result) { if tentative && result.broken { return .None } }
+    let has_body = p.tok == .EqualsGreaterThan || p.tok == .OpenBrace
+    if tentative && !has_body { return .None }
+    p.expect(.EqualsGreaterThan)
+    if has_body { p.arrow_body(is_async, colon) } else { p.identifier() }
+    // In `a ? (b) : c => d : e`, the first `:` is only a return type because of the second one.
+    if !colon && has_colon && p.tok != .Colon { return .None }
+    .Some(p.finish(start, .Other))
+}
+
+priv fn Parser.arrow_body(mut p: Parser, is_async: bool, colon: bool) {
+    let flags = signature_flags(false, is_async)
+    if p.tok == .OpenBrace {
+        p.body(flags, 0)
+        return
+    }
+    if p.tok != .Semicolon && p.tok != .KwFunction && p.tok != .KwClass && p.starts_statement() && (p.tok == .At || !p.starts_expression()) {
+        // A statement, so the braces were forgotten.
+        p.body(flags | SIG_NO_BRACE, 0)
+        return
+    }
+    let saved = p.ctx
+    p.set(AWAIT, is_async)
+    p.set(YIELD | IN_PARAMETERS, false)
+    p.assignment_or_arrow(colon)
+    p.ctx = saved
+}
+
+priv fn Parser.next_is_async_arrow(mut p: Parser) -> bool {
+    p.next()
+    if p.new_line() || p.tok == .EqualsGreaterThan || !p.is_identifier() { return false }
+    p.tok = p.lx.scan()
+    !p.new_line() && p.tok == .EqualsGreaterThan
+}
+
+// Operators
+
+/// The precedence of a binary operator, or 0. Comma and assignment operators aren't included.
+priv fn precedence(k: tsbl.scan.Kind) -> u64 {
+    match k {
+        .QuestionQuestion | .BarBar => 1,
+        .AmpersandAmpersand => 2,
+        .Bar => 3,
+        .Caret => 4,
+        .Ampersand => 5,
+        .EqualsEquals | .ExclamationEquals | .EqualsEqualsEquals | .ExclamationEqualsEquals => 6,
+        .LessThan | .GreaterThan | .LessThanEquals | .GreaterThanEquals | .KwInstanceOf | .KwIn | .KwAs | .KwSatisfies => 7,
+        .LessThanLessThan | .GreaterThanGreaterThan | .GreaterThanGreaterThanGreaterThan => 8,
+        .Plus | .Minus => 9,
+        .Asterisk | .Slash | .Percent => 10,
+        .AsteriskAsterisk => 11,
+        _ => 0,
+    }
+}
+
+priv const HIGHEST: u64 = 20
+
+priv fn Parser.is_binary_operator(p: Parser) -> bool { !(p.tok == .KwIn && p.has(NO_IN)) && precedence(p.tok) != 0 }
+
+/// Whether `k` binds tighter than `current`. Only `**` is right-associative.
+priv fn binds(k: tsbl.scan.Kind, current: u64) -> bool {
+    precedence(k) > current || (precedence(k) == current && k == .AsteriskAsterisk)
+}
+
+priv fn Parser.binary(mut p: Parser, current: u64) -> Node {
+    let start = p.here()
+    let left = p.unary()
+    p.binary_rest(current, left, start)
+}
+
+priv fn Parser.binary_rest(mut p: Parser, current: u64, first: Node, start: u64) -> Node {
+    let left = first
+    // The left side without the `as T` after it.
+    let bare = first
+    while true {
+        p.tok = p.lx.rescan_greater_than()
+        let op = p.tok
+        if !binds(op, current) { break }
+        if p.new_line() && p.lx.has_escape() && !left.missing() { break }
+        if op == .KwIn && p.has(NO_IN) { break }
+        if op != .KwAs && op != .KwSatisfies {
+            p.next()
+            p.binary(precedence(op))
+            left = Node { op, ..p.finish(start, .Binary) }
+            bare = left
+            continue
+        }
+        if p.new_line() { break }
+        p.next()
+        if op == .KwAs { p.ts_only(p.here(), 8016, "Type assertion expressions can only be used") }
+        else { p.ts_only(p.here(), 8037, "Type satisfaction expressions can only be used") }
+        p.type_node()
+        left = p.finish(left.start, .Other)
+        // Without its types, `a + b as T * c` would group differently, so stop there.
+        p.tok = p.lx.rescan_greater_than()
+        let unary = bare.shape == .TypeAssertion || (bare.shape == .Unary && bare.op != .PlusPlus && bare.op != .MinusMinus)
+        if p.tok == .AsteriskAsterisk && unary { p.bad_exponent(bare) }
+        if binds(p.tok, if bare.shape == .Binary { precedence(bare.op) } else { HIGHEST }) { break }
+    }
+    left
+}
+
+/// Reports `e` on the left of `**`.
+priv fn Parser.bad_exponent(mut p: Parser, e: Node) {
+    let start = tsbl.scan.skip_trivia(p.lx.src, e.start)
+    if e.shape == .TypeAssertion {
+        p.error_at(start, e.end, 17007)
+        return
+    }
+    let text = exponent_message(e.op.text())
+    p.lx.error(start, e.end, 17006, text)
+}
+
+priv fn Parser.unary(mut p: Parser) -> Node {
+    let start = p.here()
+    let op = p.tok
+    match op {
+        .Plus | .Minus | .Tilde | .Exclamation | .KwDelete | .KwTypeOf | .KwVoid | .KwAwait => {}
+        .LessThan => { if p.jsx { return p.update_with_exponent(start) } }
+        _ => { return p.update_with_exponent(start) }
+    }
+    let e = p.simple_unary()
+    if p.tok == .AsteriskAsterisk { p.bad_exponent(Node { op, ..e }) }
+    e
+}
+
+priv fn Parser.update_with_exponent(mut p: Parser, start: u64) -> Node {
+    let e = p.update()
+    if p.tok == .AsteriskAsterisk { p.binary_rest(precedence(p.tok), e, start) } else { e }
+}
+
+priv fn Parser.simple_unary(mut p: Parser) -> Node {
+    let start = p.here()
+    let op = p.tok
+    match op {
+        .Plus | .Minus | .Tilde | .Exclamation | .KwDelete | .KwTypeOf | .KwVoid => {}
+        .LessThan => {
+            if p.jsx { return p.element(true, true, .None, .None).node }
+            p.next()
+            p.type_node()
+            p.expect(.GreaterThan)
+            p.simple_unary()
+            return p.finish(start, .TypeAssertion)
+        }
+        .KwAwait => {
+            if !p.has(AWAIT) && !p.look(Parser.next_is_operand_on_line) { return p.update() }
+            if p.has(IN_PARAMETERS) && p.has(AWAIT) { p.parameter_keyword("await", 2524) }
+        }
+        _ => { return p.update() }
+    }
+    p.next()
+    p.simple_unary()
+    Node { op, ..p.finish(start, .Unary) }
+}
+
+priv fn Parser.update(mut p: Parser) -> Node {
+    let start = p.here()
+    let op = p.tok
+    if op == .PlusPlus || op == .MinusMinus {
+        p.next()
+        p.left_hand_side()
+        return Node { op, ..p.finish(start, .Unary) }
+    }
+    if p.jsx && op == .LessThan && p.look(Parser.next_is_word_or_greater_than) { return p.element(true, false, .None, .None).node }
+    let e = p.left_hand_side()
+    if (p.tok != .PlusPlus && p.tok != .MinusMinus) || p.new_line() { return e }
+    p.next()
+    p.finish(start, .Other)
+}
+
+// Calls and member accesses
+
+priv fn Parser.left_hand_side(mut p: Parser) -> Node {
+    let start = p.here()
+    let e = if p.tok == .KwImport && p.look(Parser.next_is_call) { p.literal() }
+    else if p.tok == .KwImport && p.look(Parser.next_is_dot) { p.import_property() }
+    else if p.tok == .KwSuper { p.super_expression() }
+    else {
+        let first = p.primary()
+        p.member_rest(start, first, true)
+    }
+    p.call_rest(start, e)
+}
+
+/// Parses `import.meta`, `import.defer` or `import.source`.
+priv fn Parser.import_property(mut p: Parser) -> Node {
+    let start = p.here()
+    p.next()
+    p.next()
+    let phase = p.tok == .KwDefer || p.tok == .KwSource
+    if phase && p.lx.has_escape() { p.error(1260) }
+    let meta = p.tok == .Identifier && p.lx.value() == "meta"
+    p.word()
+    if meta { p.import_meta = true }
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.super_expression(mut p: Parser) -> Node {
+    let start = p.here()
+    let e = p.literal()
+    let from = p.here()
+    let open = p.lx.st.start
+    if p.tok == .LessThan && p.type_arguments_in_expression() {
+        if p.starts_template() {
+            p.error(1034)
+            return p.tagged_template(start, false)
+        }
+        p.error_at(from, p.here(), 2754)
+        e = Node { inner_end: from, part: Span { start: open, end: p.here() }, ..p.finish(start, .Instantiation) }
+    }
+    if p.tok == .OpenParen || p.tok == .Dot || p.tok == .OpenBracket { return e }
+    p.error(1034)
+    p.right_of_dot(true, true, true)
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.starts_template(p: Parser) -> bool { p.tok == .NoSubstitutionTemplateLiteral || p.tok == .TemplateHead }
+
+/// Parses `<..>` if that makes more sense than comparisons.
+priv fn Parser.type_arguments_in_expression(mut p: Parser) -> bool {
+    if p.js || (p.tok != .LessThan && p.tok != .LessThanLessThan) { return false }
+    let m = p.mark()
+    p.tok = p.lx.rescan_less_than()
+    p.next()
+    p.comma_list(.TypeArguments, PLAIN)
+    p.tok = p.lx.rescan_greater_than()
+    if p.tok == .GreaterThan {
+        p.next()
+        if p.can_follow_type_arguments() { return true }
+    }
+    p.rewind(m)
+    false
+}
+
+priv fn Parser.can_follow_type_arguments(mut p: Parser) -> bool {
+    match p.tok {
+        .OpenParen | .NoSubstitutionTemplateLiteral | .TemplateHead => true,
+        // `>` could be part of a `>>`, and `+` and `-` are unary here.
+        .LessThan | .GreaterThan | .Plus | .Minus => false,
+        _ => p.new_line() || p.is_binary_operator() || !p.starts_expression(),
+    }
+}
+
+/// Parses property and element accesses, templates, `!` and type arguments after `first`.
+/// `optional` is false after `new`, where `?.` isn't allowed.
+priv fn Parser.member_rest(mut p: Parser, start: u64, first: Node, optional: bool) -> Node {
+    let e = first
+    while true {
+        let question = optional && p.tok == .QuestionDot && p.look(Parser.next_continues_optional_chain)
+        if question { p.next() }
+        let named = if question { p.tok.is_word() } else { p.eat(.Dot) }
+        if named {
+            e = p.property_access(start, e, question)
+            continue
+        }
+        // Decorators leave `[` for a computed name after them.
+        if (question || !p.has(DECORATOR)) && p.eat(.OpenBracket) {
+            if p.tok == .CloseBracket { p.error_before(1011) } else { p.expression_with_in() }
+            p.expect(.CloseBracket)
+            e = Node { chain: question || e.continues_chain(), ..p.finish(start, .LeftHandSide) }
+            continue
+        }
+        if p.starts_template() {
+            e = p.tagged_template(start, question || e.chain)
+            continue
+        }
+        if question { return e }
+        if p.tok == .Exclamation && !p.new_line() { p.ts_only(start, 8013, "Non-null assertions can only be used") }
+        if p.tok == .Exclamation && !p.new_line() {
+            p.next()
+            e = Node { inner_chain: e.continues_chain(), ..p.finish(start, .NonNull) }
+            continue
+        }
+        let from = p.lx.st.start
+        if !p.type_arguments_in_expression() { return e }
+        e = Node { inner_end: e.end, inner_chain: e.continues_chain(), part: Span { start: from, end: p.here() }, ..p.finish(start, .Instantiation) }
+    }
+    e
+}
+
+priv fn Parser.next_continues_optional_chain(mut p: Parser) -> bool { p.next().is_word() || p.tok == .OpenBracket || p.starts_template() }
+
+priv fn Parser.property_access(mut p: Parser, start: u64, e: Node, question: bool) -> Node {
+    let name = p.right_of_dot(true, true, true)
+    let chain = question || e.continues_chain()
+    if chain && name.op == .PrivateIdentifier {
+        let from = tsbl.scan.skip_trivia(p.lx.src, name.start)
+        p.error_at(from, name.end, 18030)
+    }
+    if e.shape == .Instantiation { p.error_at(e.part.start, e.part.end, 1477) }
+    Node { chain, ..p.finish(start, .LeftHandSide) }
+}
+
+priv fn Parser.call_rest(mut p: Parser, start: u64, first: Node) -> Node {
+    let e = first
+    while true {
+        e = p.member_rest(start, e, true)
+        let question = p.eat(.QuestionDot)
+        let typed = question && p.type_arguments_in_expression()
+        if question && p.starts_template() {
+            e = p.tagged_template(start, true)
+            continue
+        }
+        if !typed && p.tok != .OpenParen {
+            if !question { return e }
+            p.error(1003)
+            return Node { chain: true, ..p.finish(start, .LeftHandSide) }
+        }
+        let chain = question || e.continues_chain() || (e.shape == .Instantiation && e.inner_chain)
+        p.arguments()
+        e = Node { chain, ..p.finish(start, .LeftHandSide) }
+    }
+    e
+}
+
+priv fn Parser.arguments(mut p: Parser) {
+    p.expect(.OpenParen)
+    p.comma_list(.Arguments, PLAIN)
+    let _ = p.expect(.CloseParen)
+}
+
+priv fn Parser.tagged_template(mut p: Parser, start: u64, chain: bool) -> Node {
+    let from = p.here()
+    if p.tok == .NoSubstitutionTemplateLiteral {
+        p.tok = p.lx.rescan_template(true)
+        p.next()
+    } else { p.template(true, Parser.expression_with_in) }
+    Node { chain, part: Span { start: from, end: p.here() }, ..p.finish(start, .TaggedTemplate) }
+}
+
+/// Parses a template with substitutions, each parsed by `part`. Bad escapes are fine if it's tagged.
+priv fn Parser.template(mut p: Parser, tagged: bool, part: (mut Parser) -> Node) {
+    if !tagged && p.lx.has_invalid_escape() { p.tok = p.lx.rescan_template(false) }
+    p.next()
+    while true {
+        part(mut p)
+        if p.tok != .CloseBrace {
+            p.expected(.CloseBrace)
+            return
+        }
+        p.tok = p.lx.rescan_template(tagged)
+        let more = p.tok == .TemplateMiddle
+        p.next()
+        if !more { return }
+    }
+}
+
+// Primary expressions
+
+priv fn Parser.primary(mut p: Parser) -> Node {
+    let start = p.here()
+    match p.tok {
+        .NoSubstitutionTemplateLiteral => {
+            if p.lx.has_invalid_escape() { p.tok = p.lx.rescan_template(false) }
+            return p.literal()
+        }
+        .NumericLiteral | .BigIntLiteral | .StringLiteral | .KwThis | .KwSuper | .KwNull | .KwTrue | .KwFalse
+            | .PrivateIdentifier => { return p.literal() }
+        .OpenParen => {
+            p.next()
+            p.expression_with_in()
+            p.expect(.CloseParen)
+            return p.finish(start, .LeftHandSide)
+        }
+        .OpenBracket => {
+            p.bracketed(.ArrayLiteral, PLAIN, .OpenBracket, .CloseBracket)
+            return p.finish(start, .LeftHandSide)
+        }
+        .OpenBrace => {
+            p.bracketed(.ObjectLiteral, PLAIN, .OpenBrace, .CloseBrace)
+            return p.finish(start, .LeftHandSide)
+        }
+        .KwAsync => { if p.look(Parser.next_is_function_on_line) { return p.function_expression() } }
+        .KwFunction => { return p.function_expression() }
+        .KwClass => { return p.class_like(start, NO_MODIFIERS) }
+        .At => {
+            let mods = p.modifiers(true, false, false)
+            if p.tok == .KwClass { return p.class_like(start, mods) }
+            p.error_before(1109)
+            return p.missing()
+        }
+        .KwNew => { return p.new_expression() }
+        .Slash | .SlashEquals => {
+            p.regexes.push(p.lx.st.start)
+            p.tok = p.lx.rescan_slash()
+            return p.literal()
+        }
+        .TemplateHead => {
+            p.template(false, Parser.expression_with_in)
+            return p.finish(start, .LeftHandSide)
+        }
+        _ => {}
+    }
+    if p.track_sites && p.is_identifier() { p.sites.push(Site { start: p.lx.st.start, kind: .Reference }) }
+    p.identifier_if(p.is_identifier(), 1109, 0)
+}
+
+priv fn Parser.function_expression(mut p: Parser) -> Node {
+    let start = p.here()
+    let saved = p.ctx
+    p.set(DECORATOR, false)
+    let mods = p.modifiers(false, false, false)
+    p.expect(.KwFunction)
+    let flags = signature_flags(p.eat(.Asterisk), mods.is_async)
+    p.optional_binding_identifier()
+    p.type_parameters()
+    p.parameters(flags)
+    p.return_type(false)
+    p.body(flags, 0)
+    p.ctx = saved
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.new_expression(mut p: Parser) -> Node {
+    let start = p.here()
+    p.next()
+    if p.eat(.Dot) {
+        p.word()
+        return p.finish(start, .LeftHandSide)
+    }
+    let from = p.here()
+    let first = p.primary()
+    let e = p.member_rest(from, first, false)
+    if p.tok == .QuestionDot {
+        let end = if e.shape == .Instantiation { e.inner_end } else { e.end }
+        let text = new_chain_message(p.source(e.start, end))
+        p.error_with(1209, text)
+    }
+    if p.tok == .OpenParen { p.arguments() }
+    p.finish(start, .LeftHandSide)
+}
+
+priv fn Parser.object_member(mut p: Parser) {
+    if p.eat(.DotDotDot) {
+        p.assignment()
+        return
+    }
+    let start = p.here()
+    let mods = p.modifiers(true, false, false)
+    if p.contextual_modifier(.KwGet) || p.contextual_modifier(.KwSet) {
+        p.accessor(0)
+        return
+    }
+    let generator = p.eat(.Asterisk)
+    let short = p.is_identifier()
+    p.property_name()
+    if !p.eat(.Question) { p.eat(.Exclamation) }
+    if generator || p.tok == .OpenParen || p.tok == .LessThan {
+        p.method_rest(signature_flags(generator, mods.is_async), 0, start)
+        return
+    }
+    if short && p.tok != .Colon {
+        // `{ a = 1 }` is only valid as a pattern.
+        p.within(NO_IN, false, Parser.initializer)
+        return
+    }
+    p.expect(.Colon)
+    let _ = p.within(NO_IN, false, Parser.assignment)
+}
+
+// JSX
+
+/// Parses an element or fragment. `in_expression` is false for a child of another one. `alone` is
+/// for where it can't be followed by another element. `outer` is the tag around it, and `top` where
+/// a row of elements without a parent started.
+priv fn Parser.element(mut p: Parser, in_expression: bool, alone: bool, outer: Option<str>, top: Option<u64>) -> Element {
+    let start = p.here()
+    let first_token = p.lx.st.start
+    p.expect(.LessThan)
+    let out = if p.tok == .GreaterThan { p.fragment_rest(start, in_expression) } else { p.element_rest(start, in_expression, outer) }
+    if in_expression { p.elements.push(tsbl.scan.Element { start: first_token, end: out.node.end }) }
+    if alone || !in_expression || p.tok != .LessThan { return out }
+    let from = if top is .Some(t) { t } else { start }
+    let next = p.element(true, false, .None, .Some(from)).node
+    let first = tsbl.scan.skip_trivia(p.lx.src, from)
+    p.error_at(first, next.end, 2657)
+    out.node = Node { op: .Comma, ..p.finish(start, .Binary) }
+    out
+}
+
+priv fn Parser.after_tag(mut p: Parser, in_expression: bool) {
+    if in_expression { let _ = p.next() } else { p.tok = p.lx.scan_jsx() }
+}
+
+priv fn Parser.fragment_rest(mut p: Parser, start: u64, in_expression: bool) -> Element {
+    p.tok = p.lx.scan_jsx()
+    let end = p.here()
+    if p.children(.None) is .EndOfFile { p.error_at(start, end, 17014) }
+    p.expect(.LessThanSlash)
+    if p.expect_here(.GreaterThan, 17015) { p.after_tag(in_expression) }
+    Element { node: p.finish(start, .LeftHandSide), stray: .None }
+}
+
+priv fn Parser.element_rest(mut p: Parser, start: u64, in_expression: bool, outer: Option<str>) -> Element {
+    let tag = p.tag_name()
+    if !p.js { p.type_arguments() }
+    p.list(.JsxAttributes)
+    if p.tok != .GreaterThan {
+        p.expect(.Slash)
+        if p.expect_here(.GreaterThan, 0) { p.after_tag(in_expression) }
+        return Element { node: p.finish(start, .LeftHandSide), stray: .None }
+    }
+    p.tok = p.lx.scan_jsx()
+    let unclosed = unclosed_message(p.source(tag.start, tag.end))
+    match p.children(.Some(tag.name.clone())) {
+        // A child without a closing tag took the one of this element. The child reported it.
+        .Closed => { return Element { node: p.finish(start, .LeftHandSide), stray: .None } }
+        .EndOfFile => {
+            let from = std.num.min(tsbl.scan.skip_trivia(p.lx.src, tag.start), tag.end)
+            p.lx.error(from, tag.end, 17008, unclosed)
+        }
+        .ClosingTag => {}
+    }
+    p.expect(.LessThanSlash)
+    let closing = p.tag_name()
+    let same = closing.name == tag.name
+    if p.expect_here(.GreaterThan, 0) { p.after_tag(in_expression || !same) }
+    if same { return Element { node: p.finish(start, .LeftHandSide), stray: .None } }
+    let takes_outer = if outer is .Some(name) { name == closing.name } else { false }
+    if takes_outer { p.lx.error(tag.start, tag.end, 17008, unclosed) }
+    else {
+        let mismatch = mismatch_message(p.source(tag.start, tag.end))
+        p.lx.error(closing.start, closing.end, 17002, mismatch)
+    }
+    Element { node: p.finish(start, .LeftHandSide), stray: .Some(closing.name) }
+}
+
+/// Parses what's between the tags of the element `tag`, or of a fragment.
+priv fn Parser.children(mut p: Parser, tag: Option<str>) -> ChildrenEnd {
+    let saved = p.lists
+    p.lists = p.lists | List.JsxChildren.bit()
+    let end = p.children_worker(tag)
+    p.lists = saved
+    end
+}
+
+priv fn Parser.children_worker(mut p: Parser, tag: Option<str>) -> ChildrenEnd {
+    while true {
+        // `p.tok` stays as it is, as it does upstream.
+        match p.lx.rescan_jsx() {
+            .EndOfFile => { return .EndOfFile }
+            .JsxText | .JsxTextAllWhiteSpaces => { p.tok = p.lx.scan_jsx() }
+            .OpenBrace => { if !p.jsx_expression(false) { return .ClosingTag } }
+            .LessThan => {
+                let child = p.element(false, false, tag, .None)
+                if tag is .Some(name) { if child.stray is .Some(stray) { if stray == name { return .Closed } } }
+            }
+            _ => { return .ClosingTag }
+        }
+    }
+    .ClosingTag
+}
+
+priv fn Parser.jsx_expression(mut p: Parser, in_expression: bool) -> bool {
+    if !p.expect(.OpenBrace) { return false }
+    if p.tok != .CloseBrace {
+        if !in_expression { p.eat(.DotDotDot) }
+        p.expression()
+    }
+    if p.expect_here(.CloseBrace, 0) { p.after_tag(in_expression) }
+    true
+}
+
+/// Parses `a`, `a-b`, `a:b` or `a.b.c`.
+priv fn Parser.tag_name(mut p: Parser) -> Tag {
+    let start = p.here()
+    if p.track_sites && p.tok.is_word() { p.sites.push(Site { start: p.lx.st.start, kind: .Reference }) }
+    let first = p.jsx_name()
+    let name = p.name(first)
+    if p.eat(.Colon) {
+        let second = p.jsx_name()
+        let right = p.name(second)
+        return Tag { start, end: p.here(), name: "$name:$right" }
+    }
+    // If the name is missing, it's after what was skipped.
+    if p.tok != .Dot { return Tag { start: first.start, end: first.end, name } }
+    while p.eat(.Dot) {
+        let part = p.right_of_dot(true, false, false)
+        let right = p.name(part)
+        name = "$name.$right"
+    }
+    Tag { start, end: p.here(), name }
+}
+
+priv fn Parser.jsx_name(mut p: Parser) -> Node {
+    p.tok = p.lx.extend_jsx_name()
+    if p.tok != .PrivateIdentifier { return p.word_without_escapes() }
+    p.error(1003)
+    let _ = p.next()
+    p.missing()
+}
+
+priv fn Parser.jsx_attribute(mut p: Parser) {
+    if p.eat(.OpenBrace) {
+        p.expect(.DotDotDot)
+        p.expression()
+        p.expect(.CloseBrace)
+        return
+    }
+    p.jsx_name()
+    if p.eat(.Colon) { p.jsx_name() }
+    if p.tok != .Equals { return }
+    p.tok = p.lx.scan_jsx_value()
+    match p.tok {
+        .StringLiteral => { let _ = p.next() }
+        .OpenBrace => { let _ = p.jsx_expression(true) }
+        .LessThan => { let _ = p.element(true, true, .None, .None) }
+        _ => { p.error(1145) }
+    }
+}
+
+// Directives
+
+/// Checks the `/// <reference .. />` comments at the start of the file.
+priv fn Parser.reference_directives(mut p: Parser) {
+    for c in tsbl.scan.leading_line_comments(p.lx.src) {
+        if p.lx.src[c.0..c.1].starts_with("///") { p.reference_directive(c.0, c.1) }
+    }
+}
+
+priv fn skip_blanks(s: str, pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t') { i = i + 1 }
+    i
+}
+
+/// The end of a tag or attribute name.
+priv fn attribute_end(s: str, pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end {
+        let c = s.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '-' { break }
+        i = i + 1
+    }
+    i
+}
+
+priv fn Parser.reference_directive(mut p: Parser, start: u64, end: u64) {
+    let s = p.lx.src
+    let i = skip_blanks(s, start + 3, end)
+    if i >= end || s.byte(i) != '<' { return }
+    let tag = attribute_end(s, i + 1, end)
+    if s[i + 1..tag].lower() != "reference" { return }
+    i = tag
+    let ignored = false
+    let types = false
+    let known = false
+    let mode = Span { start: 0, end: 0 }
+    while true {
+        i = skip_blanks(s, i, end)
+        let name_end = attribute_end(s, i, end)
+        if name_end == i { break }
+        let name = s[i..name_end].lower()
+        i = skip_blanks(s, name_end, end)
+        if i >= end || s.byte(i) != '=' { break }
+        i = skip_blanks(s, i + 1, end)
+        if i >= end || (s.byte(i) != '"' && s.byte(i) != '\'') { break }
+        let close = i + 1
+        while close < end && s.byte(close) != s.byte(i) { close = close + 1 }
+        if close >= end { break }
+        match name {
+            "no-default-lib" => { ignored = s[i + 1..close] == "true" }
+            "types" => { types = true }
+            "lib" | "path" => { known = true }
+            "resolution-mode" => { mode = Span { start: i + 1, end: close } }
+            _ => {}
+        }
+        i = close + 1
+    }
+    if ignored { return }
+    if !types {
+        if !known { p.error_at(start, end, 1084) }
+        return
+    }
+    if mode.start == 0 { return }
+    let value = s[mode.start..mode.end]
+    if value != "import" && value != "require" { p.error_at(mode.start, mode.end, 1453) }
+}
+
+/// The errors as `start code message` lines.
+priv fn report(source: str, jsx: bool) -> str {
+    let out = ""
+    for e in check_source(source, jsx) { out.push("${e.start} ${e.code} ${e.message}\n") }
+    out
+}
+
+/// Whether `source` is valid as `.ts`.
+priv fn valid(source: str) -> bool { check_source(source, false).is_empty() }
+
+test "valid code has no errors" {
+    assert valid("")
+    assert valid("#!/usr/bin/env node\nlet a = 1")
+    assert valid("a\n++b\nlet x = y\n(z)")
+    assert valid("a = b ? (c) : d => e; f = g ? (h): i => j : k")
+    assert valid("let a = <T,>(x: T): x is T => true, b = async x => await x, c = async <T>(y: T) => y")
+    assert valid("f<A<B<C>>>(1); g < h > i; a >>>= b >> c; x as any as T<U>")
+    assert valid("type A<T> = T extends [infer U extends string, ...infer R] ? { readonly [K in keyof T as `x$${U}`]?: R } : never")
+    assert valid("class A<const T> extends B<T> implements C { static { } static async *[x]<U>(this: A<T>, @d a?: U) { } #p = 1; get = 2; declare y: T; accessor z }")
+    assert valid("abstract class A { abstract f(): void; constructor(private x = 1); static; async\n b() {} }")
+    assert valid("import type A, { type B as C } from 'a'; import d = require('d'); export * as e from 'e' with { type: 'json' }")
+    assert valid("declare module 'a' { export default function (): void } declare global { } namespace A.B.C { } export as namespace D")
+    assert valid("for (const a of b) ; for await (x of y) ; for (let in a) ; for (var i = 0, j; ; ) break; l: while (1) continue l")
+    assert valid("using a = b; await using c = d; using[e]; let async, of, type, as; type\nT = 1")
+    assert valid("let r = a / b / c, s = /[/]\\//g, t = `$${`$${1}`}` + x!.y?.[z]?.(...w) ** 2")
+    assert valid("function f(x: unknown): asserts x is string; let g: new () => void, h: abstract new <T>(a: T) => typeof import('x')")
+}
+
+test "missing tokens" {
+    assert report("let a = (1;", false) == "10 1005 ')' expected.\n"
+    assert report("f(a b)", false) == "4 1005 ',' expected.\n"
+    assert report("let a = [1, 2", false) == "13 1005 ']' expected.\n"
+    assert report("if (a { }", false) == "6 1005 ')' expected.\n"
+    assert report("a ? b;", false) == "5 1005 ':' expected.\n"
+    assert report("let x = { a: 1; b: 2 }", false) == "14 1005 ',' expected.\n"
+    assert report("class A { f(: number) { } }", false) == "12 1138 Parameter declaration expected.\n"
+    assert report("try { }", false) == "7 1472 'catch' or 'finally' expected.\n"
+    assert report("for (let i = 0; i < 1 { }", false) == "22 1005 ';' expected.\n25 1005 ')' expected.\n"
+    assert report("do { } while a", false) == "13 1005 '(' expected.\n14 1005 ')' expected.\n"
+    assert report("a => { b", false) == "8 1005 '}' expected.\n"
+    assert report("enum A { b c }", false) == "11 1357 An enum member name must be followed by a ',', '=', or '}'.\n"
+    assert report("interface A { b: C", false) == "18 1005 '}' expected.\n"
+    assert report("let a = b c", false) == "10 1005 ',' expected.\n"
+    assert report("import { a from \"b\"", false) == "11 1005 ',' expected.\n"
+}
+
+test "missing expressions, types and names" {
+    assert report("a = b + ;", false) == "8 1109 Expression expected.\n"
+    assert report("let a: = 1", false) == "7 1110 Type expected.\n"
+    assert report("a.\nb c", false) == "2 1003 Identifier expected.\n3 1434 Unexpected keyword or identifier.\n"
+    assert report("a[]", false) == "2 1011 An element access expression should take an argument.\n"
+    assert report("let class = 1", false) == "0 1440 Variable declaration not allowed at this location.\n10 1005 '{' expected.\n"
+    assert report("function f(if) { }", false) == "11 1390 'if' is not allowed as a parameter name.\n13 1005 '(' expected.\n"
+    assert report("f(1,,2)", false) == "4 1135 Argument expression expected.\n"
+    assert report("x = ;", false) == "4 1109 Expression expected.\n"
+    assert report("return = 1", false) == "7 1109 Expression expected.\n"
+    assert report("let [a = ] = b", false) == "9 1109 Expression expected.\n"
+    assert report("type A = | ", false) == "10 1110 Type expected.\n"
+    assert report("let a: B<> = 1", false) == ""
+    assert report("new A.", false) == "6 1003 Identifier expected.\n"
+    assert report("class { }", false) == ""
+    assert report("a?.", false) == "3 1003 Identifier expected.\n"
+    assert report("({ a: })", false) == "6 1109 Expression expected.\n"
+    assert report("for (a of ) { }", false) == "10 1109 Expression expected.\n"
+}
+
+test "unexpected tokens" {
+    assert report("}", false) == "0 1128 Declaration or statement expected.\n"
+    assert report("a; ) b", false) == "3 1128 Declaration or statement expected.\n"
+    assert report("class A { } }", false) == "12 1128 Declaration or statement expected.\n"
+    assert report("switch (a) { b }", false) == "13 1130 'case' or 'default' expected.\n15 1128 Declaration or statement expected.\n"
+    assert report("function f() { ] }", false) == "15 1128 Declaration or statement expected.\n"
+    assert report("class A { 1 + 1 }", false) == "12 1005 ';' expected.\n16 1128 Declaration or statement expected.\n"
+    assert report("a >>>>= b", false) == "5 1109 Expression expected.\n"
+    assert report("else { }", false) == "0 1128 Declaration or statement expected.\n"
+    assert report("case 1:", false) == "0 1128 Declaration or statement expected.\n6 1005 ';' expected.\n"
+    assert report("catch { }", false) == "0 1005 'try' expected.\n"
+    assert report("export let = 1; @", false) == "11 1134 Variable declaration expected.\n13 1134 Variable declaration expected.\n17 1109 Expression expected.\n"
+}
+
+test "misspelled keywords" {
+    assert report("functoin f() { }", false) == "0 1435 Unknown keyword or identifier. Did you mean 'function'?\n13 1005 ';' expected.\n"
+    assert report("cosnt a = 1", false) == "0 1435 Unknown keyword or identifier. Did you mean 'const'?\n"
+    assert report("interfaces A { }", false) == "0 1435 Unknown keyword or identifier. Did you mean 'interface'?\n11 1434 Unexpected keyword or identifier.\n"
+    assert report("class A { constructr x() { } }", false) == "10 1435 Unknown keyword or identifier. Did you mean 'constructor'?\n"
+    assert report("typeA = 1; type A", false) == "17 1005 '=' expected.\n"
+    assert report("declre let a", false) == "0 1435 Unknown keyword or identifier. Did you mean 'declare'?\n"
+    assert report("static a: b", false) == "0 1128 Declaration or statement expected.\n"
+}
+
+test "invalid operators" {
+    assert report("-a ** b", false) == "0 17006 An unary expression with the '-' operator is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses.\n"
+    assert report("a ?? b || c", false) == ""
+    assert report("a || b ?? c", false) == ""
+    assert report("await a ** b", false) == "0 17006 An unary expression with the 'await' operator is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses.\n"
+    assert report("let a = <T>b ** c", false) == "8 17007 A type assertion expression is not allowed in the left-hand side of an exponentiation expression. Consider enclosing the expression in parentheses.\n"
+    assert report("a?.b`c`", false) == ""
+    assert report("super", false) == "5 1034 'super' must be followed by an argument list or member access.\n"
+    assert report("super?.a", false) == "5 1034 'super' must be followed by an argument list or member access.\n"
+    assert report("new a?.b()", false) == "5 1209 Invalid optional chain from new expression. Did you mean to call 'a()'?\n"
+    assert report("a++ ++", false) == "4 1005 ';' expected.\n6 1109 Expression expected.\n"
+}
+
+test "invalid declarations" {
+    assert report("import a, b from \"c\"", false) == "10 1005 '{' expected.\n12 1005 ';' expected.\n"
+    assert report("import type a, { b } from \"c\"", false) == ""
+    assert report("export { a as b c }", false) == "16 1005 ',' expected.\n"
+    assert report("let x, ;", false) == ""
+    assert report("class A extends B, C { }", false) == ""
+    assert report("class A extends B extends C { }", false) == ""
+    assert report("class A { get a: b }", false) == "15 1005 '(' expected.\n"
+    assert report("export default let a", false) == "19 1005 ';' expected.\n"
+    assert report("let a!: b = 1; const", false) == ""
+    assert report("using { a } = b", false) == ""
+    assert report("abstract abstract class A { }", false) == ""
+    assert report("function* f { }", false) == "12 1005 '(' expected.\n"
+}
+
+test "top-level await" {
+    assert report("a();await \nb(import.meta1);?", false) == "27 1128 Declaration or statement expected.\n"
+    assert report("a();await \nb(import.meta);?", false) == "26 1109 Expression expected.\n27 1109 Expression expected.\n"
+    assert report("await;b();?;export {}", false) == "5 1109 Expression expected.\n10 1128 Declaration or statement expected.\n"
+    assert report("await a; export {}; await ;", false) == "26 1109 Expression expected.\n"
+    assert report("async () => { await }", false) == "20 1109 Expression expected.\n"
+    assert report("function f() { await a }; export {}", false) == ""
+}
+
+test "malformed literals" {
+    assert report("let a = 'b", false) == "10 1002 Unterminated string literal.\n"
+    assert report("let a = 'b\nc'", false) == "10 1002 Unterminated string literal.\n11 1434 Unexpected keyword or identifier.\n13 1002 Unterminated string literal.\n"
+    assert report("let a = `b", false) == "10 1160 Unterminated template literal.\n"
+    assert report("let a = `b$${c", false) == "13 1005 '}' expected.\n"
+    assert report("let a = \"\\x1\"", false) == "12 1125 Hexadecimal digit expected.\n"
+    assert report("let a = \"\\u{110000}\"", false) == "12 1198 An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive.\n"
+    assert report("let a = \"\\u12\"", false) == "13 1125 Hexadecimal digit expected.\n"
+    assert report("let a = 1_", false) == "9 6188 Numeric separators are not allowed here.\n"
+    assert report("let a = 1__0", false) == "10 6189 Multiple consecutive numeric separators are not permitted.\n"
+    assert report("let a = 0x", false) == "10 1125 Hexadecimal digit expected.\n"
+    assert report("let a = 0b2", false) == "10 1177 Binary digit expected.\n"
+    assert report("let a = 1e", false) == "10 1124 Digit expected.\n"
+    assert report("let a = 3in b", false) == "9 1351 An identifier or keyword cannot immediately follow a numeric literal.\n"
+    assert report("let a = 1n.5", false) == "10 1005 ',' expected.\n"
+    assert report("let a = 1.5n", false) == "8 1353 A bigint literal must be an integer.\n"
+    assert report("let a = 0_1", false) == "9 6188 Numeric separators are not allowed here.\n"
+    assert report("let a = 01n", false) == "8 1121 Octal literals are not allowed. Use the syntax '0o1'.\n10 1005 ',' expected.\n"
+    assert report("/* a", false) == "4 1010 '*/' expected.\n"
+    assert report("let a = /b", false) == "8 1161 Unterminated regular expression literal.\n"
+    assert report("a # b", false) == "0 1434 Unexpected keyword or identifier.\n2 1127 Invalid character.\n4 1005 ';' expected.\n"
+    assert report("a \\ b", false) == "2 1127 Invalid character.\n"
+    assert report("let #a = 1", false) == "0 1440 Variable declaration not allowed at this location.\n"
+    assert report("<<<<<<< a\nb\n=======\nc\n>>>>>>> d", false) == "0 1185 Merge conflict marker encountered.\n12 1185 Merge conflict marker encountered.\n22 1185 Merge conflict marker encountered.\n"
+}
+
+test "reference directives" {
+    assert report("/// <reference pat=\"a\" />\na", false) == "0 1084 Invalid 'reference' directive syntax.\n"
+    assert report("/// <reference path=\"a\" />\na", false) == ""
+    assert report("a\n/// <reference />", false) == ""
+    assert report("/// <reference lib=\"\" />", false) == ""
+}
+
+test "JSX" {
+    assert report("let a = <div>", true) == "9 17008 JSX element 'div' has no corresponding closing tag.\n13 1005 '</' expected.\n"
+    assert report("let a = <div></span>", true) == "15 17002 Expected corresponding JSX closing tag for 'div'.\n"
+    assert report("let a = <a.b></a.c>", true) == "15 17002 Expected corresponding JSX closing tag for 'a.b'.\n"
+    assert report("let a = <></b>", true) == "12 17015 Expected corresponding closing tag for JSX fragment.\n13 1005 ',' expected.\n14 1109 Expression expected.\n"
+    assert report("let a = <>", true) == "7 17014 JSX fragment has no corresponding closing tag.\n10 1005 '</' expected.\n"
+    assert report("let a = <a /><b />", true) == "8 2657 JSX expressions must have one parent element.\n"
+    assert report("let a = <a b=c />", true) == "13 1145 '{' or JSX element expected.\n"
+    assert report("let a = <a b={} />", true) == ""
+    assert report("let a = <a>{...}</a>", true) == "15 1109 Expression expected.\n"
+    assert report("let a = <a>></a>", true) == "11 1382 Unexpected token. Did you mean `{'>'}` or `&gt;`?\n"
+    assert report("let a = <a>}</a>", true) == "11 1381 Unexpected token. Did you mean `{'}'}` or `&rbrace;`?\n"
+    assert report("let a = <a {b} />", true) == "12 1005 '...' expected.\n"
+    assert report("let a = <a:b:c />", true) == "12 1003 Identifier expected.\n"
+    assert report("let a = <a:b.c />", true) == "12 1003 Identifier expected.\n"
+    assert report("let a = <", true) == "8 1109 Expression expected.\n9 1109 Expression expected.\n"
+    assert report("let a = <a><b></a>", true) == "12 17008 JSX element 'b' has no corresponding closing tag.\n"
+    assert report("let a = <T>(b) => b", true) == "9 17008 JSX element 'T' has no corresponding closing tag.\n16 1382 Unexpected token. Did you mean `{'>'}` or `&gt;`?\n19 1005 '</' expected.\n"
+    assert report("let a = <a b=\"c", true) == "15 1002 Unterminated string literal.\n"
+    assert report("let a = <a>{b c}</a>", true) == "14 1005 '}' expected.\n15 1381 Unexpected token. Did you mean `{'}'}` or `&rbrace;`?\n"
+}
+
+test "JavaScript files have no type arguments" {
+    assert check_file("a<b>(c)", "a.js").is_empty()
+    assert check_file("~< <", "a.js")[1].code == 1109
+    assert check_file("~< <", "a.tsx")[1].code == 1005
+    assert check_file("let a = <b />", "a.jsx").is_empty()
+    assert !check_file("let a = <b />", "a.mts").is_empty()
+    assert check_file("{ \"a\": 1 }", "a.json").is_empty()
+    assert check_file_regexes("/(/", "a.ts").len() == 1
+}
+
+test "some extensions make a file a module" {
+    assert check_file("a;\nawait", "a.ts").is_empty()
+    assert check_file("a;\nawait", "a.mts").len() == 1
+    assert check_file("a;\nawait", "a.cjs").len() == 1
+    assert check_file("export { }\nawait", "a.ts").len() == 1
+    assert check_file("export { }\nawait", "a.d.ts").is_empty()
+}
+
+test "files without a known extension" {
+    let clean = "let a = <b>{c}</b>"
+    assert check(clean, tsbl.scan.scan(clean)).is_empty()
+    let cast = "let a = <b>c"
+    assert check(cast, tsbl.scan.scan(cast)).is_empty()
+    let broken = "let a = <b><c></b>"
+    let errors = check(broken, tsbl.scan.scan(broken))
+    assert errors.len() == 1
+    assert errors[0].code == 17008
+}
+
+test "regular expressions are checked in valid files only" {
+    let bad = "let a = /(/"
+    assert check_source(bad, false).is_empty()
+    let errors = check(bad, tsbl.scan.scan(bad))
+    assert errors.len() == 1
+    assert errors[0].code == 1005
+    assert check_regexes("let a = /(/, = 1", false).is_empty()
+    assert check_regexes("a / (b) / c", false).is_empty()
+}
+
+test "missing initializer" {
+    let source = "let x: number = ;"
+    let errors = check(source, tsbl.scan.scan(source))
+    assert errors.len() == 1
+    assert errors[0].code == 1109
+    assert errors[0].start == 16
+}
+
+test "missing function brace" {
+    let source = "function f() { return /}/"
+    let errors = check(source, tsbl.scan.scan(source))
+    assert errors.len() == 1
+    assert errors[0].message == "'}' expected."
+}
+
+priv fn Parser.js_modifier(mut p: Parser, k: tsbl.scan.Kind, start: u64) {
+    if k == .KwDeclare { p.ts_only(start, 8009, "The 'declare' modifier can only be used") }
+    if k == .KwAbstract { p.ts_only(start, 8009, "The 'abstract' modifier can only be used") }
+    if k == .KwPublic { p.ts_only(start, 8009, "The 'public' modifier can only be used") }
+    if k == .KwProtected { p.ts_only(start, 8009, "The 'protected' modifier can only be used") }
+    if k == .KwPrivate { p.ts_only(start, 8009, "The 'private' modifier can only be used") }
+    if k == .KwReadonly { p.ts_only(start, 8009, "The 'readonly' modifier can only be used") }
+    if k == .KwOverride { p.ts_only(start, 8009, "The 'override' modifier can only be used") }
+}
+
+test "parameter checks stop at nested function bodies" {
+    let (_, grammar) = file_diagnostics("async function f(a=await x,b=async()=>await y){}", "a.ts")
+    assert grammar.len() == 1
+    assert grammar[0].code == 2524
+    let (_, nested) = file_diagnostics("function* f({x=yield 1}){}", "b.ts")
+    assert nested.len() == 1
+    assert nested[0].code == 2523
+}
+
+
+/// Reparse only erroneous files to avoid retaining per-token metadata on
+/// ordinary compilations. Speculative parses roll their sites back in rewind.
+pub fn recover_semantics(source: str, path: str, mut diagnostics: Vec<tsbl.checker.Diagnostic>) {
+    let parser = Parser.for_path(source, path)
+    parser.track_sites = true
+    parser.source_file()
+    let names: Set<u64> = Set.new()
+    let references: Set<u64> = Set.new()
+    let parameters: Set<u64> = Set.new()
+    for site in parser.sites {
+        match site.kind {
+            .Name => { names.insert(site.start) },
+            .Reference => { references.insert(site.start) },
+            .Parameter => { parameters.insert(site.start) },
+        }
+    }
+    diagnostics.retain { d =>
+        match d.code {
+            2304 | 2552 | 2693 | 2503 => references.contains(d.start),
+            7006 => parameters.contains(d.start),
+            2300 | 7008 | 7010 | 1212 | 1213 => names.contains(d.start),
+            _ => true,
+        }
+    }
+}

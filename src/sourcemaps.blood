@@ -1,0 +1,996 @@
+/// Source Map v3 output, with the mappings that TypeScript 7.1.2 writes.
+///
+/// `generate_emitted` encodes the positions that the emitter recorded while it printed the file
+/// (`emit_mappings.blood`). They are exact, also after syntax errors.
+///
+/// `generate` only has the source and some JavaScript. It emits the source again on its own, and uses
+/// those positions if the text is the same. Other JavaScript goes through `replay`, which walks a print
+/// plan of the source (`sourcemaps_parse.blood`) and finds each token in the JavaScript. This happens
+/// when the emitter needed other files, for example to drop an import that only names a type or to
+/// inline an enum, or when the output was changed after it was printed.
+/// Mappings stop where an expected token is missing, until a token or a statement matches again. A
+/// gap in the map is better than a wrong position. Known gaps of `replay`:
+/// - Exported destructuring in a namespace, which is printed as separate assignments.
+/// - Computed names of enum members, which are printed twice.
+/// - Some parentheses that are kept or added when an assertion inside them is erased.
+/// - Some comments, mostly next to types and in files with several equal ones.
+/// - Most syntax errors, where only the statements that still match are mapped.
+///
+/// `names` is always empty, as in TypeScript.
+namespace tsbl.sourcemaps
+
+const BYTE_ORDER_MARK: str = "\u{FEFF}"
+
+/// The source file and the JavaScript file, both absolute or both relative to the same directory.
+pub struct Names {
+    pub path: str
+    pub dest: str
+    pub base: str = ""
+    pub source_root: str = ""
+    pub map_root: str = ""
+}
+
+/// The directory containing a published map may differ from the directory
+/// where we write it. Relative map roots start at the common source directory.
+priv fn Names.published(names: Names) -> str {
+    let root = names.map_root.replace("\\", "/")
+    if root.is_empty() { return names.dest.clone() }
+    let relative = std.path.relative(names.base, names.path)
+    let sub = std.path.parent(relative) ?? ""
+    let prefix = if sub.is_empty() || sub == "." { "" } else { "$sub/" }
+    let slash = if root.ends_with("/") { "" } else { "/" }
+    let path = "$root$slash$prefix${base_name(names.dest)}"
+    if root.contains("://") { return path }
+    if root.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(names.base, path))
+}
+
+pub fn Names.url(names: Names) -> str {
+    if names.map_root.is_empty() { return file_url(names.dest) }
+    let dest = names.published()
+    let path = if names.map_root.starts_with("/") || names.map_root.contains("://") { dest.clone() }
+        else { std.path.relative(std.path.parent(names.dest) ?? ".", dest) }
+    encode_url("$path.map")
+}
+
+/// The source map of `js`, which the emitter printed from `source` as `emitted`. If `js` was changed
+/// since then, this is the map that `generate` finds.
+pub fn generate_emitted(names: Names, source: str, js: str, emitted: tsbl.emit.Mapped, inline_sources: bool) -> str {
+    if js != emitted.text { return generate(names, source, js, inline_sources) }
+    if !source.starts_with(BYTE_ORDER_MARK) { return render(names, source, js, emitted.marks, inline_sources) }
+    let marks = emitted.marks.clone()
+    for m in mut marks { m.at = m.at.saturating_sub(BYTE_ORDER_MARK.len()) }
+    render(names, without_mark(source), js, marks, inline_sources)
+}
+/// Offsets in a map don't count a byte order mark.
+priv fn without_mark(source: str) -> str { source[if source.starts_with(BYTE_ORDER_MARK) { BYTE_ORDER_MARK.len() } else { 0 }..].clone() }
+
+/// The source map of `js`, which was compiled from `source`. `path` is the source file and `dest`
+/// the JavaScript file, both absolute or both relative to the same directory. `js` shouldn't have a
+/// `sourceMappingURL` comment yet, but one at its end does no harm.
+pub fn generate(names: Names, source: str, js: str, inline_sources: bool) -> str {
+    let src = without_mark(source)
+    render(names, src, js, marks_of(names.path, src, js), inline_sources)
+}
+
+priv fn render(names: Names, src: str, js: str, marks: Vec<tsbl.emit.Mark>, inline_sources: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(js.len() + 200)
+    let quote = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    out.push_str("{\"version\":3,\"file\":")
+    std.json.push_str_with(mut out, base_name(names.dest), quote)
+    let location = names.published()
+    let path = if !names.source_root.is_empty() {
+        let root = names.source_root.replace("\\", "/")
+        if !root.ends_with("/") { root.push("/") }
+        out.push_str(",\"sourceRoot\":")
+        std.json.push_str_with(mut out, root, quote)
+        std.path.relative(names.base, names.path)
+    } else if location.contains("://") { "file://${names.path}" }
+    else { source_name(names.path, location) }
+    out.push_str(",\"sources\":[")
+    std.json.push_str_with(mut out, path, quote)
+    out.push_str("],\"names\":[],\"mappings\":\"")
+    encode(mut out, src, js, marks)
+    out.push_str("\"")
+    if inline_sources {
+        out.push_str(",\"sourcesContent\":[")
+        std.json.push_str_with(mut out, src, quote)
+        out.push_str("]")
+    }
+    out.push_str("}")
+    out.to_str() ?? ""
+}
+
+/// Where the parts of `js` come from. The emitter's own output has exact positions. Other JavaScript,
+/// like a file whose imports need the rest of the program, is compared with the source.
+priv fn marks_of(path: str, src: str, js: str) -> Vec<tsbl.emit.Mark> {
+    let common = path.ends_with(".cts") || path.ends_with(".cjs")
+    for cjs in [common, !common] {
+        if cjs && !common && !js.contains("exports") && !js.contains("require(") { continue }
+        let tsbl.emit.Mapped { text, marks } = tsbl.emit.emit_mapped(path, src, cjs)
+        if js.starts_with(text) && (js.len() == text.len() || js[text.len()..].starts_with("//# sourceMappingURL=")) { return marks }
+    }
+    let marks: Vec<tsbl.emit.Mark> = []
+    for p in replay(src, js, path.ends_with(".tsx") || path.ends_with(".jsx")) { marks.push(tsbl.emit.Mark { out: p.0, indent: 0, at: p.1 }) }
+    marks
+}
+
+/// What follows `//# sourceMappingURL=` to embed `map` in the JavaScript.
+pub fn inline_url(map: str) -> str {
+    let data = std.bytes.of_str(map)
+    let code = Vec.filled<u8>(std.enc.base64_encoded_len(data.len(), .Standard), 0)
+    let _ = std.enc.base64_encode_into(data, .Standard, mut code)
+    "data:application/json;base64,${std.text.from_utf8(code) ?? ""}"
+}
+
+/// What follows `//# sourceMappingURL=` when the map is in `dest` plus `.map`.
+pub fn file_url(dest: str) -> str { encode_url("${base_name(dest)}.map") }
+priv fn encode_url(dest: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(dest.len() + 4)
+    for b in std.bytes.of_str(dest) {
+        let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if word || (b < 128 && ";/?:@&=+$$,#-_.!~*'()".contains(std.text.from_utf8([b]) ?? "")) { out.push_byte(b) }
+        else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn base_name(p: str) -> str {
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) != '/' && p.byte(i - 1) != '\\' { i -= 1 }
+    p[i..p.len()].clone()
+}
+priv fn source_name(path: str, dest: str) -> str {
+    if path.starts_with("/") != dest.starts_with("/") { return path.clone() }
+    std.path.relative(std.path.parent(dest) ?? ".", path)
+}
+
+// Replaying the printer.
+
+/// `o` is the end of the last token found in `js`. `seen` is the end of the last comment, or `o`.
+priv struct Replay {
+    src: view str,
+    js: view str,
+    nodes: Vec<Node>,
+    comments: Vec<(u64, u64)>,
+    /// Pairs of a position in `js` and one in `src`.
+    out: Vec<(u64, u64)>,
+    o: u64,
+    seen: u64,
+    next_comment: u64,
+    /// The source position after the last token or node.
+    near: u64,
+    /// Nothing matched since the last mismatch.
+    lost: bool,
+    /// The last node wasn't printed, so its comma isn't either.
+    skipped: bool,
+    /// Names of the enclosing namespaces.
+    spaces: Vec<str>,
+}
+
+priv fn replay(src: str, js: str, jsx: bool) -> Vec<(u64, u64)> {
+    let Plan { nodes, comments, parts } = parse(src, jsx)
+    let w = Replay { src, js, nodes, comments, out: [], o: 0, seen: 0, next_comment: 0, near: 0, lost: false, skipped: false, spaces: [] }
+    let first = tsbl.scan.skip_trivia(src, 0)
+    let j = advance(mut w, first)
+    if has(js, j, "\"use strict\";") && !has(src, first, "\"use strict\"") && !has(src, first, "'use strict'") { w.o = j + 13 }
+    for p in parts { step(mut w, p) }
+    let _ = advance(mut w, src.len())
+    std.mem.take(mut w.out)
+}
+
+priv fn has(s: str, i: u64, text: str) -> bool {
+    if i > s.len() || text.len() > s.len() - i { return false }
+    for k in 0..text.len() { if s.byte(i + k) != text.byte(k) { return false } }
+    true
+}
+priv fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+priv fn is_word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '#' || c == '\\' || c >= 128 }
+priv fn is_digit_byte(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn word_end(s: str, i: u64) -> u64 {
+    let e = i
+    while is_word_byte(byte_at(s, e)) { e += 1 }
+    e
+}
+/// Whether the token `text` is at `i`, and doesn't go on.
+priv fn has_token(s: str, i: u64, text: str) -> bool {
+    if text.is_empty() || !has(s, i, text) { return false }
+    !(is_word_byte(text.byte(text.len() - 1)) && is_word_byte(byte_at(s, i + text.len())))
+}
+/// The end of the comment at `i`, without a line comment's line break.
+priv fn comment_end(s: str, i: u64) -> u64 {
+    let e = i + 2
+    if byte_at(s, i + 1) == '*' {
+        while e < s.len() && !(s.byte(e) == '*' && byte_at(s, e + 1) == '/') { e += 1 }
+        return std.num.min(e + 2, s.len())
+    }
+    while e < s.len() && s.byte(e) != '\n' && s.byte(e) != '\r' && !has(s, e, "\u{2028}") && !has(s, e, "\u{2029}") { e += 1 }
+    e
+}
+
+/// The start of the next token of `js`.
+priv fn next(w: Replay) -> u64 { tsbl.scan.skip_trivia(w.js, std.num.max(w.o, w.seen)) }
+
+/// Maps the comments before the next token, and returns its start. Those on lines of
+/// their own come from before `bound` in the source.
+priv fn advance(mut w: Replay, bound: u64) -> u64 {
+    let end = next(w)
+    let i = std.num.max(w.o, w.seen)
+    let trailing = i > 0
+    while i < end {
+        let c = w.js.byte(i)
+        if c == '\n' { trailing = false }
+        if c != '/' { i += 1; continue }
+        let e = comment_end(w.js, i)
+        if find_comment(mut w, i, e, bound, trailing) is .Some(at) {
+            let n = w.out.len()
+            // A token after it can have been mapped already.
+            if n == 0 || w.out[n - 1].0 <= i {
+                w.out.push((i, at.0))
+                w.out.push((e, at.1))
+            }
+        } else if is_later(w, i, e, bound) {
+            // It belongs to a token after this one, which isn't printed.
+            return end
+        }
+        i = e
+        w.seen = e
+    }
+    end
+}
+/// Whether the comment `a..b` of `js` is in the source from `bound` on.
+priv fn is_later(w: Replay, a: u64, b: u64, bound: u64) -> bool {
+    for k in w.next_comment..w.comments.len() { if w.comments[k].0 >= bound && same_comment(w, w.comments[k], a, b) { return true } }
+    false
+}
+/// The source comment printed at `a..b`. The same text can be there twice, so a trailing comment is
+/// the first match after the last token, and others are the last match that leaves room for the
+/// comments after them.
+priv fn find_comment(mut w: Replay, a: u64, b: u64, bound: u64, trailing: bool) -> Option<(u64, u64)> {
+    let limit = w.next_comment
+    while limit < w.comments.len() && w.comments[limit].0 < bound { limit += 1 }
+    let found = limit
+    if trailing {
+        limit = w.comments.len()
+        found = w.next_comment
+        while found < limit && (w.comments[found].0 < w.near || !same_comment(w, w.comments[found], a, b)) { found += 1 }
+    } else {
+        let later = comments_after(w, b)
+        while found > w.next_comment {
+            found -= 1
+            if same_comment(w, w.comments[found], a, b) {
+                if later == 0 || found + later < limit { break }
+            }
+            if found == w.next_comment { found = limit; break }
+        }
+        if found == limit && limit > w.next_comment {
+            found = w.next_comment
+            while found < limit && !same_comment(w, w.comments[found], a, b) { found += 1 }
+        }
+    }
+    if found >= limit { return .None }
+    w.next_comment = found + 1
+    .Some(w.comments[found])
+}
+/// How many comments follow `i` before the next token of `js`.
+priv fn comments_after(w: Replay, i: u64) -> u64 {
+    let end = tsbl.scan.skip_trivia(w.js, i)
+    let p = i
+    let n: u64 = 0
+    while p < end { if w.js.byte(p) == '/' { n += 1; p = comment_end(w.js, p) } else { p += 1 } }
+    n
+}
+/// Whether two comments differ only in the indentation of their lines.
+priv fn same_comment(w: Replay, at: (u64, u64), a: u64, b: u64) -> bool {
+    let (p, end) = at
+    let q = a
+    while p < end && q < b {
+        // Blanks at the end of a line can be gone.
+        let r = p
+        while r < end && (w.src.byte(r) == ' ' || w.src.byte(r) == '\t') { r += 1 }
+        if r < end && (w.src.byte(r) == '\n' || w.src.byte(r) == '\r') { p = r }
+        let t = q
+        while t < b && (w.js.byte(t) == ' ' || w.js.byte(t) == '\t') { t += 1 }
+        if t < b && (w.js.byte(t) == '\n' || w.js.byte(t) == '\r') { q = t }
+        let c = w.src.byte(p)
+        let d = w.js.byte(q)
+        if c == '\n' || c == '\r' || d == '\n' || d == '\r' {
+            if !(c == '\n' || c == '\r') || !(d == '\n' || d == '\r') { return false }
+            while p < end && is_blank(w.src.byte(p)) { p += 1 }
+            while q < b && is_blank(w.js.byte(q)) { q += 1 }
+            continue
+        }
+        if c != d { return false }
+        p += 1
+        q += 1
+    }
+    p == end && q == b
+}
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Maps the position `j` of `js`.
+priv fn map(mut w: Replay, j: u64, at: u64) {
+    if w.lost { return }
+    let n = w.out.len()
+    if n > 0 && w.out[n - 1].0 > j { return }
+    w.out.push((j, at))
+}
+priv fn begin(mut w: Replay, pos: u64) { let j = advance(mut w, pos + 1); map(mut w, j, pos) }
+priv fn finish(mut w: Replay, end: u64) { w.near = end; map(mut w, w.o, end) }
+
+/// Moves past `text` if it's next.
+priv fn accept(mut w: Replay, text: str) -> bool {
+    let j = next(w)
+    if !has(w.js, j, text) { return false }
+    let bound = w.near
+    let _ = advance(mut w, bound)
+    w.o = j + text.len()
+    true
+}
+/// Moves past the source text `a..b`. Punctuation can be missing, and literals can be printed in
+/// another way. Any other difference looks for the text in the rest of the line.
+priv fn put(mut w: Replay, a: u64, b: u64) {
+    let text = w.src[a..b].clone()
+    let j = advance(mut w, a + 1)
+    if has_token(w.js, j, text) {
+        w.o = j + text.len()
+        // `1.` before another dot makes a number an object.
+        if text == "." && byte_at(w.js, w.o) == '.' { w.o += 1 }
+        w.near = b
+        w.lost = false
+        return
+    }
+    if text.is_empty() { return }
+    let c = text.byte(0)
+    if is_digit_byte(c) || c == '.' && is_digit_byte(byte_at(text, 1)) || c == '"' || c == '\'' || c == '`' || (c == '}' && b - a > 1) {
+        let e = literal_end(w.js, j, c)
+        if e > j { w.o = e; w.lost = false; return }
+    }
+    if !is_word_byte(c) && c != '"' && c != '\'' { return }
+    let i = j
+    while i < w.js.len() && w.js.byte(i) != '\n' {
+        if has_token(w.js, i, text) && !(is_word_byte(c) && i > 0 && is_word_byte(w.js.byte(i - 1))) {
+            w.o = i + text.len()
+            w.lost = false
+            return
+        }
+        i += 1
+    }
+    w.lost = true
+}
+/// The end of the literal at `i`, if it's the same kind as one that starts with `first`.
+priv fn literal_end(s: str, i: u64, first: u8) -> u64 {
+    let c = byte_at(s, i)
+    if is_digit_byte(first) || first == '.' {
+        if !is_digit_byte(c) && c != '.' { return i }
+        let e = i
+        while is_word_byte(byte_at(s, e)) || byte_at(s, e) == '.' { e += 1 }
+        return e
+    }
+    if (first == '"' || first == '\'') && (c == '"' || c == '\'') { return string_end(s, i) }
+    if (first == '`' || first == '}') && c == first {
+        let e = i + 1
+        while e < s.len() {
+            if s.byte(e) == '\\' { e += 2; continue }
+            if s.byte(e) == '`' { return e + 1 }
+            if s.byte(e) == '$' && byte_at(s, e + 1) == '{' { return e + 2 }
+            e += 1
+        }
+    }
+    i
+}
+priv fn string_end(s: str, i: u64) -> u64 {
+    let q = byte_at(s, i)
+    let e = i + 1
+    while e < s.len() && s.byte(e) != q { e += if s.byte(e) == '\\' { 2 } else { 1 } }
+    std.num.min(e + 1, s.len())
+}
+
+priv fn step(mut w: Replay, p: Part) {
+    match p.op {
+        .Text => { put(mut w, p.a, p.b) }
+        .Mark => {
+            let j = advance(mut w, p.a + 1)
+            if has_token(w.js, j, w.src[p.a..p.b]) {
+                w.lost = false
+                map(mut w, j, p.a)
+                w.o = j + p.b - p.a
+                finish(mut w, p.b)
+            }
+        }
+        .Kid => {
+            let loose = w.nodes[p.a].prec < p.b && !is_erased(w.nodes[p.a].shape) && has(w.js, next(w), "(")
+            if loose { let _ = advance(mut w, w.nodes[p.a].pos); let _ = accept(mut w, "(") }
+            visit(mut w, p.a)
+            if loose { let _ = accept(mut w, ")") }
+        }
+        .Wrapped => {
+            let (pos, end) = (w.nodes[p.a].pos, w.nodes[p.a].end)
+            begin(mut w, pos)
+            let _ = accept(mut w, "(")
+            visit(mut w, p.a)
+            let _ = accept(mut w, ")")
+            finish(mut w, end)
+        }
+        .Stmt => { statement_at(mut w, p.a) }
+        .Export => { export_name(mut w, p.a, p.b) }
+        .Field => { field(mut w, p.a) }
+        .Assign => { assign(mut w, p.a) }
+        .Hole => { let j = advance(mut w, p.a); map(mut w, j, p.a); map(mut w, j, p.b) }
+        .Body => {
+            if (is_erased(w.nodes[p.a].shape) || w.nodes[p.a].shape == .ConstEnum) && has(w.js, next(w), ";") {
+                let (pos, end) = (w.nodes[p.a].pos, w.nodes[p.a].end)
+                begin(mut w, pos)
+                let _ = accept(mut w, ";")
+                finish(mut w, end)
+            } else { statement_at(mut w, p.a) }
+        }
+        .Unnamed => { let j = next(w); if is_word_byte(byte_at(w.js, j)) && !has_token(w.js, j, "extends") { w.o = word_end(w.js, j) } }
+        .Semi => { separator(mut w, ";", p.a) }
+        .Comma => { if w.skipped { w.skipped = false } else { separator(mut w, ",", p.a) } }
+    }
+}
+priv fn separator(mut w: Replay, text: str, bound: u64) {
+    if !has(w.js, next(w), text) { return }
+    let j = advance(mut w, bound)
+    w.o = j + 1
+}
+/// `name;`, for the parameter property `n`.
+priv fn field(mut w: Replay, n: u64) {
+    let name = w.src[w.nodes[n].pos..w.nodes[n].end].clone()
+    let j = next(w)
+    if !has(w.js, j, name) || !has(w.js, j + name.len(), ";") { return }
+    visit(mut w, n)
+    let _ = accept(mut w, ";")
+}
+/// `this.name = name;`, for the parameter property `n`.
+priv fn assign(mut w: Replay, n: u64) {
+    let name = w.src[w.nodes[n].pos..w.nodes[n].end].clone()
+    let target = "this.$name = "
+    let j = next(w)
+    if !has(w.js, j, target) || !has(w.js, j + target.len(), "$name;") { return }
+    w.o = j + target.len()
+    visit(mut w, n)
+    let _ = accept(mut w, ";")
+}
+
+/// Visits a statement. After a mismatch, first finds a line that starts like it.
+priv fn statement_at(mut w: Replay, n: u64) {
+    let pos = w.nodes[n].pos
+    if is_erased(w.nodes[n].shape) { return }
+    let parts = w.nodes[n].parts.len()
+    let part = if parts > 0 { w.nodes[n].parts[0] } else { Part { op: .Semi, a: 0, b: 0 } }
+    if part.op == .Text && !has_token(w.js, next(w), w.src[part.a..part.b]) && w.nodes[n].shape == .Plain { w.lost = true }
+    if w.lost {
+        let len = std.num.min(w.nodes[n].end - pos, 12)
+        while len > 0 && !w.src.is_char_boundary(pos + len) { len -= 1 }
+        for k in 0..len { if is_blank(w.src.byte(pos + k)) && w.src.byte(pos + k) != ' ' { len = k; break } }
+        let text = w.src[pos..pos + len].clone()
+        let i = next(w)
+        let limit = i + 4000
+        while i < w.js.len() && i < limit {
+            if has(w.js, i, text) { w.o = i; w.seen = i; w.lost = false; break }
+            while i < w.js.len() && w.js.byte(i) != '\n' { i += 1 }
+            while i < w.js.len() && is_blank(w.js.byte(i)) { i += 1 }
+        }
+    }
+    visit(mut w, n)
+}
+
+priv fn visit(mut w: Replay, n: u64) {
+    let (shape, pos, end) = (w.nodes[n].shape, w.nodes[n].pos, w.nodes[n].end)
+    let printed = match shape {
+        .Elided | .Ambient => false,
+        .Optional => {
+            let j = next(w)
+            has(w.js, j, "module.exports = ") || has_start(w, n, j)
+        }
+        .Specifier => specifier_kept(w, n)
+        .Import | .Exports => statement_kept(w, n)
+        .ImportEquals => { let name = first_leaf(w, n); let i = skip_export(w, next(w)); let j = after_declarator(w, i); (j > i && has_token(w.js, j, name)) || (is_member(w, i, name) && has(w.js, word_end(w.js, i) + 1 + name.len(), " = ")) }
+        .Enum | .ConstEnum | .Module => closure_kept(w, first_leaf(w, n))
+        _ => true,
+    }
+    w.skipped = !printed
+    if !printed { return }
+    match shape {
+        .Leaf => { begin(mut w, pos); put(mut w, pos, end); finish(mut w, end) }
+        .Name => { begin(mut w, pos); name(mut w, pos, end); finish(mut w, end) }
+        .Jsx => {
+            map(mut w, w.o, tsbl.scan.skip_trivia(w.src, pos))
+            if has(w.js, w.o, w.src[pos..end]) { w.o += end - pos } else { w.lost = true }
+            finish(mut w, end)
+        }
+        .Heritage => { map(mut w, w.o, pos); steps(mut w, n, 0); finish(mut w, end) }
+        .Access => {
+            if inlined_end(w, next(w), n) is .Some(e) {
+                // The constant has no mapping of its own.
+                w.o = e
+                w.seen = e
+            } else { begin(mut w, pos); steps(mut w, n, 0); finish(mut w, end) }
+        }
+        .Shorthand => { shorthand(mut w, n) }
+        .Variables => {
+            if !w.spaces.is_empty() && exports_variables(w, n) { variables_export(mut w, n) }
+            else { begin(mut w, pos); steps(mut w, n, 0); finish(mut w, end) }
+        }
+        .Enum | .ConstEnum | .Module => { closure(mut w, n) }
+        .Decorated => {
+            let j = next(w)
+            let i = w.o
+            while i < j && w.js.byte(i) != '\n' { i += 1 }
+            map(mut w, i, pos)
+            steps(mut w, n, 0)
+            finish(mut w, end)
+        }
+        .Cast => {
+            begin(mut w, pos)
+            // Parentheses stay if a comment before the value would end a `return`.
+            let stays = w.src.byte(pos) == '(' && has(w.js, next(w), "(") && !keeps_parentheses(w, n) && accept(mut w, "(")
+            steps(mut w, n, 0)
+            if stays { let _ = accept(mut w, ")") }
+            finish(mut w, end)
+        }
+        .ImportEquals => { import_equals(mut w, n) }
+        .Optional => {
+            begin(mut w, pos)
+            if accept(mut w, "module.exports = ") { steps(mut w, n, 2) } else { steps(mut w, n, 0) }
+            finish(mut w, end)
+        }
+        _ => { begin(mut w, pos); steps(mut w, n, 0); finish(mut w, end) }
+    }
+    w.skipped = false
+}
+priv fn steps(mut w: Replay, n: u64, from: u64) {
+    let k = from
+    while k < w.nodes[n].parts.len() {
+        let p = w.nodes[n].parts[k]
+        step(mut w, p)
+        k += 1
+    }
+}
+/// Whether the tokens that `n` starts with are at `j`.
+priv fn has_start(w: Replay, n: u64, j: u64) -> bool {
+    let i = j
+    for p in w.nodes[n].parts {
+        if p.op != .Text { break }
+        if !has_token(w.js, i, w.src[p.a..p.b]) { return false }
+        i = tsbl.scan.skip_trivia(w.js, i + p.b - p.a)
+    }
+    true
+}
+/// Whether `n` still starts with a parenthesis when its assertions are erased.
+priv fn keeps_parentheses(w: Replay, n: u64) -> bool {
+    let at = n
+    while w.nodes[at].shape == .Cast || (w.nodes[at].shape != .Paren && !w.nodes[at].parts.is_empty() && w.nodes[at].parts[0].op == .Kid) { at = w.nodes[at].parts[0].a }
+    w.src.byte(w.nodes[at].pos) == '('
+}
+/// The text of the first leaf among the parts of `n`.
+priv fn first_leaf(w: Replay, n: u64) -> str {
+    for p in w.nodes[n].parts {
+        if p.op == .Kid { return w.src[w.nodes[p.a].pos..w.nodes[p.a].end].clone() }
+    }
+    ""
+}
+
+/// Whether `N.name` is at `j`.
+priv fn is_member(w: Replay, j: u64, name: str) -> bool {
+    let e = word_end(w.js, j)
+    e > j && !is_digit_byte(w.js.byte(j)) && byte_at(w.js, e) == '.' && has_token(w.js, e + 1, name)
+}
+/// An identifier that refers to the value `a..b`, which may be printed as `N.name`.
+priv fn name(mut w: Replay, a: u64, b: u64) {
+    let j = advance(mut w, a + 1)
+    let text = w.src[a..b].clone()
+    let e = word_end(w.js, j)
+    let qualified = !w.spaces.is_empty() && is_member(w, j, text)
+        && (!has_token(w.js, j, text) || (byte_at(w.src, b) != '.' && w.spaces.contains(text)))
+    if qualified { w.o = e + 1 + text.len(); w.lost = false } else { put(mut w, a, b) }
+}
+priv fn shorthand(mut w: Replay, n: u64) {
+    let (pos, end) = (w.nodes[n].pos, w.nodes[n].end)
+    begin(mut w, pos)
+    let first = w.nodes[n].parts[0]
+    step(mut w, first)
+    if accept(mut w, ":") {
+        let (a, b) = (w.nodes[first.a].pos, w.nodes[first.a].end)
+        begin(mut w, a)
+        name(mut w, a, b)
+        finish(mut w, b)
+    }
+    steps(mut w, n, 1)
+    finish(mut w, end)
+}
+
+/// The end of the constant that replaces `n`, the read of an enum member: `1 /* E.A */`.
+priv fn inlined_end(w: Replay, j: u64, n: u64) -> Option<u64> {
+    let c = byte_at(w.src, w.nodes[n].pos)
+    if !is_word_byte(c) || is_digit_byte(c) { return .None }
+    let i = j
+    if byte_at(w.js, i) == '(' { i += 1 }
+    if byte_at(w.js, i) == '-' { i += 1 }
+    let d = byte_at(w.js, i)
+    let e = if d == '"' || d == '\'' || d == '`' { literal_end(w.js, i, d) } else if is_digit_byte(d) { literal_end(w.js, i, '0') } else { i }
+    if e == i || !has(w.js, e, " /* ") { return .None }
+    e = comment_end(w.js, e + 1)
+    // The comment ends with the member, which `E.A.b` doesn't.
+    let last: u64 = 0
+    for p in w.nodes[n].parts { if p.op == .Kid { last = p.a } }
+    let member: view str = w.src[w.nodes[last].pos..w.nodes[last].end]
+    let from = e - std.num.min(e, member.len() + 3)
+    if !has(w.js, from, member) && !(from > 0 && has(w.js, from - 1, member)) { return .None }
+    if byte_at(w.js, j) == '(' && byte_at(w.js, e) == ')' { e += 1 }
+    .Some(e)
+}
+
+// Imports and exports.
+
+priv fn skip_export(w: Replay, j: u64) -> u64 { if has(w.js, j, "export ") { j + 7 } else { j } }
+/// Skips `var`, `let` or `const`.
+priv fn after_declarator(w: Replay, j: u64) -> u64 {
+    if has(w.js, j, "var ") || has(w.js, j, "let ") { j + 4 } else if has(w.js, j, "const ") { j + 6 } else if has(w.js, j, "import ") { j + 7 } else { j }
+}
+/// Whether the specifier `n`, `a` or `a as b`, is next.
+priv fn specifier_kept(w: Replay, n: u64) -> bool {
+    let j = next(w)
+    let count = w.nodes[n].parts.len()
+    let k: u64 = 0
+    while k < count {
+        let p = w.nodes[n].parts[k]
+        let (a, b) = if p.op == .Kid { (w.nodes[p.a].pos, w.nodes[p.a].end) } else { (p.a, p.b) }
+        if !has_token(w.js, j, w.src[a..b]) { return false }
+        j = tsbl.scan.skip_trivia(w.js, j + b - a)
+        k += 1
+    }
+    count > 1 || !has_token(w.js, j, "as")
+}
+/// Whether the import or export declaration `n` is next: the module is the same, and so is the
+/// first name that was kept.
+priv fn statement_kept(w: Replay, n: u64) -> bool {
+    let j = next(w)
+    let is_import = w.nodes[n].shape == .Import
+    if is_import { j = skip_export(w, j) }
+    if !has(w.js, j, if is_import { "import" } else { "export" }) { return false }
+    let kids: Vec<u64> = []
+    for p in w.nodes[n].parts { if p.op == .Kid { kids.push(p.a) } }
+    // The module's name, and what is before it.
+    let module: u64 = std.u64.MAX
+    let clause: u64 = std.u64.MAX
+    for k in kids {
+        if w.nodes[k].shape == .Leaf { module = k } else if module == std.u64.MAX { clause = k }
+    }
+    let i = tsbl.scan.skip_trivia(w.js, j + 6)
+    if clause != std.u64.MAX {
+        let words: Vec<str> = []
+        names_of(w, clause, mut words)
+        let star = false
+        while has(w.js, i, "{") || has(w.js, i, "*") || (star && has(w.js, i, "as ")) || (has(w.js, i, "defer ") && !words.contains("defer")) || (has(w.js, i, "source ") && !words.contains("source")) {
+            star = has(w.js, i, "*")
+            i = tsbl.scan.skip_trivia(w.js, if is_word_byte(w.js.byte(i)) { word_end(w.js, i) } else { i + 1 })
+        }
+        let q = byte_at(w.js, i)
+        let e = if q == '"' || q == '\'' { string_end(w.js, i) } else { word_end(w.js, i) }
+        if e > i && !words.contains(w.js[i..e]) { return false }
+        if e == i && !words.is_empty() && !has(w.js, i, "}") { return false }
+        if module != std.u64.MAX {
+            while i < w.js.len() && !has(w.js, i, " from ") && w.js.byte(i) != ';' { i += 1 }
+            i = tsbl.scan.skip_trivia(w.js, i + 6)
+        }
+    } else if !is_import {
+        // `export * from`
+        if !has(w.js, i, "*") { return false }
+        i = tsbl.scan.skip_trivia(w.js, i + 1)
+        if !has(w.js, i, "from") { return false }
+        i = tsbl.scan.skip_trivia(w.js, i + 4)
+    }
+    // An empty `export {}` at the end of the output is a new one, wherever the source has it.
+    if module == std.u64.MAX { return !has(w.js, i, "}") }
+    has(w.js, i, w.src[w.nodes[module].pos..w.nodes[module].end])
+}
+/// Collects the leaves of `n`.
+priv fn names_of(w: Replay, n: u64, mut words: Vec<str>) {
+    if is_erased(w.nodes[n].shape) { return }
+    if w.nodes[n].shape == .Leaf { words.push(w.src[w.nodes[n].pos..w.nodes[n].end].clone()) }
+    for p in w.nodes[n].parts { if p.op == .Kid { names_of(w, p.a, mut words) } }
+}
+/// `import a = b.c`, which is printed as `var a = b.c` or `N.a = b.c`.
+priv fn import_equals(mut w: Replay, n: u64) {
+    let (pos, end) = (w.nodes[n].pos, w.nodes[n].end)
+    begin(mut w, pos)
+    let k: u64 = 0
+    while w.nodes[n].parts[k].op == .Mark { let p = w.nodes[n].parts[k]; step(mut w, p); k += 1 }
+    let target = w.nodes[n].parts[k + 1].a
+    let (a, b) = (w.nodes[target].pos, w.nodes[target].end)
+    let j = next(w)
+    let after = after_declarator(w, j)
+    if after == j {
+        member(mut w, a, b)
+        for i in k + 2..k + 4 { let p = w.nodes[n].parts[i]; step(mut w, p) }
+        finish(mut w, end)
+        let _ = accept(mut w, ";")
+        finish(mut w, end)
+        return
+    }
+    w.o = after - 1
+    visit(mut w, target)
+    steps(mut w, n, k + 2)
+    finish(mut w, end)
+}
+
+// Namespaces and enums.
+
+/// `N.name`, where both parts map to the declared name `a..b`.
+priv fn member(mut w: Replay, a: u64, b: u64) {
+    begin(mut w, a)
+    let j = next(w)
+    let e = word_end(w.js, j)
+    if byte_at(w.js, e) == '.' { w.o = e + 1; begin(mut w, a) }
+    put(mut w, a, b)
+    finish(mut w, b)
+}
+priv fn export_name(mut w: Replay, name: u64, declaration: u64) {
+    if w.spaces.is_empty() { return }
+    let (a, b, end) = (w.nodes[name].pos, w.nodes[name].end, w.nodes[declaration].end)
+    let text = w.src[a..b].clone()
+    let j = next(w)
+    if !is_member(w, j, text) || !has(w.js, word_end(w.js, j) + 1, "$text = $text;") { return }
+    member(mut w, a, b)
+    let _ = accept(mut w, "=")
+    let _ = accept(mut w, text)
+    finish(mut w, end)
+    let _ = accept(mut w, ";")
+    finish(mut w, end)
+}
+/// Whether `n` has an `export` that isn't printed.
+priv fn exports_variables(w: Replay, n: u64) -> bool {
+    let p = w.nodes[n].parts[0]
+    p.op == .Mark && w.src[p.a..p.b] == "export"
+}
+/// `N.a = 1, N.b = 2;` for `export let a = 1, b = 2;`.
+priv fn variables_export(mut w: Replay, n: u64) {
+    let (pos, end) = (w.nodes[n].pos, w.nodes[n].end)
+    let list: u64 = 0
+    for p in w.nodes[n].parts { if p.op == .Kid { list = p.a } }
+    let any = false
+    let k: u64 = 0
+    while k < w.nodes[list].parts.len() {
+        let p = w.nodes[list].parts[k]
+        k += 1
+        if p.op != .Kid || w.nodes[p.a].parts.len() < 3 { continue }
+        let target = w.nodes[p.a].parts[0].a
+        if w.nodes[target].shape != .Leaf { w.lost = true; return }
+        if any { let _ = accept(mut w, ",") } else { begin(mut w, pos) }
+        any = true
+        let (a, b) = (w.nodes[target].pos, w.nodes[target].end)
+        begin(mut w, a)
+        name(mut w, a, b)
+        finish(mut w, b)
+        steps(mut w, p.a, 1)
+        finish(mut w, w.nodes[p.a].end)
+    }
+    if !any { return }
+    let _ = accept(mut w, ";")
+    finish(mut w, end)
+}
+
+/// Whether `var name;` or `(function (name) {` is next. The parameter can have a suffix like `_1`.
+priv fn closure_kept(w: Replay, name: str) -> bool {
+    let j = skip_export(w, next(w))
+    if has(w.js, j, "(function (") { return is_parameter(w, j + 11, name) }
+    let i = after_declarator(w, j)
+    i > j && has(w.js, i, name) && has(w.js, i + name.len(), ";")
+}
+priv fn is_parameter(w: Replay, i: u64, name: str) -> bool {
+    if !has(w.js, i, name) { return false }
+    let e = i + name.len()
+    if byte_at(w.js, e) == '_' { e += 1; while is_digit_byte(byte_at(w.js, e)) { e += 1 } }
+    byte_at(w.js, e) == ')'
+}
+/// A namespace or enum: an optional `var name;`, then `(function (name) { })(name || (name = {}));`.
+priv fn closure(mut w: Replay, n: u64) {
+    let (pos, end) = (w.nodes[n].pos, w.nodes[n].end)
+    let is_enum = w.nodes[n].shape != .Module
+    let k: u64 = 0
+    while w.nodes[n].parts[k].op != .Kid { k += 1 }
+    let target = w.nodes[n].parts[k].a
+    let (a, b) = (w.nodes[target].pos, w.nodes[target].end)
+    if !has(w.js, next(w), "(") {
+        if is_enum { let _ = advance(mut w, pos + 1) } else { begin(mut w, pos) }
+        for i in 0..k { let p = w.nodes[n].parts[i]; step(mut w, p) }
+        let j = next(w)
+        if is_enum { map(mut w, j, pos) }
+        w.o = j + 3
+        begin(mut w, a)
+        put(mut w, a, b)
+        finish(mut w, b)
+        if is_enum { finish(mut w, end) }
+        let _ = accept(mut w, ";")
+        if !is_enum { finish(mut w, end) }
+    }
+    begin(mut w, pos)
+    let _ = accept(mut w, "(function (")
+    begin(mut w, a)
+    w.o = word_end(w.js, next(w))
+    finish(mut w, b)
+    let _ = accept(mut w, ")")
+    let _ = accept(mut w, "{")
+    w.spaces.push(w.src[a..b].clone())
+    if is_enum {
+        let i = k + 1
+        while i < w.nodes[n].parts.len() {
+            let p = w.nodes[n].parts[i]
+            if p.op == .Kid { enum_member(mut w, p.a) } else { step(mut w, p) }
+            i += 1
+        }
+    } else { steps(mut w, n, k + 1) }
+    let _ = w.spaces.pop() ?? ""
+    // The arguments: `name || (name = {})`, or `name = N.name || (N.name = {})`.
+    if !accept(mut w, ")(") { w.lost = true; return }
+    let text = w.src[a..b].clone()
+    while true {
+        let j = next(w)
+        if !has_token(w.js, j, text) && !is_member(w, j, text) { break }
+        if is_member(w, j, text) { member(mut w, a, b) } else { begin(mut w, a); put(mut w, a, b); finish(mut w, b) }
+        if accept(mut w, "||") { let _ = accept(mut w, "(") } else if !accept(mut w, "=") { break }
+    }
+    let _ = accept(mut w, "{}")
+    while accept(mut w, ")") {}
+    let _ = accept(mut w, ";")
+    finish(mut w, end)
+}
+/// `E[E["A"] = 0] = "A";`, or `E["A"] = "x";`.
+priv fn enum_member(mut w: Replay, n: u64) {
+    let (pos, end) = (w.nodes[n].pos, w.nodes[n].end)
+    begin(mut w, pos)
+    w.o = word_end(w.js, next(w))
+    let _ = accept(mut w, "[")
+    let reversed = is_word_byte(byte_at(w.js, next(w)))
+    if reversed {
+        w.o = word_end(w.js, next(w))
+        let _ = accept(mut w, "[")
+    }
+    skip_literal(mut w)
+    let _ = accept(mut w, "]")
+    let _ = accept(mut w, "=")
+    let before = w.o
+    skip_literal(mut w)
+    let rest = next(w)
+    // The value is mapped only if it isn't a constant.
+    if w.nodes[n].parts.len() > 1 && !has(w.js, rest, if reversed { "]" } else { ";" }) {
+        w.o = before
+        w.seen = before
+        steps(mut w, n, 1)
+    }
+    if reversed {
+        let _ = accept(mut w, "]")
+        let _ = accept(mut w, "=")
+        skip_literal(mut w)
+    }
+    finish(mut w, end)
+    let _ = accept(mut w, ";")
+    finish(mut w, end)
+}
+/// Moves past a constant, with the comment that names it.
+priv fn skip_literal(mut w: Replay) {
+    if !accept(mut w, "void 0") {
+        let _ = accept(mut w, "-")
+        let j = next(w)
+        let c = byte_at(w.js, j)
+        w.o = if c == '"' || c == '\'' { string_end(w.js, j) } else if c == '`' { let e = literal_end(w.js, j, c); if w.js.byte(e - 1) == '`' { e } else { j } } else if is_digit_byte(c) || c == '.' { literal_end(w.js, j, '0') }
+            else if has_token(w.js, j, "NaN") || has_token(w.js, j, "Infinity") { word_end(w.js, j) } else { j }
+    }
+}
+
+// Encoding.
+
+/// Finds lines and UTF-16 columns in a text.
+priv struct Lines { text: view str, starts: Vec<u64>, units: Vec<u64> }
+
+/// `units` has the UTF-16 length of the text before every 64th byte.
+priv fn lines_of(text: str) -> Lines {
+    let starts: Vec<u64> = [0]
+    let units: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if i % 64 == 0 { units.push(n) }
+        let c = text.byte(i)
+        n += unit_count(c)
+        if c == '\n' || (c == '\r' && byte_at(text, i + 1) != '\n') { starts.push(i + 1) }
+        else if (c == 0xA8 || c == 0xA9) && i >= 2 && text.byte(i - 1) == 0x80 && text.byte(i - 2) == 0xE2 { starts.push(i + 1) }
+    }
+    units.push(n)
+    Lines { text, starts, units }
+}
+/// The UTF-16 units of the character whose first byte is `c`, or 0 for its other bytes.
+priv fn unit_count(c: u8) -> u64 { if c >= 0x80 && c < 0xC0 { 0 } else if c >= 0xF0 { 2 } else { 1 } }
+priv fn units_before(l: Lines, at: u64) -> u64 {
+    let n = l.units[at / 64]
+    for i in at / 64 * 64..at { n += unit_count(l.text.byte(i)) }
+    n
+}
+/// The zero-based line and column of `at`.
+priv fn locate(l: Lines, at: u64) -> (u64, u64) {
+    let low: u64 = 0
+    let high = l.starts.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if l.starts[mid] <= at { low = mid } else { high = mid }
+    }
+    (low, units_before(l, at) - units_before(l, l.starts[low]))
+}
+
+@derive(Copy)
+priv struct Mapping { line: u64, column: u64, from_line: u64, from_column: u64, sourced: bool }
+
+/// Writes the mappings. Of several at one place the last wins, unless the source goes backwards,
+/// as in the generator upstream.
+priv fn encode(mut out: std.bytes.Bytes, src: str, js: str, marks: Vec<tsbl.emit.Mark>) {
+    let from = lines_of(src)
+    let to = lines_of(js)
+    let last = Mapping { line: 0, column: 0, from_line: 0, from_column: 0, sourced: true }
+    let pending = last
+    let has_last = false
+    let has_pending = false
+    for m in marks {
+        let (line, start) = locate(to, m.out)
+        let column = start + m.indent
+        let moved = pending.line != line || pending.column != column
+        if !m.known {
+            if has_pending && moved { commit(mut out, mut last, mut has_last, pending) }
+            pending = Mapping { line, column, sourced: false, ..pending }
+            has_pending = true
+            continue
+        }
+        if has_pending && !moved && !pending.sourced { continue }
+        // A `}` that's missing at the end of the source goes past it.
+        let at = std.num.min(m.at, src.len())
+        let (from_line, from_start) = locate(from, at)
+        let from_column = from_start + m.at - at
+        let back = pending.from_line > from_line || (pending.from_line == from_line && pending.from_column > from_column)
+        if has_pending && (moved || back) { commit(mut out, mut last, mut has_last, pending) }
+        pending = Mapping { line, column, from_line, from_column, sourced: true }
+        has_pending = true
+    }
+    if has_pending { commit(mut out, mut last, mut has_last, pending) }
+}
+priv fn commit(mut out: std.bytes.Bytes, mut last: Mapping, mut has_last: bool, m: Mapping) {
+    if has_last && last.line == m.line && last.column == m.column && last.from_line == m.from_line && last.from_column == m.from_column { return }
+    if last.line < m.line {
+        for _i in last.line..m.line { out.push_byte(';') }
+        last.column = 0
+    } else if has_last { out.push_byte(',') }
+    push_vlq(mut out, last.column, m.column)
+    has_last = true
+    if !m.sourced { last.line = m.line; last.column = m.column; return }
+    out.push_byte('A')
+    push_vlq(mut out, last.from_line, m.from_line)
+    push_vlq(mut out, last.from_column, m.from_column)
+    last = m
+}
+/// Writes the difference `to - from` in base 64, five bits at a time, with the sign in the lowest.
+priv fn push_vlq(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let v = if to >= from { (to - from) * 2 } else { (from - to) * 2 + 1 }
+    while true {
+        let digit = v % 32
+        v = v / 32
+        out.push_byte(digits.byte(if v > 0 { digit + 32 } else { digit }))
+        if v == 0 { break }
+    }
+}
+
+test "a mapping without a source has only a column" {
+    let out = std.bytes.Bytes.with_capacity(20)
+    let marks: Vec<tsbl.emit.Mark> = [
+        tsbl.emit.Mark { out: 0, indent: 0, at: 0 }, tsbl.emit.Mark { out: 2, indent: 0, at: 0, known: false },
+        // The first of two mappings at one place wins if it has no source.
+        tsbl.emit.Mark { out: 2, indent: 0, at: 1 }, tsbl.emit.Mark { out: 3, indent: 0, at: 2 },
+    ]
+    encode(mut out, "abc", "abcd", marks)
+    assert out.to_str()? == "AAAA,E,CAAE"
+}

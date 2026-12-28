@@ -1,0 +1,405 @@
+namespace tsbl.checker
+
+/// Without a global Iterable the checker falls back to arrays and strings.
+pub fn Checker.for_of_element(mut c: Checker, input: u64, token: u64) -> u64 {
+    if !c.global_type("Iterable") && !c.sc[0].types.contains("Iterable") && input != NEVER {
+        let arrays: Vec<u64> = []
+        let strings = false
+        for part in c.parts(input) {
+            if c.widen(part) == STR { strings = true }
+            else { arrays.push(part) }
+        }
+        if arrays.is_empty() { return STR }
+        let source = c.union(arrays)
+        if c.element_type(source) is .Some(item) {
+            return if strings { c.union([item, STR]) } else { item }
+        }
+        if c.global_type("Array") || c.sc[0].types.contains("Array") {
+            if strings { c.err(token, 2461, "Type '${c.show(source)}' is not an array type.") }
+            else { c.err(token, 2495, "Type '${c.show(source)}' is not an array type or a string type.") }
+        }
+        return if strings { STR } else { ANY }
+    }
+    if c.primitive_operand(input) && c.widen(input) != STR {
+        c.err(token, 2488, "Type '${c.show(input)}' must have a '[Symbol.iterator]()' method that returns an iterator.")
+        return ANY
+    }
+    c.iterated_type(input, token)
+}
+
+/// Resolve each constituent before joining element types. One non-iterable
+/// constituent makes the full union invalid in a synchronous iteration.
+pub fn Checker.iterated_type(mut c: Checker, source: u64, token: u64) -> u64 {
+    let elements: Vec<u64> = []
+    for part in c.parts(source) {
+        if c.iteration_element(part, token) is .Some(element) {
+            elements.push(element)
+            continue
+        }
+        let shown = if source == UNDEF || source == NULL { source } else { c.widen(source) }
+        c.err(token, 2488, "Type '${c.show(shown)}' must have a '[Symbol.iterator]()' method that returns an iterator.")
+        return ANY
+    }
+    c.union(elements)
+}
+
+/// What `[Symbol.asyncIterator]()` yields on a type that has it.
+pub fn Checker.async_item(mut c: Checker, t: u64) -> Option<u64> {
+    if c.is_k(t, .Library) && one_of(c.ty[t].name, "AsyncIterable AsyncIterableIterator AsyncGenerator") { return .Some(c.ty[t].xs[0]) }
+    if !(c.ty[t].kind is .Reference | .Object | .Constructor) { return .None }
+    let method = c.index_member(t, "[Symbol.asyncIterator]")?
+    if method.ty == ANY { return .Some(ANY) }
+    if !c.is_k(method.ty, .Function) || c.ty[method.ty].ps.any({ p => !has(p.fl, OPT | REST) }) { return .None }
+    let result = if c.ty[method.ty].returns_this { t } else { c.ty[method.ty].ret }
+    let signature = c.generator_signature(result, true)
+    .Some(c.generator_part(signature, 0, ANY))
+}
+
+/// Async iteration prefers the async protocol, falling back to the sync
+/// protocol and awaiting each element of either sequence.
+pub fn Checker.async_element(mut c: Checker, source: u64, x: u64) -> u64 {
+    let elements: Vec<u64> = []
+    let input = c.object(x, source, false)
+    for part in c.parts(input) {
+        if c.async_item(part) is .Some(element) {
+            if element == ANY && !c.is_k(part, .Library) { return ANY }
+            elements.push(element)
+            continue
+        }
+        if c.iteration_element(part, c.n[x].t) is .Some(element) {
+            elements.push(element)
+            continue
+        }
+        c.err(c.n[x].t, 2504, "Type '${c.show(input)}' must have a '[Symbol.asyncIterator]()' method that returns an async iterator.")
+        return ANY
+    }
+    c.awaited(c.union(elements))
+}
+
+pub fn Checker.element_type(mut c: Checker, t: u64) -> Option<u64> {
+    c.iteration_element(t, std.u64.MAX)
+}
+
+priv fn Checker.iteration_element(mut c: Checker, t: u64, token: u64) -> Option<u64> {
+    if t == ANY { return .Some(ANY) }
+    if c.is_k(t, .Union) {
+        let elements: Vec<u64> = []
+        for part in c.parts(t) {
+            let .Some(element) = c.iteration_element(part, token) else { return .None }
+            elements.push(element)
+        }
+        return .Some(c.union(elements))
+    }
+    if c.is_k(t, .TypeParameter) {
+        let bound = c.base_constraint(t)
+        if bound == 0 || bound == NEVER { return .None }
+        if c.ty[bound].kind is .Array | .Tuple { return c.iteration_element(bound, token) }
+        return .Some(ANY)
+    }
+    // Deferred parameter tuples still have the array constraint of infer.
+    if c.is_k(t, .SignatureUtility) && one_of(c.ty[t].name, "Parameters ConstructorParameters") { return .Some(UNKNOWN) }
+    if c.widen(t) == STR { return .Some(STR) }
+    if c.is_k(t, .Mapped) && c.is_k(c.ty[t].xs[0], .TypeParameter) {
+        let source = c.ty[t].xs[0]
+        let bound = c.bounds.lookup(c.ty[source].sym) ?? 0
+        if c.is_k(bound, .Array) || c.is_k(bound, .Tuple) {
+            let bindings: Map<u64,u64> = Map.new()
+            bindings.insert(source, bound)
+            bindings.insert(c.ty[t].xs[1], NUM)
+            return .Some(c.subst(c.ty[t].xs[2], bindings, false))
+        }
+    }
+    // Array intersections iterate the element common to all numeric indexes.
+    if c.is_k(t, .Object) && !c.ty[t].xs.is_empty() && c.ty[t].xs.all({ x => c.is_k(x, .Array) }) {
+        let elements: Vec<u64> = []
+        for part in c.ty[t].xs { if !elements.contains(c.ty[part].xs[0]) { elements.push(c.ty[part].xs[0]) } }
+        return .Some(c.meet(elements))
+    }
+    if c.ty[t].kind is .Array | .Tuple {
+        let types = c.ty[t].xs.clone()
+        for i in 0..types.len() {
+            if c.ty[types[i]].spread_element { types[i] = c.index_type(c.ty[types[i]].xs[0], NUM, 0) }
+        }
+        if c.ty[t].tuple_optional != 0 { types.push(UNDEF) }
+        if c.ty[t].tuple_rest != 0 { types.push(c.ty[t].tuple_rest) }
+        return .Some(c.union(types))
+    }
+    if c.is_k(t, .Library) && c.ty[t].name == "IArguments" { return .Some(ANY) }
+    if c.is_k(t, .Library) && one_of(c.ty[t].name, "RegExpMatchArray RegExpExecArray TemplateStringsArray") { return .Some(STR) }
+    if c.is_k(t, .Library) && one_of(c.ty[t].name, TYPED_ARRAYS) { return .Some(array_element(c.ty[t].name)) }
+    if c.is_k(t, .Library) && one_of(c.ty[t].name, "Map ReadonlyMap") && c.ty[t].xs.len() == 2 {
+        return .Some(c.mk(Ty { kind: .Tuple, xs: c.ty[t].xs.clone() }))
+    }
+    if c.is_k(t, .Library) && one_of(c.ty[t].name, "Iterable IteratorObject IterableIterator Generator MapIterator ArrayIterator SetIterator StringIterator Set ReadonlySet") {
+        return .Some(c.ty[t].xs[0])
+    }
+    if c.ty[t].kind is .Object | .Reference | .Constructor {
+        for p in c.members_of(t) {
+            if p.name == "?" || p.name == "[]" && p.index_key == 0 { return .Some(ANY) }
+            if p.name != "[Symbol.iterator]" { continue }
+            let method = c.receiver_member(t, p)
+            if method == ANY { return .Some(ANY) }
+            if !c.is_k(method, .Function) || c.ty[method].ps.any({ param => !has(param.fl, OPT | REST) }) { return .None }
+            let result = if c.ty[method].returns_this { t } else { c.ty[method].ret }
+            if c.is_k(result, .Library) && one_of(c.ty[result].name, "Iterator IterableIterator Generator") {
+                return .Some(c.ty[result].xs[0])
+            }
+            if result == ANY || c.is_k(result, .TypeParameter) { return .Some(ANY) }
+            let .Some(next) = c.index_member(result, "next") else { return .None }
+            if next.ty == ANY { return .Some(ANY) }
+            if !c.is_k(next.ty, .Function) { return .None }
+            if token != std.u64.MAX {
+                for name in ["return", "throw"] {
+                    if c.index_member(result, name) is .Some(method) && method.ty != ANY && !(c.ty[method.ty].kind is .Function | .Overloads | .Union) {
+                        c.err(token, 2767, "The '$name' property of an iterator must be a method.")
+                    }
+                }
+            }
+            let step = c.ty[next.ty].ret
+            if step == ANY { return .Some(ANY) }
+            if c.is_k(step, .Library) && c.ty[step].name == "IteratorResult" && !c.ty[step].xs.is_empty() {
+                return .Some(c.ty[step].xs[0])
+            }
+            let items: Vec<u64> = []
+            for part in c.parts(step) {
+                if c.index_member(part, "done") is .Some(done) && done.ty == TRUE { continue }
+                let .Some(field) = c.index_member(part, "value") else {
+                    if token != std.u64.MAX {
+                        c.err(token, 2490, "The type returned by the 'next()' method of an iterator must have a 'value' property.")
+                    }
+                    return .Some(ANY)
+                }
+                items.push(field.ty)
+            }
+            return .Some(c.union(items))
+        }
+    }
+    .None
+}
+
+/// Array literals inherit a contextual element type from all applicable
+/// constituents, including Iterable<T> in optional constructor arguments.
+pub fn Checker.array_context(mut c: Checker, want: u64) -> u64 {
+    if want == 0 { return 0 }
+    let elements: Vec<u64> = []
+    for t in c.parts(want) {
+        if c.is_k(t, .Array) || c.is_k(t, .Library) && c.ty[t].name == "Iterable" {
+            elements.push(c.ty[t].xs[0])
+        } else if c.ty[t].kind is .Object | .Reference {
+            if c.prop(t, "0") is .Some(field) && field.index_key != 0 { elements.push(field.ty) }
+        }
+    }
+    if elements.is_empty() { return 0 }
+    c.union(elements)
+}
+
+/// A contextual return union can include ordinary values and both kinds of
+/// generators. Only matching iterator signatures provide a type for next().
+pub fn Checker.generator_signature(mut c: Checker, result: u64, asynchronous: bool) -> u64 {
+    if result == 0 { return 0 }
+    let candidates: Vec<u64> = []
+    for part in c.parts(result) {
+        if !c.is_k(part, .Library) { continue }
+        let name = c.ty[part].name.clone()
+        if asynchronous {
+            if one_of(name, "AsyncGenerator AsyncIterable AsyncIterator AsyncIterableIterator") { candidates.push(part) }
+        } else if one_of(name, "Generator Iterable Iterator IterableIterator") { candidates.push(part) }
+    }
+    if candidates.is_empty() { return 0 }
+    c.union(candidates)
+}
+
+pub fn Checker.generator_part(mut c: Checker, signature: u64, index: u64, fallback: u64) -> u64 {
+    if signature == 0 { return fallback }
+    let types: Vec<u64> = []
+    for part in c.parts(signature) {
+        if c.ty[part].xs.len() <= index { return fallback }
+        types.push(c.ty[part].xs[index])
+    }
+    c.union(types)
+}
+
+/// A structural iterable can return a final value distinct from the items
+/// it yields. Read the completion branch of next(), including a user-defined
+/// discriminated union equivalent to IteratorResult<Y, R>.
+priv fn Checker.delegated_return(mut c: Checker, source: u64, asynchronous: bool) -> u64 {
+    let returns: Vec<u64> = []
+    for part in c.parts(source) {
+        if !(c.ty[part].kind is .Object | .Reference | .Constructor) { return ANY }
+        let method: Option<Prop> = if asynchronous { c.index_member(part, "[Symbol.asyncIterator]") } else { .None }
+        if method.is_none() { method = c.index_member(part, "[Symbol.iterator]") }
+        let .Some(iter) = method else { return ANY }
+        let signature = c.receiver_member(part, iter)
+        if !c.is_k(signature, .Function) { return ANY }
+        let iterator = if c.ty[signature].returns_this { part } else { c.ty[signature].ret }
+        if c.is_k(iterator, .Library) && one_of(c.ty[iterator].name, "Iterator IterableIterator Generator AsyncGenerator AsyncIterator AsyncIterableIterator") {
+            returns.push(c.generator_part(iterator, 1, ANY))
+            continue
+        }
+        let .Some(next) = c.index_member(iterator, "next") else { return ANY }
+        if !c.is_k(next.ty, .Function) { return ANY }
+        let step = c.ty[next.ty].ret
+        if asynchronous { step = c.awaited(step) }
+        if c.is_k(step, .Library) && c.ty[step].name == "IteratorResult" {
+            returns.push(c.generator_part(step, 1, ANY))
+            continue
+        }
+        for item in c.parts(step) {
+            if c.index_member(item, "done") is .Some(done) && done.ty == TRUE {
+                let .Some(field) = c.index_member(item, "value") else { return ANY }
+                returns.push(field.ty)
+            }
+        }
+    }
+    if returns.is_empty() { ANY } else { c.union(returns) }
+}
+
+/// Each yield contributes a value to the output sequence. The expression
+/// itself receives the next input, or the delegated iterator's return value.
+pub fn Checker.check_yield(mut c: Checker, n: Node, want: u64) -> u64 {
+    let owner = c.sc[c.cur].func
+    if owner == 0 || !has(c.n[owner].fl, GEN) || c.initializing != 0 && c.init_scope == owner {
+        if n.a != 0 { c.err(n.t, 1163, "A 'yield' expression is only allowed in a generator body.") }
+        c.ex(n.a, 0)
+        return ANY
+    }
+    let asynchronous = has(c.n[owner].fl, ASYNC)
+    let delegated = c.at(n.t+1) == "*"
+    let target = c.generator_part(c.generator_context, 0, 0)
+    let next = c.generator_part(c.generator_context, 2, ANY)
+    let hint = target
+    if delegated && target != 0 {
+        let result = if want == 0 { UNKNOWN } else { want }
+        let name = if asynchronous { "AsyncGenerator" } else { "Generator" }
+        hint = if c.n[n.a].kind == .ArrayLiteral { c.arr(target) }
+            else { c.mk(Ty { kind: .Library, name, xs: [target, result, next] }) }
+    }
+    let value = if n.a == 0 { UNDEF } else { c.ex(n.a, hint) }
+    let at = if n.a == 0 { n.t } else { c.n[n.a].t }
+    let result = next
+    if delegated {
+        let signature = c.generator_signature(value, asynchronous)
+        if asynchronous && signature == 0 { signature = c.generator_signature(value, false) }
+        result = if signature == 0 { c.delegated_return(value, asynchronous) } else { c.generator_part(signature, 1, ANY) }
+        value = if signature != 0 { c.generator_part(signature, 0, ANY) }
+            else if asynchronous { c.async_element(value, n.a) } else { c.iterated_type(value, at) }
+    } else if c.generator_context == 0 && c.options.implicit_any && c.computed_depth == 0 && c.n[owner].a == 0 && !has(n.fl, SKIP_UNUSED) && (want == 0 || want == ANY) {
+        c.err(n.t, 7057, "'yield' expression implicitly results in an 'any' type because its containing generator lacks a return-type annotation.")
+    }
+    if asynchronous { value = c.awaited(value) }
+    if c.n[owner].a != 0 && target != 0 { c.assignable(n.a, value, target, at, false) }
+    c.yields.push(c.contextual_widen(value, target))
+    result
+}
+
+/// Generator objects implement the iterable and iterator protocols of
+/// their own family. Async iteration always requires the async member.
+pub fn Checker.iteration_relation(mut c: Checker, source: u64, target: u64) -> Option<bool> {
+    let b = c.t(target)
+    let asynchronous = b.name.starts_with("Async")
+    let protocol = if asynchronous { b.name[5..b.name.len()].clone() } else { b.name.clone() }
+    if !one_of(protocol, "Generator IterableIterator Iterator Iterable") { return .None }
+    let a = c.t(source)
+    if a.kind == .Library {
+        let name = if asynchronous && a.name.starts_with("Async") { a.name[5..a.name.len()].clone() } else { a.name.clone() }
+        if asynchronous != a.name.starts_with("Async") { return .None }
+        if !one_of(name, "Generator IterableIterator Iterator Iterable") { return .None }
+        if name != protocol && name != "Generator" && !(name == "IterableIterator" && protocol != "Generator") { return .Some(false) }
+        for i in 0..std.num.min(a.xs.len(), b.xs.len()) {
+            if !c.ok(a.xs[i], b.xs[i]) && !(i == 2 && c.ok(b.xs[i], a.xs[i])) { return .Some(false) }
+        }
+        return .Some(true)
+    }
+    if a.kind != .Object { return .None }
+    let key = if asynchronous { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }
+    if protocol != "Iterator" {
+        let .Some(iter) = c.prop(source, key) else { return .Some(false) }
+        if iter.ty != ANY && !c.is_k(iter.ty, .Function) { return .Some(false) }
+        if c.is_k(iter.ty, .Function) {
+            let returned = c.ty[iter.ty].ret
+            let signature = c.generator_signature(returned, asynchronous)
+            if signature != 0 && !c.ok(c.generator_part(signature, 0, ANY), b.xs[0]) { return .Some(false) }
+        }
+    }
+    if protocol != "Iterable" {
+        let .Some(next) = c.prop(source, "next") else { return .Some(false) }
+        if next.ty != ANY && !c.is_k(next.ty, .Function) { return .Some(false) }
+    }
+    if protocol == "Generator" {
+        for method in ["return", "throw"] {
+            let .Some(field) = c.prop(source, method) else { return .Some(false) }
+            if field.ty != ANY && !c.is_k(field.ty, .Function) { return .Some(false) }
+        }
+    }
+    .Some(true)
+}
+
+pub fn Checker.tuple_alternatives(c: Checker, ty: u64) -> bool {
+    c.is_k(ty, .Union) && c.ty[ty].xs.all({ t => c.is_k(t, .Tuple) })
+}
+
+/// Destructuring selects a position before forming a union. Iterating
+/// the whole tuple first would mix unrelated positions into each field.
+pub fn Checker.position_type(mut c: Checker, t: u64, index: u64, token: u64, fallback: bool, source: u64, element: u64) -> u64 {
+    if source != 0 {
+        let path = c.key(source)
+        if !path.is_empty() && c.narrowed("$path.$index") is .Some(value) { return value }
+    }
+    if c.is_k(t, .Tuple) { return c.tuple_binding(t, index, token, fallback) }
+    if c.is_k(t, .Array) && c.options.unchecked_index {
+        if c.options.no_lib {
+            let id = c.find_type(if c.ty[t].readonly { "ReadonlyArray" } else { "Array" })
+            if id != 0 && c.n[c.syms[id].node].xs.is_empty() {
+                c.err(token, 2339, "Property '$index' does not exist on type '${c.show(t)}'.")
+                return ANY
+            }
+        }
+        return c.union([element, UNDEF])
+    }
+    if !c.is_k(t, .Union) || !c.ty[t].xs.all({ x => c.ty[x].kind is .Tuple | .Array }) { return element }
+    let items: Vec<u64> = []
+    for part in c.parts(t) {
+        if c.is_k(part, .Array) && c.options.unchecked_index { items.push(UNDEF) }
+        items.push(if c.is_k(part, .Array) { c.ty[part].xs[0] } else { c.tuple_binding(part, index, token, true) })
+    }
+    c.union(items)
+}
+
+/// Array bindings and assignment patterns share tuple bounds and defaults.
+pub fn Checker.tuple_binding(mut c: Checker, t: u64, index: u64, token: u64, fallback: bool) -> u64 {
+    if c.tuple_alternatives(t) {
+        let items: Vec<u64> = []
+        for part in c.parts(t) { items.push(c.tuple_binding(part, index, token, true)) }
+        return c.union(items)
+    }
+    if c.spread_at(t, index, c.options.unchecked_index) is .Some(item) { return item }
+    let count = c.ty[t].xs.len()
+    if index < count { return c.tuple_item(t, index) }
+    if c.ty[t].tuple_rest != 0 {
+        let rest = c.ty[t].tuple_rest
+        return if c.options.unchecked_index { c.union([rest, UNDEF]) } else { rest }
+    }
+    if !fallback {
+        c.err(token, 2493, "Tuple type '${c.show(t)}' of length '$count' has no element at index '$index'.")
+    }
+    UNDEF
+}
+
+pub fn Checker.rest_binding(mut c: Checker, t: u64, index: u64, element: u64) -> u64 {
+    if c.tuple_alternatives(t) {
+        let tails: Vec<u64> = []
+        for part in c.parts(t) { tails.push(c.rest_binding(part, index, element)) }
+        return c.union(tails)
+    }
+    if !c.is_k(t, .Tuple) { return c.arr(element) }
+    let count = c.ty[t].xs.len()
+    let tail = c.ty[t].tuple_rest
+    if index >= count && tail != 0 { return c.arr(tail) }
+    let items = c.ty[t].xs.slice(std.num.min(index, count), count)
+    let optional = std.num.min(items.len(), c.ty[t].tuple_optional)
+    c.mk(Ty { kind: .Tuple, xs: move items, tuple_optional: optional, tuple_rest: tail })
+}
+
+pub fn Checker.iterator_object(mut c: Checker, item: u64) -> u64 {
+    c.mk(Ty { kind: .Library, name: "IteratorObject", xs: [item, UNDEF, UNKNOWN] })
+}

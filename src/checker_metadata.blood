@@ -1,0 +1,347 @@
+/// What `emitDecoratorMetadata` writes for the names in the types of classes with decorators, ported from upstream's
+/// `GetTypeReferenceSerializationKind`. The emitter has no types, so the checker notes it while it's in the class.
+namespace tsbl.checker
+
+/// What a name in a type stands for at run time.
+@derive(Copy, Eq)
+pub enum Reference {
+    /// It can't be resolved, so the code has to look.
+    Unknown
+    /// A class, or something like it, that the name refers to at run time too.
+    Constructor
+    Void, Boolean, Number, BigInt, String, Array, Symbol, Function, Promise, Object
+}
+
+/// The primitive types that a type can be assigned to, as bits, and what it is otherwise.
+@derive(Copy)
+priv struct Shape { bits: u32 = 0, any: bool = false, form: Reference = .Object }
+const S_VOID: u32 = 1
+const S_NULL: u32 = 2
+const S_BOOLEAN: u32 = 4
+const S_NUMBER: u32 = 8
+const S_BIGINT: u32 = 16
+const S_STRING: u32 = 32
+const S_SYMBOL: u32 = 64
+const S_NEVER: u32 = 127
+const S_PRIMITIVE: u32 = 124
+
+priv fn Shape.reference(s: Shape) -> Reference {
+    if s.any { return .Object }
+    if s.bits & (S_VOID | S_NULL) != 0 { return .Void }
+    if s.bits & S_BOOLEAN != 0 { return .Boolean }
+    if s.bits & S_NUMBER != 0 { return .Number }
+    if s.bits & S_BIGINT != 0 { return .BigInt }
+    if s.bits & S_STRING != 0 { return .String }
+    if s.bits & S_SYMBOL != 0 { return .Symbol }
+    s.form
+}
+priv fn Shape.or(s: Shape, other: Shape) -> Shape {
+    if s.any || other.any { return Shape { any: true } }
+    if s.bits == S_NEVER { return other }
+    if other.bits == S_NEVER { return s }
+    Shape { bits: s.bits & other.bits }
+}
+priv fn Shape.and(s: Shape, other: Shape) -> Shape {
+    if s.bits == S_NEVER || other.bits == S_NEVER { return Shape { bits: S_NEVER } }
+    if s.any || other.any { return Shape { any: true } }
+    // Nothing is a string and a number.
+    if s.bits & S_PRIMITIVE != 0 && other.bits & S_PRIMITIVE != 0 && s.bits & other.bits == 0 { return Shape { bits: S_NEVER } }
+    Shape { bits: s.bits | other.bits }
+}
+
+/// A class at the top of a file. Files can import each other in a circle, so it's looked at again after the last one.
+@derive(Copy)
+priv struct TopClass { scope: u64, node: u64 }
+
+/// The declarations behind a name.
+priv struct Meaning {
+    ty: u64 = 0
+    value: u64 = 0
+    /// Only imported or exported as a type.
+    type_only: bool = false
+    /// It's a name of the library, and `code` is how `lib_metadata.blood` describes it.
+    library: bool = false
+    /// Otherwise, the member of the enum `ty`.
+    code: str = ""
+}
+
+/// Notes the names in the types of class `x` if it has decorators. Its type parameters are in scope.
+pub fn Checker.note_references(mut c: Checker, x: u64) {
+    let n = c.node(x)
+    if !has(n.fl, DECORATED) && !n.xs.any({ m => !c.member_decorators(m).is_empty() }) { return }
+    c.quiet += 1
+    for m in n.xs {
+        let q = c.node(m)
+        if q.kind == .Property { c.note_type(q.a) }
+        if q.kind != .Method { continue }
+        let f = c.node(q.a)
+        c.note_type(f.a)
+        for p in f.xs { c.note_type(c.n[p].a) }
+    }
+    c.quiet -= 1
+}
+pub fn Checker.note_class(mut c: Checker, x: u64, parent: u64) {
+    if !c.options.metadata { return }
+    c.note_references(x)
+    if c.sc[parent].func == 0 && (parent == 0 || c.sc[parent].parent == 0) { c.top_classes.push(TopClass { scope: parent, node: x }) }
+}
+/// Notes the classes at the top of files again, now that every import is linked.
+pub fn Checker.settle_references(mut c: Checker) {
+    for class in std.mem.take(mut c.top_classes) {
+        c.cur = class.scope
+        c.quiet += 1
+        let mark = c.enter_types(0)
+        c.bind_tparams(c.n[class.node].ys.clone(), [])
+        c.note_references(class.node)
+        c.leave_types(mark)
+        c.quiet -= 1
+    }
+}
+priv fn Checker.note_type(mut c: Checker, x: u64) {
+    if x == 0 { return }
+    let n = c.node(x)
+    match n.kind {
+        .TypeName | .OtherType => {
+            if !n.s.is_empty() && !n.s.starts_with("@") { c.references.insert(c.tok[n.t].start, c.reference_kind(n)) }
+            // A rest parameter can be an `Array<T>`.
+            for y in n.xs { c.note_type(y) }
+        }
+        .UnionType | .IntersectionType => for y in n.xs { c.note_type(y) },
+        .ArrayType | .ReadonlyType => c.note_type(n.a),
+        .ConditionalType => { c.note_type(n.c); for y in n.xs { c.note_type(y) } }
+        _ => {}
+    }
+}
+
+// Names
+
+priv fn Checker.reference_kind(mut c: Checker, n: Node) -> Reference {
+    let found = c.meaning(n)
+    if found.library {
+        if found.code == "P" { return .Promise }
+        if found.code == "C" { return .Constructor }
+        return library_shape(found.code).reference()
+    }
+    if c.is_constructor(found) { return if found.type_only { .Function } else { .Constructor } }
+    let missing = found.ty == 0 || !found.code.is_empty() && c.enum_member(found.ty, found.code) == 0
+    if missing { return if found.type_only { .Object } else { .Unknown } }
+    c.metadata_meaning_shape(found, 0).reference()
+}
+/// What an import binding is another name of, or 0.
+priv fn Checker.imported(c: Checker, id: u64) -> u64 {
+    if id == 0 || c.syms[id].kind != .Import { return 0 }
+    if c.syms[id].origin != 0 { c.syms[id].origin } else { c.renamed.lookup(id) ?? 0 }
+}
+/// The import binding of `value`, followed to what it stands for.
+priv fn Checker.followed(c: Checker, value: u64) -> u64 {
+    let id = value
+    for _ in 0u64..64 { let next = c.imported(id); if next == 0 { break }; id = next }
+    id
+}
+priv fn Checker.is_type_only(c: Checker, value: u64) -> bool {
+    let id = value
+    for _ in 0u64..64 {
+        if id == 0 || c.syms[id].kind != .Import { break }
+        if has(c.n[c.syms[id].node].fl, TYPE_IMPORT | TYPE_EXPORT) { return true }
+        id = c.imported(id)
+    }
+    false
+}
+priv fn Checker.is_library_type(c: Checker, name: str) -> bool { c.global_type(name) }
+priv fn Checker.is_library_value(c: Checker, name: str) -> bool { c.library_declares(name) }
+priv fn Checker.library_meaning(mut c: Checker, name: str) -> Meaning {
+    let code = tsbl.libindex.metadata_of(name)
+    if code.is_empty() || code == "C" { code = if !c.is_library_value(name) { "O" } else if name == "Promise" { "P" } else { "C" } }
+    Meaning { library: true, code }
+}
+priv fn Checker.meaning(mut c: Checker, n: Node) -> Meaning {
+    let ty = c.find_type(n.s)
+    let value = c.find_val(n.s)
+    let type_only = c.is_type_only(value)
+    if c.at(n.t + 1) == "." { return if c.gives_way(n.s, ty, value) { Meaning {} } else { c.qualified_meaning(n, ty, value, type_only) } }
+    if ty != 0 && c.syms[ty].kind == .Namespace { ty = 0 }
+    if value != 0 && c.renamed_members.lookup(value) is .Some((owner, member)) { return Meaning { ty: owner, code: member } }
+    if ty == 0 { return if c.is_library_type(n.s) { c.library_meaning(n.s) } else { Meaning { value, type_only } } }
+    // An import that supplies no type leaves the placeholder that bound it.
+    if c.syms[ty].kind == .TypeParameter && c.n[c.syms[ty].node].kind != .TypeParameter { return Meaning { value, type_only } }
+    if c.syms[ty].kind == .Interface && c.syms[ty].scope == 0 && c.is_library_type(n.s) || c.gives_way(n.s, ty, 0) { return c.library_meaning(n.s) }
+    Meaning { ty, value, type_only }
+}
+/// Whether a script declares a global type or value that can't merge with what the library calls `name`, which then
+/// stays the only one. Interfaces merge, and so do a class or a namespace with an interface.
+priv fn Checker.gives_way(mut c: Checker, name: str, ty: u64, value: u64) -> bool {
+    let id = if ty != 0 { ty } else { value }
+    if id == 0 || c.syms[id].scope != 0 { return false }
+    match c.syms[id].kind {
+        .TypeAlias | .Enum => c.is_library_type(name),
+        .Class => c.is_library_type(name) && (c.is_library_value(name) || tsbl.libindex.is_type_alias(name)),
+        .Namespace => c.is_library_value(name) && !one_of(name, "CSS GPUBufferUsage GPUColorWrite GPUMapMode GPUShaderStage GPUTextureUsage Intl Reflect Temporal WebAssembly"),
+        _ => false,
+    }
+}
+/// Follows `A.B.C`.
+priv fn Checker.qualified_meaning(mut c: Checker, n: Node, ty: u64, value: u64, imported_type: bool) -> Meaning {
+    let type_only = imported_type
+    if ty != 0 && c.syms[ty].kind == .Enum { return Meaning { ty, type_only, code: c.at(n.t + 2) } }
+    if value == 0 {
+        let code = tsbl.libindex.member_metadata_of("${n.s}.${c.at(n.t + 2)}")
+        return if code.is_empty() || c.at(n.t + 3) == "." { Meaning {} } else { Meaning { library: true, code } }
+    }
+    let owner = value
+    let at = n.t + 2
+    loop {
+        let .Some(scope) = c.namespace_scopes.lookup(owner) else { return Meaning { type_only } }
+        let key = c.at(at)
+        let inner = c.sc[scope].types.lookup(key) ?? 0
+        owner = c.sc[scope].vals.lookup(key) ?? 0
+        if c.is_type_only(owner) { type_only = true }
+        if c.at(at + 1) != "." {
+            let missing = inner == 0 || c.syms[inner].kind == .Namespace || c.syms[inner].kind == .TypeParameter
+            return Meaning { ty: if missing { 0 } else { inner }, value: owner, type_only }
+        }
+        if inner != 0 && c.syms[inner].kind == .Enum { return Meaning { ty: inner, type_only, code: c.at(at + 2) } }
+        at += 2
+    }
+}
+/// Whether the name is a class, or an interface and a variable that creates it.
+priv fn Checker.is_constructor(mut c: Checker, found: Meaning) -> bool {
+    let value = c.followed(found.value)
+    if found.ty == 0 || value == 0 || !found.code.is_empty() { return false }
+    let kind = c.syms[found.ty].kind
+    if kind == .Class { return c.syms[value].kind == .Class && c.syms[value].node == c.syms[found.ty].node }
+    if !(kind is .Interface | .TypeAlias) || !(c.syms[value].kind is .Var | .Let | .Const) || c.syms[value].scope != c.syms[found.ty].scope { return false }
+    let ty = c.sym_type(value)
+    c.is_k(ty, .Constructor) || c.is_k(ty, .Library) && c.ty[ty].name.ends_with("Constructor") || c.members_of(ty).any({ p => p.name == "new" })
+}
+
+// Shapes
+
+priv fn library_shape(code: str) -> Shape {
+    match code {
+        "F" => Shape { form: .Function },
+        "A" => Shape { form: .Array },
+        "N" => Shape { bits: S_NUMBER },
+        "S" => Shape { bits: S_STRING },
+        "B" => Shape { bits: S_BOOLEAN },
+        "V" => Shape { bits: S_VOID },
+        _ => Shape {},
+    }
+}
+priv fn Checker.metadata_meaning_shape(mut c: Checker, found: Meaning, depth: u64) -> Shape {
+    if found.code.is_empty() { return c.metadata_symbol_shape(found.ty, depth) }
+    let member = c.enum_member(found.ty, found.code)
+    if member == 0 { Shape { any: true } } else { c.metadata_enum_member_shape(member) }
+}
+/// The shape of the type that symbol `id` declares.
+priv fn Checker.metadata_symbol_shape(mut c: Checker, id: u64, depth: u64) -> Shape {
+    let s = c.syms[id].clone()
+    if depth > 20 { return Shape {} }
+    match s.kind {
+        .Enum => return c.metadata_enum_shape(id),
+        .TypeParameter => return Shape { bits: c.metadata_shape(c.n[s.node].a, depth + 1).bits },
+        .Interface => {
+            let args: Vec<u64> = []
+            for y in c.n[s.node].ys.clone() { args.push(c.type_key(y)) }
+            let me = c.mk(Ty { kind: .Reference, name: s.name.clone(), xs: move args, sym: id })
+            return Shape { form: if c.members_of(me).any({ p => p.name == "()" }) { .Function } else { .Object } }
+        }
+        .TypeAlias => {}
+        _ => return Shape {},
+    }
+    let d = c.node(s.node)
+    let old = c.cur
+    c.cur = s.scope
+    let mark = c.enter_types(0)
+    c.bind_tparams(d.ys, [])
+    let r = c.metadata_shape(d.a, depth + 1)
+    c.leave_types(mark)
+    c.cur = old
+    r
+}
+/// An enum is a number, a string, or an object if it has both.
+priv fn Checker.metadata_enum_shape(mut c: Checker, id: u64) -> Shape {
+    let r = Shape { bits: S_NEVER }
+    for d in c.syms[id].decls.clone() { for m in c.n[d].xs.clone() { r = r.or(c.metadata_enum_member_shape(m)) } }
+    if r.bits == S_NEVER { Shape { bits: S_NUMBER } } else { r }
+}
+priv fn Checker.metadata_enum_member_shape(mut c: Checker, m: u64) -> Shape {
+    let known = c.rcache.lookup(m) ?? ANY
+    let text = if known != ANY { c.is_k(known, .StringLiteral) } else { c.is_text(c.n[m].a) }
+    Shape { bits: if text { S_STRING } else { S_NUMBER } }
+}
+priv fn Checker.is_text(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    match n.kind {
+        .StringLiteral | .TemplateStrings | .Template => true,
+        .Parenthesized => c.is_text(n.a),
+        .Binary => c.is_text(n.a) || c.is_text(n.b),
+        _ => false,
+    }
+}
+/// The shape of type node `x`, whose names are in scope.
+priv fn Checker.metadata_shape(mut c: Checker, x: u64, depth: u64) -> Shape {
+    if x == 0 || depth > 20 { return Shape {} }
+    let n = c.node(x)
+    match n.kind {
+        .TypeName | .OtherType => {
+            if n.s.is_empty() || n.s.starts_with("@") { return Shape {} }
+            if c.at(n.t + 1) != "." && c.find_type(n.s) == 0 {
+                if one_of(n.s, "any unknown never void undefined null number string boolean bigint symbol object") { return c.metadata_type_shape(c.resolve(x), depth) }
+                if n.s == "Array" { return Shape { form: .Array } }
+                // A helper type like `Exclude` depends on its arguments.
+                if !n.xs.is_empty() && c.library_meaning(n.s).code is "O" | "V" { return c.metadata_type_shape(c.resolve(x), depth) }
+            }
+            let found = c.meaning(n)
+            if found.library { return library_shape(found.code) }
+            if found.ty == 0 { return Shape { any: true } }
+            if !n.xs.is_empty() && c.syms[found.ty].kind == .TypeAlias { return c.metadata_type_shape(c.resolve(x), depth) }
+            c.metadata_meaning_shape(found, depth + 1)
+        }
+        .UnionType => {
+            let r = Shape { bits: S_NEVER }
+            for y in n.xs { r = r.or(c.metadata_shape(y, depth + 1)) }
+            if n.xs.len() > 1 && r.bits == 0 { Shape { any: r.any } } else { r }
+        }
+        .IntersectionType => {
+            let r = c.metadata_shape(n.xs[0], depth + 1)
+            for i in 1..n.xs.len() { r = r.and(c.metadata_shape(n.xs[i], depth + 1)) }
+            r
+        }
+        .ArrayType | .TupleType => Shape { form: .Array },
+        .ReadonlyType => c.metadata_shape(n.a, depth + 1),
+        .Function => Shape { form: .Function },
+        _ => c.metadata_type_shape(c.resolve(x), depth),
+    }
+}
+priv fn Checker.metadata_type_shape(mut c: Checker, t: u64, depth: u64) -> Shape {
+    if depth > 20 { return Shape {} }
+    let nothing = if c.options.strict_nulls { S_NULL } else { S_NEVER }
+    if t == ANY || t == UNKNOWN { return Shape { any: true } }
+    if t == NEVER { return Shape { bits: S_NEVER } }
+    if t == VOID { return Shape { bits: S_VOID } }
+    if t == UNDEF { return Shape { bits: if c.options.strict_nulls { S_VOID } else { S_NEVER } } }
+    if t == NULL { return Shape { bits: nothing } }
+    if t == NUM { return Shape { bits: S_NUMBER } }
+    if t == STR { return Shape { bits: S_STRING } }
+    if t == BOOL || t == TRUE || t == FALSE { return Shape { bits: S_BOOLEAN } }
+    if t == BIG { return Shape { bits: S_BIGINT } }
+    if t == SYMB { return Shape { bits: S_SYMBOL } }
+    match c.ty[t].kind {
+        .NumberLiteral => Shape { bits: S_NUMBER },
+        .StringLiteral | .StringMapping | .TemplateLiteral => Shape { bits: S_STRING },
+        .BigIntLiteral => Shape { bits: S_BIGINT },
+        .UniqueSymbol => Shape { bits: S_SYMBOL },
+        .Enum => c.metadata_enum_shape(c.ty[t].sym),
+        .EnumLiteral => c.metadata_enum_member_shape(c.enum_member(c.ty[t].sym, c.ty[t].name.split(".")[1])),
+        .Array | .Tuple => Shape { form: .Array },
+        .Function | .Overloads => Shape { form: .Function },
+        .TypeParameter => Shape { bits: c.metadata_shape(c.n[c.ty[t].sym].a, depth + 1).bits },
+        .Union => {
+            let r = Shape { bits: S_NEVER }
+            for part in c.parts(t) { r = r.or(c.metadata_type_shape(part, depth + 1)) }
+            r
+        }
+        .Object => Shape { form: if c.ty[t].ps.any({ p => p.name == "()" }) { .Function } else { .Object } },
+        _ => Shape {},
+    }
+}

@@ -1,0 +1,841 @@
+/// The errors inside regular expressions, ported from `internal/scanner/regexp.go` of TypeScript
+/// 7.1.2. The target is the latest one, so nothing is reported as too new.
+namespace tsbl.scan
+
+/// What joins the operands of a `v` mode class.
+@derive(Copy, Eq)
+priv enum ClassOperator { Subtraction, Intersection }
+
+@derive(Copy)
+priv struct Backreference { start: u64, end: u64, group: u64 }
+
+priv struct Regex {
+    /// Ends at the end of the pattern.
+    l: Lexer,
+    /// Whether there's a `u` or `v` flag. Without one, the looser syntax of Annex B applies.
+    unicode: bool,
+    /// Whether there's a `v` flag.
+    sets: bool,
+    /// Whether any group has a name.
+    named: bool,
+    /// Whether the last class operand can match more than one character.
+    strings: bool,
+    groups: u64,
+    names: Vec<str>,
+    /// The names in each enclosing alternative.
+    scopes: Vec<Vec<str>>,
+    references: Vec<LexError>,
+    backreferences: Vec<Backreference>,
+    /// The second half of a character that takes two UTF-16 units, or 0.
+    low: u32,
+}
+
+/// The errors in the regex literal at `start`, which has to be terminated.
+pub fn regex_errors(source: str, start: u64) -> Vec<LexError> {
+    let l = Lexer.new(source, false)
+    l.reset(start)
+    let first = l.scan()
+    if first != .Slash && first != .SlashEquals { return [] }
+    l.rescan_slash()
+    if (l.st.flags & UNTERMINATED) != 0 { return [] }
+    let literal_end = l.st.pos
+    let end = pattern_end(source, start + 1)
+    let flags = l.regex_flags(end + 1, literal_end)
+    l.end = end
+    l.st.pos = start + 1
+    let r = Regex {
+        l, unicode: flags.contains("u") || flags.contains("v"), sets: flags.contains("v"), named: has_named_group(source, start + 1, end),
+        strings: false, groups: 0, names: [], scopes: [], references: [], backreferences: [], low: 0,
+    }
+    r.disjunction(false)
+    r.check_references()
+    std.mem.take(mut r.l.errors)
+}
+
+/// The `/` that ends the pattern.
+priv fn pattern_end(s: str, start: u64) -> u64 {
+    let class = false
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' { i = i + 1 }
+        else if c == '[' { class = true }
+        else if c == ']' { class = false }
+        else if c == '/' && !class { break }
+        i = i + 1
+    }
+    i
+}
+
+priv fn has_named_group(s: str, start: u64, end: u64) -> bool {
+    let class = false
+    let i = start
+    while i < end {
+        let c = s.byte(i)
+        if c == '\\' { i = i + 1 }
+        else if c == '[' { class = true }
+        else if c == ']' { class = false }
+        else if c == '(' && !class && s[i..].starts_with("(?<") && at(s, i + 3) != '=' && at(s, i + 3) != '!' { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Checks the flags in `start..end` and returns the valid ones.
+priv fn Lexer.regex_flags(mut l: Lexer, start: u64, end: u64) -> str {
+    let found = ""
+    let i = start
+    while i < end {
+        let size = char_len(l.src.byte(i))
+        let flag = l.src[i..i + size].clone()
+        if !"dgimsuvy".contains(flag) { l.error(i, i + size, 1499, "Unknown regular expression flag.") }
+        else if found.contains(flag) { l.error(i, i + size, 1500, "Duplicate regular expression flag.") }
+        else if (flag == "u" && found.contains("v")) || (flag == "v" && found.contains("u")) {
+            l.error(i, i + size, 1502, "The Unicode (u) flag and the Unicode Sets (v) flag cannot be set simultaneously.")
+        } else { found.push(flag) }
+        i = i + size
+    }
+    found
+}
+
+priv fn Regex.skip(mut r: Regex, n: u64) { r.l.st.pos = r.l.st.pos + n }
+priv fn Regex.pos(r: Regex) -> u64 { r.l.st.pos }
+priv fn Regex.done(r: Regex) -> bool { r.l.at_end() }
+priv fn Regex.peek(r: Regex, n: u64) -> u8 { r.l.peek(n) }
+
+/// Reports `code` from `start` to the position.
+priv fn Regex.error(mut r: Regex, start: u64, code: u64, message: str) { r.l.error(start, r.l.st.pos, code, message) }
+
+/// Reports `code` for `n` bytes at the position.
+priv fn Regex.error_here(mut r: Regex, n: u64, code: u64, message: str) { r.l.error(r.l.st.pos, r.l.st.pos + n, code, message) }
+
+priv fn unexpected_message(text: str) -> str { "Unexpected '$text'. Did you mean to escape it with backslash?" }
+priv fn missing_message(text: str) -> str { "'$text' expected." }
+priv fn property_message(text: str) -> str { "'\\$text' must be followed by a Unicode property value expression enclosed in braces." }
+priv fn no_group_message(name: str) -> str { "There is no capturing group named '$name' in this regular expression." }
+priv fn few_groups_message(n: u64) -> str {
+    if n == 0 { return "This backreference refers to a group that does not exist. There are no capturing groups in this regular expression." }
+    "This backreference refers to a group that does not exist. There are only $n capturing groups in this regular expression."
+}
+
+/// Reports the character at the position, which needs a backslash.
+priv fn Regex.unexpected(mut r: Regex) {
+    let at = r.pos()
+    let text = unexpected_message(r.l.src[at..at + 1].clone())
+    r.error_here(1, 1508, text)
+}
+
+priv fn Regex.expect(mut r: Regex, c: u8, text: str) {
+    if !r.done() && r.peek(0) == c {
+        r.skip(1)
+        return
+    }
+    let message = missing_message(text)
+    r.error_here(0, 1005, message)
+}
+
+/// Checks alternatives with `|` in between. Only one of them matches, so they can share names.
+priv fn Regex.disjunction(mut r: Regex, in_group: bool) {
+    let all: Vec<str> = []
+    while true {
+        r.scopes.push([])
+        r.alternative(in_group)
+        let depth = r.scopes.len() - 1
+        for name in r.scopes[depth] { all.push(name.clone()) }
+        r.scopes.truncate(depth)
+        if r.done() || r.peek(0) != '|' { break }
+        r.skip(1)
+    }
+    if r.scopes.is_empty() { return }
+    let outer = r.scopes.len() - 1
+    for name in all { r.scopes[outer].push(name.clone()) }
+}
+
+priv fn Regex.alternative(mut r: Regex, in_group: bool) {
+    // Whether a quantifier can follow.
+    let term = false
+    while !r.done() {
+        let start = r.pos()
+        let c = r.peek(0)
+        match c {
+            '^' | '$' => {
+                r.skip(1)
+                term = false
+            }
+            '\\' => {
+                r.skip(1)
+                term = r.peek(0) != 'b' && r.peek(0) != 'B'
+                if term { r.atom_escape() } else { r.skip(1) }
+            }
+            '(' => {
+                r.skip(1)
+                term = r.group_start()
+                r.disjunction(true)
+                r.expect(')', ")")
+            }
+            '*' | '+' | '?' => {
+                r.quantifier_end(start, term)
+                term = false
+            }
+            '{' => {
+                if r.braces() {
+                    r.quantifier_end(start, term)
+                    term = false
+                } else { term = true }
+            }
+            '.' => {
+                r.skip(1)
+                term = true
+            }
+            '[' => {
+                r.skip(1)
+                if r.sets { r.class_set() } else {
+                    r.class_ranges()
+                    r.low = 0
+                }
+                r.expect(']', "]")
+                term = true
+            }
+            ')' | ']' | '}' => {
+                if c == ')' && in_group { return }
+                if r.unicode || c == ')' { r.unexpected() }
+                r.skip(1)
+                term = true
+            }
+            '/' | '|' => { return }
+            _ => {
+                let _ = r.character()
+                term = true
+            }
+        }
+    }
+}
+
+/// Moves past the last character of a quantifier and the `?` that makes it lazy.
+priv fn Regex.quantifier_end(mut r: Regex, start: u64, term: bool) {
+    r.skip(1)
+    if r.peek(0) == '?' { r.skip(1) }
+    if !term { r.error(start, 1507, "There is nothing available for repetition.") }
+}
+
+/// Moves up to the `}` of `{1}`, `{1,}` or `{1,2}`. Returns false if the `{` is just a character.
+priv fn Regex.braces(mut r: Regex) -> bool {
+    let start = r.pos()
+    r.skip(1)
+    let min = r.decimal()
+    if min.is_empty() && !r.unicode { return false }
+    if r.peek(0) == ',' {
+        r.skip(1)
+        let max = r.decimal()
+        if min.is_empty() {
+            if max.is_empty() && r.peek(0) != '}' {
+                r.l.error(start, start + 1, 1508, unexpected_message("{"))
+                return false
+            }
+            r.l.error(start + 1, start + 1, 1505, "Incomplete quantifier. Digit expected.")
+        } else if !max.is_empty() && more_than(min, max) && (r.unicode || r.peek(0) == '}') {
+            r.error(start + 1, 1506, "Numbers out of order in quantifier.")
+        }
+    } else if min.is_empty() {
+        r.l.error(start, start + 1, 1508, unexpected_message("{"))
+        return false
+    }
+    if r.peek(0) == '}' { return true }
+    if !r.unicode { return false }
+    r.expect('}', "}")
+    r.l.st.pos = r.l.st.pos - 1
+    true
+}
+
+/// Moves past digits and returns them without leading zeros.
+priv fn Regex.decimal(mut r: Regex) -> str {
+    let start = r.pos()
+    while is_digit(r.peek(0)) { r.skip(1) }
+    while start + 1 < r.pos() && r.l.src.byte(start) == '0' { start = start + 1 }
+    r.l.src[start..r.pos()].clone()
+}
+
+priv fn more_than(a: str, b: str) -> bool { a.len() > b.len() || (a.len() == b.len() && a > b) }
+
+/// Checks what's between `(` and the group's pattern. Returns whether a quantifier can follow the
+/// group.
+priv fn Regex.group_start(mut r: Regex) -> bool {
+    if r.peek(0) != '?' {
+        r.groups = r.groups + 1
+        return true
+    }
+    r.skip(1)
+    let c = r.peek(0)
+    if c == '=' || c == '!' {
+        r.skip(1)
+        return !r.unicode
+    }
+    if c == '<' {
+        r.skip(1)
+        if r.peek(0) == '=' || r.peek(0) == '!' {
+            r.skip(1)
+            return false
+        }
+        r.group_name(false)
+        r.expect('>', ">")
+        r.groups = r.groups + 1
+        return true
+    }
+    let start = r.pos()
+    let on = r.modifiers("")
+    if r.peek(0) == '-' {
+        r.skip(1)
+        let _ = r.modifiers(on)
+        if r.pos() == start + 1 { r.error(start, 1504, "Subpattern flags must be present when there is a minus sign.") }
+    }
+    r.expect(':', ":")
+    true
+}
+
+/// Checks the flags in `(?ims:`. `before` are the ones in front of the `-`.
+priv fn Regex.modifiers(mut r: Regex, before: str) -> str {
+    let found = before.clone()
+    while !r.done() && is_id_part(code_at(r.l.src, r.pos())) {
+        let size = char_len(r.peek(0))
+        let flag = r.l.src[r.pos()..r.pos() + size].clone()
+        if !"dgimsuvy".contains(flag) { r.error_here(size, 1499, "Unknown regular expression flag.") }
+        else if found.contains(flag) { r.error_here(size, 1500, "Duplicate regular expression flag.") }
+        else if !"ims".contains(flag) { r.error_here(size, 1509, "This regular expression flag cannot be toggled within a subpattern.") }
+        else { found.push(flag) }
+        r.skip(size)
+    }
+    found
+}
+
+priv fn Regex.group_name(mut r: Regex, reference: bool) {
+    let start = r.pos()
+    if !r.name() {
+        r.error_here(0, 1514, "Expected a capturing group name.")
+        return
+    }
+    let name = name_value(r.l.src, start, r.pos())
+    if reference {
+        r.references.push(LexError { start, end: r.pos(), code: 1532, message: name })
+        return
+    }
+    for scope in r.scopes {
+        if scope.contains(name) {
+            r.error(start, 1515, "Named capturing groups with the same name must be mutually exclusive to each other.")
+            return
+        }
+    }
+    let inner = r.scopes.len() - 1
+    r.scopes[inner].push(name.clone())
+    r.names.push(name)
+}
+
+/// Moves past a group name. Unlike other names, it can have escapes for pairs of surrogates.
+priv fn Regex.name(mut r: Regex) -> bool {
+    let first = true
+    while true {
+        if first { if r.l.identifier() { first = false } } else { r.l.identifier_parts(false) }
+        let size = r.surrogate_pair(first)
+        if size == 0 { return !first }
+        r.skip(size)
+        first = false
+    }
+    false
+}
+
+/// The length of the escaped pair of surrogates at the position if it fits in a name, or 0.
+priv fn Regex.surrogate_pair(r: Regex, first: bool) -> u64 {
+    if r.peek(0) != '\\' || r.peek(1) != 'u' { return 0 }
+    let e = escaped_character(r.l.src, r.pos())
+    let .Some(code) = e.code else { return 0 }
+    // A single escape can't get to these.
+    if code < 0x10000 || r.peek(2) == '{' || e.end > r.l.end { return 0 }
+    if (if first { is_id_start(code) } else { is_id_part(code) }) { e.end - r.pos() } else { 0 }
+}
+
+priv fn Regex.check_references(mut r: Regex) {
+    let references: Vec<LexError> = std.mem.take(mut r.references)
+    for e in references {
+        if !r.names.contains(e.message) {
+            let text = no_group_message(e.message)
+            r.l.error(e.start, e.end, 1532, text)
+        }
+    }
+    for i in 0..r.backreferences.len() {
+        let b = r.backreferences[i]
+        if b.group > r.groups {
+            let text = few_groups_message(r.groups)
+            r.l.error(b.start, b.end, if r.groups == 0 { 1534 } else { 1533 }, text)
+        }
+    }
+}
+
+// Escapes. All of these start after the backslash.
+
+priv fn Regex.atom_escape(mut r: Regex) {
+    let c = r.peek(0)
+    let start = r.pos() - 1
+    if c == 'k' {
+        r.skip(1)
+        if r.peek(0) == '<' {
+            r.skip(1)
+            r.group_name(true)
+            r.expect('>', ">")
+        } else if r.unicode || r.named {
+            r.error(start, 1510, "'\\k' must be followed by a capturing group name enclosed in angle brackets.")
+        }
+        return
+    }
+    if c == 'q' && r.sets {
+        r.skip(1)
+        r.error(start, 1511, "'\\q' is only available inside character class.")
+        return
+    }
+    if r.class_escape() { return }
+    if c < '1' || c > '9' {
+        let _ = r.character_escape(true)
+        return
+    }
+    let digits = r.decimal()
+    // No regex has 10^9 groups.
+    let group: u64 = 1000000000
+    if digits.len() < 10 {
+        group = 0
+        for i in 0..digits.len() { group = group * 10 + digits.byte(i).to_u64() - 48 }
+    }
+    r.backreferences.push(Backreference { start: start + 1, end: r.pos(), group })
+}
+
+priv fn Regex.character_escape(mut r: Regex, atom: bool) -> Unit {
+    let start = r.pos() - 1
+    if r.done() {
+        r.error(start, 1513, "Undetermined character escape.")
+        return .Char('\\')
+    }
+    let c = r.peek(0)
+    match c {
+        'c' => {
+            r.skip(1)
+            let letter = r.peek(0)
+            if (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z') {
+                r.skip(1)
+                return .Char(letter.to_u32() % 32)
+            }
+            if r.unicode { r.error(start, 1512, "'\\c' must be followed by an ASCII letter.") }
+            else if atom {
+                r.l.st.pos = r.l.st.pos - 1
+                return .Char('\\')
+            }
+            return .Char(code_at(r.l.src, r.pos()))
+        }
+        '^' | '$' | '/' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+            r.skip(1)
+            return .Char(c.to_u32())
+        }
+        _ => {}
+    }
+    r.l.st.pos = start
+    let mode = REGEX | (if r.unicode { UNICODE_MODE } else { 0 }) | (if atom { ATOM } else { 0 })
+    r.l.escape(mode)
+}
+
+/// Checks `\d`, `\p{..}` and the like. Returns false for other escapes.
+priv fn Regex.class_escape(mut r: Regex) -> bool {
+    let c = r.peek(0)
+    let start = r.pos() - 1
+    match c {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            r.skip(1)
+            return true
+        }
+        'p' | 'P' => {}
+        _ => { return false }
+    }
+    r.skip(1)
+    if r.peek(0) != '{' {
+        if !r.unicode {
+            r.l.st.pos = r.l.st.pos - 1
+            return false
+        }
+        let text = property_message(if c == 'p' { "p" } else { "P" })
+        r.error(start, 1531, text)
+        return true
+    }
+    r.skip(1)
+    r.property(c == 'P')
+    r.expect('}', "}")
+    if !r.unicode { r.error(start, 1530, "Unicode property value expressions are only available when the Unicode (u) flag or the Unicode Sets (v) flag is set.") }
+    true
+}
+
+/// Checks `Name=Value`, `Name` or `Value`.
+priv fn Regex.property(mut r: Regex, negated: bool) {
+    let start = r.pos()
+    let name = r.word()
+    if r.peek(0) == '=' {
+        let category = name == "General_Category" || name == "gc"
+        let script = name == "Script" || name == "sc" || name == "Script_Extensions" || name == "scx"
+        if name.is_empty() { r.error_here(0, 1523, "Expected a Unicode property name.") }
+        else if !category && !script { r.error(start, 1524, "Unknown Unicode property name.") }
+        r.skip(1)
+        let from = r.pos()
+        let value = r.word()
+        if value.is_empty() { r.error_here(0, 1525, "Expected a Unicode property value.") }
+        else if (category && !has(CATEGORIES, value)) || (script && !has(SCRIPTS, value)) { r.error(from, 1526, "Unknown Unicode property value.") }
+        return
+    }
+    if name.is_empty() { r.error_here(0, 1527, "Expected a Unicode property name or value.") }
+    else if has(STRINGS, name) {
+        if !r.sets { r.error(start, 1528, "Any Unicode property that would possibly match more than a single character is only available when the Unicode Sets (v) flag is set.") }
+        else if negated { r.negated_strings(start) }
+        else { r.strings = true }
+    } else if !has(CATEGORIES, name) && !has(BINARY, name) { r.error(start, 1529, "Unknown Unicode property name or value.") }
+}
+
+priv fn has(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn Regex.word(mut r: Regex) -> str {
+    let start = r.pos()
+    while true {
+        let c = r.peek(0)
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !is_digit(c) && c != '_' { break }
+        r.skip(1)
+    }
+    r.l.src[start..r.pos()].clone()
+}
+
+/// Moves past a character. Without `u` or `v`, one above U+FFFF counts as two.
+priv fn Regex.character(mut r: Regex) -> Unit {
+    if r.done() { return .Class }
+    let size = char_len(r.peek(0))
+    if r.low != 0 {
+        let low = r.low
+        r.low = 0
+        r.skip(size)
+        return .Char(low)
+    }
+    let code = code_at(r.l.src, r.pos())
+    if !r.unicode && code >= 0x10000 {
+        r.low = 0xDC00 + (code - 0x10000) % 1024
+        return .Char(0xD800 + (code - 0x10000) / 1024)
+    }
+    r.skip(size)
+    .Char(code)
+}
+
+// Classes
+
+priv fn Regex.class_done(r: Regex) -> bool { r.done() || r.peek(0) == ']' }
+
+priv fn out_of_order(a: Unit, b: Unit) -> bool {
+    if a is .Char(x) { if b is .Char(y) { return x > y } }
+    false
+}
+
+priv fn Regex.bounded(mut r: Regex, start: u64, end: u64) {
+    r.l.error(start, end, 1516, "A character class range must not be bounded by another character class.")
+}
+
+priv fn Regex.negated_strings(mut r: Regex, start: u64) {
+    r.error(start, 1518, "Anything that would possibly match more than a single character is invalid inside a negated character class.")
+}
+
+priv fn Regex.mixed(mut r: Regex, start: u64) {
+    r.error(start, 1519, "Operators must not be mixed within a character class. Wrap it in a nested class instead.")
+}
+
+priv fn Regex.class_ranges(mut r: Regex) {
+    r.low = 0
+    if r.peek(0) == '^' { r.skip(1) }
+    while !r.class_done() {
+        let start = r.pos()
+        let min = r.class_atom()
+        if r.peek(0) != '-' { continue }
+        r.skip(1)
+        if r.class_done() { return }
+        let from = r.pos()
+        if min == .Class && r.unicode { r.bounded(start, from - 1) }
+        let max = r.class_atom()
+        if max == .Class && r.unicode { r.bounded(from, r.pos()) }
+        else if out_of_order(min, max) { r.error(start, 1517, "Range out of order in character class.") }
+    }
+}
+
+priv fn Regex.class_atom(mut r: Regex) -> Unit {
+    if r.peek(0) != '\\' { return r.character() }
+    r.skip(1)
+    let c = r.peek(0)
+    if c == 'b' || c == '-' {
+        r.skip(1)
+        return .Char(if c == 'b' { 8 } else { 45 })
+    }
+    if r.class_escape() { .Class } else { r.character_escape(false) }
+}
+
+/// Whether the operator `--` or `&&` is at the position.
+priv fn Regex.at_operator(r: Regex) -> bool { (r.peek(0) == '-' && r.peek(1) == '-') || (r.peek(0) == '&' && r.peek(1) == '&') }
+
+/// Checks a class in `v` mode, after its `[`.
+priv fn Regex.class_set(mut r: Regex) {
+    let negated = r.peek(0) == '^'
+    if negated { r.skip(1) }
+    if r.class_done() { return }
+    let start = r.pos()
+    let operand: Unit = .Class
+    if r.at_operator() {
+        r.error_here(0, 1520, "Expected a class set operand.")
+        r.strings = false
+    } else { operand = r.class_operand() }
+    if r.at_operator() {
+        if r.peek(0) == '-' {
+            // A subtraction only has strings if its first operand does.
+            if negated && r.strings { r.negated_strings(start) }
+            let strings = r.strings
+            r.class_operators(.Subtraction)
+            r.strings = strings && !negated
+        } else {
+            r.class_operators(.Intersection)
+            if negated && r.strings { r.negated_strings(start) }
+            r.strings = r.strings && !negated
+        }
+        return
+    }
+    // As upstream, a lone `-` or `&` here skips the check of the first operand.
+    let strings = false
+    if r.peek(0) != '-' && r.peek(0) != '&' {
+        if negated && r.strings { r.negated_strings(start) }
+        strings = r.strings
+    }
+    while !r.done() {
+        if r.peek(0) == '-' {
+            r.skip(1)
+            if r.class_done() { break }
+            if r.peek(0) == '-' {
+                r.skip(1)
+                start = r.pos() - 2
+                r.mixed(start)
+                operand = .Text
+                continue
+            }
+            if operand == .Class { r.bounded(start, r.pos() - 1) }
+            let from = r.pos()
+            let max = r.class_operand()
+            if negated && r.strings { r.negated_strings(from) }
+            strings = strings || r.strings
+            if max == .Class { r.bounded(from, r.pos()) }
+            else if out_of_order(operand, max) { r.error(start, 1517, "Range out of order in character class.") }
+        } else if r.at_operator() {
+            start = r.pos()
+            r.skip(2)
+            r.mixed(start)
+            if r.peek(0) == '&' {
+                r.unexpected()
+                r.skip(1)
+            }
+            operand = .Text
+            continue
+        }
+        if r.class_done() { break }
+        start = r.pos()
+        if r.at_operator() {
+            r.skip(2)
+            r.mixed(start)
+            operand = .Text
+        } else {
+            operand = r.class_operand()
+            if negated && r.strings { r.negated_strings(start) }
+            strings = strings || r.strings
+        }
+    }
+    r.strings = strings && !negated
+}
+
+/// Checks the rest of `a--b--c` or `a&&b&&c`.
+priv fn Regex.class_operators(mut r: Regex, operator: ClassOperator) {
+    let strings = r.strings
+    while !r.class_done() {
+        let start = r.pos()
+        let c = r.peek(0)
+        if c == '-' {
+            r.skip(1)
+            let whole = r.peek(0) == '-'
+            if whole { r.skip(1) }
+            if !whole || operator != .Subtraction { r.mixed(start) }
+        } else if c == '&' {
+            if r.peek(1) == '&' {
+                r.skip(2)
+                if operator != .Intersection { r.mixed(start) }
+                if r.peek(0) == '&' {
+                    r.unexpected()
+                    r.skip(1)
+                }
+            } else {
+                r.unexpected()
+                r.skip(1)
+            }
+        } else {
+            let text = missing_message(if operator == .Subtraction { "--" } else { "&&" })
+            r.error_here(0, 1005, text)
+        }
+        if r.class_done() {
+            r.error_here(0, 1520, "Expected a class set operand.")
+            break
+        }
+        let _ = r.class_operand()
+        if operator == .Intersection { strings = strings && r.strings }
+    }
+    r.strings = strings
+}
+
+priv fn Regex.class_operand(mut r: Regex) -> Unit {
+    r.strings = false
+    if r.peek(0) == '[' {
+        r.skip(1)
+        r.class_set()
+        r.expect(']', "]")
+        return .Class
+    }
+    if r.peek(0) != '\\' { return r.class_character() }
+    let start = r.pos()
+    r.skip(1)
+    if r.class_escape() { return .Class }
+    if r.peek(0) != 'q' {
+        r.l.st.pos = start
+        return r.class_character()
+    }
+    r.skip(1)
+    if r.peek(0) != '{' {
+        r.error(start, 1521, "'\\q' must be followed by string alternatives enclosed in braces.")
+        return .Char('q')
+    }
+    r.skip(1)
+    r.class_strings()
+    r.expect('}', "}")
+    .Class
+}
+
+/// Checks `ab|c` in `\q{ab|c}`.
+priv fn Regex.class_strings(mut r: Regex) {
+    let count: u64 = 0
+    while !r.done() {
+        let c = r.peek(0)
+        if c == '}' || c == '|' {
+            if count != 1 { r.strings = true }
+            if c == '}' { return }
+            r.skip(1)
+            count = 0
+        } else {
+            let _ = r.class_character()
+            count = count + 1
+        }
+    }
+}
+
+priv fn Regex.class_character(mut r: Regex) -> Unit {
+    let c = r.peek(0)
+    if c == '\\' {
+        r.skip(1)
+        let e = r.peek(0)
+        if !r.done() && "b&-!#%,:;<=>@`~".contains(r.l.src[r.pos()..r.pos() + char_len(e)]) {
+            r.skip(1)
+            return .Char(if e == 'b' { 8 } else { e.to_u32() })
+        }
+        return r.character_escape(false)
+    }
+    match c {
+        '&' | '!' | '#' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '`' | '~' => {
+            if r.peek(1) == c {
+                r.error_here(2, 1522, "A character class must not contain a reserved double punctuator. Did you mean to escape it with backslash?")
+                r.skip(2)
+                return .Text
+            }
+        }
+        '/' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '|' => {
+            r.unexpected()
+            r.skip(1)
+            return .Char(c.to_u32())
+        }
+        _ => {}
+    }
+    r.character()
+}
+
+// Unicode properties, from ECMA-262
+
+/// The values of `General_Category`, which can also stand alone.
+priv const CATEGORIES: [str; 80] = [
+    "C", "Other", "Cc", "Control", "cntrl", "Cf", "Format", "Cn", "Unassigned", "Co", "Private_Use", "Cs",
+    "Surrogate", "L", "Letter", "LC", "Cased_Letter", "Ll", "Lowercase_Letter", "Lm", "Modifier_Letter",
+    "Lo", "Other_Letter", "Lt", "Titlecase_Letter", "Lu", "Uppercase_Letter", "M", "Mark", "Combining_Mark",
+    "Mc", "Spacing_Mark", "Me", "Enclosing_Mark", "Mn", "Nonspacing_Mark", "N", "Number", "Nd",
+    "Decimal_Number", "digit", "Nl", "Letter_Number", "No", "Other_Number", "P", "Punctuation", "punct",
+    "Pc", "Connector_Punctuation", "Pd", "Dash_Punctuation", "Pe", "Close_Punctuation", "Pf",
+    "Final_Punctuation", "Pi", "Initial_Punctuation", "Po", "Other_Punctuation", "Ps", "Open_Punctuation",
+    "S", "Symbol", "Sc", "Currency_Symbol", "Sk", "Modifier_Symbol", "Sm", "Math_Symbol", "So",
+    "Other_Symbol", "Z", "Separator", "Zl", "Line_Separator", "Zp", "Paragraph_Separator", "Zs",
+    "Space_Separator",
+]
+
+/// The values of `Script` and `Script_Extensions`.
+priv const SCRIPTS: [str; 324] = [
+    "Adlm", "Adlam", "Aghb", "Caucasian_Albanian", "Ahom", "Arab", "Arabic", "Armi", "Imperial_Aramaic",
+    "Armn", "Armenian", "Avst", "Avestan", "Bali", "Balinese", "Bamu", "Bamum", "Bass", "Bassa_Vah", "Batk",
+    "Batak", "Beng", "Bengali", "Bhks", "Bhaiksuki", "Bopo", "Bopomofo", "Brah", "Brahmi", "Brai",
+    "Braille", "Bugi", "Buginese", "Buhd", "Buhid", "Cakm", "Chakma", "Cans", "Canadian_Aboriginal", "Cari",
+    "Carian", "Cham", "Cher", "Cherokee", "Chrs", "Chorasmian", "Copt", "Coptic", "Qaac", "Cpmn",
+    "Cypro_Minoan", "Cprt", "Cypriot", "Cyrl", "Cyrillic", "Deva", "Devanagari", "Diak", "Dives_Akuru",
+    "Dogr", "Dogra", "Dsrt", "Deseret", "Dupl", "Duployan", "Egyp", "Egyptian_Hieroglyphs", "Elba",
+    "Elbasan", "Elym", "Elymaic", "Ethi", "Ethiopic", "Geor", "Georgian", "Glag", "Glagolitic", "Gong",
+    "Gunjala_Gondi", "Gonm", "Masaram_Gondi", "Goth", "Gothic", "Gran", "Grantha", "Grek", "Greek", "Gujr",
+    "Gujarati", "Guru", "Gurmukhi", "Hang", "Hangul", "Hani", "Han", "Hano", "Hanunoo", "Hatr", "Hatran",
+    "Hebr", "Hebrew", "Hira", "Hiragana", "Hluw", "Anatolian_Hieroglyphs", "Hmng", "Pahawh_Hmong", "Hmnp",
+    "Nyiakeng_Puachue_Hmong", "Hrkt", "Katakana_Or_Hiragana", "Hung", "Old_Hungarian", "Ital", "Old_Italic",
+    "Java", "Javanese", "Kali", "Kayah_Li", "Kana", "Katakana", "Kawi", "Khar", "Kharoshthi", "Khmr",
+    "Khmer", "Khoj", "Khojki", "Kits", "Khitan_Small_Script", "Knda", "Kannada", "Kthi", "Kaithi", "Lana",
+    "Tai_Tham", "Laoo", "Lao", "Latn", "Latin", "Lepc", "Lepcha", "Limb", "Limbu", "Lina", "Linear_A",
+    "Linb", "Linear_B", "Lisu", "Lyci", "Lycian", "Lydi", "Lydian", "Mahj", "Mahajani", "Maka", "Makasar",
+    "Mand", "Mandaic", "Mani", "Manichaean", "Marc", "Marchen", "Medf", "Medefaidrin", "Mend",
+    "Mende_Kikakui", "Merc", "Meroitic_Cursive", "Mero", "Meroitic_Hieroglyphs", "Mlym", "Malayalam",
+    "Modi", "Mong", "Mongolian", "Mroo", "Mro", "Mtei", "Meetei_Mayek", "Mult", "Multani", "Mymr",
+    "Myanmar", "Nagm", "Nag_Mundari", "Nand", "Nandinagari", "Narb", "Old_North_Arabian", "Nbat",
+    "Nabataean", "Newa", "Nkoo", "Nko", "Nshu", "Nushu", "Ogam", "Ogham", "Olck", "Ol_Chiki", "Orkh",
+    "Old_Turkic", "Orya", "Oriya", "Osge", "Osage", "Osma", "Osmanya", "Ougr", "Old_Uyghur", "Palm",
+    "Palmyrene", "Pauc", "Pau_Cin_Hau", "Perm", "Old_Permic", "Phag", "Phags_Pa", "Phli",
+    "Inscriptional_Pahlavi", "Phlp", "Psalter_Pahlavi", "Phnx", "Phoenician", "Plrd", "Miao", "Prti",
+    "Inscriptional_Parthian", "Rjng", "Rejang", "Rohg", "Hanifi_Rohingya", "Runr", "Runic", "Samr",
+    "Samaritan", "Sarb", "Old_South_Arabian", "Saur", "Saurashtra", "Sgnw", "SignWriting", "Shaw",
+    "Shavian", "Shrd", "Sharada", "Sidd", "Siddham", "Sind", "Khudawadi", "Sinh", "Sinhala", "Sogd",
+    "Sogdian", "Sogo", "Old_Sogdian", "Sora", "Sora_Sompeng", "Soyo", "Soyombo", "Sund", "Sundanese",
+    "Sylo", "Syloti_Nagri", "Syrc", "Syriac", "Tagb", "Tagbanwa", "Takr", "Takri", "Tale", "Tai_Le", "Talu",
+    "New_Tai_Lue", "Taml", "Tamil", "Tang", "Tangut", "Tavt", "Tai_Viet", "Telu", "Telugu", "Tfng",
+    "Tifinagh", "Tglg", "Tagalog", "Thaa", "Thaana", "Thai", "Tibt", "Tibetan", "Tirh", "Tirhuta", "Tnsa",
+    "Tangsa", "Toto", "Ugar", "Ugaritic", "Vaii", "Vai", "Vith", "Vithkuqi", "Wara", "Warang_Citi", "Wcho",
+    "Wancho", "Xpeo", "Old_Persian", "Xsux", "Cuneiform", "Yezi", "Yezidi", "Yiii", "Yi", "Zanb",
+    "Zanabazar_Square", "Zinh", "Inherited", "Qaai", "Zyyy", "Common", "Zzzz", "Unknown",
+]
+
+/// Properties that are either true or false for a character.
+priv const BINARY: [str; 98] = [
+    "ASCII", "ASCII_Hex_Digit", "AHex", "Alphabetic", "Alpha", "Any", "Assigned", "Bidi_Control", "Bidi_C",
+    "Bidi_Mirrored", "Bidi_M", "Case_Ignorable", "CI", "Cased", "Changes_When_Casefolded", "CWCF",
+    "Changes_When_Casemapped", "CWCM", "Changes_When_Lowercased", "CWL", "Changes_When_NFKC_Casefolded",
+    "CWKCF", "Changes_When_Titlecased", "CWT", "Changes_When_Uppercased", "CWU", "Dash",
+    "Default_Ignorable_Code_Point", "DI", "Deprecated", "Dep", "Diacritic", "Dia", "Emoji",
+    "Emoji_Component", "EComp", "Emoji_Modifier", "EMod", "Emoji_Modifier_Base", "EBase",
+    "Emoji_Presentation", "EPres", "Extended_Pictographic", "ExtPict", "Extender", "Ext", "Grapheme_Base",
+    "Gr_Base", "Grapheme_Extend", "Gr_Ext", "Hex_Digit", "Hex", "IDS_Binary_Operator", "IDSB",
+    "IDS_Trinary_Operator", "IDST", "ID_Continue", "IDC", "ID_Start", "IDS", "Ideographic", "Ideo",
+    "Join_Control", "Join_C", "Logical_Order_Exception", "LOE", "Lowercase", "Lower", "Math",
+    "Noncharacter_Code_Point", "NChar", "Pattern_Syntax", "Pat_Syn", "Pattern_White_Space", "Pat_WS",
+    "Quotation_Mark", "QMark", "Radical", "Regional_Indicator", "RI", "Sentence_Terminal", "STerm",
+    "Soft_Dotted", "SD", "Terminal_Punctuation", "Term", "Unified_Ideograph", "UIdeo", "Uppercase", "Upper",
+    "Variation_Selector", "VS", "White_Space", "space", "XID_Continue", "XIDC", "XID_Start", "XIDS",
+]
+
+/// Properties that can match more than one character.
+priv const STRINGS: [str; 7] = [
+    "Basic_Emoji", "Emoji_Keycap_Sequence", "RGI_Emoji_Modifier_Sequence", "RGI_Emoji_Flag_Sequence",
+    "RGI_Emoji_Tag_Sequence", "RGI_Emoji_ZWJ_Sequence", "RGI_Emoji",
+]

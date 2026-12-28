@@ -1,0 +1,2134 @@
+/// Text of types: written ones from the syntax tree, inferred ones from `T`.
+namespace tsbl.declarations
+
+/// Precedence of printed types: 0 primary, 1 `typeof`, 2 operators, 3 `&`, 4 `|`, 5 functions and conditionals.
+fn wrap(s: str, level: u64, max: u64) -> str { if level > max && s != "/*elided*/ any" { "($s)" } else { s.clone() } }
+
+fn Checker.pad(c: Checker) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < c.printer.indent { out.push("    "); i += 1 }
+    out
+}
+
+fn Checker.braces(c: Checker, rows: Vec<str>) -> str {
+    if rows.is_empty() { return "{}" }
+    let out = "{\n"
+    let pad = c.pad()
+    for r in rows { out.push(pad); out.push("    "); out.push(r); out.push("\n") }
+    out.push(pad)
+    out.push("}")
+    out
+}
+
+// ---- Names ----
+
+fn Checker.mark(mut c: Checker, sym: u64) { let _ = c.printer.visible_symbols.insert(sym) }
+
+/// Marks what the first identifier of a dotted name refers to, and the members on the way.
+fn Checker.mark_entity(mut c: Checker, x: u64, want: u64) {
+    if c.kind(x) == .Member {
+        let left = c.nodes[x].first
+        // A type can't be a member of a class or a variable.
+        if want == TYPE && c.kind(left) == .Identifier && !c.file.js && c.modules.linked {
+            let s = c.find(c.name_of(left), if c.foreign_node(x) { c.printer.scope } else { c.nodes[left].scope }, NAMESPACE)
+            if s != 0 && c.symbols[s].meaning & NAMESPACE == 0 { let to = c.symbols[c.resolve_alias(s)].meaning; if to & (VALUE | TYPE) != 0 && to & (NAMESPACE | ALIAS) == 0 { return } }
+        }
+        // A value can be a member of a variable too.
+        let host = if want == VALUE && c.kind(left) == .Identifier && c.find(c.name_of(left), if c.foreign_node(x) { c.printer.scope } else { c.nodes[left].scope }, NAMESPACE) == 0 { VALUE } else { NAMESPACE }
+        c.mark_entity(left, host)
+        let s = c.resolve(x, want)
+        if s != 0 { c.mark(s) }
+        return
+    }
+    if c.kind(x) != .Identifier { return }
+    c.check_written_name(x, want)
+    let name = c.name_of(x)
+    // A type written in another file is printed only where its names mean the same here.
+    let s = c.find(name, if c.foreign_node(x) { c.printer.scope } else { c.nodes[x].scope }, want)
+    if s != 0 && !c.lacks(s, want) { c.mark(s) }
+}
+/// Whether an alias stands for something known that has none of the meanings `want`.
+fn Checker.lacks(mut c: Checker, sym: u64, want: u64) -> bool {
+    if !c.modules.linked || c.symbols[sym].meaning & (VALUE | TYPE | NAMESPACE) != 0 { return false }
+    let m = c.symbols[c.resolve_alias(sym)].meaning & (VALUE | TYPE | NAMESPACE)
+    // Values have members too.
+    m != 0 && m & (if want == NAMESPACE { NAMESPACE | VALUE } else { want }) == 0
+}
+
+fn is_identifier(s: str) -> bool {
+    if s.is_empty() { return false }
+    // Of what isn't ASCII, arrows, symbols and emoji are no letters.
+    for ch in s.chars() { if ch >= 0x2010 && ch <= 0x2070 || ch >= 0x2190 && ch <= 0x2BFF || ch >= 0x1F000 && ch <= 0x1FBFF { return false } }
+    let first = true
+    for b in std.bytes.of_str(s) {
+        let word = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '$' || b >= 128
+        if !word && (first || b < '0' || b > '9') { return false }
+        first = false
+    }
+    true
+}
+
+/// The name of a symbol the way its declaration spells it, escapes included.
+fn Checker.spelled_name(c: Checker, sym: u64) -> str {
+    if sym == 0 { return "" }
+    let n = if c.symbols[sym].declarations.is_empty() { 0 } else { c.nodes[c.symbols[sym].declarations[0]].name }
+    if c.kind(n) == .Identifier && c.name_of(n) == c.symbols[sym].name { c.text_of(n) } else { c.symbols[sym].name.clone() }
+}
+
+/// How a symbol is written where output currently is.
+fn Checker.symbol_text(mut c: Checker, sym: u64, want: u64) -> str {
+    let outer = c.printer.sought
+    if outer == 0 { c.printer.sought = sym }
+    let s = c.symbol_text_inner(sym, want)
+    c.printer.sought = outer
+    s
+}
+fn Checker.symbol_text_inner(mut c: Checker, sym: u64, want: u64) -> str {
+    let name = c.symbols[sym].name.clone()
+    if c.is_enclosed(sym) { c.report_private_name(name) }
+    let hit = c.find(name, c.printer.scope, want)
+    let own = c.is_default_export(sym)
+    if hit != 0 && !(own && hit == sym) && (hit == sym || c.stands(hit, sym)) { c.mark(hit); return c.spelled_name(hit) }
+    let through = c.alias_name(sym, want)
+    if !through.is_empty() { return through }
+    if hit != 0 && hit == sym { c.mark(hit); return c.spelled_name(hit) }
+    // An alias of the same thing that is in scope.
+    let s = c.printer.scope
+    while s > 1 {
+        let ns = c.scopes[s].symbol
+        if ns != 0 { for k in c.symbols[ns].exports.keys_view().to_vec() {
+            let a = c.symbols[ns].exports.lookup(k) ?? 0
+            if a != 0 && c.kind(c.symbols[a].declarations[0]) == .ImportEq && c.stands(a, sym) && c.find(k, c.printer.scope, want) == a { c.mark(a); return k.clone() }
+        } }
+        for k in c.scopes[s].names.keys_view().to_vec() {
+            let a = c.scopes[s].names.lookup(k) ?? 0
+            if a != 0 && c.symbols[a].meaning & ALIAS != 0 && !c.is_hidden(a) && c.stands(a, sym) && c.find(k, c.printer.scope, want) == a { c.mark(a); return k.clone() }
+        }
+        s = c.scopes[s].parent
+    }
+    if c.modules.linked { if c.outside_name(sym, want) is .Some(text) { return text } }
+    let up = c.symbols[sym].parent
+    if up != 0 {
+        let own = c.own_module_name(sym)
+        c.mark(sym)
+        if !own.is_empty() { c.mark(up); return own }
+        if c.symbols[up].name.starts_with("\"") { return "import(${c.symbols[up].name}).$name" }
+        let left = c.symbol_text(up, if want == VALUE { VALUE } else { NAMESPACE })
+        return "$left${member_suffix(name)}"
+    }
+    if want & (TYPE | NAMESPACE) != 0 { c.check_external_type(sym) }
+    c.mark(sym)
+    if name.starts_with("\"") { return "import($name)" }
+    // Something nearer has the name of this global.
+    if hit != 0 && c.symbols[sym].scope is 1 | 2 && !(c.symbols[hit].scope is 1 | 2) { return "globalThis.$name" }
+    name
+}
+
+/// The type query for a value written as `name`. Behind a member whose name is no identifier, the
+/// other members are types looked up by their names too.
+fn type_query(name: str) -> str {
+    let from = name.find("[\"") catch { std.NotFound => name.len() }
+    if from == name.len() { return "typeof $name" }
+    let out = if name.starts_with("import(") { "typeof ${name[0..from]}" } else { "(typeof ${name[0..from]})" }
+    let i = from
+    while i < name.len() {
+        let start = i
+        if name.byte(i) == '.' {
+            i += 1
+            while i < name.len() && !(name.byte(i) is '.' | '[') { i += 1 }
+            out.push("[${quote(name[start + 1..i].clone())}]")
+            continue
+        }
+        // `["text"]`
+        i += 2
+        while i < name.len() && name.byte(i) != '"' { i += if name.byte(i) == '\\' { 2 } else { 1 } }
+        i = std.num.min(i + 2, name.len())
+        out.push(name[start..i])
+    }
+    out
+}
+
+/// The name of a namespace member that the current module itself exports as a whole or as its
+/// default, or whose namespace it exports as a whole: it goes by the module. Otherwise "".
+fn Checker.own_module_name(mut c: Checker, sym: u64) -> str {
+    if !c.modules.linked { return "" }
+    let own = c.files[c.current_file].symbol
+    if own == 0 { return "" }
+    if c.modules.export_equals.lookup(own) is .Some(e) {
+        let to = c.follow(e)
+        if to == sym { return c.import_of(own, sym) }
+        return if to == c.symbols[sym].parent { "${c.import_of(own, sym)}.${c.symbols[sym].name}" } else { "" }
+    }
+    let e = c.symbols[own].exports.lookup("default") ?? 0
+    if e != 0 && c.stands(e, sym) { "${c.import_of(own, sym)}.default" } else { "" }
+}
+
+/// Whether a symbol can be named from where output currently is.
+fn Checker.reachable(mut c: Checker, sym: u64, want: u64) -> bool {
+    // Asking reports nothing.
+    let known = c.printer.issues.len()
+    let found = c.reachable_inner(sym, want)
+    c.printer.issues.truncate(known)
+    found
+}
+fn Checker.reachable_inner(mut c: Checker, sym: u64, want: u64) -> bool {
+    if c.is_local(sym) { return false }
+    let name = c.symbols[sym].name.clone()
+    if c.symbols[sym].scope == 1 && among(name, LIB_PRIVATE_NAMES) { return false }
+    let hit = c.find(name, c.printer.scope, want)
+    if hit != 0 && (hit == sym || c.stands(hit, sym)) { return true }
+    if c.modules.linked && (c.has_alias(sym) || !c.alias_name(sym, want).is_empty() || c.outside_name(sym, want).is_some()) { return true }
+    let up = c.symbols[sym].parent
+    if up != 0 { return c.symbols[up].name.starts_with("\"") || c.reachable(up, NAMESPACE) }
+    hit != 0 && c.symbols[sym].scope is 1 | 2
+}
+
+/// The scope for printing something that has scope `s`. What comes from another file sees its own
+/// type parameters, but no other names of that file. The same goes for namespaces around `s` that
+/// don't surround the output.
+fn Checker.within(mut c: Checker, s: u64) -> u64 {
+    let up = s
+    while up > 2 {
+        if up == c.file.top_scope { return s }
+        let node = c.scopes[up].node
+        if c.kind(node) is .File | .Module {
+            let here = c.printer.scope
+            while here != 0 && here != up { here = c.scopes[here].parent }
+            if here == up { return s }
+            c.scopes.push(Scope { parent: c.printer.scope, names: c.scopes[s].names.clone(), node: c.scopes[s].node })
+            return c.scopes.len() - 1
+        }
+        up = c.scopes[up].parent
+    }
+    s
+}
+
+/// Whether a symbol is declared in the body of a function, where declarations can't name it.
+fn Checker.is_local(c: Checker, sym: u64) -> bool {
+    if c.symbols[sym].declarations.is_empty() { return false }
+    let d = c.symbols[sym].declarations[0]
+    c.kind(d) is .FunctionDeclaration | .Class | .Alias | .Interface | .Enum && c.kind(c.nodes[d].parent) == .Block
+}
+
+/// Whether a signature is declared in a library file that is a module. What it says is always
+/// written from its types, since the names in it aren't those of the output.
+fn Checker.in_library_module(c: Checker, nd: u64) -> bool {
+    let up = c.nodes[nd].parent
+    c.library.es && c.nodes[nd].first_token >= c.user_tokens && c.kind(up) == .Interface && c.text_of(c.nodes[up].name) == "IteratorConstructor"
+}
+
+/// Whether the names in a written type mean the same at the current output scope.
+fn Checker.reusable(mut c: Checker, i: u64, root: u64) -> bool {
+    if i == 0 { return true }
+    let k = c.kind(i)
+    if k == .Block { return true }
+    if k == .Nil { return !c.printer.inferring }
+    if c.is_library_private(i) { return false }
+    // A unique symbol copied from another file would create a new identity.
+    if k == .TypeOperator && c.nodes[i].operator == "unique" && c.foreign_node(i) { return false }
+    if k == .ImportType && has(c.nodes[i].flags, ASSERT) { return false }
+    if k == .ImportType && c.foreign_node(i) { let m = c.imported_by(i); if m != 0 && c.specifier(m).contains("/node_modules/") { return false } }
+    let x = if k == .TypeReference { c.nodes[i].name } else if k == .TypeQuery { c.nodes[i].first } else { 0 }
+    if k == .TypeReference && c.moved_name(i) != 0 {
+        for t in c.nodes[i].type_params.clone() { if !c.reusable(t, root) { return false } }
+        return true
+    }
+    if x != 0 {
+        let want = if k == .TypeQuery { VALUE } else if c.kind(x) == .Member { NAMESPACE } else { TYPE }
+        while c.kind(x) == .Member { if c.own_exports(x) != 0 { return false }; x = c.nodes[x].first; want = NAMESPACE }
+        if c.kind(x) == .Identifier {
+            let name = c.name_of(x)
+            let s = c.find(name, c.nodes[x].scope, want)
+            if s != 0 {
+                let d = c.symbols[s].declarations[0]
+                if (c.is_enclosed(s) || c.is_local(s)) && !c.inside(d, root) { return false }
+                // The name of a class expression means nothing outside of it.
+                if c.kind(d) == .ClassExpression && !c.inside(d, root) && c.printer.open_types.len() > 0 { return false }
+                if !c.inside(d, root) { let here = c.find(name, c.printer.scope, want); if here != s && !c.printer.adopted_params.contains(s) && !(c.modules.linked && here != 0 && c.resolve_alias(here) == c.resolve_alias(s)) { return false } }
+            } else if c.find(name, c.printer.scope, want) != 0 { return false }
+        }
+        for t in c.nodes[i].type_params.clone() { if !c.reusable(t, root) { return false } }
+        if k == .TypeReference && c.file.js {
+            // Type arguments that JavaScript leaves out are `any`.
+            let s = c.resolve(c.nodes[i].name, TYPE)
+            if s != 0 { let target = c.resolve_alias(s); if c.nodes[i].type_params.is_empty() && !c.accepts_count(target, 0) { return false } }
+        }
+        return true
+    }
+    for y in [c.nodes[i].type_node, c.nodes[i].first, c.nodes[i].second, c.nodes[i].third] { if !c.reusable(y, root) { return false } }
+    for y in c.nodes[i].items.clone() { if !c.reusable(y, root) { return false } }
+    for y in c.nodes[i].params.clone() { if !c.reusable(y, root) { return false } }
+    for y in c.nodes[i].type_params.clone() { if !c.reusable(y, root) { return false } }
+    true
+}
+
+/// What a type reference from elsewhere names, if that needs another name here and has one.
+fn Checker.moved_name(mut c: Checker, i: u64) -> u64 {
+    let s = c.resolve(c.nodes[i].name, TYPE)
+    if s == 0 { return 0 }
+    let to = c.resolve_alias(s)
+    if c.symbols[to].meaning & TYPE == 0 || c.kind(c.symbols[to].declarations[0]) is .TypeParameter | .InferType { return 0 }
+    let x = c.nodes[i].name
+    let want = if c.kind(x) == .Member { NAMESPACE } else { TYPE }
+    while c.kind(x) == .Member { x = c.nodes[x].first }
+    if c.kind(x) != .Identifier { return 0 }
+    let here = c.find(c.name_of(x), c.printer.scope, want)
+    if here != 0 && c.resolve_alias(here) == c.resolve_alias(c.resolve(x, want)) { return 0 }
+    if c.reachable(to, TYPE) { to } else { 0 }
+}
+
+/// The scope that a function-like node's parameters live in.
+fn Checker.function_scope(c: Checker, f: u64) -> u64 {
+    if !c.nodes[f].type_params.is_empty() { return c.nodes[c.nodes[f].type_params[0]].scope }
+    if !c.nodes[f].params.is_empty() { return c.nodes[c.nodes[f].params[0]].scope }
+    if c.nodes[f].type_node != 0 { return c.nodes[c.nodes[f].type_node].scope }
+    c.printer.scope
+}
+
+// ---- Written types ----
+
+fn Checker.node_texts(mut c: Checker, xs: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs { let s = c.node_text(x); out.push(s) }
+    out
+}
+/// The same for a list with a separator, behind which comments on its line stay.
+fn Checker.listed_texts(mut c: Checker, xs: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs { let s = c.node_text(x); out.push("${c.separator_comments(x)}$s") }
+    out
+}
+fn Checker.type_args_text(mut c: Checker, xs: Vec<u64>) -> str {
+    if xs.is_empty() { return "" }
+    let list = c.listed_texts(xs)
+    "<${std.text.join(list, ", ")}>"
+}
+
+fn Checker.entity_text(c: Checker, x: u64) -> str {
+    if c.kind(x) == .Member { return "${c.entity_text(c.nodes[x].first)}.${c.text_of(c.nodes[x].name)}" }
+    c.text_of(x)
+}
+
+/// A dotted name as written, with its positions.
+fn Checker.entity_place(c: Checker, x: u64) -> str {
+    if c.kind(x) == .Member { return c.placed(x, "${c.entity_place(c.nodes[x].first)}${if c.is_at(c.token_before(c.nodes[x].name), "?.") { "?." } else { "." }}${c.leaf_text(c.nodes[x].name)}") }
+    // A written type that an inferred one takes over has its names without escapes.
+    if c.printer.inferring { c.placed(x, c.name_of(x)) } else { c.leaf_text(x) }
+}
+
+fn Checker.type_params_text(mut c: Checker, ts: Vec<u64>) -> str {
+    if ts.is_empty() { return "" }
+    let out: Vec<str> = []
+    for p in ts {
+        let s = c.inline_comments(p)
+        let j = c.nodes[p].first_token
+        s.push(c.node_start(p))
+        while j < c.nodes[c.nodes[p].name].first_token { s.push(c.placed_token(j, c.tokens[j].text.clone())); s.push(" "); j += 1 }
+        s.push(c.leaf_text(c.nodes[p].name))
+        if c.nodes[p].first != 0 { let x = c.node_text(c.nodes[p].first); s.push(" extends "); s.push(x) }
+        if c.nodes[p].second != 0 { let y = if c.kind(c.nodes[p].second) == .Nil { "" } else { c.node_text(c.nodes[p].second) }; s.push(" = "); s.push(y) }
+        s.push("${c.node_end(p)}${c.trailing_comments(p)}")
+        out.push(s)
+    }
+    "<${std.text.join(out, ", ")}>"
+}
+
+/// An expression as it stands in the source, or its tokens alone when it spans several lines.
+fn Checker.written_text(c: Checker, x: u64) -> str {
+    let from = c.nodes[x].first_token
+    let to = c.nodes[x].end_token
+    if from >= to || to > c.tokens.len() { return "" }
+    let text: str = c.source_text[c.tokens[from].start..c.tokens[to - 1].end].clone()
+    if text.contains("\n") || text.contains("//") { c.source_of(x) } else { text }
+}
+/// A name without positions.
+fn Checker.name_text(mut c: Checker, n: u64) -> str {
+    let outer = c.printer.bare_names
+    c.printer.bare_names = true
+    let s = c.name_place(n)
+    c.printer.bare_names = outer
+    c.unmarked(s)
+}
+/// A name with its positions.
+fn Checker.name_place(mut c: Checker, n: u64) -> str { let s = c.name_inner(n); c.placed(n, s) }
+fn Checker.name_inner(mut c: Checker, n: u64) -> str {
+    match c.kind(n) {
+        .ObjectPattern => {
+            let out: Vec<str> = []
+            for e in c.nodes[n].items.clone() {
+                let inner = c.name_place(c.nodes[e].name)
+                let s = "${c.pattern_comments(e)}${c.node_start(e)}"
+                if has(c.nodes[e].flags, REST) { s.push(c.placed_token(c.nodes[e].first_token, "...")) }
+                if c.nodes[e].second != 0 { s.push(c.name_place(c.nodes[e].second)); s.push(": ") }
+                s.push(inner)
+                s.push("${c.node_end(e)}${c.pattern_trailing(e)}")
+                out.push(s)
+            }
+            if out.is_empty() { "{}" } else { "{ ${std.text.join(out, ", ")}${if c.trailing_comma(n) { "," } else { "" }} }" }
+        }
+        .ArrayPattern => {
+            let out: Vec<str> = []
+            for e in c.nodes[n].items.clone() {
+                let doc = c.pattern_comments(e)
+                if c.kind(e) == .Omitted { out.push("${c.omitted_place(e)}$doc"); continue }
+                let inner = c.name_place(c.nodes[e].name)
+                let s = c.placed(e, if has(c.nodes[e].flags, REST) { "${c.placed_token(c.nodes[e].first_token, "...")}$inner" } else { inner })
+                out.push("$doc$s${c.pattern_trailing(e)}")
+            }
+            "[${std.text.join(out, ", ")}${if c.trailing_comma(n) { "," } else { "" }}]"
+        }
+        .Computed => {
+            c.check_key_scope(n)
+            let x = c.nodes[n].first
+            if c.foreign_node(n) && c.kind(x) == .Member {
+                let t = c.type_of_expression(x, 0)
+                if c.type_kind(t) == .EnumLiteral && !c.has_alias(c.types[t].symbol) {
+                    let key = c.name_of_key(t)
+                    return if is_identifier(key) || is_canonical_number(key) { key } else { quote(key) }
+                }
+            }
+            if c.kind(x) == .Identifier && c.resolve(x, VALUE) == 0 && c.text_of(x) != "undefined" && !(c.kind(c.nodes[n].parent) is .EnumMember | .BindingElement) { return "[x: number]" }
+            if c.kind(x) is .Identifier | .Member && c.kind(c.nodes[n].parent) != .EnumMember { c.mark_entity(x, VALUE) }
+            "[${if c.is_entity(x) { c.entity_place(x) } else if c.is_number(x) { c.literal_value(x, c.written_text(x)) } else { c.expression_place(x) }}]"
+        }
+        .Nil => "",
+        _ => c.text_of(n),
+    }
+}
+
+/// The comments around an element of a pattern. A name in an inferred type has none.
+fn Checker.pattern_comments(c: Checker, e: u64) -> str { if c.printer.bare_names { "" } else { c.inline_comments(e) } }
+fn Checker.pattern_trailing(c: Checker, e: u64) -> str { if c.printer.bare_names { "" } else { c.trailing_comments(e) } }
+
+/// Whether anything is between the last element of a pattern and its end. That shows as a comma.
+fn Checker.trailing_comma(c: Checker, n: u64) -> bool { has(c.nodes[n].flags, TRAILING) }
+
+/// `(a: string, b?: number)` for a declaration or a written function type.
+fn Checker.params_text(mut c: Checker, ps: Vec<u64>, written: bool) -> str {
+    let out: Vec<str> = []
+    for p in ps { let s = c.param_text(p, if written { .Written } else { .Declaration }); out.push(s) }
+    "(${std.text.join(out, ", ")})"
+}
+
+/// The written type of a parameter that is also a property. A question mark shows as `undefined`.
+/// A written type and `undefined`. Only another union goes in without parentheses.
+fn Checker.or_undefined(c: Checker, text: str, t: u64) -> str { if c.node_level(t) is 3 | 5 { "($text) | undefined" } else { "$text | undefined" } }
+fn Checker.optional_text(mut c: Checker, p: u64) -> str {
+    let t = c.nodes[p].type_node
+    let text = c.node_text(t)
+    if !has(c.nodes[p].flags, OPTIONAL) || !c.strict_nulls { return text }
+    let full = c.type_of_node(t, 0)
+    if c.parts(full).contains(UNDEFINED) || full == ANY || full == UNKNOWN { return text }
+    c.or_undefined(text, t)
+}
+
+@derive(Copy, Eq)
+enum ParameterSite { Written, Declaration, Inferred }
+
+/// A parameter with the comments before it.
+fn Checker.param_text(mut c: Checker, p: u64, site: ParameterSite) -> str {
+    let doc = c.inline_comments(p)
+    let text = c.param_declaration(p, site)
+    "$doc$text${if site == .Inferred { "" } else { c.trailing_comments(p) }}"
+}
+
+/// Of a parameter in an `inferred` type, only the written type has a position.
+fn Checker.param_declaration(mut c: Checker, p: u64, site: ParameterSite) -> str {
+    let name = c.nodes[p].name
+    if site == .Inferred {
+        let s = "${if has(c.nodes[p].flags, REST) { "..." } else { "" }}${c.name_text(name)}${if c.is_optional_param(p) { "?" } else { "" }}: "
+        s.push(c.param_type_text(p, site == .Written))
+        return s
+    }
+    let s = if has(c.nodes[p].flags, REST) { c.dots_before(name) } else { "" }
+    s.push(c.name_place(name))
+    if c.is_optional_param(p) { s.push(c.token_behind(name, "?")) }
+    s.push(": ")
+    let subject = c.printer.subject
+    if site == .Declaration { c.printer.subject = name }
+    let text = c.param_type_text(p, site == .Written)
+    c.printer.subject = subject
+    s.push(text)
+    c.placed(p, s)
+}
+/// Whether the written type `i` takes `undefined`, where every member of an intersection has to name it.
+fn Checker.takes_undefined(mut c: Checker, i: u64) -> bool {
+    let whole = c.kind(i) != .IntersectionType
+    let parts: Vec<u64> = if whole { [i] } else { c.nodes[i].items.clone() }
+    for x in parts {
+        let t = c.type_of_node(x, 0)
+        if !(whole && (t == ANY || t == UNKNOWN)) && !c.parts(t).contains(UNDEFINED) { return false }
+    }
+    true
+}
+fn Checker.param_type_text(mut c: Checker, p: u64, written: bool) -> str {
+    let s = ""
+    let opt = c.is_optional_param(p)
+    let t = c.nodes[p].type_node
+    if t == 0 && c.full_signatures.contains(c.nodes[p].parent) { let full = c.declared_type(p); return c.type_text(full) }
+    if t == 0 && written && c.kind(c.nodes[p].name) is .ObjectPattern | .ArrayPattern { let shape = c.pattern_type(c.nodes[p].name); s.push(c.type_text(shape)); return s }
+    // An inferred type spells out one that is missing behind its colon.
+    if t != 0 && c.kind(t) == .Nil && c.printer.inferring && !c.file.js { return c.placed(t, "any") }
+    if t != 0 {
+        if c.reusable(t, t) {
+            let text = if has(c.nodes[p].flags, PUBLIC | PRIVATE | PROTECTED | READONLY | OVERRIDE) { c.optional_text(p) } else { c.annotation_text(t) }
+            if c.nodes[p].first != 0 && !opt && c.strict_nulls {
+                let full = c.type_of_node(t, 0)
+                if !c.parts(full).contains(UNDEFINED) && (full != ANY && full != UNKNOWN || c.kind(t) == .IntersectionType) { text = c.or_undefined(text, t) }
+            }
+            s.push(text)
+        } else {
+            let full = c.type_of_node(t, 0)
+            let text = c.type_text(full)
+            s.push(if c.file.js && c.kind(t) == .ObjectType { c.same_as_written(text, full, t, 0) } else { text })
+        }
+        return s
+    }
+    if written && c.nodes[p].first == 0 { s.push(if has(c.nodes[p].flags, REST) { "any[]" } else { "any" }); return s }
+    s.push(c.value_text(p))
+    s
+}
+
+fn Checker.node_level(c: Checker, i: u64) -> u64 {
+    match c.kind(i) { .FunctionType | .ConstructorType | .ConditionalType | .InferType => 5, .UnionType => 4, .IntersectionType => 3, .TypeOperator => 2, .TypeQuery => 1, _ => 0 }
+}
+
+/// A type as it was written.
+fn Checker.node_text(mut c: Checker, i: u64) -> str {
+    if i == 0 { return "any" }
+    if c.file.js && !c.printer.unmapped && c.kind(i) == .TypeReference {
+        let name = c.nodes[i].name
+        if c.kind(name) == .Member && c.is_exports(c.nodes[name].first) && c.find("exports", c.nodes[name].scope, NAMESPACE) == 0 && c.find("exports", c.nodes[name].scope, VALUE) != 0 {
+            return c.unplaced_text(i)
+        }
+    }
+    // Type parameters made anew are not those of the source.
+    if !c.printer.fresh.is_empty() && !c.printer.unmapped && !c.mark_sign.is_empty() && c.names_fresh(i) { return c.unplaced_text(i) }
+    // The rest of a type from JSDoc stays, even if this part of it can't be written here.
+    if c.file.js && c.kind(i) == .TypeQuery && !c.reusable(i, i) { let t = c.type_of_node(i, 0); return c.type_text(t) }
+    c.recursion += 1
+    let s = if c.recursion > 150 { "any" } else {
+        let inner = c.node_text_inner(i)
+        // A comment can leave out a type.
+        c.placed(i, if inner.is_empty() && c.file.js { "any" } else { inner })
+    }
+    c.recursion -= 1
+    s
+}
+
+/// A written type that the compiler makes again, so that it has no positions.
+fn Checker.unplaced_text(mut c: Checker, i: u64) -> str {
+    let outer = c.printer.unmapped
+    c.printer.unmapped = true
+    let s = c.node_text(i)
+    c.printer.unmapped = outer
+    s
+}
+/// The annotation `i` of a member, parameter or result.
+fn Checker.annotation_text(mut c: Checker, i: u64) -> str {
+    if !c.printer.annotated { return c.node_text(i) }
+    c.printer.unmapped = false
+    c.printer.annotated = false
+    let s = c.node_text(i)
+    c.printer.unmapped = true
+    c.printer.annotated = true
+    s
+}
+/// The type behind `extends` with its `infer` names. The compiler makes it again, but keeps annotations.
+fn Checker.inferring_text(mut c: Checker, i: u64) -> str {
+    if c.printer.unmapped { return c.node_text(i) }
+    // A type that only the library can name is written out, with the `infer`s that it was given.
+    if c.is_library_private(i) {
+        let t = c.type_of_node(i, 0)
+        c.printer.spelled_infers = true
+        let s = c.type_text(t)
+        c.printer.spelled_infers = false
+        return s
+    }
+    c.printer.annotated = true
+    let s = c.unplaced_text(i)
+    c.printer.annotated = false
+    s
+}
+/// Whether a written type names one that library modules keep to themselves.
+fn Checker.is_library_private(mut c: Checker, i: u64) -> bool {
+    if c.kind(i) != .TypeReference || c.kind(c.nodes[i].name) != .Identifier || !among(c.name_of(c.nodes[i].name), LIB_PRIVATE_NAMES) { return false }
+    let sym = c.resolve(c.nodes[i].name, TYPE)
+    sym != 0 && c.symbols[sym].scope == 1
+}
+
+fn Checker.node_text_inner(mut c: Checker, i: u64) -> str {
+    let n = c.nodes[i].clone()
+    match n.kind {
+        .Nil => "",
+        .KeywordType => if n.operator.is_empty() { c.text_of(i) } else { n.operator.clone() },
+        .NullableType => { let x = c.node_text(n.first); "${if c.kind(n.first) == .NullableType || c.node_level(n.first) is 4 | 5 { "($x)" } else { x }} | null" }
+        .LiteralType => {
+            if c.kind(n.first) == .Prefix { return c.placed(n.first, "-${c.leaf_text(c.nodes[n.first].first)}") }
+            c.text_of(n.first)
+        }
+        .ParenthesizedType => { let x = c.node_text(n.first); "($x)" }
+        .ArrayType => { let x = c.node_text(n.first); "$x[]" }
+        .TupleType => {
+            if n.items.is_empty() { return "[]" }
+            let multi = false
+            let j = n.first_token
+            // The compiler keeps the source's choice between one line and several.
+            while j < n.end_token && j < c.tokens.len() { if c.tokens[j].new_line { multi = true }; j += 1 }
+            if !multi { let list = c.listed_texts(n.items); return "[${std.text.join(list, ", ")}]" }
+            c.printer.indent += 1
+            let xs: Vec<str> = []
+            for x in n.items { let doc = c.comments(x); let one = c.node_text(x); xs.push("$doc$one") }
+            c.printer.indent -= 1
+            let pad = c.pad()
+            "[\n$pad    ${std.text.join(xs, ",\n$pad    ")}\n$pad]"
+        }
+        .NamedMember => { let t = c.node_text(n.type_node); "${if has(n.flags, REST) { c.dots_before(n.name) } else { "" }}${c.leaf_text(n.name)}${if has(n.flags, OPTIONAL) { c.token_behind(n.name, "?") } else { "" }}: $t" }
+        // `...T?` is an error that reads as `T | null`.
+        .RestType => { let x = c.node_text(n.first); "...$x${if has(n.flags, OPTIONAL) { " | null" } else { "" }}" }
+        .OptionalType => { let x = c.node_text(n.first); "$x?" }
+        .UnionType | .IntersectionType => {
+            let xs = c.node_texts(n.items)
+            let j: u64 = 0
+            for x in n.items { xs[j] = "${c.separator_comments(x)}${xs[j]}"; j += 1 }
+            j = 0
+            for x in n.items { if c.kind(x) is .FunctionType | .ConstructorType || c.kind(x) == .IntersectionType && n.kind == .UnionType { xs[j] = "(${xs[j]})" }; j += 1 }
+            std.text.join(xs, if n.kind == .UnionType { " | " } else { " & " })
+        }
+        .FunctionType | .ConstructorType => {
+            let old = c.printer.scope
+            c.printer.scope = c.within(c.function_scope(i))
+            let ts = c.type_params_text(n.type_params)
+            let ps = c.params_text(n.params, true)
+            let t = c.annotation_text(n.type_node)
+            // A missing JSDoc result starts just after the signature.
+            if c.file.js && c.kind(n.type_node) == .Nil && n.end_token > n.first_token {
+                t = "${c.mark_after(n.end_token - 1)}$t"
+            }
+            c.printer.scope = old
+            "${if has(n.flags, ABSTRACT) { "${c.placed_token(n.first_token, "abstract")} " } else { "" }}${if n.kind == .ConstructorType { "new " } else { "" }}$ts$ps => $t"
+        }
+        .TypePredicate => {
+            let name = c.leaf_text(n.name)
+            let asserts = if has(n.flags, DECLARE) { "${c.placed_token(n.first_token, "asserts")} " } else { "" }
+            if n.type_node == 0 { return "$asserts$name" }
+            let t = c.node_text(n.type_node)
+            "$asserts$name is $t"
+        }
+        .TypeOperator => { let x = c.node_text(n.first); "${n.operator} ${if n.operator == "readonly" && c.kind(n.first) == .TypeOperator || c.kind(n.first) == .InferType && c.nodes[n.first].first != 0 { "($x)" } else { x }}" }
+        .IndexedAccess => { let x = c.node_text(n.first); let y = c.node_text(n.second); "$x[$y]" }
+        .InferType => {
+            let name = c.infer_name(i)
+            let unmapped = c.printer.unmapped
+            // One that gets a new name is made anew.
+            if c.printer.annotated && name == c.text_of(c.nodes[i].name) { c.printer.unmapped = false }
+            let s = "infer ${c.placed(n.name, name)}"
+            c.printer.unmapped = unmapped
+            if n.first != 0 { let x = c.node_text(n.first); s.push(" extends "); s.push(x) }
+            s
+        }
+        .ConditionalType => {
+            let x = c.node_text(n.first)
+            let y = c.node_text(n.second)
+            if c.kind(n.second) == .FunctionType && c.kind(c.nodes[n.second].type_node) == .ConditionalType { let r = c.node_text(c.nodes[n.second].type_node); let end = c.node_end(n.second); if y.ends_with("$r$end") { y = "${y[0..y.len() - r.len() - end.len()]}($r)$end" } }
+            let old = c.printer.scope
+            c.printer.scope = c.within(c.nodes[n.second].scope)
+            let z = c.node_text(n.third)
+            c.printer.scope = old
+            let t = c.node_text(n.type_node)
+            "$x extends $y ? $z : $t"
+        }
+        .TemplateType => {
+            let out = ""
+            let j = n.first_token
+            for x in n.items {
+                out.push(c.placed_token(j, c.tokens[j].text.clone()))
+                let s = c.node_text(x)
+                out.push(s)
+                j = c.nodes[x].end_token
+            }
+            if j < c.tokens.len() { out.push(c.placed_token(j, c.tokens[j].text.clone())) }
+            out
+        }
+        .TypeQuery => {
+            if !c.printer.inferring { c.check_private_path(n.first) }
+            c.mark_entity(n.first, VALUE); let ts = c.type_args_text(n.type_params)
+            "typeof ${c.entity_place(n.first)}$ts"
+        }
+        .TypeReference => {
+            if c.kind(n.name) == .Identifier && n.type_params.is_empty() { let s = c.resolve(n.name, TYPE); if s != 0 { let own = c.symbols[s].name.clone(); let r = c.param_name(s, own); if r != own { return c.placed(n.name, r) } } }
+            let to = c.moved_name(i)
+            if to != 0 { let s = c.symbol_text(to, TYPE); return "${c.placed(n.name, s)}${c.type_args_text(n.type_params)}" }
+            c.mark_entity(n.name, TYPE); let ts = c.type_args_text(n.type_params); "${if c.kind(n.name) == .Member && c.lost_name(n.name) { c.placed(n.name, c.source_of(n.name)) } else { c.entity_place(n.name) }}$ts" }
+        .ImportType => {
+            let x = c.specifier_text(i)
+            let s = if has(n.flags, TYPEOF) { "typeof import($x" } else { "import($x" }
+            if n.second != 0 { s.push(", ${c.type_attributes_text(i)}") }
+            s.push(")")
+            if n.name != 0 { s.push("."); s.push(c.entity_place(n.name)) }
+            s.push(c.type_args_text(n.type_params))
+            s
+        }
+        .ObjectType => { c.printer.indent += 1; let rows = c.member_rows(n.items); c.printer.indent -= 1; c.braces(rows) }
+        .MappedType => {
+            let old = c.printer.scope
+            c.printer.scope = c.within(c.nodes[n.first].scope)
+            let inline = c.printer.inferring || c.file.js && !(c.kind(c.nodes[i].parent) is .Alias | .TypeParameter)
+            if !inline { c.printer.indent += 1 }
+            let k = c.node_text(c.nodes[n.first].first)
+            let s = "${c.mapped_readonly_place(i)}[${c.node_start(n.first)}${c.leaf_text(c.nodes[n.first].name)} in $k${c.node_end(n.first)}"
+            if n.second != 0 { let y = c.node_text(n.second); s.push(" as "); s.push(y) }
+            s.push("]")
+            s.push(c.mapped_optional_place(i))
+            let t = c.node_text(n.type_node)
+            s.push(": $t;")
+            if !inline { c.printer.indent -= 1 }
+            c.printer.scope = old
+            if inline { "{ $s }" } else { c.braces([s]) }
+        }
+        .Identifier | .Member => c.entity_place(i),
+        _ => "any",
+    }
+}
+fn mapped_readonly(fl: u64) -> str { if has(fl, ADD_READONLY) { "+readonly " } else if has(fl, REMOVE_READONLY) { "-readonly " } else if has(fl, READONLY) { "readonly " } else { "" } }
+fn mapped_optional(fl: u64) -> str { if has(fl, ADD_OPTIONAL) { "+?" } else if has(fl, REMOVE_OPTIONAL) { "-?" } else if has(fl, OPTIONAL) { "?" } else { "" } }
+
+/// Whether the name `x` in a type from JSDoc starts with something that isn't a namespace. Then its parts
+/// have no positions.
+fn Checker.lost_name(mut c: Checker, x: u64) -> bool {
+    if c.mark_sign.is_empty() || c.nodes[x].first_token < c.file.source_end || c.nodes[x].first_token >= c.file.end_token { return false }
+    let up = c.nodes[x].parent
+    while up != 0 { if c.kind(up) == .Alias { return false }; up = c.nodes[up].parent }
+    let first = x
+    while c.kind(first) == .Member { first = c.nodes[first].first }
+    c.find(c.name_of(first), c.nodes[first].scope, NAMESPACE) == 0
+}
+/// The same with positions, for a written type. Of `+readonly` and `-?`, the compiler keeps the sign.
+fn Checker.mapped_readonly_place(c: Checker, i: u64) -> str {
+    let s = mapped_readonly(c.nodes[i].flags)
+    if s.is_empty() || c.mark_sign.is_empty() { return s }
+    let at = c.nodes[i].first_token + 1
+    if s == "readonly " { "${c.placed_token(at, "readonly")} " } else { "${c.placed_token(at, s[0..1].clone())}readonly " }
+}
+fn Checker.mapped_optional_place(c: Checker, i: u64) -> str {
+    let s = mapped_optional(c.nodes[i].flags)
+    if s.is_empty() || c.mark_sign.is_empty() { return s }
+    let last = if c.nodes[i].second != 0 { c.nodes[i].second } else { c.nodes[i].first }
+    let at = c.nodes[last].end_token + 1
+    if s == "?" { c.placed_token(at, s) } else { "${c.placed_token(at, s[0..1].clone())}?" }
+}
+/// `{ with: { ... } }` in an `import()` type.
+fn Checker.type_attributes_text(mut c: Checker, i: u64) -> str {
+    let n = c.nodes[i].clone()
+    let text = "{ ${if has(n.flags, ASSERT) { "assert" } else { "with" }}: ${c.plain_value(n.second)} }"
+    "${c.mark_before(c.nodes[n.second].first_token)}$text${c.node_end(n.second)}"
+}
+
+/// Import attributes and options, on one line.
+fn Checker.plain_value(mut c: Checker, i: u64) -> str {
+    match c.kind(i) {
+        .Object => {
+            let out: Vec<str> = []
+            for p in c.nodes[i].items.clone() { let v = c.plain_value(c.nodes[p].first); out.push(c.placed(p, "${c.name_place(c.nodes[p].name)}: $v")) }
+            if out.is_empty() { "{}" } else { "{ ${std.text.join(out, ", ")} }" }
+        }
+        .Paren => c.plain_value(c.nodes[i].first),
+        _ => c.placed(i, c.source_of(i)),
+    }
+}
+
+/// Members of an interface or object type, one row each.
+fn Checker.member_rows(mut c: Checker, xs: Vec<u64>) -> Vec<str> {
+    let rows: Vec<str> = []
+    let privates: Vec<str> = []
+    for m in xs {
+        if c.internal(m) || c.kind(c.nodes[m].name) == .Private { continue }
+        let n = c.nodes[m].clone()
+        if c.kind(n.name) == .Computed && !c.computed_ok(n.name) { continue }
+        let s = c.comments(m)
+        if c.member_notes.lookup(m) is .Some(note) {
+            let pad = c.pad()
+            s.push("/**\n")
+            for line in note.split("\n") { s.push("$pad ${"* ${line.trim()}".trim()}\n") }
+            s.push("$pad */\n$pad")
+        }
+        let old = c.printer.scope
+        if n.kind != .PropertyDeclaration { c.printer.scope = c.within(c.function_scope(m)) }
+        if has(n.flags, PRIVATE) && c.kind(n.name) != .Nil && n.kind != .IndexSignature {
+            c.printer.scope = old
+            let name = c.name_text(n.name)
+            let row = "${c.modifier_mark(n.first_token, "private")} ${c.name_place(n.name)};"
+            if n.kind != .Method { row = "${c.node_start(m)}$row${c.member_end(m)}" }
+            row.push(c.member_comments(m))
+            if n.kind != .Method || !privates.contains(name) { privates.push(name); rows.push("$s$row") }
+            continue
+        }
+        s.push(c.node_start(m))
+        s.push(c.modifiers_text(m))
+        match n.kind {
+            .PropertyDeclaration => {
+                let name = c.name_place(n.name)
+                let t = c.annotation_text(n.type_node)
+                s.push("$name${if has(n.flags, OPTIONAL) { c.token_behind(n.name, "?") } else { "" }}: $t;")
+            }
+            .Method | .CallSignature | .ConstructSignature => {
+                if n.kind == .ConstructSignature { s.push("new ") }
+                if n.kind == .Method { s.push(c.name_place(n.name)); if has(n.flags, OPTIONAL) { s.push(c.token_behind(n.name, "?")) } }
+                s.push(c.type_params_text(n.type_params))
+                s.push(c.params_text(n.params, true))
+                let t = c.node_text(n.type_node)
+                s.push(": $t;")
+            }
+            .Get => { let name = c.name_place(n.name); let t = if n.type_node != 0 { c.node_text(n.type_node) } else { let v = c.accessor_type(c.siblings(xs, m)); c.type_text(v) }; s.push("get $name(): $t;") }
+            .Set => { let name = c.name_place(n.name); let ps = c.params_text(n.params, false); s.push("set $name$ps;") }
+            .IndexSignature => { let ps = if has(n.flags, PRIVATE) { "()" } else { c.params_text(n.params, true) }; let t = c.node_text(n.type_node); s.push("[${ps[1..ps.len() - 1]}]: $t;") }
+            _ => {}
+        }
+        c.printer.scope = old
+        s.push(c.member_end(m))
+        s.push(c.member_comments(m))
+        rows.push(s)
+    }
+    rows
+}
+fn Checker.siblings(c: Checker, xs: Vec<u64>, m: u64) -> Vec<u64> {
+    let key = c.key(c.nodes[m].name)
+    let known = c.has_key(c.nodes[m].name)
+    let out: Vec<u64> = []
+    for x in xs { if c.kind(x) is .Get | .Set && c.key(c.nodes[x].name) == key && c.has_key(c.nodes[x].name) == known && has(c.nodes[x].flags, STATIC) == has(c.nodes[m].flags, STATIC) { out.push(x) } }
+    out
+}
+
+/// Whether the syntax tells the key of the member name `n`. The key can be empty.
+fn Checker.has_key(c: Checker, n: u64) -> bool { c.kind(n) != .Computed || !c.key(n).is_empty() || c.kind(c.nodes[n].first) is .String | .PlainTemplate }
+/// Whether a computed name can appear in a declaration.
+fn Checker.computed_ok(mut c: Checker, n: u64) -> bool {
+    let x = c.nodes[n].first
+    if c.kind(x) is .String | .PlainTemplate | .Number { return true }
+    if c.kind(x) == .Prefix { return c.kind(c.nodes[x].first) == .Number }
+    let y = x
+    while c.kind(y) == .Member { y = c.nodes[y].first }
+    if c.kind(y) != .Identifier { return false }
+    !c.computed_name(n).is_empty() || c.foreign(x) || c.foreign_node(n) && c.kind(x) == .Member && c.resolve(y, VALUE | NAMESPACE) == 0
+}
+/// Whether a dotted name starts at an import whose file isn't known.
+fn Checker.foreign(mut c: Checker, x: u64) -> bool {
+    let y = x
+    while c.kind(y) == .Member { y = c.nodes[y].first }
+    let s = c.resolve(y, VALUE | NAMESPACE)
+    if s != 0 && c.from_ambient(s) { return false }
+    s != 0 && c.symbols[c.resolve_alias(s)].meaning & (VALUE | TYPE | NAMESPACE) == 0
+}
+/// Whether an import names a module that some `declare module` declares.
+fn Checker.from_ambient(c: Checker, sym: u64) -> bool {
+    for d in c.symbols[sym].declarations {
+        let up = d
+        while up != 0 && c.kind(up) != .Import { up = c.nodes[up].parent }
+        if up != 0 && c.nodes[up].first != 0 && c.modules.ambient_modules.contains(unquote(c.text_of(c.nodes[up].first))) { return true }
+    }
+    false
+}
+/// Whether `n` is `[yield]` outside of a generator. There `yield` is a name, which nothing declares.
+fn Checker.is_stray_yield(c: Checker, n: u64) -> bool {
+    if c.kind(n) != .Computed || c.kind(c.nodes[n].first) != .Yield || c.nodes[c.nodes[n].first].first != 0 || has(c.nodes[c.nodes[n].first].flags, STAR) { return false }
+    // The member itself doesn't enclose its name.
+    let f = c.nodes[c.nodes[n].parent].parent
+    while f != 0 && !is_function(c.kind(f)) { f = c.nodes[f].parent }
+    f == 0 || !has(c.nodes[f].flags, STAR)
+}
+fn Checker.wide_name(mut c: Checker, n: u64) -> bool {
+    if c.is_stray_yield(n) { return true }
+    if c.kind(n) != .Computed || !(c.kind(c.nodes[n].first) is .Identifier | .Member) || !c.computed_name(n).is_empty() { return false }
+    let root = c.nodes[n].first
+    while c.kind(root) == .Member { root = c.nodes[root].first }
+    if c.kind(root) == .This && c.type_of_expression(c.nodes[n].first, 0) == ANY { return false }
+    let t = c.type_of_expression(c.nodes[n].first, 0)
+    for x in c.parts(t) { if !(x == STRING || x == NUMBER || x == SYMBOL || !c.strict_nulls && (x == UNDEFINED || x == NULL) || c.type_kind(x) is .StringLiteral | .NumberLiteral | .TemplateLiteral) { return x == ANY && !c.foreign(c.nodes[n].first) } }
+    true
+}
+
+// ---- Inferred types ----
+
+/// The type of an expression under `as const`, whose strings keep the way they were written.
+/// A literal with its surrogates as the characters they make, or as escapes in capitals.
+fn joined_surrogates(raw: str) -> str {
+    if !raw.contains("\\u") { return raw.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let from = i
+        if raw.byte(i) == '\\' && i + 1 < raw.len() && raw.byte(i + 1) == 'u' {
+            let (code, end) = escape_code(raw, i + 2, false)
+            i = std.num.min(end, raw.len())
+            if code >= 0xD800 && code < 0xDC00 && i + 2 <= raw.len() && raw[i..i + 2] == "\\u" {
+                let (low, after) = escape_code(raw, i + 2, false)
+                if low >= 0xDC00 && low < 0xE000 { push_code(mut out, 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)); i = after; continue }
+            }
+            if code >= 0xD800 && code < 0xE000 { push_unit(mut out, code) } else { out.push(raw[from..i]) }
+            continue
+        }
+        i += if raw.byte(i) == '\\' { 2 } else { 1 }
+        while i < raw.len() && !raw.is_char_boundary(i) { i += 1 }
+        out.push(raw[from..std.num.min(i, raw.len())])
+    }
+    out
+}
+fn Checker.const_text(mut c: Checker, x: u64) -> str {
+    if c.mark_sign.is_empty() { return c.const_place(x) }
+    let t = c.type_of_expression(x, 0)
+    let t = c.regular(t)
+    if c.follows_syntax(x, t) { return c.const_place(x) }
+    // Of a type that isn't read off the syntax, only what is in object types keeps its position.
+    // It comes first, as an annotation has its position only once.
+    let inferred = c.type_text(t)
+    let s = c.const_place(x)
+    if c.unmarked(inferred) == c.unmarked(s) { inferred } else { c.unmarked(s) }
+}
+fn Checker.const_place(mut c: Checker, x: u64) -> str {
+    match c.kind(x) {
+        .String | .PlainTemplate => c.placed(x, joined_surrogates(c.text_of(x))),
+        .Array => {
+            for e in c.nodes[x].items { if c.kind(e) is .Spread | .Omitted { let t = c.type_of_expression(x, 0); return c.type_text(t) } }
+            let parts: Vec<str> = []
+            for e in c.nodes[x].items.clone() { let s = c.const_place(e); parts.push(s) }
+            "readonly [${std.text.join(parts, ", ")}]"
+        }
+        _ => { let t = c.type_of_expression(x, 0); let t = c.regular(t); c.expression_text(x, t) }
+    }
+}
+
+/// The type of a declaration without annotation, as text.
+fn Checker.value_text(mut c: Checker, nd: u64) -> str {
+    let outer = c.printer.inferring
+    c.printer.inferring = true
+    let text = c.value_text_inner(nd)
+    c.printer.inferring = outer
+    text
+}
+fn Checker.value_text_inner(mut c: Checker, nd: u64) -> str {
+    let x = c.nodes[nd].first
+    if x != 0 && c.kind(nd) != .BindingElement {
+        let y = c.skip_parens(x)
+        if c.kind(y) == .As && !has(c.nodes[y].flags, CONST) && c.reusable(c.nodes[y].type_node, c.nodes[y].type_node) {
+            let t = c.type_of_node(c.nodes[y].type_node, 0)
+            if c.widen(t) == t {
+                let annotation = c.nodes[y].type_node
+                let start = c.nodes[annotation].first_token
+                let text = if c.redeclared(nd) || c.kind(nd) == .Param && c.kind(c.nodes[nd].name) != .Identifier {
+                    c.unplaced_text(annotation)
+                } else if start > 0 && c.is_at(start - 1, "!") {
+                    // A recovered JSDoc non-null assertion spans its prefix.
+                    "${c.mark_before(start - 1)}${c.unplaced_text(annotation)}${c.node_end(annotation)}"
+                } else { c.node_text(annotation) }
+                if !(c.kind(nd) == .Param && c.strict_nulls && !c.is_optional_param(nd)) || c.takes_undefined(annotation) { return text }
+                return c.or_undefined(text, c.nodes[y].type_node)
+            }
+        }
+    }
+    let bare = c.skip_parens(x)
+    if x != 0 && (c.kind(nd) is .Declarator | .PropertyDeclaration || c.kind(nd) == .Param && c.is_optional_param(nd)) && c.kind(c.nodes[nd].name) == .Identifier && c.kind(bare) == .As && has(c.nodes[bare].flags, CONST) && c.kind(c.skip_parens(c.nodes[bare].first)) is .String | .PlainTemplate | .Array { return c.const_text(c.skip_parens(c.nodes[bare].first)) }
+    let t = c.declared_type(nd)
+    // The function itself is not nested in anything yet, and has no other name.
+    if x != 0 && c.kind(c.skip_parens(x)) is .FunctionExpression | .Arrow && c.type_kind(t) == .Function && c.types[t].node == c.skip_parens(x) {
+        let old = c.printer.naming
+        c.printer.naming = c.nodes[nd].symbol
+        let outer = c.printer.literal
+        c.printer.literal = if !c.redeclared(nd) && c.follows_syntax(x, t) { c.skip_parens(x) } else { 0 }
+        let s = c.shape_text(t)
+        c.printer.literal = outer
+        c.printer.naming = old
+        return s
+    }
+    if c.type_kind(t) == .UniqueSymbol && c.is_const_decl(nd) && (c.inside(c.types[t].node, nd)) { return "unique symbol" }
+    if c.kind(nd) is .Declarator | .PropertyDeclaration | .Param | .PropertyAssignment && !c.redeclared(nd) && !(c.kind(c.nodes[nd].name) is .ObjectPattern | .ArrayPattern) { c.expression_text(x, t) } else { c.type_text(t) }
+}
+
+fn Checker.level_of(mut c: Checker, whole: u64) -> u64 {
+    let t = c.reduced(whole)
+    if c.types[t].alias != 0 && c.reachable(c.types[t].alias, TYPE) { return 0 }
+    match c.type_kind(t) {
+        .Union => if t == BOOLEAN { 0 } else if c.types[t].origin.len() == 1 { c.level_of(c.types[t].origin[0]) } else { 4 },
+        .Intersection => 3,
+        .Keyof | .UniqueSymbol => 2,
+        .Opaque => if has(c.types[t].flags, TYPEOF) { 1 } else { 0 },
+        .Value => 1,
+        .Conditional => 5,
+        .Mapped => if c.types[t].type_map != 0 && c.wrapping_param(c.types[t].clone()) != 0 { 5 } else { 0 },
+        .Ref => if c.library.core && c.types[t].symbol == c.library.readonly_array_symbol { 2 } else { 0 },
+        .Tuple => if has(c.types[t].flags, READONLY) { 2 } else { 0 },
+        .Function => if c.types[t].member_flags.len() == 1 { 5 } else { 0 },
+        .Declared => if c.kind(c.types[t].node) is .FunctionType | .ConstructorType { 5 } else { 0 },
+        .Literal => if c.types[t].call_signatures.len() + c.types[t].construct_signatures.len() == 1 && c.types[t].properties.is_empty() && c.types[t].indexes.is_empty() { 5 } else { 0 },
+        _ => 0,
+    }
+}
+/// `pt` in parentheses if it binds looser than `max`.
+fn Checker.type_text_within(mut c: Checker, t: u64, max: u64) -> str {
+    let s = c.type_text(t)
+    let l = c.level_of(t)
+    if l == 0 && s.contains("=>") && !s.starts_with("{") && c.types[t].alias == 0 && c.type_kind(t) is .Value | .Declared { l = 5 }
+    // A function that goes by its name.
+    if l == 5 && s.starts_with("typeof ") { l = 1 }
+    if l == 5 && s.starts_with("(typeof ") && !s.contains("=>") { l = 0 }
+    if l == 1 && !s.starts_with("typeof ") && !s.contains("=>") { l = 0 }
+    wrap(s, l, max)
+}
+fn Checker.type_texts(mut c: Checker, xs: Vec<u64>) -> Vec<str> { let out: Vec<str> = []; for x in xs { let s = c.type_text(x); out.push(s) }; out }
+fn Checker.args_text(mut c: Checker, xs: Vec<u64>) -> str {
+    if xs.is_empty() { return "" }
+    let list = c.type_texts(xs)
+    "<${std.text.join(list, ", ")}>"
+}
+
+/// An inferred type.
+fn Checker.type_text(mut c: Checker, t: u64) -> str {
+    let outer = c.printer.inferring
+    c.printer.inferring = true
+    if c.printer.type_text_depth == 0 && !c.printer.mapped_texts.is_empty() { c.printer.mapped_texts = Map.new() }
+    if c.printer.open_types.is_empty() && !c.printer.mapped_names.is_empty() { c.printer.mapped_names.clear() }
+    if c.printer.open_types.is_empty() && !c.printer.written.is_empty() { c.printer.written.clear() }
+    if c.printer.type_text_depth == 0 && !c.printer.mapped_annotations.is_empty() { c.printer.mapped_annotations.clear() }
+    c.printer.type_text_depth += 1
+    let text = c.type_text_nested(t)
+    c.printer.type_text_depth -= 1
+    if c.printer.type_text_depth == 0 && too_long(text) { c.report_length() }
+    c.printer.inferring = outer
+    text
+}
+fn Checker.type_text_nested(mut c: Checker, whole: u64) -> str {
+    let t = c.reduced(whole)
+    if c.printer.open_types.len() > 60 { return "any" }
+    if !c.spend() { c.report_length(); return "any" }
+    if has(c.types[t].flags, ENDLESS) { c.report_length(); return "any" }
+    let al = c.types[t].alias
+    if al != 0 && c.reachable(al, TYPE) { let name = c.symbol_text(al, TYPE); let args = c.args_text(c.types[t].alias_args.clone()); return "$name$args" }
+    // An indexed access can expand back into the same unresolved conditional
+    // without passing through an object or a reference that can name the cycle.
+    let structural = c.type_kind(t) is .Index | .Conditional
+    let free = c.printer.unvisited
+    c.printer.unvisited = 0
+    if structural && c.printer.visited.contains(t) {
+        c.cyclic_type()
+        return "any"
+    }
+    // What the syntax gives doesn't count as visited.
+    let by_syntax = free != 0 && c.types[t].node == free && c.type_kind(t) is .Literal | .Function
+    let nested = structural || c.type_kind(t) is .Literal | .Declared | .Function | .Value | .Ref | .Mapped
+    if nested && !by_syntax && c.is_visited(t) { return "/*elided*/ any" }
+    if nested { c.printer.open_types.push(t) }
+    if nested && !by_syntax { c.printer.visited.push(t) }
+    let s = c.type_text_inner(t)
+    if nested && !by_syntax { c.printer.visited.truncate(c.printer.visited.len() - 1) }
+    if nested { c.printer.open_types.truncate(c.printer.open_types.len() - 1) }
+    // The compiler copies what it wrote for the same type before, and copies have no comments.
+    let copied = c.type_kind(t) is .Literal | .Function | .Declared || c.is_array(t) || c.type_kind(t) == .Tuple
+    if by_syntax || !copied || !s.contains("/*elided*/ any") { return s }
+    let known = !c.printer.written.insert("$t")
+    // Each method of an object can have its own copy of the type of `this`.
+    if c.type_kind(t) == .Literal && c.types[t].node != 0 && !c.printer.written.insert("${c.types[t].node}:$s") { known = true }
+    if known { s.replace("/*elided*/ any", "any") } else { s }
+}
+/// Whether a type that has no name of its own is part of itself here.
+fn Checker.is_visited(mut c: Checker, t: u64) -> bool {
+    let v = c.printer.visited.clone()
+    // Widening a recursive object can create a fresh type for each method's receiver, so the
+    // literal it comes from counts.
+    if c.type_kind(t) == .Literal && c.types[t].node != 0 { return v.any({ x => c.type_kind(x) == .Literal && c.types[x].node == c.types[t].node }) }
+    if !v.contains(t) || c.type_kind(t) == .Ref && !c.spelled_out(c.types[t].symbol) { return false }
+    if c.type_kind(t) != .Value { return true }
+    // A class that inherits the member whose value it is sees another copy of itself there.
+    let d = c.symbols[c.types[t].symbol].declarations[0]
+    let member = c.nodes[d].parent
+    let last = v[v.len() - 1]
+    if c.kind(member) != .PropertyDeclaration || has(c.nodes[member].flags, STATIC) || c.type_kind(last) != .Ref || c.types[last].symbol != c.types[t].symbol { return true }
+    c.as_base(last, c.nodes[c.nodes[member].parent].symbol) == 0 || v.count({ x => x == t }) > 1
+}
+/// The type arguments to write. Iterables leave out those that match the defaults.
+fn Checker.without_defaults(mut c: Checker, sym: u64, args: Vec<u64>) -> Vec<u64> {
+    let kept = args.clone()
+    if c.symbols[sym].scope != 1 || !among(c.symbols[sym].name, " Iterable IterableIterator AsyncIterable AsyncIterableIterator ") { return kept }
+    let nodes = c.own_param_nodes(sym)
+    while kept.len() > 1 && kept.len() <= nodes.len() {
+        let fallback = c.nodes[nodes[kept.len() - 1]].second
+        if fallback == 0 || c.type_of_node(fallback, 0) != kept[kept.len() - 1] { break }
+        kept.truncate(kept.len() - 1)
+    }
+    kept
+}
+/// Whether a class has no name that declarations could use, so that its shape stands for it.
+fn Checker.is_expr_class(c: Checker, sym: u64) -> bool {
+    if sym == 0 { return false }
+    let k = c.kind(c.symbols[sym].declarations[0])
+    k == .ClassExpression || k == .Class && c.is_local(sym)
+}
+
+/// Whether a class has no name here, so that its members stand for it: class expressions, local
+/// classes, and classes that another module or a namespace keeps to itself.
+fn Checker.spelled_out(mut c: Checker, sym: u64) -> bool {
+    if c.is_expr_class(sym) { return true }
+    if sym == 0 { return false }
+    let d = c.symbols[sym].declarations[0]
+    if c.symbols[sym].parent != 0 && !c.symbols[sym].exported && c.kind(d) == .Class {
+        let here = c.printer.scope
+        while here != 0 && here != c.symbols[sym].scope { here = c.scopes[here].parent }
+        return here == 0
+    }
+    if !c.modules.linked || c.symbols[sym].parent != 0 { return false }
+    c.kind(d) == .Class && c.in_module(d) && c.unit_of(d) != c.current_file && !c.reachable(sym, VALUE)
+}
+
+fn Checker.type_text_inner(mut c: Checker, t: u64) -> str {
+    let v = c.types[t].clone()
+    match v.kind {
+        .Any => "any", .Unknown => "unknown", .Undefined => "undefined", .Null => "null", .Void => "void", .String => "string", .Number => "number",
+        .BigInt => "bigint", .Boolean => "boolean", .EsSymbol => "symbol", .True => "true", .False => "false", .ObjectKeyword => "object", .Never => "never",
+        .StringLiteral => quote(v.text), .NumberLiteral => v.text, .BigIntLiteral => v.text,
+        .UniqueSymbol => {
+            let up = c.nodes[v.node].parent
+            if c.kind(up) == .ParenthesizedType { up = c.nodes[up].parent }
+            if c.kind(up) == .Declarator { let own = c.nodes[up].symbol; if own != 0 { if c.is_enclosed(own) { c.report_inaccessible("unique symbol"); return "unique symbol" }; return type_query(c.symbol_text(own, VALUE)) } }
+            if c.kind(up) == .PropertyDeclaration && c.nodes[c.nodes[up].parent].symbol != 0 {
+                let owner = c.nodes[c.nodes[up].parent].symbol
+                if c.symbols[owner].name == "SymbolConstructor" { return "typeof Symbol.${c.text_of(c.nodes[up].name)}" }
+                let name = c.symbol_text(owner, VALUE)
+                let own = c.key(c.nodes[up].name)
+                return type_query("$name${member_suffix(own)}")
+            }
+            let at = c.printer.subject
+            if at != 0 && c.kind(c.nodes[at].parent) == .Declarator && c.foreign_node(v.node) { c.report_inaccessible("unique symbol") }
+            "unique symbol"
+        }
+        .EnumLiteral => {
+            let name = c.symbol_text(v.symbol, TYPE)
+            if c.symbols[v.symbol].exports.len() == 1 { return name }
+            if is_identifier(v.text) { "$name.${v.text}" } else { "(typeof $name)[${quote(v.text)}]" }
+        }
+        .Enum => c.symbol_text(v.symbol, TYPE),
+        .Param => {
+            let name = c.param_name(v.symbol, v.text)
+            if !c.printer.spelled_infers || c.kind(v.node) != .InferType { return name }
+            let bound = c.nodes[v.node].first
+            if bound == 0 { return "infer $name" }
+            let limit = c.type_text(c.type_of_node(bound, 0))
+            "infer $name extends $limit"
+        }
+        .ThisType => { if c.printer.shape_depth > 0 { c.report_inaccessible("this") }; "this" }
+        .Ref => {
+            if c.is_array(t) {
+                let e = c.type_text_within(v.members[0], 0)
+                return if v.symbol == c.library.readonly_array_symbol { "readonly $e[]" } else { "$e[]" }
+            }
+            if c.spelled_out(v.symbol) {
+                let whole = c.exported_class(v.symbol)
+                if whole == 0 || !c.has_alias(whole) { return c.shape_text(t) }
+                let name = c.symbol_text(whole, VALUE)
+                let args = c.args_text(v.members)
+                return "$name$args"
+            }
+            let name = c.symbol_text(v.symbol, TYPE)
+            let args = c.args_text(c.without_defaults(v.symbol, v.members))
+            "$name$args"
+        }
+        .Opaque => {
+            // Something nearer has the name.
+            if v.symbol == 0 && v.text == "typeof globalThis" && c.find("globalThis", c.printer.scope, VALUE) != 0 { c.report_private_name("globalThis") }
+            if v.symbol == 0 { return if has(v.flags, TYPEOF) { "typeof ${v.text}" } else { v.text } }
+            if has(v.flags, TYPEOF) { let name = c.symbol_text(v.symbol, VALUE); return type_query("$name${v.text}") }
+            let name = c.symbol_text(v.symbol, TYPE | NAMESPACE); let args = c.args_text(v.members); "$name${v.text}$args" }
+        .Tuple => {
+            let labels = v.text.split(",")
+            let out: Vec<str> = []
+            let i: u64 = 0
+            while i < v.members.len() {
+                let rest = has(v.member_flags[i], REST)
+                let opt = has(v.member_flags[i], OPTIONAL)
+                let x = if opt { c.optional(v.members[i]) } else { v.members[i] }
+                if labels.len() == v.members.len() && !labels[i].is_empty() { let s = c.type_text(x); out.push("${if rest { "..." } else { "" }}${labels[i]}${if opt { "?" } else { "" }}: $s") }
+                else if rest { let s = c.type_text_within(x, 2); out.push("...$s") }
+                else if opt { let s = c.type_text_within(x, 2); out.push("$s?") }
+                else { let s = c.type_text(x); out.push(s) }
+                i += 1
+            }
+            "${if has(v.flags, READONLY) { "readonly " } else { "" }}[${std.text.join(out, ", ")}]"
+        }
+        .Declared => {
+            if c.kind(v.node) is .FunctionType | .ConstructorType {
+                let s = c.signature_type_text(Signature { node: v.node, type_map: v.type_map }, " => ")
+                return if c.kind(v.node) == .ConstructorType { "${if has(c.nodes[v.node].flags, ABSTRACT) { "abstract " } else { "" }}new $s" } else { s }
+            }
+            c.shape_text(t)
+        }
+        .Literal => c.shape_text(t),
+        .Value => {
+            for d in c.symbols[v.symbol].declarations.clone() {
+                if c.spelled_out(v.symbol) {
+                    let s = c.shape_text(t)
+                    let base = c.base_value(d)
+                    if base != 0 && c.type_kind(base) == .Param { base = c.instantiate(base, v.type_map); let b = c.type_text(base); return if s.starts_with("(abstract") { "($s) & $b" } else if s.starts_with("abstract") { "($s) & $b" } else { "$s & $b" } }
+                    return s
+                }
+                if c.kind(d) == .FunctionDeclaration && c.nodes[d].name != 0 && !c.reachable(v.symbol, VALUE) { return c.shape_text(t) }
+            }
+            type_query(c.symbol_text(v.symbol, VALUE))
+        }
+        .Function => {
+            let nd = v.node
+            // A function that a variable of the file or a namespace starts with goes by that name.
+            let named = c.named_function(nd)
+            if named != 0 && (named != c.printer.naming || c.kind(nd) == .FunctionExpression && c.nodes[nd].name != 0 && !c.nodes[nd].params.is_empty()) && v.type_map == 0 && c.reachable(named, VALUE) { return type_query(c.symbol_text(named, VALUE)) }
+            if c.kind(nd) == .Method && has(c.nodes[nd].flags, STATIC) && c.kind(c.nodes[nd].name) == .Identifier && c.kind(c.nodes[nd].parent) == .Class && v.type_map == 0 {
+                let sym = c.nodes[c.nodes[nd].parent].symbol
+                if c.reachable(sym, VALUE) { let name = c.symbol_text(sym, VALUE); return type_query("$name.${c.text_of(c.nodes[nd].name)}") }
+            }
+            c.shape_text(t)
+        }
+        .Mapped => {
+            let old = c.printer.scope
+            let nd = v.node
+            // What would lose its modifiers when written out goes through a type parameter.
+            if c.wrapped_mapped(v) is .Some(text) { return text }
+            // Written once more, it keeps the names that it got the first time.
+            let site = MappedSite { mapped: t, indent: c.printer.indent }
+            if c.printer.mapped_texts.lookup(site) is .Some(text) { return text }
+            let taken = c.printer.made_params.clone()
+            let hides = c.enter_key(nd)
+            c.printer.scope = c.within(c.nodes[c.nodes[nd].first].scope)
+            let fl = c.nodes[nd].flags
+            // The type whose keys these are says more than the keys.
+            let from = c.nodes[c.nodes[nd].first].first
+            let direct = c.kind(from) == .TypeOperator && c.nodes[from].operator == "keyof"
+            let bound = c.type_of_node(if direct { c.nodes[from].first } else { from }, v.type_map)
+            let k = if direct { "keyof ${c.type_text_within(bound, 2)}" } else { c.type_text(bound) }
+            let key = c.nodes[c.nodes[nd].first].name
+            let name = if hides { c.param_name(c.nodes[c.nodes[nd].first].symbol, c.text_of(key)) } else if c.mark_sign.is_empty() || c.printer.unmapped || c.printer.mapped_names.insert(key) { c.leaf_text(key) } else { c.text_of(key) }
+            let s = "{ ${mapped_readonly(fl)}[$name in $k"
+            if c.nodes[nd].second != 0 { let y = c.type_of_node(c.nodes[nd].second, v.type_map); let y = c.type_text(y); s.push(" as "); s.push(y) }
+            s.push("]")
+            s.push(mapped_optional(fl))
+            let b = c.type_of_node(c.nodes[nd].type_node, v.type_map)
+            if has(fl, OPTIONAL | ADD_OPTIONAL) && !c.exact_optional { b = c.optional(b) }
+            let b = c.type_text(b)
+            s.push(": $b; }")
+            c.printer.scope = old
+            c.leave_key(nd, hides)
+            c.printer.made_params = move taken
+            c.printer.mapped_texts.insert(site, c.unmarked(s))
+            s
+        }
+        .Keyof => { let x = c.type_text_within(v.members[0], 2); "keyof $x" }
+        .TemplateLiteral => {
+            let parts = v.text.split("\u{0}")
+            let s = "`${escape_template(parts[0])}"
+            let i: u64 = 0
+            for x in v.members { let e = c.type_text(x); i += 1; s.push("$${$e}${escape_template(parts[i])}") }
+            s.push("`")
+            s
+        }
+        .StringMapping => { let x = c.type_text(v.members[0]); "${v.text}<$x>" }
+        .Index => { let x = c.type_text_within(v.members[0], 0); let y = c.type_text(v.members[1]); "$x[$y]" }
+        .Conditional => {
+            let nd = v.node
+            let old = c.printer.scope
+            let p = c.distributes(nd)
+            if p != 0 && v.type_map != 0 && c.type_kind(c.instantiate(p, v.type_map)) != .Param { return c.distributive_text(v, p) }
+            let a = c.type_of_node(c.nodes[nd].first, v.type_map)
+            let a = c.type_text_within(a, 4)
+            c.printer.scope = c.within(c.nodes[c.nodes[nd].second].scope)
+            let hidden = c.rename_infers(c.nodes[nd].second, old)
+            let b: str = if !c.has_infer(c.nodes[nd].second) { let b = c.type_of_node(c.nodes[nd].second, v.type_map); c.type_text_within(b, 4) } else { c.inferring_text(c.nodes[nd].second) }
+            if c.checked_before(nd, v.type_map) is .Some(limit) { b = "$limit & $b" }
+            let x = c.type_of_node(c.nodes[nd].third, v.type_map)
+            let x = c.type_text(x)
+            c.printer.scope = old
+            for h in hidden { let _ = c.printer.renamed_params.remove(h) }
+            let y = c.type_of_node(c.nodes[nd].type_node, v.type_map)
+            let y = c.type_text(y)
+            "$a extends $b ? $x : $y"
+        }
+        .Union => {
+            let out: Vec<str> = []
+            if v.origin.len() == 1 { return c.type_text(v.origin[0]) }
+            let list = if v.origin.is_empty() { v.members } else { v.origin }
+            for x in list { if x != UNDEFINED && x != NULL { let s = c.type_text_within(x, 2); out.push(s) } }
+            if list.contains(NULL) { out.push("null") }
+            if list.contains(UNDEFINED) { out.push("undefined") }
+            std.text.join(out, " | ")
+        }
+        .Intersection => { let out: Vec<str> = []; for x in v.members { let s = c.type_text_within(x, 3); out.push(s) }; std.text.join(out, " & ") }
+    }
+}
+/// What the type behind the `extends` of a conditional type is known to fit, if a condition around it
+/// checked that very type: `undefined` in `undefined extends T ? T extends undefined ? 1 : 2 : 3`.
+fn Checker.checked_before(mut c: Checker, nd: u64, m: u64) -> Option<str> {
+    if c.kind(c.nodes[nd].second) is .TypeReference | .IndexedAccess | .ParenthesizedType { return .None }
+    let ext = c.type_of_node(c.nodes[nd].second, m)
+    if !is_unit(c.type_kind(ext)) || !c.strict_nulls && ext is UNDEFINED | NULL { return .None }
+    let at = nd
+    while c.kind(c.nodes[at].parent) is .ConditionalType | .ParenthesizedType {
+        let up = c.nodes[at].parent
+        if c.kind(up) == .ConditionalType && c.nodes[up].third == at && c.type_of_node(c.nodes[up].first, m) == ext {
+            let limit = c.type_of_node(c.nodes[up].second, m)
+            return if c.generic(limit) { .Some(c.type_text_within(limit, 3)) } else { .None }
+        }
+        at = up
+    }
+    .None
+}
+/// The type parameter that a conditional type distributes over, or 0.
+fn Checker.distributes(mut c: Checker, nd: u64) -> u64 { c.bare_param(c.nodes[nd].first) }
+/// The type parameter that a written type consists of, or 0.
+fn Checker.bare_param(mut c: Checker, x: u64) -> u64 {
+    if c.kind(x) != .TypeReference || c.kind(c.nodes[x].name) != .Identifier || !c.nodes[x].type_params.is_empty() { return 0 }
+    let sym = c.resolve(c.nodes[x].name, TYPE)
+    if sym != 0 && c.kind(c.symbols[sym].declarations[0]) is .TypeParameter | .InferType { c.param_type(c.symbols[sym].declarations[0]) } else { 0 }
+}
+/// A name for a type parameter that only the output has.
+fn Checker.made_param(mut c: Checker) -> u64 {
+    let name = "T"
+    let i: u64 = 0
+    while c.find(name, c.printer.scope, TYPE) != 0 || c.printer.made_params.contains(name) || c.renamed_to(name) { i += 1; name = "T_$i" }
+    let _ = c.printer.made_params.insert(name.clone())
+    c.intern_type(Type { kind: .Param, text: name })
+}
+/// The map `m` with another value for the parameter `p`.
+fn Checker.replaced(mut c: Checker, m: u64, p: u64, value: u64) -> u64 {
+    let pairs: Vec<TypeArgument> = [TypeArgument { param: p, value }]
+    for q in c.type_maps[m] { if q.param != p { pairs.push(q) } }
+    c.new_map(pairs)
+}
+/// `X extends infer T ? T extends X ? T extends U ? A : B : never : never`, which distributes over `X`
+/// as the original does over its parameter `p`.
+fn Checker.distributive_text(mut c: Checker, v: Type, p: u64) -> str {
+    let nd = v.node
+    let old = c.printer.scope
+    let check = c.type_text_within(c.instantiate(p, v.type_map), 4)
+    let made = c.made_param()
+    let name = c.types[made].text.clone()
+    let m = c.replaced(v.type_map, p, made)
+    c.printer.scope = c.within(c.nodes[c.nodes[nd].second].scope)
+    let b: str = if c.is_library_private(c.nodes[nd].second) { c.inferring_text(c.nodes[nd].second) } else if c.has_infer(c.nodes[nd].second) { let s = c.unplaced_text(c.nodes[nd].second); if c.printer.mapped_annotations.insert(AnnotationSite { owner: 0, node: c.nodes[nd].second }) { s } else { c.unmarked(s) } } else { c.type_text_within(c.type_of_node(c.nodes[nd].second, m), 4) }
+    let x = c.type_text(c.type_of_node(c.nodes[nd].third, m))
+    c.printer.scope = old
+    let y = c.type_text(c.type_of_node(c.nodes[nd].type_node, m))
+    "$check extends infer $name ? $name extends $check ? $name extends $b ? $x : $y : never : never"
+}
+/// A mapped type whose keys no longer follow a type parameter, in a conditional type that gives it
+/// one: `X extends infer T ? { [K in keyof T]: T[K]; } : never`.
+fn Checker.wrapped_mapped(mut c: Checker, v: Type) -> Option<str> {
+    let p = c.wrapping_param(v)
+    if p == 0 { return .None }
+    let nd = v.node
+    let direct = c.kind(c.nodes[c.nodes[nd].first].first) == .TypeOperator
+    let bound = c.nodes[c.types[p].node].first
+    let now = c.instantiate(p, v.type_map)
+    let whole = c.type_text_within(now, 4)
+    let limit = if bound == 0 { "" } else { let b = c.type_text(c.type_of_node(bound, v.type_map)); " extends $b" }
+    let made = c.made_param()
+    let name = c.types[made].text.clone()
+    let old = c.printer.scope
+    c.printer.scope = c.within(c.nodes[c.nodes[nd].first].scope)
+    let taken = c.printer.made_params.clone()
+    let hides = c.enter_key(nd)
+    let key = c.nodes[c.nodes[nd].first].name
+    let shown = if hides { c.param_name(c.nodes[c.nodes[nd].first].symbol, c.text_of(key)) } else { c.leaf_text(key) }
+    // Only a source stands for its parameter in the members. Keys leave them as they are.
+    let m = if direct { c.replaced(v.type_map, p, made) } else { v.type_map }
+    let fl = c.nodes[nd].flags
+    let s = "{ ${mapped_readonly(fl)}[$shown in ${if direct { "keyof " } else { "" }}$name"
+    let b = c.type_of_node(c.nodes[nd].type_node, m)
+    if has(fl, OPTIONAL | ADD_OPTIONAL) && !c.exact_optional { b = c.optional(b) }
+    let b = c.type_text(b)
+    c.leave_key(nd, hides)
+    c.printer.scope = old
+    c.printer.made_params = move taken
+    .Some("$whole extends infer $name$limit ? $s]${mapped_optional(fl)}: $b; } : never")
+}
+/// The type parameter that `wrapped_mapped` gives a mapped type back, or 0 if it needs none.
+fn Checker.wrapping_param(mut c: Checker, v: Type) -> u64 {
+    if v.type_map == 0 || c.nodes[v.node].second != 0 { return 0 }
+    let k = c.nodes[c.nodes[v.node].first].first
+    let direct = c.kind(k) == .TypeOperator && c.nodes[k].operator == "keyof"
+    let p = c.bare_param(if direct { c.nodes[k].first } else { k })
+    if p == 0 { return 0 }
+    let bound = c.nodes[c.types[p].node].first
+    let now = c.instantiate(p, v.type_map)
+    if c.type_kind(now) == .Param || !direct && !(c.kind(bound) == .TypeOperator && c.nodes[bound].operator == "keyof") { 0 } else { p }
+}
+/// Starts writing the mapped type `nd`. Inside of another one whose key has the same name, its key
+/// gets a new name. Returns whether it did.
+fn Checker.enter_key(mut c: Checker, nd: u64) -> bool {
+    let word = c.text_of(c.nodes[c.nodes[nd].first].name)
+    let own = c.nodes[c.nodes[nd].first].symbol
+    let hides = own != 0 && !c.printer.renamed_params.contains(own) && c.printer.open_keys.contains(word)
+    if hides { c.printer.renamed_params.insert(own, c.unused_name(word)) }
+    c.printer.open_keys.push(word)
+    hides
+}
+fn Checker.leave_key(mut c: Checker, nd: u64, renamed: bool) {
+    c.printer.open_keys.truncate(c.printer.open_keys.len() - 1)
+    if renamed { let _ = c.printer.renamed_params.remove(c.nodes[c.nodes[nd].first].symbol) }
+}
+/// What stands for the class in `module.exports = class {}` of another file, or 0.
+fn Checker.exported_class(c: Checker, sym: u64) -> u64 {
+    if !c.modules.linked { return 0 }
+    let nd = c.symbols[sym].declarations[0]
+    if !c.foreign_node(nd) { return 0 }
+    let up = c.nodes[nd].parent
+    if c.kind(up) == .ExportAssign { return sym }
+    let f = c.unit_of(nd)
+    if c.kind(up) == .Declarator && f < c.files.len() && c.files[f].source.commonjs { c.nodes[up].symbol } else { 0 }
+}
+/// The variable that a function expression is the whole value of, or 0.
+fn Checker.named_function(c: Checker, nd: u64) -> u64 {
+    if !(c.kind(nd) is .Arrow | .FunctionExpression) { return 0 }
+    let d = c.nodes[nd].parent
+    if c.kind(d) != .Declarator || c.nodes[d].first != nd || c.nodes[d].operator == "exports" || c.kind(c.nodes[d].name) != .Identifier { return 0 }
+    if c.kind(c.nodes[d].parent) == .Var && c.kind(c.nodes[c.nodes[d].parent].parent) is .File | .Module { c.nodes[d].symbol } else { 0 }
+}
+fn Checker.has_infer(c: Checker, i: u64) -> bool { let out: Vec<u64> = []; c.infer_nodes(i, mut out); !out.is_empty() }
+/// The symbol that an `infer T` declares.
+fn Checker.infer_symbol(mut c: Checker, i: u64) -> u64 { let p = c.param_type(i); c.types[p].symbol }
+fn Checker.infer_name(mut c: Checker, i: u64) -> str {
+    let sym = c.infer_symbol(i)
+    c.printer.renamed_params.lookup(sym) ?? c.text_of(c.nodes[i].name)
+}
+/// Gives each `infer T` in a condition a new name if it hides a type parameter of `scope`. Returns
+/// their symbols.
+fn Checker.rename_infers(mut c: Checker, i: u64, scope: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nodes: Vec<u64> = []
+    c.infer_nodes(i, mut nodes)
+    for x in nodes {
+        let sym = c.infer_symbol(x)
+        let name = c.text_of(c.nodes[x].name)
+        let outer = c.find(name, scope, TYPE)
+        if sym == 0 || outer == 0 || outer == sym || c.printer.renamed_params.contains(sym) || !(c.kind(c.symbols[outer].declarations[0]) is .TypeParameter | .InferType) { continue }
+        let made = c.unused_name(name)
+        c.printer.renamed_params.insert(sym, made)
+        out.push(sym)
+    }
+    out
+}
+/// The name of a type parameter. The type of a class base is declared outside of the class, so there
+/// it can't be a name that the class gives to one of its own.
+fn Checker.param_name(mut c: Checker, sym: u64, name: str) -> str {
+    if c.printer.renamed_params.lookup(sym) is .Some(r) { return r }
+    let near = if c.printer.base_scope == 0 { 0 } else { c.find(name, c.printer.base_scope, TYPE) }
+    if sym == 0 || near == 0 || c.kind(c.symbols[sym].declarations[0]) != .TypeParameter || c.kind(c.symbols[near].declarations[0]) != .TypeParameter { return name.clone() }
+    if near == sym && c.symbols[near].scope != c.printer.base_scope { return name.clone() }
+    let made = c.unused_name(name)
+    c.printer.renamed_params.insert(sym, made.clone())
+    c.printer.foreign_params.push(sym)
+    made
+}
+/// `name_1`, `name_2`, ... : the first one that is free. It stays taken until the signature that
+/// it is part of ends.
+fn Checker.unused_name(mut c: Checker, name: str) -> str {
+    let i: u64 = 1
+    while c.file.used_names.contains("${name}_$i") || c.renamed_to("${name}_$i") || c.printer.made_params.contains("${name}_$i") { i += 1 }
+    let _ = c.printer.made_params.insert("${name}_$i")
+    "${name}_$i"
+}
+fn escape_template(s: str) -> str { s.replace("\\", "\\\\").replace("`", "\\`").replace("$${", "\\$${").replace("\n", "\\n") }
+
+/// `<T>(a: T): R`, with `arrow` between the parameters and the result.
+fn Checker.signature_type_text(mut c: Checker, s: Signature, arrow: str) -> str {
+    let outer = c.printer.inferring
+    let taken = c.printer.made_params.clone()
+    c.printer.inferring = true
+    // A higher-order call can carry the argument's original type parameters
+    // into the returned signature, even though its parameter list is new.
+    let before = c.printer.adopted_params.len()
+    if s.node == 0 && s.written != 0 {
+        for t in s.type_params {
+            let sym = c.types[t].symbol
+            if sym != 0 { c.printer.adopted_params.push(sym) }
+        }
+    }
+    let fresh = c.printer.fresh.clone()
+    if s.node != 0 && (is_function(c.kind(s.node)) || c.kind(s.node) == .FunctionType && !c.nodes[s.node].type_params.is_empty()) && (!fresh.is_empty() || c.slim(s.node, s.type_map) != 0) { c.printer.fresh.push(s.node) }
+    let text = c.signature_text_inner(s, arrow)
+    c.printer.adopted_params.truncate(before)
+    c.printer.fresh = move fresh
+    c.printer.made_params = move taken
+    c.printer.inferring = outer
+    text
+}
+fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str {
+    let old = c.printer.scope
+    if s.node != 0 { c.printer.scope = c.within(c.function_scope(s.node)) }
+    let head: Vec<str> = []
+    // Type parameters that would hide an outer one get a new name.
+    let hidden: Vec<u64> = []
+    for t in c.signature_type_params(s) {
+        let sym = c.types[t].symbol
+        let name = c.types[t].text.clone()
+        let outer = c.find(name, old, TYPE)
+        if sym == 0 || c.printer.renamed_params.contains(sym) || outer == 0 || outer == sym || c.kind(c.symbols[outer].declarations[0]) != .TypeParameter { continue }
+        c.printer.renamed_params.insert(sym, c.unused_name(name))
+        hidden.push(sym)
+    }
+    let seen: Vec<str> = []
+    // Read off its syntax, a function keeps its type parameters as they are.
+    let kept_params = s.node != 0 && s.node == c.printer.literal
+    for t in c.signature_type_params(s) {
+        let nd = c.types[t].node
+        // One declared twice is one symbol.
+        if seen.contains(c.types[t].text) { continue }
+        seen.push(c.types[t].text.clone())
+        let one = c.type_text(t)
+        if one == c.types[t].text { one = c.placed(c.nodes[nd].name, one) }
+        for flag in [OUT, IN] {
+            let word = if flag == OUT { "out" } else { "in" }
+            if !has(c.nodes[nd].flags, flag) { continue }
+            let at = c.nodes[nd].first_token
+            while c.tokens[at].text != word { at += 1 }
+            one = "${if kept_params { c.placed_token(at, word.clone()) } else { word }} $one"
+        }
+        if has(c.nodes[nd].flags, CONST) { one = "${if kept_params { c.placed_token(c.nodes[nd].first_token, "const") } else { "const" }} $one" }
+        if c.nodes[nd].first != 0 { let x = if (s.type_map == 0 || c.slim(c.nodes[nd].first, s.type_map) == 0) && c.reusable(c.nodes[nd].first, s.node) { c.node_text(c.nodes[nd].first) } else { let b = c.type_of_node(c.nodes[nd].first, s.type_map); c.type_text(b) }; one.push(" extends $x") }
+        if c.nodes[nd].second != 0 { let y = if s.type_map == 0 && c.reusable(c.nodes[nd].second, s.node) { if kept_params { c.node_text(c.nodes[nd].second) } else { c.unplaced_text(c.nodes[nd].second) } } else { let b = c.type_of_node(c.nodes[nd].second, s.type_map); c.type_text(b) }; one.push(" = $y") }
+        head.push(if kept_params { c.placed(nd, one) } else { one })
+    }
+    let ps: Vec<str> = []
+    let m = if s.node != 0 { c.slim(s.node, s.type_map) } else { s.type_map }
+    let ret: u64 = if m == 0 && s.node != 0 && c.kind(s.node) != .Constructor { 0 } else { s.return_type }
+    let kept = Signature { type_map: m, return_type: ret, ..s.clone() }
+    if kept.node != 0 && kept.type_map == 0 && kept.params.is_empty() && !c.spreads(kept.node) && !c.in_library_module(kept.node) { for p in c.nodes[kept.node].params.clone() { let one = if c.kind(kept.node) is .Arrow | .FunctionExpression { c.param_text(p, .Inferred) } else { c.param_declaration(p, .Inferred) }; ps.push(one) } }
+    else { for p in c.signature_params(kept) { let one = c.parameter_text(p, kept.type_map); ps.push(one) } }
+    let ret = ""
+    if kept.node != 0 && kept.return_type == 0 && c.nodes[kept.node].type_node != 0 && c.kind(c.nodes[kept.node].type_node) == .TypePredicate {
+        let p = c.nodes[kept.node].type_node
+        let given = c.nodes[p].type_node
+        let same = kept.type_map == 0 || given != 0 && c.type_of_node(given, kept.type_map) == c.type_of_node(given, 0)
+        if same && c.reusable(p, kept.node) { ret = c.node_text(p) }
+        else {
+            ret = "${if has(c.nodes[p].flags, DECLARE) { "asserts " } else { "" }}${c.text_of(c.nodes[p].name)}"
+            if c.nodes[p].type_node != 0 { let t = c.type_of_node(c.nodes[p].type_node, kept.type_map); let t = c.type_text(t); ret.push(" is $t") }
+        }
+    } else if kept.node != 0 && kept.return_type == 0 && kept.type_map == 0 { ret = c.return_text(kept.node) }
+    else {
+        let r = c.signature_return(kept)
+        ret = c.type_text(r)
+        let from = if kept.node != 0 { kept.node } else { kept.written }
+        if from != 0 { ret = c.same_as_written(ret, r, c.nodes[from].type_node, 0) }
+    }
+    c.printer.scope = old
+    for h in hidden { let _ = c.printer.renamed_params.remove(h) }
+    let generics = if head.is_empty() { "" } else { "<${std.text.join(head, ", ")}>" }
+    "$generics(${std.text.join(ps, ", ")})$arrow$ret"
+}
+
+fn Checker.parameter_text(mut c: Checker, p: Parameter, m: u64) -> str {
+    let nd = p.node
+    if nd != 0 && (m == 0 || c.nodes[nd].type_node != 0) && !c.in_library_module(c.nodes[nd].parent) {
+        let same = m == 0
+        if !same { let raw = c.declared_type(nd); same = (raw == p.value_type || c.slim(c.nodes[nd].type_node, m) == 0) && c.nodes[nd].type_node != 0 }
+        if same { return c.param_declaration(nd, .Inferred) }
+    }
+    let name = if nd != 0 { c.name_text(c.nodes[nd].name) } else { p.name.clone() }
+    let ty = p.value_type
+    // `?` already says that a library's own option can be left out, unless its type is still open.
+    if nd != 0 && has(p.flags, OPTIONAL) && c.in_library_module(c.nodes[nd].parent) { let own = c.type_of_node(c.nodes[nd].type_node, m); if !c.has_param(own) { ty = own } }
+    let t = c.type_text(ty)
+    "${if has(p.flags, REST) { "..." } else { "" }}$name${if has(p.flags, OPTIONAL) { "?" } else { "" }}: $t"
+}
+/// `text` for the type `t`, with the positions of the annotation `written` if that says the same under
+/// the map `m`.
+fn Checker.same_as_written(mut c: Checker, text: str, t: u64, written: u64, m: u64) -> str {
+    if c.mark_sign.is_empty() || written == 0 || c.kind(written) == .TypePredicate || c.type_of_node(written, m) != t { return text.clone() }
+    let known = c.printer.visible_symbols.clone()
+    // Writing `text` already reported its problems. The annotation may use names that it doesn't.
+    let reported = c.printer.issues.len()
+    let same = c.node_text(written)
+    c.printer.issues.truncate(reported)
+    if c.unmarked(same) == c.unmarked(text) { return same }
+    if c.printer.base_scope != 0 && c.kind(written) == .TypeReference && c.nodes[written].type_params.is_empty() && c.type_kind(t) == .Param {
+        return c.placed(c.nodes[written].name, text.clone())
+    }
+    c.printer.visible_symbols = known
+    text.clone()
+}
+fn Checker.renamed_to(c: Checker, s: str) -> bool { for v in c.printer.renamed_params.values_view() { if v == s { return true } }; false }
+
+/// Whether a rest parameter of tuple type is printed as separate parameters: not for a function
+/// that is itself the value of a declaration, whose parameters are kept as written.
+fn Checker.spreads(mut c: Checker, f: u64) -> bool {
+    let ps = c.nodes[f].params.clone()
+    if ps.is_empty() || !has(c.nodes[ps[ps.len() - 1]].flags, REST) { return false }
+    let t = c.declared_type(ps[ps.len() - 1])
+    if c.type_kind(c.plain(t)) != .Tuple { return false }
+    let up = c.nodes[f].parent
+    if !(c.kind(f) is .Arrow | .FunctionExpression | .Method) { return false }
+    while c.kind(up) is .PropertyAssignment | .Object | .Paren | .As { up = c.nodes[up].parent }
+    !(c.kind(up) is .Declarator | .PropertyDeclaration | .ExportAssign | .Class | .ClassExpression)
+}
+
+/// The map `m`, or 0 if nothing under `nd` depends on it.
+fn Checker.slim(mut c: Checker, nd: u64, m: u64) -> u64 {
+    if m == 0 { return 0 }
+    let names: Vec<str> = []
+    for p in c.type_maps[m] { if p.param != p.value { names.push(c.types[p.param].text.clone()) } }
+    let j = c.nodes[nd].first_token
+    while j < c.nodes[nd].end_token { if c.tokens[j].kind == .Word && names.contains(c.tokens[j].text) { return m }; j += 1 }
+    // Inferred parts can depend on it without naming it.
+    if is_function(c.kind(nd)) {
+        for p in c.nodes[nd].params.clone() { if c.nodes[p].type_node == 0 { let t = c.declared_type(p); if c.instantiate(t, m) != t { return m } } }
+        if c.nodes[nd].type_node == 0 && has(c.nodes[nd].flags, HAS_BODY) { let t = c.return_type(nd); if c.instantiate(t, m) != t { return m } }
+    }
+    0
+}
+/// The result type of a function declaration or expression.
+fn Checker.return_text(mut c: Checker, f: u64) -> str {
+    let t = c.nodes[f].type_node
+    if t != 0 && c.reusable(t, f) { return c.node_text(t) }
+    let outer = c.printer.inferring
+    c.printer.inferring = true
+    let text = c.inferred_return_text(f)
+    c.printer.inferring = outer
+    text
+}
+fn Checker.inferred_return_text(mut c: Checker, f: u64) -> str {
+    let t = c.nodes[f].type_node
+    if t != 0 {
+        let r = c.type_of_node(t, 0)
+        return c.type_text(r)
+    }
+    if c.kind(f) is .CallSignature | .ConstructSignature | .FunctionType | .ConstructorType || !has(c.nodes[f].flags, HAS_BODY) { return "any" }
+    let pred = c.predicate_of(f)
+    if pred != 0 { let s = c.type_text(pred); let name = c.predicate_param(f); return "$name is $s" }
+    // Of a predicate in a full signature, only the result remains.
+    if c.full_signature(f) is .Some(_) { let r = c.return_type(f); return c.type_text(r) }
+    // A single returned assertion keeps the type as written.
+    if !has(c.nodes[f].flags, ASYNC | STAR) {
+        let xs: Vec<u64> = []
+        let empty = false
+        let body = c.nodes[f].first
+        if c.kind(body) == .Block { c.returns(body, mut xs, mut empty) } else { xs.push(body) }
+        if xs.len() == 1 && !empty && (c.kind(body) != .Block || c.exits(body)) {
+            let x = c.skip_parens(xs[0])
+            if c.kind(x) == .As && has(c.nodes[x].flags, CONST) && c.kind(c.skip_parens(c.nodes[x].first)) is .String | .PlainTemplate | .Array { return c.const_text(c.skip_parens(c.nodes[x].first)) }
+            if c.kind(x) == .As && !has(c.nodes[x].flags, CONST) && c.reusable(c.nodes[x].type_node, c.nodes[x].type_node) { let full = c.type_of_node(c.nodes[x].type_node, 0); if c.return_type(f) == full { return c.node_text(c.nodes[x].type_node) } }
+        }
+    }
+    let r = c.return_type(f)
+    c.expression_text(c.returned_expression(f), r)
+}
+
+/// An object type spelled out: signatures, index signatures, then properties.
+/// The properties of an object literal as they were written, where a name may come up several times.
+fn Checker.with_repeats(mut c: Checker, ps: Vec<Property>, object: u64) -> Vec<Property> {
+    let repeated = c.repeated_names(object)
+    if repeated.is_empty() || !c.lists_repeats(object) { return ps.clone() }
+    let out: Vec<Property> = []
+    for e in c.nodes[object].items.clone() {
+        let name = c.key(c.nodes[e].name)
+        for p in ps {
+            if p.name != name || name.is_empty() && !p.declarations.contains(e) { continue }
+            if repeated.contains(name) { out.push(Property { name: name.clone(), declarations: [e], value_type: p.value_type, flags: p.flags }) }
+            else if p.declarations.contains(e) && p.declarations[0] == e { out.push(p.clone()) }
+        }
+    }
+    for p in ps { let listed = false; for q in out { if q.name == p.name { listed = true } }; if !listed { out.push(p.clone()) } }
+    out
+}
+/// The names that an object literal gives to more than one of its properties.
+fn Checker.repeated_names(c: Checker, object: u64) -> Vec<str> {
+    let written: Set<str> = Set.new()
+    let repeated: Vec<str> = []
+    for e in c.nodes[object].items {
+        if c.kind(e) != .PropertyAssignment { continue }
+        let name = c.key(c.nodes[e].name)
+        if c.kind(c.nodes[e].name) == .Computed && (name.is_empty() || name.starts_with("[")) { continue }
+        if !written.insert(name.clone()) && !repeated.contains(name) { repeated.push(name) }
+    }
+    repeated
+}
+/// Whether the type of an object literal lists a name as often as it was written. Where one of them
+/// has another type, neither this object nor one inside of it is listed that way.
+fn Checker.lists_repeats(mut c: Checker, object: u64) -> bool {
+    // A recovered list with missing separators cannot be reused verbatim.
+    for e in c.nodes[object].items {
+        let end = c.nodes[e].end_token
+        if !c.is_at(end, ",") && !c.is_at(end, "}") { return false }
+    }
+    for name in c.repeated_names(object) {
+        let first = ""
+        for e in c.nodes[object].items.clone() {
+            if c.key(c.nodes[e].name) != name { continue }
+            if c.kind(e) != .PropertyAssignment { return false }
+            let t = c.mutable(c.nodes[e].first, 0)
+            let text = c.type_text(c.widen(t))
+            if first.is_empty() { first = text } else if first != text { return false }
+        }
+    }
+    let up = c.nodes[object].parent
+    c.kind(up) != .PropertyAssignment || c.kind(c.nodes[up].parent) != .Object || c.lists_repeats(c.nodes[up].parent)
+}
+
+fn Checker.shape_text(mut c: Checker, t: u64) -> str {
+    let cs: Vec<Signature> = if c.is_plain_shape(t) { c.call_signatures(t) } else { [] }
+    let ns: Vec<Signature> = if c.is_plain_shape(t) { c.construct_signatures(t) } else { [] }
+    let ps: Vec<Property> = c.props(t)
+    let class = c.type_kind(t) == .Value && c.spelled_out(c.types[t].symbol)
+    if class {
+        // `& Base` follows a mixin, so only its own members are listed.
+        let d = c.symbols[c.types[t].symbol].declarations[0]
+        let base = c.base_value(d)
+        if c.type_kind(base) == .Param {
+            let known = c.constraint(base)
+            let own: Vec<Property> = []
+            for p in ps { if !p.declarations.is_empty() && c.nodes[p.declarations[0]].parent == d || c.prop(known, p.name) is .Some(_) { own.push(p.clone()) } }
+            ps = move own
+        }
+    }
+    if c.type_kind(t) == .Literal && !has(c.types[t].flags, SPREAD) && c.kind(c.types[t].node) == .Object { ps = c.with_repeats(ps, c.types[t].node) }
+    let ix = c.indexes(t)
+    if ps.is_empty() && ix.is_empty() && (!class || ns.len() == 1 && has(ns[0].flags, ABSTRACT)) {
+        if cs.len() == 1 && ns.is_empty() { return c.signature_type_text(cs[0], " => ") }
+        if ns.len() == 1 && cs.is_empty() { let s = c.signature_type_text(ns[0], " => "); return "${if has(ns[0].flags, ABSTRACT) { "abstract " } else { "" }}new $s" }
+    }
+    // An abstract constructor can't stand between braces, so it goes in front of the rest.
+    if class && !ns.is_empty() && has(ns[0].flags, ABSTRACT) {
+        let front: Vec<str> = []
+        for s in ns { let one = c.signature_type_text(s, " => "); front.push("(abstract new $one)") }
+        let rest = c.member_shape(t, cs, [], ix, ps)
+        return "${std.text.join(front, " & ")} & $rest"
+    }
+    c.member_shape(t, cs, ns, ix, ps)
+}
+fn Checker.member_shape(mut c: Checker, t: u64, cs: Vec<Signature>, ns: Vec<Signature>, ix: Vec<IndexInfo>, ps: Vec<Property>) -> str {
+    let rows: Vec<str> = []
+    let outer = c.printer.shape_node
+    c.printer.shape_node = if c.type_kind(t) == .Literal { c.types[t].node } else { 0 }
+    c.printer.indent += 1
+    c.printer.shape_depth += 1
+    for s in cs { let one = c.signature_type_text(s, ": "); rows.push("$one;") }
+    // A synthesized constructor can inherit the same result from more
+    // than one base. Only its first copy owns the original source positions.
+    let results: Set<u64> = Set.new()
+    for s in ns {
+        let one = c.signature_type_text(s, ": ")
+        if s.node == 0 && s.return_type != 0 && !results.insert(s.return_type) { one = c.unmarked(one) }
+        rows.push("new $one;")
+    }
+    for i in ix {
+        if i.parts != 0 && c.component_rows(i, true, mut rows) { continue }
+        let k = c.type_text(i.key)
+        let v = if i.node != 0 && c.types[t].type_map == 0 && c.type_kind(t) != .Ref && c.kind(c.nodes[i.node].type_node) != .TypeQuery && c.reusable(c.nodes[i.node].type_node, i.node) { c.unplaced_text(c.nodes[i.node].type_node) } else { c.type_text(i.value_type) }
+        let name = if i.node != 0 { c.text_of(c.nodes[c.nodes[i.node].params[0]].name) } else { "x" }
+        rows.push("${if has(i.flags, READONLY) { "readonly " } else { "" }}[$name: $k]: $v;")
+    }
+    for p in ps {
+        // An invalid private key in an object literal is dropped during
+        // recovery. Only a class can contribute a hidden member here.
+        if c.is_private_name(p) && c.kind(c.nodes[p.declarations[0]].parent) == .Object { continue }
+        if has(p.flags, PRIVATE | PROTECTED) || c.is_private_name(p) { c.report_hidden_member(p.name); continue }
+        if has(p.flags, UNNAMED) { c.report(c.printer.subject, 4118, "The type of this node cannot be serialized because its property '${p.name}' cannot be serialized.") }
+        c.prop_rows(p, mut rows)
+    }
+    c.printer.shape_depth -= 1
+    c.printer.indent -= 1
+    c.printer.shape_node = outer
+    c.braces(rows)
+}
+/// Writes the members that an index signature was made from, if all their names can be written here.
+/// With `whole`, each row stands for its member. In the body of a class it is a new one, and only the
+/// name comes from the source.
+fn Checker.component_rows(mut c: Checker, i: IndexInfo, whole: bool, mut rows: Vec<str>) -> bool {
+    let list = c.components[i.parts].clone()
+    for e in list {
+        let n = c.nodes[e].name
+        if c.kind(n) != .Computed || !c.is_entity(c.nodes[n].first) { return false }
+        let x = c.nodes[n].first
+        while c.kind(x) == .Member { x = c.nodes[x].first }
+        let sym = c.resolve(x, VALUE | NAMESPACE)
+        if sym == 0 && c.kind(x) == .Identifier && c.text_of(x) == "undefined" { continue }
+        if sym == 0 || !c.reachable(sym, VALUE | NAMESPACE) { return false }
+    }
+    for e in list {
+        let n = c.nodes[e].name
+        if !c.computed_name(n).is_empty() { continue }
+        let name = c.name_place(n)
+        let t = c.wide_value(e)
+        let maybe = has(c.nodes[e].flags, OPTIONAL)
+        let t = c.widen(t)
+        if maybe { t = c.optional(t) }
+        let row = "${if has(i.flags, READONLY) { "readonly " } else { "" }}$name${if maybe { c.token_behind(n, "?") } else { "" }}: ${c.type_text(t)};"
+        rows.push(if !whole { row } else { "${c.node_start(e)}$row${if c.kind(c.nodes[e].parent) == .Object { c.node_end(e) } else { c.member_end(e) }}" })
+    }
+    true
+}
+/// Whether a member is private by its name, unlike one that is called `"#a"`.
+fn Checker.is_private_name(c: Checker, p: Property) -> bool { p.name.starts_with("#") && !p.declarations.is_empty() && c.kind(c.nodes[p.declarations[0]].name) == .Private }
+fn Checker.is_plain_shape(c: Checker, t: u64) -> bool { c.type_kind(t) != .Ref }
+
+/// Whether names are written as in the object literal `o`: when it is the one being written, and
+/// all it has are names that need no checker.
+fn Checker.keeps_names(c: Checker, o: u64) -> bool {
+    if c.printer.shape_node != o { return false }
+    for e in c.nodes[o].items { let n = c.nodes[e].name; if c.kind(e) == .Spread || c.kind(n) == .Computed && !is_literal(c.kind(c.nodes[n].first)) { return false } }
+    true
+}
+fn Checker.prop_key(mut c: Checker, p: Property, method: bool) -> str {
+    let n: u64 = if p.name_node != 0 { p.name_node } else if p.declarations.is_empty() || c.kind(p.declarations[0]) == .Nil { 0 } else { c.nodes[p.declarations[0]].name }
+    if c.modules.linked && n != 0 && c.kind(n) == .Computed && c.foreign_node(n) && c.kind(c.nodes[n].first) is .Identifier | .Member {
+        let t = c.type_of_expression(c.nodes[n].first, 0)
+        // An enum that would need an `import()` can't be in a name. Its value is.
+        if c.type_kind(t) == .EnumLiteral && c.reachable(c.types[t].symbol, VALUE) {
+            let text = c.literal_text(t)
+            return if !text.contains("import(") { "[$text]" } else if is_identifier(p.name) { p.name.clone() } else { quote(p.name) }
+        }
+        if c.type_kind(t) == .UniqueSymbol { c.check_key_scope(n); let d = c.nodes[c.types[t].node].parent; if c.kind(d) == .Declarator && c.nodes[d].symbol != 0 { return "[${c.symbol_text(c.nodes[d].symbol, VALUE)}]" } }
+        if t == ANY && p.name.starts_with("[") { return c.name_text(n) }
+        n = 0
+    }
+    if p.name.starts_with("[") {
+        if n != 0 && c.kind(n) == .Computed { return c.name_text(n) }
+        return p.name.clone()
+    }
+    if n != 0 && c.kind(n) == .Computed && c.kind(c.nodes[n].first) == .Number && c.kind(c.nodes[n].parent) == .PropertyAssignment && c.keeps_names(c.nodes[c.nodes[n].parent].parent) { return c.name_text(n) }
+    if n != 0 && c.kind(n) == .Computed && !is_literal(c.kind(c.nodes[n].first)) { let t = c.type_of_expression(c.nodes[n].first, 0); if c.type_kind(t) == .EnumLiteral { return if c.kind(c.nodes[n].first) == .Member { c.name_text(n) } else { "[${c.literal_text(t)}]" } } }
+    if n != 0 && c.kind(n) == .Computed && c.kind(c.nodes[n].first) is .String | .PlainTemplate && (c.under_as_const(c.nodes[n].parent) || is_canonical_number(p.name)) && c.kind(c.nodes[n].parent) == .PropertyAssignment && c.keeps_names(c.nodes[c.nodes[n].parent].parent) { return c.name_text(n) }
+    if is_identifier(p.name) && !(method && p.name == "new") { return p.name.clone() }
+    if n != 0 && c.kind(n) == .String && p.declarations.is_empty() && is_canonical_number(p.name) { return c.text_of(n) }
+    if !p.declarations.is_empty() && c.kind(p.declarations[0]) == .Binary {
+        // A name given by an assignment, `f["10"] = x`.
+        let to = c.nodes[p.declarations[0]].first
+        let t = if c.kind(to) == .Index { c.type_of_expression(c.nodes[to].second, 0) } else { 0 }
+        return if is_canonical_number(p.name) && c.type_kind(t) != .StringLiteral { p.name.clone() } else { ascii(quote(p.name)) }
+    }
+    let quoted = n != 0 && (c.kind(n) == .String || c.kind(n) == .Computed && { let t = c.type_of_expression(c.nodes[n].first, 0); c.type_kind(t) == .StringLiteral })
+    if !quoted && p.name.starts_with("-") { return "[${p.name}]" }
+    if is_canonical_number(p.name) && (!quoted || c.named_by_number(n, p.name)) { return p.name.clone() }
+    if quoted && c.text_of(n).starts_with("'") && p.declarations.all({ d => c.kind(c.nodes[d].name) != .String || c.text_of(c.nodes[d].name).starts_with("'") }) { let q = quote(p.name); let body: str = q[1..q.len() - 1].clone(); return "'${body.replace("\\\"", "\"").replace("'", "\\'")}'" }
+    quote(p.name)
+}
+/// Whether another property of the object literal around the name `n` gives `name` as a number.
+fn Checker.named_by_number(mut c: Checker, n: u64, name: str) -> bool {
+    let object = c.nodes[c.nodes[n].parent].parent
+    if c.kind(object) != .Object { return false }
+    for e in c.nodes[object].items.clone() {
+        let other = c.nodes[e].name
+        if c.kind(other) != .Computed { continue }
+        let t = c.type_of_expression(c.nodes[other].first, 0)
+        if c.type_kind(t) == .NumberLiteral && c.types[t].text == name { return true }
+    }
+    false
+}
+fn is_canonical_number(s: str) -> bool {
+    if s.is_empty() || s.byte(0) < '0' || s.byte(0) > '9' { return s == "Infinity" }
+    number_text(s) == s
+}
+
+/// The type of one half of an accessor pair, as written if it can be.
+fn Checker.half_text(mut c: Checker, node: u64, t: u64, map: u64) -> str {
+    if node != 0 && map == 0 && c.reusable(node, node) { return c.node_text(node) }
+    let s = c.type_text(t)
+    c.same_as_written(s, t, node, map)
+}
+
+/// The name of a property, with a position if its object literal gives the type by its syntax.
+fn Checker.prop_place(mut c: Checker, p: Property, method: bool, nd: u64) -> str {
+    let key = c.prop_key(p, method)
+    if c.printer.literal == 0 || nd == 0 || c.nodes[nd].parent != c.printer.literal { return key }
+    let n = c.nodes[nd].name
+    if c.kind(n) == .Computed && key.starts_with("[") { c.name_place(n) } else { c.placed(n, key) }
+}
+/// The signature of the method `nd`, or of another function.
+fn Checker.method_text(mut c: Checker, s: Signature, nd: u64) -> str {
+    let outer = c.printer.literal
+    if outer != 0 && nd != 0 && c.nodes[nd].parent == outer { c.printer.literal = nd }
+    let text = c.signature_type_text(s, ": ")
+    c.printer.literal = outer
+    text
+}
+
+fn Checker.prop_rows(mut c: Checker, p: Property, mut rows: Vec<str>) {
+    if has(p.flags, HIDDEN) { return }
+    let nd: u64 = if p.declarations.is_empty() { 0 } else { p.declarations[0] }
+    let real = nd != 0 && c.kind(nd) is .PropertyDeclaration | .Method | .Get | .Set | .PropertyAssignment | .ShorthandProperty | .Param
+    let lead = if real || nd != 0 && c.kind(nd) == .Binary { c.comments(nd) } else { "" }
+    let opt = if has(p.flags, OPTIONAL) { "?" } else { "" }
+    let raw = c.prop_raw(p)
+    if has(p.flags, METHOD) && !has(p.flags, READONLY) && c.type_kind(raw) == .Function {
+        let key = c.prop_place(p, true, nd)
+        for s in c.call_signatures(raw) { let one = c.method_text(s, nd); let doc = if s.node != 0 { c.comments(s.node) } else { lead }; rows.push("$doc$key$opt$one;") }
+        return
+    }
+    let key = c.prop_place(p, false, nd)
+    if nd != 0 && (c.kind(nd) is .Get | .Set) && p.declarations.all({ d => c.nodes[d].parent == c.nodes[nd].parent }) {
+        // Accessors stay accessors in a class, and where what is read differs from what is written.
+        let get: u64 = 0
+        let set: u64 = 0
+        for m in c.nodes[c.nodes[nd].parent].items.clone() {
+            if c.kind(m) is .Get | .Set && has(c.nodes[m].flags, STATIC) == has(c.nodes[nd].flags, STATIC) && (m == nd || !c.key(c.nodes[nd].name).is_empty() && c.key(c.nodes[m].name) == c.key(c.nodes[nd].name)) { if c.kind(m) == .Get { get = m } else { set = m } }
+        }
+        let written = if set != 0 && c.value_param(set) != 0 { let w = c.declared_type(c.value_param(set)); c.instantiate(w, p.type_map) } else { raw }
+        let typed = p.type_map == 0 && set != 0 && c.nodes[set].params.len() == 1 && get != 0 && set != 0 && c.nodes[get].type_node != 0 && c.nodes[c.value_param(set)].type_node != 0
+        if c.kind(c.nodes[nd].parent) is .Class | .ClassExpression || get != 0 && set != 0 && written != raw || typed {
+            let given = if set == 0 { 0 } else { c.nodes[c.value_param(set)].type_node }
+            if get != 0 {
+                // Without an annotation, a getter takes that of the setter.
+                let own = c.nodes[get].type_node
+                let one = c.half_text(if own == 0 && p.declarations.len() == 2 { given } else { own }, raw, p.type_map)
+                let doc = c.comments(get)
+                rows.push("${doc}get ${c.prop_place(p, false, get)}(): $one;")
+            }
+            if set != 0 { let key = c.prop_place(p, false, set); let one = c.half_text(given, written, p.type_map); let doc = c.comments(set); let name = if c.value_param(set) == 0 { "arg" } else { c.name_text(c.nodes[c.value_param(set)].name) }; rows.push("${doc}set $key($name: $one);") }
+            return
+        }
+    }
+    if nd != 0 && c.kind(nd) == .PropertyDeclaration && has(c.nodes[nd].flags, ACCESSOR) && c.kind(c.nodes[nd].parent) is .Class | .ClassExpression {
+        let one = c.type_text(raw)
+        rows.push("${lead}get $key(): $one;")
+        rows.push("set $key(arg: $one);")
+        return
+    }
+    let ro = if has(p.flags, READONLY) { "readonly " } else { "" }
+    let pm: u64 = if real { c.slim(nd, p.type_map) } else { p.type_map }
+    let written: u64 = if real && pm == 0 && (p.value_type == 0 || c.kind(nd) == .PropertyDeclaration && c.nodes[nd].type_node != 0 && c.type_of_node(c.nodes[nd].type_node, 0) == p.value_type) && c.kind(nd) is .PropertyDeclaration | .Param { c.nodes[nd].type_node } else { 0 }
+    if written == 0 && nd != 0 && c.kind(nd) == .PropertyAssignment && c.kind(c.skip_parens(c.nodes[nd].first)) == .As && !has(c.nodes[c.skip_parens(c.nodes[nd].first)].flags, CONST) {
+        let a = c.nodes[c.skip_parens(c.nodes[nd].first)].type_node
+        if c.type_of_node(a, 0) == p.value_type { written = a }
+    }
+    // Reverse mapping synthesizes a property without a declaration. Its
+    // value can still be the original, unmodified object type assertion.
+    if nd == 0 && !has(p.flags, OPTIONAL) {
+        let annotation = c.types[raw].node
+        if c.kind(annotation) == .ObjectType && c.kind(c.nodes[annotation].parent) == .As &&
+            c.type_of_node(annotation, 0) == raw { written = annotation }
+    }
+    if written != 0 && c.reusable(written, written) {
+        // Reusing the same anonymous type in one inferred signature
+        // preserves the property names but only maps the first annotation.
+        let owner = if c.printer.open_types.is_empty() { 0 } else { c.printer.open_types[c.printer.open_types.len() - 1] }
+        let first = c.mark_sign.is_empty() || c.printer.unmapped || c.printer.mapped_annotations.insert(AnnotationSite { owner, node: written })
+        let s = if first { c.node_text(written) } else { c.unplaced_text(written) }
+        rows.push("$lead$ro$key$opt: $s;")
+        return
+    }
+    let t = if has(p.flags, OPTIONAL) && !has(p.flags, GIVEN) && !c.exact_optional { c.optional(raw) } else { c.before_widening(nd, raw) }
+    // `as const` keeps the way a string was written.
+    if nd != 0 && c.kind(nd) == .PropertyAssignment && c.kind(c.nodes[nd].first) is .String | .PlainTemplate && c.type_kind(t) == .StringLiteral && c.under_as_const(nd) { rows.push("$lead$ro$key$opt: ${c.leaf_text(c.nodes[nd].first)};"); return }
+    if nd != 0 && c.kind(nd) == .PropertyAssignment && c.kind(c.unwrapped(c.nodes[nd].first)) == .Array && c.type_kind(t) == .Tuple && has(c.types[t].flags, READONLY) && c.under_as_const(c.unwrapped(c.nodes[nd].first)) { let s = c.const_text(c.unwrapped(c.nodes[nd].first)); rows.push("$lead$ro$key$opt: $s;"); return }
+    // A mapped property is written as in its source when that already gives the same type.
+    let from = if (nd == 0 || !real) && p.name_node != 0 { c.nodes[p.name_node].parent } else { 0 }
+    if from != 0 && c.kind(from) == .PropertyDeclaration && c.nodes[from].type_node != 0 {
+        let own = c.type_of_node(c.nodes[from].type_node, 0)
+        if (if has(p.flags, OPTIONAL) && has(c.nodes[from].flags, OPTIONAL) { c.optional(own) } else { own }) == t && c.reusable(c.nodes[from].type_node, c.nodes[from].type_node) { let s = c.node_text(c.nodes[from].type_node); rows.push("$lead$ro$key$opt: $s;"); return }
+    }
+    let tagged = nd != 0 && c.kind(nd) is .PropertyAssignment | .ShorthandProperty && c.nodes[nd].type_node != 0 && c.type_of_node(c.nodes[nd].type_node, 0) == t && c.reusable(c.nodes[nd].type_node, c.nodes[nd].type_node)
+    let s = if tagged { if c.nodes[nd].parent == c.printer.literal { c.unplaced_text(c.nodes[nd].type_node) } else { c.node_text(c.nodes[nd].type_node) } } else if nd != 0 && c.kind(nd) is .PropertyAssignment | .PropertyDeclaration && c.nodes[nd].type_node == 0 { c.expression_text(c.nodes[nd].first, t) } else if from != 0 && c.kind(from) == .PropertyAssignment && c.nodes[from].type_node == 0 { c.expression_text(c.nodes[from].first, t) } else { c.type_text(t) }
+    if nd != 0 && c.kind(nd) == .PropertyDeclaration && pm != 0 && !has(p.flags, OPTIONAL) { s = c.same_as_written(s, t, c.nodes[nd].type_node, pm) }
+    if nd != 0 && c.kind(nd) is .Get | .Set {
+        let siblings = c.siblings(c.nodes[c.nodes[nd].parent].items, nd)
+        for m in siblings {
+            if c.kind(m) == .Set && (siblings.len() > 2 || c.nodes[m].params.len() > 1) { continue }
+            let a = if c.kind(m) == .Get { c.nodes[m].type_node } else { c.nodes[c.value_param(m)].type_node }
+            if a != 0 { s = c.same_as_written(s, t, a, p.type_map); break }
+        }
+    }
+    rows.push("$lead$ro$key$opt: $s;")
+}
+
+// ---- Comments ----
+
+/// Where the text between token `a` of the current file and the one before it starts.
+fn Checker.gap(c: Checker, a: u64) -> u64 { if a <= c.file.first_token { c.file.text_start } else { c.tokens[a - 1].end } }
+
+/// The documentation comments in front of a node, as `(start, end, line break after)` triples.
+fn Checker.comment_list(c: Checker, i: u64, inline: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let a = c.nodes[i].first_token
+    if a < c.file.first_token || a >= c.file.end_token || c.remove_comments { return out }
+    let p = c.gap(a)
+    let e = c.tokens[a].start
+    let ok = a == c.file.first_token || inline
+    let line = a == c.file.first_token
+    while p < e {
+        let b = c.source_text.byte(p)
+        if b == '\n' { ok = true; line = true; p += 1; continue }
+        if b == '/' && p + 1 < e && c.source_text.byte(p + 1) == '/' {
+            let from = p
+            while p < e && !(c.source_text.byte(p) is '\n' | '\r') { p += 1 }
+            // Behind the bracket or comma in front of an element of a list, any comment stays.
+            if inline && !line && from >= c.printer.printed_until { out.push(from); out.push(p); out.push(1) }
+            continue
+        }
+        if b == '/' && p + 1 < e && c.source_text.byte(p + 1) == '*' {
+            let from = p
+            p += 2
+            while p + 1 < e && !(c.source_text.byte(p) == '*' && c.source_text.byte(p + 1) == '/') { p += 1 }
+            p += 2
+            if p > e { p = e }
+            let doc = p - from > 4 && (c.source_text.byte(from + 2) == '*' && c.source_text.byte(from + 3) != '/' || c.source_text.byte(from + 2) == '!') || inline && !line
+            if doc && ok && from >= c.printer.printed_until {
+                let q = p
+                while q < e && (c.source_text.byte(q) == ' ' || c.source_text.byte(q) == '\t' || c.source_text.byte(q) == '\r') { q += 1 }
+                out.push(from)
+                out.push(p)
+                out.push(if q < e && c.source_text.byte(q) == '\n' { 1 } else { 0 })
+            }
+            continue
+        }
+        p += 1
+    }
+    out
+}
+
+fn Checker.column(c: Checker, at: u64) -> u64 {
+    let i = at
+    while i > 0 && c.source_text.byte(i - 1) != '\n' { i -= 1 }
+    let col: u64 = 0
+    while i < at && (c.source_text.byte(i) == ' ' || c.source_text.byte(i) == '\t') { col += if c.source_text.byte(i) == '\t' { 4 - col % 4 } else { 1 }; i += 1 }
+    col
+}
+
+/// The comments behind the offset `at`, up to the end of its line. The last one can go on below it.
+fn Checker.comments_behind(c: Checker, at: u64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    if c.remove_comments { return out }
+    let e = c.file.text_end
+    let p = at
+    while p < e {
+        let b = c.source_text.byte(p)
+        if b == ' ' || b == '\t' { p += 1; continue }
+        if b != '/' || p + 1 >= e || !(c.source_text.byte(p + 1) is '/' | '*') { break }
+        let from = p
+        if c.source_text.byte(p + 1) == '/' {
+            while p < e && !(c.source_text.byte(p) is '\n' | '\r') { p += 1 }
+        } else {
+            p += 2
+            while p + 1 < e && !(c.source_text.byte(p) == '*' && c.source_text.byte(p + 1) == '/') { p += 1 }
+            p = std.num.min(p + 2, e)
+        }
+        out.push(Place { start: from, end: p })
+    }
+    out
+}
+/// Whether declarations keep the comment at `p` wherever it stands: documentation and `/*!`.
+fn Checker.is_doc(c: Checker, p: Place) -> bool {
+    p.end - p.start > 4 && c.source_text.byte(p.start + 1) == '*' && (c.source_text.byte(p.start + 2) == '!' || c.source_text.byte(p.start + 2) == '*' && c.source_text.byte(p.start + 3) != '/')
+}
+/// The documentation behind the offset `at` on its line, each comment after a space.
+fn Checker.docs_behind(c: Checker, at: u64) -> str {
+    let out = ""
+    for p in c.comments_behind(at) { if c.is_doc(p) { out.push(" ${c.comment_place(p.start, p.end)}") } }
+    out
+}
+/// The documentation behind the node `i` on the line where it ends, for one that the output keeps from the source.
+fn Checker.trailing_comments(c: Checker, i: u64) -> str {
+    let n = c.nodes[i].clone()
+    if n.first_token < c.file.first_token || n.end_token > c.file.source_end || n.end_token <= n.first_token || c.made_anew(i) || c.node_place(i).is_some() { return "" }
+    c.docs_behind(c.tokens[n.end_token - 1].end)
+}
+/// The same for a member, whose separator belongs to it.
+fn Checker.member_comments(c: Checker, i: u64) -> str {
+    let n = c.nodes[i].clone()
+    let separated = !has(n.flags, HAS_BODY) && n.end_token < c.file.source_end && (c.is_at(n.end_token, ";") || c.is_at(n.end_token, ",") && !(c.kind(n.parent) is .Class | .ClassExpression))
+    if !separated { return c.trailing_comments(i) }
+    if n.first_token < c.file.first_token || c.made_anew(i) || c.node_place(i).is_some() { return "" }
+    c.docs_behind(c.tokens[n.end_token].end)
+}
+/// The comments that stay behind the comma in front of the enum member `m`, whatever their kind.
+fn Checker.comma_comments(c: Checker, m: u64) -> str {
+    let out = ""
+    let comma = c.token_before(m)
+    if comma < c.file.first_token || !c.is_at(comma, ",") { return out }
+    for p in c.comments_behind(c.tokens[comma].end) { out.push(c.comment_place(p.start, p.end)) }
+    out
+}
+fn Checker.comment_place(c: Checker, from: u64, to: u64) -> str {
+    let text = c.comment_text(from, to)
+    if c.mark_sign.is_empty() { text } else { "${c.mark_at(from)}$text${c.mark_at(to)}" }
+}
+/// A comment moved from its source column to the current indentation.
+fn Checker.comment_text(c: Checker, from: u64, to: u64) -> str {
+    let text: str = c.source_text[from..to].clone()
+    if !text.contains("\n") { return text }
+    let base = c.column(from)
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if first { out.push(line.trim_end()); first = false; continue }
+        out.push("\n")
+        let col: u64 = 0
+        for b in std.bytes.of_str(line) { if b == ' ' { col += 1 } else if b == '\t' { col += 4 - col % 4 } else { break } }
+        let body = line.trim()
+        let want = c.printer.indent * 4 + col
+        let n = if want > base { want - base } else { 0 }
+        while n > 0 { out.push(" "); n -= 1 }
+        out.push(body)
+    }
+    out
+}
+
+fn Checker.comments(c: Checker, i: u64) -> str {
+    let list = c.comment_list(i, false)
+    let out = ""
+    let j: u64 = 0
+    while j < list.len() {
+        out.push(c.comment_place(list[j], list[j + 1]))
+        if list[j + 2] == 1 { out.push("\n"); out.push(c.pad()) } else { out.push(" ") }
+        j += 3
+    }
+    out
+}
+/// The comments above a declaration. A signature from `@overload` starts before them.
+fn Checker.leading_comments(c: Checker, i: u64) -> str {
+    let text = c.comments(i)
+    if !text.is_empty() && c.kind(i) is .FunctionDeclaration | .Method | .Constructor && c.places.nodes.contains(i) { "${c.node_start(i)}$text" } else { text }
+}
+/// The comments in front of an element of a list: any behind the token before it, and documentation below that.
+fn Checker.inline_comments(c: Checker, i: u64) -> str { c.list_comments(i, true) }
+/// `beside` includes those on the line of the token before.
+fn Checker.list_comments(c: Checker, i: u64, beside: bool) -> str {
+    let list = c.comment_list(i, true)
+    let out = ""
+    let j: u64 = 0
+    let from = c.gap(c.nodes[i].first_token)
+    let below = false
+    let fresh = false
+    while j < list.len() {
+        if !below && c.source_text[from..list[j]].contains("\n") { below = true; if !fresh { out.push("\n"); out.push(c.pad()) } }
+        if !below && !beside { j += 3; continue }
+        out.push(c.comment_place(list[j], list[j + 1]))
+        fresh = list[j + 2] == 1 && (below || c.source_text.byte(list[j] + 1) == '/')
+        if fresh { out.push("\n"); out.push(c.pad()) } else { out.push(" ") }
+        j += 3
+    }
+    out
+}
+
+/// The comments between the token before the node `i` and the end of that line.
+fn Checker.separator_comments(c: Checker, i: u64) -> str {
+    let out = ""
+    let a = c.nodes[i].first_token
+    if a <= c.file.first_token || a >= c.file.end_token || c.remove_comments || c.nodes[i].end_token <= a { return out }
+    let p = c.gap(a)
+    let e = c.tokens[a].start
+    while p < e && c.source_text.byte(p) != '\n' {
+        if c.source_text.byte(p) != '/' || p + 1 >= e || c.source_text.byte(p + 1) != '*' { p += 1; continue }
+        let from = p
+        p += 2
+        while p + 1 < e && !(c.source_text.byte(p) == '*' && c.source_text.byte(p + 1) == '/') { p += 1 }
+        p += 2
+        if p > e { p = e }
+        out.push("${c.comment_place(from, p)} ")
+    }
+    out
+}
+
+/// Whether `stripInternal` removes a node.
+fn Checker.internal(c: Checker, i: u64) -> bool {
+    if !c.strip_internal { return false }
+    let a = c.nodes[i].first_token
+    if a < c.file.first_token || a >= c.file.end_token { return false }
+    let text: str = c.source_text[c.gap(a)..c.tokens[a].start].clone()
+    // Only the last comment counts.
+    let at = text.len()
+    while at > 0 { at -= 1; if text.byte(at) == '/' && at + 1 < text.len() && (text.byte(at + 1) == '*' || text.byte(at + 1) == '/' && !(at > 0 && (text.byte(at - 1) == '/' || text.byte(at - 1) == '*'))) { return text[at..text.len()].contains("@internal") } }
+    false
+}

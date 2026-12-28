@@ -1,0 +1,637 @@
+/// Control flow: what a variable or property holds at the point where it is read. The analysis runs
+/// forward over the statements between the declaration and the read, and joins what the paths that
+/// reach it leave behind.
+namespace tsbl.declarations
+
+/// No path gets here. Types are never 0.
+const DEAD: u64 = 0
+/// Marks the type of an array that is still collecting its elements.
+const GROWING: u64 = 4
+
+/// A statement that `break` and `continue` can leave.
+struct Frame {
+    label: str = ""
+    loops: bool = false
+    out: u64 = 0
+    next: u64 = 0
+}
+
+struct Flow {
+    /// The reference as written, without spaces, and its first word.
+    key: str
+    root: str
+    symbol: u64 = 0
+    declared: u64 = 0
+    /// Declared without a type, so it takes the type of whatever is assigned.
+    open: bool = false
+    frames: Vec<Frame> = []
+}
+
+/// A variable whose type comes from its assignments: 1 for `let x`, 2 for `x = []`, 0 for others.
+fn Checker.open_kind(c: Checker, sym: u64) -> u64 {
+    if sym == 0 || c.symbols[sym].declarations.len() != 1 { return 0 }
+    let d = c.symbols[sym].declarations[0]
+    if c.kind(d) != .Declarator || c.nodes[d].type_node != 0 || c.kind(c.nodes[d].name) != .Identifier { return 0 }
+    // Where `any` goes without saying, a variable simply is one, except in JavaScript.
+    if c.implicit_any && !c.in_javascript(d) { return 0 }
+    let up = c.nodes[d].parent
+    if c.kind(up) != .Var || has(c.nodes[up].flags, EXPORT | AMBIENT) || has(c.nodes[d].flags, EXPORT | AMBIENT) || c.kind(c.nodes[up].parent) == .ForIn { return 0 }
+    let x = c.skip_parens(c.nodes[d].first)
+    if x != 0 && c.kind(x) == .Array && c.nodes[x].items.is_empty() { return 2 }
+    if has(c.nodes[up].flags, CONST) { return 0 }
+    if x == 0 || c.kind(x) == .Null || c.kind(x) == .Identifier && c.text_of(x) == "undefined" { 1 } else { 0 }
+}
+
+fn Checker.join(mut c: Checker, a: u64, b: u64) -> u64 {
+    if a == DEAD { return b }
+    if b == DEAD || a == b { return a }
+    if c.growing(a) && c.growing(b) { let e = c.union_of_two(c.types[a].members[0], c.types[b].members[0]); return c.grow(e) }
+    c.union_of_two(c.grown(a), c.grown(b))
+}
+fn Checker.growing(c: Checker, t: u64) -> bool { c.type_kind(t) == .Ref && c.types[t].flags == GROWING }
+fn Checker.grow(mut c: Checker, e: u64) -> u64 { c.load_lib(); let sym = c.library.array_symbol; c.intern_type(Type { kind: .Ref, symbol: sym, members: [e], flags: GROWING }) }
+/// The array as a read sees it.
+fn Checker.grown(mut c: Checker, t: u64) -> u64 {
+    if !c.growing(t) { return t }
+    let e = c.types[t].members[0]
+    if e == NEVER { return c.array(ANY) }
+    let e = if c.type_kind(e) == .Union { c.subtypes(c.types[e].members.clone()) } else { e }
+    c.array(e)
+}
+
+/// Whether the first word of the reference occurs in a node.
+fn Checker.touches(c: Checker, i: u64, w: Flow) -> bool {
+    if i == 0 { return false }
+    let j = c.nodes[i].first_token
+    let b = std.num.min(c.nodes[i].end_token, c.tokens.len())
+    while j < b { if c.tokens[j].text == w.root { return true }; j += 1 }
+    false
+}
+fn Checker.jumps(c: Checker, i: u64) -> bool {
+    let j = c.nodes[i].first_token
+    let b = std.num.min(c.nodes[i].end_token, c.tokens.len())
+    while j < b { if c.tokens[j].text == "break" || c.tokens[j].text == "continue" { return true }; j += 1 }
+    false
+}
+
+/// The type of the reference `i`, declared as `t`, where it stands.
+fn Checker.narrowed(mut c: Checker, i: u64, t: u64) -> u64 { c.flow_type(i, t, false) }
+
+fn Checker.flow_type(mut c: Checker, i: u64, t: u64, open: bool) -> u64 {
+    let up = c.nodes[i].parent
+    if c.kind(up) == .Binary && c.nodes[up].first == i && c.nodes[up].operator == "=" { return t }
+    let sym: u64 = if c.kind(i) == .Identifier { c.resolve(i, VALUE) } else { 0 }
+    let decl: u64 = if sym != 0 { c.symbols[sym].declarations[0] } else { 0 }
+    let w = Flow { key: c.source_of(i), root: c.tokens[c.nodes[i].first_token].text.clone(), symbol: sym, declared: t, open }
+    // From the read up to the function or file whose statements decide.
+    let path: Vec<u64> = [i]
+    let p = up
+    let steps: u64 = 0
+    while p != 0 && steps < 1000 {
+        steps += 1
+        if is_function(c.kind(p)) && !c.runs_at_once(p) && path[path.len() - 1] != 0 {
+            if decl != 0 && c.inside(decl, p) { path.push(p); break }
+            if !c.sees_outer(p, i, sym) { path.push(p); break }
+        }
+        // Nor is anything known of outer variables where a namespace or a property starts.
+        if c.kind(p) == .PropertyDeclaration || c.kind(p) == .Module && decl != 0 && !c.inside(decl, p) { path.push(p); break }
+        path.push(p)
+        p = c.nodes[p].parent
+    }
+    let st = t
+    if decl != 0 && c.kind(decl) == .Param && c.nodes[decl].first != 0 && c.nodes[decl].type_node != 0 { st = c.without(t, [UNDEFINED]) }
+    if open { st = if c.open_kind(sym) == 2 { c.array(ANY) } else { ANY } }
+    let start = st
+    let j = path.len() - 1
+    while j > 0 {
+        st = c.flow_enter(path[j], path[j - 1], st, mut w)
+        if st == DEAD { return start }
+        j -= 1
+    }
+    c.grown(st)
+}
+
+/// A function expression called where it is written.
+fn Checker.runs_at_once(c: Checker, f: u64) -> bool {
+    if !(c.kind(f) is .Arrow | .FunctionExpression) || has(c.nodes[f].flags, ASYNC | STAR) { return false }
+    let i = f
+    while c.kind(c.nodes[i].parent) == .Paren { i = c.nodes[i].parent }
+    let up = c.nodes[i].parent
+    c.kind(up) == .Call && c.nodes[up].first == i
+}
+
+/// Whether a function sees what the code around it found out about a variable: it does when the
+/// variable never changes from there on.
+fn Checker.sees_outer(mut c: Checker, f: u64, i: u64, sym: u64) -> bool {
+    if sym == 0 || c.kind(i) != .Identifier { return false }
+    let k = c.kind(f)
+    if !(k is .Arrow | .FunctionExpression) && !(k is .Method | .Get | .Set && c.kind(c.nodes[f].parent) is .Object | .ClassExpression) { return false }
+    let d = c.symbols[sym].declarations[0]
+    if c.kind(d) is .Declarator | .BindingElement && has(c.nodes[d].flags, CONST) { return c.open_kind(sym) == 0 }
+    if !(c.kind(d) is .Declarator | .Param | .BindingElement) { return false }
+    // The statements that share the variable's block.
+    let key = c.text_of(i)
+    let block: u64 = 0
+    let p = d
+    while p != 0 && block == 0 { if is_function(c.kind(p)) { block = c.nodes[p].first } else if c.kind(p) is .Block | .File | .Module | .Case { block = p }; p = c.nodes[p].parent }
+    if block == 0 || c.kind(d) == .Declarator && !has(c.nodes[d].flags, LET) || c.kind(block) == .File && !c.in_module(d) { return false }
+    if !(c.kind(block) is .Block | .File | .Module | .Case) { return !c.assigns(block, key) }
+    let at = c.nodes[f].first_token
+    for s in c.nodes[block].items.clone() { if c.nodes[s].end_token > at && c.assigns(s, key) { return false } }
+    true
+}
+
+// ---- Down to the read ----
+
+/// The type just before `child` runs, given the type before its parent `p` does.
+fn Checker.flow_enter(mut c: Checker, p: u64, child: u64, st0: u64, mut w: Flow) -> u64 {
+    if st0 == DEAD || !c.spend() { return st0 }
+    let st = st0
+    let n = c.nodes[p].clone()
+    match n.kind {
+        .Block | .File | .Module => {
+            let from: u64 = 0
+            if w.symbol != 0 && c.kind(c.symbols[w.symbol].declarations[0]) == .Declarator { from = c.nodes[c.symbols[w.symbol].declarations[0]].first_token }
+            for s in n.items { if s == child { break }; if c.nodes[s].end_token <= from { continue }; if c.kind(s) is .FunctionDeclaration | .Interface | .Alias { continue }; st = c.flow_statement(s, st, mut w); if st == DEAD { return DEAD } }
+            st
+        }
+        .If => {
+            if child == n.first { return st }
+            st = c.flow_expression(n.first, st, mut w)
+            c.flow_when(n.first, child == n.second, st, mut w)
+        }
+        .Conditional => {
+            if child == n.first { return st }
+            st = c.flow_expression(n.first, st, mut w)
+            c.flow_when(n.first, child == n.second, st, mut w)
+        }
+        .Binary => {
+            if child == n.first { return st }
+            if n.operator.ends_with("=") && !among(n.operator, " == === != !== <= >= ") { return st }
+            st = c.flow_expression(n.first, st, mut w)
+            if n.operator == "&&" { return c.flow_when(n.first, true, st, mut w) }
+            if n.operator == "||" { return c.flow_when(n.first, false, st, mut w) }
+            if n.operator == "??" { return c.flow_when_nullish(n.first, st, w) }
+            st
+        }
+        .While => {
+            if n.operator == "do" {
+                let top = c.loop_top(p, st, mut w)
+                if child == n.second { return top }
+                return c.flow_loop_body(n.second, top, mut w)
+            }
+            let top = c.loop_top(p, st, mut w)
+            if child == n.first { return top }
+            top = c.flow_expression(n.first, top, mut w)
+            c.flow_when(n.first, true, top, mut w)
+        }
+        .For => {
+            if child == n.first { return st }
+            let top = c.loop_top(p, c.flow_initializer(n.first, st, mut w), mut w)
+            if child == n.second { return top }
+            if n.second != 0 { top = c.flow_expression(n.second, top, mut w); top = c.flow_when(n.second, true, top, mut w) }
+            if child == n.third || top == DEAD { return top }
+            c.flow_loop_body(n.third, top, mut w)
+        }
+        .ForIn => {
+            if child == n.second || child == n.first { return st }
+            let top = c.loop_top(p, st, mut w)
+            c.take_item(p, top, mut w)
+        }
+        .Switch => {
+            if child == n.first { return st }
+            st = c.flow_expression(n.first, st, mut w)
+            c.flow_enter_case(p, child, st, mut w)
+        }
+        .Case => {
+            if child == n.first { return st }
+            for s in n.items { if s == child { break }; st = c.flow_statement(s, st, mut w); if st == DEAD { return DEAD } }
+            st
+        }
+        .Try => {
+            if child == n.first || child == n.name { return st }
+            let some = c.partway(n.first, st, mut w)
+            if child == n.second { return some }
+            if n.second != 0 { let more = c.partway(n.second, some, mut w); some = c.join(some, more) }
+            some
+        }
+        .Var => { for d in n.items { if d == child { break }; st = c.flow_declaration(d, st, mut w) }; st }
+        .Arrow | .FunctionExpression | .FunctionDeclaration | .Method | .Get | .Set | .Constructor | .Class | .ClassExpression | .Declarator | .PropertyAssignment | .ExpressionStatement | .Return | .Paren | .Label => st,
+        _ => {
+            for x in c.children(p) { if x == child { break }; if c.nodes[x].first_token < c.nodes[child].first_token { st = c.flow_expression(x, st, mut w) } }
+            st
+        }
+    }
+}
+
+fn Checker.children(c: Checker, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in [c.nodes[i].first, c.nodes[i].second, c.nodes[i].third] { if x != 0 { out.push(x) } }
+    for x in c.nodes[i].items { if x != 0 { out.push(x) } }
+    out
+}
+
+/// What a switch leaves for one of its cases: the match, or what falls through from the one above.
+fn Checker.flow_enter_case(mut c: Checker, sw: u64, at: u64, st: u64, mut w: Flow) -> u64 {
+    let falling = DEAD
+    for s in c.nodes[sw].items.clone() {
+        let hit = c.case_type(sw, s, st, w)
+        let into = c.join(falling, hit)
+        if s == at { return into }
+        w.frames.push(Frame {})
+        falling = c.flow_statements(c.nodes[s].items.clone(), into, mut w)
+        w.frames.truncate(w.frames.len() - 1)
+    }
+    st
+}
+fn Checker.case_type(mut c: Checker, sw: u64, s: u64, st: u64, w: Flow) -> u64 {
+    if st == DEAD || c.growing(st) { return st }
+    let subject = c.nodes[sw].first
+    if c.kind(c.skip_parens(subject)) == .True {
+        // `switch (true)`: each case is a condition.
+        let r = st
+        for x in c.nodes[sw].items.clone() {
+            if x == s { break }
+            if c.nodes[x].first != 0 { r = c.apply(c.nodes[x].first, false, w.key, r) }
+        }
+        return if c.nodes[s].first != 0 { c.apply(c.nodes[s].first, true, w.key, r) } else { r }
+    }
+    if c.nodes[s].first != 0 { return c.equals(subject, c.nodes[s].first, true, w.key, st) }
+    c.flow_no_case(sw, st, w)
+}
+fn Checker.flow_no_case(mut c: Checker, sw: u64, st: u64, w: Flow) -> u64 {
+    let r = st
+    let subject = c.nodes[sw].first
+    let conds = c.kind(c.skip_parens(subject)) == .True
+    for s in c.nodes[sw].items.clone() { if c.nodes[s].first != 0 { r = if conds { c.apply(c.nodes[s].first, false, w.key, r) } else { c.equals(subject, c.nodes[s].first, false, w.key, r) } } }
+    r
+}
+
+// ---- Statements ----
+
+fn Checker.flow_statements(mut c: Checker, xs: Vec<u64>, st0: u64, mut w: Flow) -> u64 {
+    let st = st0
+    for s in xs { st = c.flow_statement(s, st, mut w); if st == DEAD { return DEAD } }
+    st
+}
+
+/// The type after a statement.
+fn Checker.flow_statement(mut c: Checker, s: u64, st0: u64, mut w: Flow) -> u64 {
+    if s == 0 || st0 == DEAD { return st0 }
+    if !c.spend() { return st0 }
+    if !c.touches(s, w) && !c.jumps(s) { return if c.exits(s) { DEAD } else { st0 } }
+    let st = st0
+    let n = c.nodes[s].clone()
+    match n.kind {
+        .Block => c.flow_statements(n.items, st, mut w),
+        .Var => { for d in n.items { st = c.flow_declaration(d, st, mut w) }; st }
+        .ExpressionStatement => {
+            st = c.flow_expression(n.first, st, mut w)
+            if c.exits(s) { return DEAD }
+            c.asserted(n.first, st, w)
+        }
+        .If => {
+            st = c.flow_expression(n.first, st, mut w)
+            let a = c.flow_when(n.first, true, st, mut w)
+            let a = c.flow_statement(n.second, a, mut w)
+            let b = c.flow_when(n.first, false, st, mut w)
+            let b = c.flow_statement(n.third, b, mut w)
+            let joined = c.join(a, b)
+            // A guard may narrow a base class to a subclass in one branch
+            // while the other branch retains the whole original type.
+            if (a == st || b == st) && c.type_kind(st) == .Ref && c.type_kind(joined) == .Union && c.assignable(joined, st) { st } else { joined }
+        }
+        .Return | .Throw => DEAD,
+        .Jump => {
+            if n.operator == "debugger" { return st }
+            let name = if n.end_token > n.first_token + 1 && c.is_word_token(n.first_token + 1) && !c.on_new_line(n.first_token + 1) { c.tokens[n.first_token + 1].text.clone() } else { "" }
+            let i = w.frames.len()
+            while i > 0 {
+                i -= 1
+                let f = w.frames[i].clone()
+                if if name.is_empty() { n.operator == "break" && f.label.is_empty() || f.loops } else { f.label == name } {
+                    if n.operator == "break" { w.frames[i].out = c.join(f.out, st) }
+                    else {
+                        // `continue label` goes to the loop that the label is on.
+                        let at = i
+                        if !w.frames[at].loops && at + 1 < w.frames.len() { at += 1 }
+                        w.frames[at].next = c.join(w.frames[at].next, st)
+                    }
+                    break
+                }
+            }
+            DEAD
+        }
+        .Label => {
+            w.frames.push(Frame { label: c.tokens[n.first_token].text.clone() })
+            st = c.flow_statement(n.first, st, mut w)
+            let out = w.frames[w.frames.len() - 1].out
+            w.frames.truncate(w.frames.len() - 1)
+            c.join(st, out)
+        }
+        .While => {
+            let top = c.loop_top(s, st, mut w)
+            w.frames.push(Frame { loops: true })
+            let end: u64 = 0
+            if n.operator == "do" {
+                end = c.flow_statement(n.second, top, mut w)
+                end = c.join(end, w.frames[w.frames.len() - 1].next)
+                end = c.flow_expression(n.first, end, mut w)
+                end = c.flow_when(n.first, false, end, mut w)
+            } else {
+                let t = c.flow_expression(n.first, top, mut w)
+                let into = c.flow_when(n.first, true, t, mut w)
+                let _ = c.flow_statement(n.second, into, mut w)
+                end = c.flow_when(n.first, false, t, mut w)
+            }
+            let out = w.frames[w.frames.len() - 1].out
+            w.frames.truncate(w.frames.len() - 1)
+            c.join(end, out)
+        }
+        .For => {
+            st = c.flow_initializer(n.first, st, mut w)
+            let top = c.loop_top(s, st, mut w)
+            w.frames.push(Frame { loops: true })
+            let t = if n.second != 0 { c.flow_expression(n.second, top, mut w) } else { top }
+            let into = if n.second != 0 { c.flow_when(n.second, true, t, mut w) } else { t }
+            let _ = c.flow_statement(n.third, into, mut w)
+            let end = if n.second != 0 { c.flow_when(n.second, false, t, mut w) } else { DEAD }
+            let out = w.frames[w.frames.len() - 1].out
+            w.frames.truncate(w.frames.len() - 1)
+            c.join(end, out)
+        }
+        .ForIn => {
+            st = c.flow_expression(n.second, st, mut w)
+            let top = c.loop_top(s, st, mut w)
+            w.frames.push(Frame { loops: true })
+            let into = c.take_item(s, top, mut w)
+            let _ = c.flow_statement(n.third, into, mut w)
+            let out = w.frames[w.frames.len() - 1].out
+            w.frames.truncate(w.frames.len() - 1)
+            c.join(top, out)
+        }
+        .Switch => {
+            st = c.flow_expression(n.first, st, mut w)
+            w.frames.push(Frame {})
+            let falling = DEAD
+            let all = false
+            for x in n.items {
+                if has(c.nodes[x].flags, DEFAULT) { all = true }
+                let hit = c.case_type(s, x, st, w)
+                let into = c.join(falling, hit)
+                falling = c.flow_statements(c.nodes[x].items.clone(), into, mut w)
+            }
+            let out = w.frames[w.frames.len() - 1].out
+            w.frames.truncate(w.frames.len() - 1)
+            let r = c.join(falling, out)
+            if !all && !c.covers(s) { let rest = if c.growing(st) { st } else { c.flow_no_case(s, st, w) }; r = c.join(r, rest) }
+            r
+        }
+        .Try => {
+            let a = c.flow_statement(n.first, st, mut w)
+            let r = a
+            if n.second != 0 { let some = c.partway(n.first, st, mut w); let b = c.flow_statement(n.second, some, mut w); r = c.join(a, b) }
+            if n.third != 0 { r = c.flow_statement(n.third, r, mut w) }
+            r
+        }
+        _ => st,
+    }
+}
+
+fn Checker.flow_initializer(mut c: Checker, x: u64, st: u64, mut w: Flow) -> u64 { if x == 0 { st } else if c.kind(x) == .Var { c.flow_statement(x, st, mut w) } else { c.flow_expression(x, st, mut w) } }
+
+/// The type at the top of a loop, where the first entry and every later round meet.
+fn Checker.loop_top(mut c: Checker, s: u64, st: u64, mut w: Flow) -> u64 {
+    if st == DEAD { return DEAD }
+    let n = c.nodes[s].clone()
+    let body = if n.kind == .While { n.second } else { n.third }
+    let changes = c.changes(body, w)
+    for x in n.items { if c.changes(x, w) { changes = true } }
+    for x in [n.first, n.second] { if x != 0 && x != body && c.changes(x, w) { changes = true } }
+    if !changes { return st }
+    let top = st
+    let rounds: u64 = 0
+    while rounds < 6 {
+        rounds += 1
+        w.frames.push(Frame { loops: true })
+        let t = top
+        if n.kind == .While && n.operator != "do" { t = c.flow_expression(n.first, t, mut w); t = c.flow_when(n.first, true, t, mut w) }
+        if n.kind == .For && n.second != 0 { t = c.flow_expression(n.second, t, mut w); t = c.flow_when(n.second, true, t, mut w) }
+        if n.kind == .ForIn { t = c.take_item(s, t, mut w) }
+        t = c.flow_statement(body, t, mut w)
+        t = c.join(t, w.frames[w.frames.len() - 1].next)
+        w.frames.truncate(w.frames.len() - 1)
+        if n.kind == .For { for x in n.items { t = c.flow_expression(x, t, mut w) } }
+        if n.kind == .While && n.operator == "do" && n.first != 0 { t = c.flow_expression(n.first, t, mut w); t = c.flow_when(n.first, true, t, mut w) }
+        let next = c.join(st, t)
+        if next == top { break }
+        top = next
+    }
+    top
+}
+/// The type after a loop's body, `continue` included.
+fn Checker.flow_loop_body(mut c: Checker, body: u64, top: u64, mut w: Flow) -> u64 {
+    w.frames.push(Frame { loops: true })
+    let t = c.flow_statement(body, top, mut w)
+    let t = c.join(t, w.frames[w.frames.len() - 1].next)
+    w.frames.truncate(w.frames.len() - 1)
+    t
+}
+/// `for (x of xs)` where `x` is the variable itself.
+fn Checker.take_item(mut c: Checker, s: u64, st: u64, mut w: Flow) -> u64 {
+    if st == DEAD || c.kind(c.nodes[s].first) == .Var || c.source_of(c.nodes[s].first) != w.key { return st }
+    if c.nodes[s].operator == "in" { return c.flow_assign(STRING, w) }
+    let t = c.type_of_expression(c.nodes[s].second, 0)
+    let t = c.element_type(t)
+    c.flow_assign(t, w)
+}
+
+/// Whether code can give the reference another type.
+fn Checker.changes(c: Checker, i: u64, w: Flow) -> bool {
+    if i == 0 { return false }
+    if c.assigns(i, w.key) || c.touches(i, w) && w.key != w.root { return true }
+    w.open && c.touches(i, w)
+}
+
+/// Every type the reference may have while a block runs, as a `catch` finds it.
+fn Checker.partway(mut c: Checker, block: u64, st0: u64, mut w: Flow) -> u64 {
+    let st = st0
+    let all = st0
+    for s in c.nodes[block].items.clone() { st = c.flow_statement(s, st, mut w); if st == DEAD { break }; all = c.join(all, st) }
+    all
+}
+
+fn Checker.flow_declaration(mut c: Checker, d: u64, st0: u64, mut w: Flow) -> u64 {
+    let x = c.nodes[d].first
+    let st = if x != 0 { c.flow_expression(x, st0, mut w) } else { st0 }
+    if w.symbol == 0 || c.nodes[d].symbol != w.symbol || c.kind(c.nodes[d].name) != .Identifier { return st }
+    if w.open {
+        if x == 0 { return if c.kind(c.nodes[c.nodes[d].parent].parent) == .ForIn { st } else { UNDEFINED } }
+        return c.flow_value(x, w)
+    }
+    if x == 0 || c.nodes[d].type_node == 0 { return w.declared }
+    c.flow_value(x, w)
+}
+
+// ---- Expressions ----
+
+/// The type after an assignment of the expression `x`.
+fn Checker.flow_value(mut c: Checker, x: u64, w: Flow) -> u64 {
+    let b = c.skip_parens(x)
+    if w.open && c.kind(b) == .Array && c.nodes[b].items.is_empty() { return c.grow(NEVER) }
+    if c.is_open("ex$x") || c.is_open("ex$b") { return if w.open { DEAD } else { w.declared } }
+    let v = c.type_of_expression(x, if w.open { 0 } else { w.declared })
+    c.flow_assign(v, w)
+}
+fn Checker.flow_assign(mut c: Checker, v: u64, w: Flow) -> u64 {
+    if !w.open { return c.assigned(w.declared, v) }
+    let value = c.regular(v)
+    if value == UNDEFINED || value == NULL { return value }
+    c.base_all(value)
+}
+/// Literals as their primitive types.
+fn Checker.base_all(mut c: Checker, t: u64) -> u64 {
+    if c.type_kind(t) != .Union { return c.base_of(t) }
+    let out: Vec<u64> = []
+    for x in c.types[t].members.clone() { let y = c.base_of(x); out.push(y) }
+    c.remade(t, out)
+}
+
+/// The type after an expression has run, whatever its value.
+fn Checker.flow_expression(mut c: Checker, i0: u64, st0: u64, mut w: Flow) -> u64 {
+    let i = c.skip_parens(i0)
+    if i == 0 || st0 == DEAD || !c.touches(i, w) || !c.changes(i, w) || !c.spend() { return st0 }
+    let st = st0
+    let n = c.nodes[i].clone()
+    match n.kind {
+        .Arrow | .FunctionExpression | .Class | .ClassExpression | .Identifier | .This => st,
+        .Binary => {
+            if n.operator == "&&" || n.operator == "||" || n.operator == "??" {
+                let a = c.flow_expression(n.first, st, mut w)
+                if !c.changes(n.second, w) { return a }
+                let into = if n.operator == "??" { c.flow_when_nullish(n.first, a, w) } else { c.flow_when(n.first, n.operator == "&&", a, mut w) }
+                let b = c.flow_expression(n.second, into, mut w)
+                let rest = if n.operator == "??" { c.flow_when_present(n.first, a, w) } else { c.flow_when(n.first, n.operator != "&&", a, mut w) }
+                return c.join(b, rest)
+            }
+            let sets = n.operator.ends_with("=") && !among(n.operator, " == === != !== <= >= ")
+            if !sets { st = c.flow_expression(n.first, st, mut w); return c.flow_expression(n.second, st, mut w) }
+            st = c.flow_expression(n.second, st, mut w)
+            let to = c.source_of(c.skip_parens(n.first))
+            if to == w.key && c.is_target(n.first, w) {
+                if n.operator == "=" { return c.flow_value(n.second, w) }
+                if c.is_open("ex$i") { return if w.open { DEAD } else { w.declared } }
+                let v = c.type_of_expression(i, 0)
+                return c.flow_assign(v, w)
+            }
+            let l = c.skip_parens(n.first)
+            if c.growing(st) && c.kind(l) == .Index && c.source_of(c.value_part(c.nodes[l].first)) == w.key {
+                let at = c.type_of_expression(c.nodes[l].second, 0)
+                if at == ANY || c.assignable(at, NUMBER) { return c.add_item(st, n.second) }
+                return st
+            }
+            if w.key.starts_with("$to.") { return w.declared }
+            if c.kind(l) is .Array | .Object && c.touches(l, w) { return if w.open { ANY } else { w.declared } }
+            st
+        }
+        .Prefix | .Postfix => {
+            if (n.operator == "++" || n.operator == "--") && c.source_of(c.skip_parens(n.first)) == w.key { return c.flow_assign(if c.base_of(st) == BIGINT { BIGINT } else { NUMBER }, w) }
+            c.flow_expression(n.first, st, mut w)
+        }
+        .Conditional => {
+            st = c.flow_expression(n.first, st, mut w)
+            let a = c.flow_expression(n.second, c.flow_when(n.first, true, st, mut w), mut w)
+            let b = c.flow_expression(n.third, c.flow_when(n.first, false, st, mut w), mut w)
+            c.join(a, b)
+        }
+        _ => {
+            for x in c.children(i) { st = c.flow_expression(x, st, mut w) }
+            if n.kind == .Call && c.growing(st) && c.kind(n.first) == .Member && c.source_of(c.value_part(c.nodes[n.first].first)) == w.key && among(c.text_of(c.nodes[n.first].name), " push unshift ") {
+                for x in n.items { st = c.add_item(st, x) }
+            }
+            st
+        }
+    }
+}
+/// The expression that gives `x` its value: the one in its parentheses, and the last one after commas.
+fn Checker.value_part(c: Checker, x: u64) -> u64 {
+    let i = c.skip_parens(x)
+    while c.kind(i) == .Binary && c.nodes[i].operator == "," { i = c.skip_parens(c.nodes[i].second) }
+    i
+}
+/// Whether a name in an assignment is the variable looked at, not another one that hides it.
+fn Checker.is_target(mut c: Checker, x: u64, w: Flow) -> bool {
+    let i = c.skip_parens(x)
+    w.symbol == 0 || c.kind(i) != .Identifier || c.resolve(i, VALUE) == w.symbol
+}
+fn Checker.add_item(mut c: Checker, st: u64, x: u64) -> u64 {
+    if c.is_open("ex$x") { return st }
+    let v = if c.kind(x) == .Spread { let t = c.type_of_expression(c.nodes[x].first, 0); c.element_type(t) } else { c.type_of_expression(x, 0) }
+    let v = c.regular(v)
+    let v = c.base_all(v)
+    // Object literals of different shapes get each other's names in the end.
+    let v = if c.is_literal_shape(v) { v } else { c.widen(v) }
+    let e = c.types[st].members[0]
+    if e == ANY { return st }
+    c.grow(if e == NEVER { v } else { c.union_of_two(e, v) })
+}
+
+// ---- Conditions ----
+
+/// Whether a condition can say something about the reference, itself or through a `const` it reads.
+fn Checker.may_test(mut c: Checker, x: u64, w: Flow) -> bool {
+    let i = c.reference(x)
+    if c.touches(i, w) { return true }
+    match c.kind(i) {
+        .Prefix => c.may_test(c.nodes[i].first, w),
+        .Binary => c.nodes[i].operator is "&&" | "||" && (c.may_test(c.nodes[i].first, w) || c.may_test(c.nodes[i].second, w)),
+        .Identifier => { let held = c.held_condition(i, w.key); held != 0 && c.touches(held, w) }
+        _ => false,
+    }
+}
+/// The type once the condition `x` came out as `yes`.
+fn Checker.flow_when(mut c: Checker, x: u64, yes: bool, st: u64, mut w: Flow) -> u64 {
+    if st == DEAD || x == 0 { return st }
+    let i = c.skip_parens(x)
+    if c.kind(i) == .True { return if yes { st } else { DEAD } }
+    if c.kind(i) == .False { return if yes { DEAD } else { st } }
+    if st == ANY && w.open || c.growing(st) || !c.may_test(i, w) { return st }
+    c.apply(i, yes, w.key, st)
+}
+fn Checker.flow_when_nullish(mut c: Checker, x: u64, st: u64, w: Flow) -> u64 {
+    if st == DEAD || c.growing(st) || c.source_of(c.skip_parens(x)) != w.key || c.type_kind(st) != .Union { return st }
+    let out: Vec<u64> = []
+    for u in c.parts(st) { if u == NULL || u == UNDEFINED { out.push(u) } }
+    c.kept(st, out)
+}
+fn Checker.flow_when_present(mut c: Checker, x: u64, st: u64, w: Flow) -> u64 {
+    if st == DEAD || c.growing(st) || c.source_of(c.skip_parens(x)) != w.key { return st }
+    c.non_null(st)
+}
+
+/// `assert(condition)` and `assertIsString(x)`.
+fn Checker.asserted(mut c: Checker, x0: u64, st: u64, w: Flow) -> u64 {
+    let x = c.skip_parens(x0)
+    if st == DEAD || c.growing(st) || c.kind(x) != .Call || !(c.kind(c.nodes[x].first) is .Identifier | .Member) || !c.touches(x, w) { return st }
+    let ft = c.type_of_expression(c.nodes[x].first, 0)
+    let args = c.nodes[x].items.clone()
+    for s in c.call_signatures(ft) {
+        if s.node == 0 || c.kind(c.nodes[s.node].type_node) != .TypePredicate { continue }
+        let pred = c.nodes[s.node].type_node
+        if !has(c.nodes[pred].flags, DECLARE) { return st }
+        if args.len() > c.nodes[s.node].params.len() { continue }
+        let name = c.text_of(c.nodes[pred].name)
+        let at: u64 = 0
+        for p in c.nodes[s.node].params.clone() {
+            if c.text_of(c.nodes[p].name) == name && at < args.len() {
+                if c.nodes[pred].type_node == 0 { return c.apply(args[at], true, w.key, st) }
+                if c.source_of(c.skip_parens(args[at])) != w.key { return st }
+                let target = c.type_of_node(c.nodes[pred].type_node, s.type_map)
+                return c.filter_to(st, target, true)
+            }
+            at += 1
+        }
+        return st
+    }
+    st
+}

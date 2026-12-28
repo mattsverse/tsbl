@@ -1,0 +1,564 @@
+namespace tsbl.config
+
+pub struct Project {
+    pub values: Map<str, str>
+    pub flags: Map<str, bool>
+    pub files: Vec<str> = []
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub references: Vec<str> = []
+    pub parents: Vec<str> = []
+    pub defined: Set<str>
+    pub aliases: Map<str, Vec<str>>
+    pub paths_dir: str = "."
+    pub error: str = ""
+    pub out_dir: str = ""
+    /// Whether patterns and names that differ only in case mean different files.
+    pub case_sensitive: bool = true
+    pub mappers: tsbl.mappers.Registry = tsbl.mappers.Registry {}
+    /// The absolute directory of the project, if it has mappers.
+    pub mapper_base: str = ""
+    /// The index of each mapper in `contentMappers`.
+    pub mapper_places: Vec<u64> = []
+    pub mapper_origin: Origin = Origin {}
+    /// These count in the file of `mapper_origin`.
+    pub mapper_issues: Vec<Finding> = []
+}
+
+// Token ranges preserve escaped strings and skip comments. Only a comma
+// immediately preceding the end of an object or array may be dropped.
+/// Whether the token at `i` starts a value or a property right after another one, without a comma.
+priv fn lacks_comma(source: str, tokens: Vec<tsbl.scan.Token>, i: u64) -> bool {
+    if i == 0 { return false }
+    let before = source[tokens[i-1].start..tokens[i-1].end]
+    let text = source[tokens[i].start..tokens[i].end]
+    let opens = before == "{" || before == "[" || before == "," || before == ":"
+    let closes = text == "}" || text == "]" || text == "," || text == ":"
+    !opens && !closes
+}
+
+/// Turns a configuration file into JSON. Like the compiler, this supplies missing commas, and reads
+/// the first object of a file that holds an array.
+priv fn jsonc(source: str) -> str {
+    let tokens = tsbl.scan.scan(source)
+    let result = ""
+    if tokens.len() > 1 && source[tokens[0].start..tokens[0].end] == "[" && source[tokens[1].start..tokens[1].end] == "{" {
+        let depth: u64 = 0
+        for i in 1..tokens.len() {
+            let text = source[tokens[i].start..tokens[i].end]
+            if text == "{" { depth += 1 } else if text == "}" { depth -= 1 }
+            if depth == 0 { return jsonc(source[tokens[1].start..tokens[i].end]) }
+        }
+    }
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let value = source[t.start..t.end]
+        if value == "," && i + 1 < tokens.len() {
+            let next = tokens[i+1]
+            let end = source[next.start..next.end]
+            if end == "}" || end == "]" { continue }
+        }
+        if i > 0 { result.push(if lacks_comma(source, tokens, i) { ", " } else { " " }) }
+        result.push(value)
+    }
+    result
+}
+
+/// The property `name`, if it is an array. `option_issues` reports other values, which otherwise are
+/// as good as none.
+priv fn list_field(root: std.json.Cursor, name: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(value) = root.get_field(name)? else { return .None }
+    if value.raw()?.starts_with("[") { .Some(value) } else { .None }
+}
+
+pub fn parse(source: str) -> Project fails { std.json.Bad } {
+    let json = jsonc(source)
+    let root = std.json.Cursor.new(json)
+    let result = Project { defined: Set.new(), aliases: Map.new(), values: Map.new(), flags: Map.new() }
+    for key in ["files", "include", "exclude"] {
+        if list_field(root, key)?.is_some() { result.defined.insert(key.clone()) }
+    }
+    if list_field(root, "references")? is .Some(refs) {
+        let items = refs
+        while items.next_elem()? is .Some(item) {
+            if item.opt_str("path")? is .Some(path) { result.references.push(path.clone()) }
+        }
+    }
+    if root.get_field("extends")? is .Some(parent) {
+        let single: str = parent.decode() ?? ""
+        if single.is_empty() { result.parents = parent.decode()? }
+        else { result.parents.push(move single) }
+    }
+    if list_field(root, "files")? is .Some(files) { result.files = files.decode()? }
+    if list_field(root, "include")? is .Some(include) { result.include = include.decode()? }
+    else if list_field(root, "files")?.is_none() { result.include.push("**/*") }
+    if list_field(root, "exclude")? is .Some(exclude) { result.exclude = exclude.decode()? }
+    else { result.exclude = ["node_modules", "bower_components", "jspm_packages"] }
+    if root.get_field("contentMappers")?.is_some() { result.defined.insert("contentMappers") }
+    if root.get_field("compilerOptions")? is .Some(opts) {
+        if opts.get_field("paths")? is .Some(paths) {
+            result.aliases = paths.decode()?
+            result.defined.insert("paths")
+        }
+        if opts.get_field("lib")? is .Some(libs) {
+            let names: Vec<str> = libs.decode()?
+            result.values.insert("--lib", std.text.join(names.filter { name => tsbl.libindex.valid_option(name) }, ","))
+        }
+        for name in string_options() {
+            if name == "lib" || list_options().contains(name) { continue }
+            if opts.opt_str(name)? is .Some(value) { result.values.insert("--$name", value.clone()) }
+        }
+        for name in list_options() {
+            if opts.get_field(name)? is .Some(list) {
+                let items: Vec<str> = list.decode()?
+                result.values.insert("--$name", std.text.join(items, ","))
+            }
+        }
+        if opts.opt_u64("maxNodeModuleJsDepth")? is .Some(depth) { result.values.insert("--maxNodeModuleJsDepth", "$depth") }
+        for key in boolean_options() {
+            if opts.opt_bool(key)? is .Some(value) { result.flags.insert("--$key", value) }
+        }
+        if opts.opt_str("outDir")? is .Some(dir) {
+            result.out_dir = dir.clone()
+            result.exclude.push(dir.clone())
+        }
+    }
+    result
+}
+
+priv fn match_part(pattern: str, part: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let start: u64 = 0
+    while j < part.len() {
+        if i < pattern.len() && pattern.byte(i) == '*' {
+            star = i
+            i += 1
+            start = j
+        } else if i < pattern.len() && pattern.byte(i) == '?' {
+            i += 1
+            j += std.text.decode_char(part, j).len
+        } else if i < pattern.len() && pattern.byte(i) == part.byte(j) {
+            i += 1
+            j += 1
+        } else if star != std.u64.MAX && start < part.len() {
+            start += std.text.decode_char(part, start).len
+            j = start
+            i = star + 1
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+    i == pattern.len()
+}
+
+fn matches(pattern: str, path: str) -> bool {
+    let pat = std.path.normalize(pattern)
+    if !pat.contains("*") && !pat.contains("?") { return path == pat || path.starts_with("$pat/") || pat == "." }
+    let parts = path.split("/")
+    let patterns = pat.split("/")
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let start: u64 = 0
+    while j < parts.len() {
+        if i < patterns.len() && patterns[i] == "**" {
+            star = i
+            i += 1
+            start = j
+        } else if i < patterns.len() && match_part(patterns[i], parts[j]) {
+            i += 1
+            j += 1
+        } else if star != std.u64.MAX {
+            start += 1
+            j = start
+            i = star + 1
+        } else { return false }
+    }
+    while i < patterns.len() && patterns[i] == "**" { i += 1 }
+    i == patterns.len()
+}
+
+/// Whether `pattern` matches `path`, in any case if the project ignores it.
+fn Project.matches(config: Project, pattern: str, path: str) -> bool {
+    matches(tsbl.modules.path_key(pattern, config.case_sensitive), tsbl.modules.path_key(path, config.case_sensitive))
+}
+
+priv fn Project.excludes(config: Project, path: str) -> bool { config.exclude.any({ p => config.matches(p, path) }) }
+
+/// Whether a content mapper takes the file `rel`.
+priv fn Project.mapped(config: Project, rel: str) -> bool {
+    !config.mappers.mappers.is_empty() && config.mappers.claim(rooted(config.mapper_base, rel)).is_some()
+}
+
+priv fn included(config: Project, rel: str) -> bool {
+    let js = config.flags.lookup("--allowJs") ?? config.flags.lookup("--checkJs") ?? false
+    if rel.ends_with(".json") {
+        return (config.flags.lookup("--resolveJsonModule") ?? false) &&
+            config.include.any({ p => p.ends_with(".json") && config.matches(p, rel) })
+    }
+    if !(js && tsbl.modules.javascript(rel) || rel.ends_with(".ts") || rel.ends_with(".tsx") || rel.ends_with(".mts") || rel.ends_with(".cts") || config.mapped(rel)) { return false }
+    config.include.any({ p => config.matches(p, rel) })
+}
+
+/// Adds a file that a pattern matches, unless the project has it already.
+priv fn Project.add_root(config: Project, path: str, mut files: Map<str, str>) {
+    let key = tsbl.modules.path_key(path, config.case_sensitive)
+    if !files.contains(key) { files.insert(move key, path.clone()) }
+}
+
+priv fn walk(config: Project, dir: str, prefix: str, mut files: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let rel = "$prefix${entry.name}"
+        if entry.name.starts_with(".") || config.excludes(rel) { continue }
+        let path = std.path.normalize(std.path.join(dir, entry.name))
+        if entry.kind is .Dir {
+            if entry.name == "node_modules" || entry.name == "bower_components" || entry.name == "jspm_packages" { continue }
+            walk(config, path, "$rel/", mut files)?
+        } else if entry.kind is .File && included(config, rel) { config.add_root(path, mut files) }
+    }
+}
+
+/// Start at each include's static prefix. Shared configs can name a sibling
+/// tree, and a narrow include should never require a walk of the monorepo.
+pub fn roots(config: Project, dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Each file once, in the spelling of `files` if that lists it.
+    let files: Map<str, str> = Map.new()
+    for item in config.files {
+        let path = rooted(dir, item)
+        files.insert(tsbl.modules.path_key(path, config.case_sensitive), move path)
+    }
+    let visited: Set<str> = Set.new()
+    for pattern in config.include {
+        let rel = "."
+        for part in pattern.split("/") {
+            if part.contains("*") || part.contains("?") { break }
+            rel = std.path.normalize(std.path.join(rel, part))
+        }
+        let path = rooted(dir, rel)
+        if !visited.insert(path.clone()) || config.excludes(rel) { continue }
+        if tsbl.modules.kind_of(path) is .Some(kind) {
+            if kind is .Dir { walk(config, path, if rel == "." { "" } else { "$rel/" }, mut files)? }
+            else if kind is .File && included(config, rel) { config.add_root(path, mut files) }
+        }
+    }
+    let result: Vec<str> = []
+    for path in files.values_view() { result.push(path.clone()) }
+    result.sort()
+    result
+}
+
+test "tsconfig JSONC and glob matching" {
+    let config = parse(r#"{"files":["a.ts",], /* remark */ "compilerOptions":{"strict":false, "noEmit":true,},}"#)?
+    assert config.files.len() == 1
+    assert config.include.is_empty()
+    assert !(config.flags.lookup("--strict") ?? true)
+    assert matches("src/**/*.ts", "src/a.ts")
+    assert matches("src/**/*.ts", "src/abc/c.ts")
+    assert !matches("src/*.ts", "src/abc/c.ts")
+    assert matches("src/?.tsx", "src/é.tsx")
+    assert !matches("src/?.tsx", "src/ab.tsx")
+}
+
+pub fn boolean_options() -> Vec<str> {
+    // TypeScript 7.1 accepts both settings. Like its checker, we keep
+    // canonical ordering even when stableTypeOrdering is not required.
+    ["strict", "stableTypeOrdering", "emitBOM", "removeComments", "strictBuiltinIteratorReturn", "importHelpers", "noEmitHelpers", "isolatedModules", "isolatedDeclarations", "verbatimModuleSyntax", "erasableSyntaxOnly", "alwaysStrict", "noImplicitThis", "useUnknownInCatchVariables", "noFallthroughCasesInSwitch", "experimentalDecorators", "emitDecoratorMetadata", "allowUmdGlobalAccess", "allowUnreachableCode", "allowUnusedLabels", "preserveConstEnums", "useDefineForClassFields", "strictFunctionTypes", "strictBindCallApply", "esModuleInterop", "allowSyntheticDefaultImports", "noLib", "noImplicitAny", "strictNullChecks", "strictPropertyInitialization",
+     "listFilesOnly", "noEmit", "noCheck", "declaration", "declarationMap", "emitDeclarationOnly", "sourceMap", "inlineSourceMap", "inlineSources", "stripInternal", "composite", "downlevelIteration", "noEmitOnError", "noResolve", "noUnusedLocals", "noUnusedParameters", "noErrorTruncation", "noImplicitReturns", "noImplicitOverride",
+     "checkJs", "allowJs", "resolveJsonModule", "libReplacement", "exactOptionalPropertyTypes", "noUncheckedIndexedAccess", "noPropertyAccessFromIndexSignature", "noUncheckedSideEffectImports", "skipLibCheck", "skipDefaultLibCheck", "rewriteRelativeImportExtensions", "disableDynamicImportExtensionRewriting", "allowImportingTsExtensions",
+     "preserveSymlinks", "allowArbitraryExtensions", "resolvePackageJsonExports", "resolvePackageJsonImports", "deduplicatePackages", "forceConsistentCasingInFileNames", "incremental"]
+}
+
+/// TypeScript 7.1 retains ignoreDeprecations as a string option. This
+/// release accepts the value without a version check.
+pub fn string_options() -> Vec<str> { ["ignoreDeprecations", "newLine", "mapRoot", "sourceRoot", "module", "moduleResolution", "jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "reactNamespace", "target", "declarationDir", "rootDir", "lib", "moduleDetection", "moduleSuffixes", "customConditions", "rootDirs", "typeRoots", "types", "tsBuildInfoFile"] }
+
+/// String options that a configuration file writes as an array.
+pub fn list_options() -> Vec<str> { ["moduleSuffixes", "customConditions", "rootDirs", "typeRoots", "types"] }
+
+fn rooted(dir: str, path: str) -> str {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(dir, path))
+}
+
+/// A configuration template is relative to the project that extends it.
+priv fn option_path(dir: str, base: str, path: str) -> str {
+    let prefix = "$${configDir}"
+    if path.starts_with(prefix) { return std.path.normalize("$base${path[prefix.len()..path.len()]}") }
+    rooted(dir, path)
+}
+
+/// Diagnostics quote the patterns of a project as it writes them, so only inherited ones change.
+priv fn rebase(paths: Vec<str>, dir: str, base: str) -> Vec<str> {
+    let own = std.path.normalize(dir) == std.path.normalize(base)
+    let result: Vec<str> = []
+    for path in paths {
+        let keep = own && !path.starts_with("$${configDir}")
+        result.push(if keep { path.clone() } else { std.path.relative(base, option_path(dir, base, path)) })
+    }
+    result
+}
+
+priv fn inherit(path: str, base: str, mut stack: Vec<str>, mut result: Project)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if stack.contains(path) || stack.len() >= 128 {
+        result.error = "error TS18000: Circularity detected while resolving configuration: $path"
+        return
+    }
+    let source = tsbl.modules.read_source(path)?
+    let layer = parse(source) catch {
+        std.json.Bad { .. } => {
+            result.error = "error TS5083: Cannot read file '$path'."
+            return
+        }
+    }
+    let dir = std.path.parent(path) ?? "."
+    // References belong only to the project that declares them.
+    if stack.is_empty() {
+        for reference in layer.references { result.references.push(rooted(dir, reference)) }
+    }
+    stack.push(path.clone())
+    for spec in layer.parents {
+        let parent = rooted(dir, spec)
+        if !parent.ends_with(".json") && std.sys.Fs.exists("$parent.json")? { parent.push(".json") }
+        if !spec.starts_with(".") && !spec.starts_with("/") {
+            let current = dir.clone()
+            loop {
+                let pkg = rooted(current, "node_modules/$spec")
+                if std.sys.Fs.exists("$pkg.json")? { parent = "$pkg.json"; break }
+                if pkg.ends_with(".json") && std.sys.Fs.exists(pkg)? { parent = pkg.clone(); break }
+                if std.sys.Fs.exists("$pkg/tsconfig.json")? { parent = "$pkg/tsconfig.json"; break }
+                let up = std.path.parent(current) ?? ""
+                if current.is_empty() || up == current { break }
+                current = up.clone()
+            }
+        }
+        if !std.sys.Fs.exists(parent)? {
+            result.error = "error TS6053: File '$spec' not found."
+            return
+        }
+        inherit(parent, base, mut stack, mut result)?
+        if !result.error.is_empty() { return }
+    }
+    let _ = stack.pop() ?? ""
+    for key in ["files", "include", "exclude"] { if layer.defined.contains(key) { result.defined.insert(key.clone()) } }
+    if layer.defined.contains("files") { result.files = rebase(layer.files, dir, base) }
+    if layer.defined.contains("include") { result.include = rebase(layer.include, dir, base) }
+    if layer.defined.contains("exclude") { result.exclude = rebase(layer.exclude, dir, base) }
+    if layer.defined.contains("paths") {
+        result.aliases = Map.new()
+        for key in layer.aliases.keys_view() {
+            if layer.aliases.lookup(key) is .Some(paths) {
+                let targets: Vec<str> = []
+                for item in paths {
+                    targets.push(if item.starts_with("$${configDir}") { dotted(std.path.relative(dir, option_path(dir, base, item))) } else { item.clone() })
+                }
+                result.aliases.insert(key.clone(), move targets)
+            }
+        }
+        result.paths_dir = dir.clone()
+    }
+    if layer.defined.contains("contentMappers") { result.mapper_origin = Origin { path: path.clone(), source: source.clone() } }
+    if !layer.out_dir.is_empty() { result.out_dir = option_path(dir, base, layer.out_dir) }
+    for key in layer.flags.keys_view() {
+        if layer.flags.lookup(key) is .Some(value) { result.flags.insert(key.clone(), value) }
+    }
+    for key in layer.values.keys_view() {
+        if layer.values.lookup(key) is .Some(value) {
+            if key == "--rootDirs" || key == "--typeRoots" {
+                let dirs: Vec<str> = []
+                for item in value.split(",") { if !item.is_empty() { dirs.push(option_path(dir, base, item)) } }
+                result.values.insert(key.clone(), std.text.join(dirs, ","))
+                continue
+            }
+            result.values.insert(key.clone(), if key == "--rootDir" || key == "--declarationDir" { option_path(dir, base, value) } else { value.clone() })
+        }
+    }
+}
+
+pub fn load(path: str, base: str, case_sensitive: bool) -> Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = Project { defined: Set.new(), aliases: Map.new(), values: Map.new(), flags: Map.new(), case_sensitive }
+    let stack: Vec<str> = []
+    inherit(std.path.normalize(path), base, mut stack, mut result)?
+    if !result.defined.contains("include") && !result.defined.contains("files") { result.include.push("**/*") }
+    if !result.defined.contains("exclude") {
+        result.exclude = ["node_modules", "bower_components", "jspm_packages"]
+        if !result.out_dir.is_empty() { result.exclude.push(std.path.relative(base, result.out_dir)) }
+        if result.values.lookup("--declarationDir") is .Some(dir) { result.exclude.push(std.path.relative(base, dir)) }
+    }
+    if result.error.is_empty() { resolve_mappers(mut result, base)? }
+    result
+}
+
+/// What a project sees of the projects it references. The keys of `outputs` and `sources` are those of
+/// `path_key`.
+pub struct References {
+    /// The declarations that stand for each source.
+    pub outputs: Map<str, str> = Map.new()
+    /// The sources that content mappers take.
+    pub sources: Set<str> = Set.new()
+    /// The extensions that those projects register for content mappers.
+    pub extensions: Vec<str> = []
+    pub scopes: tsbl.modules.Scopes = tsbl.modules.Scopes {}
+}
+
+priv fn Project.listed(p: Project, name: str) -> Vec<str> { (p.values.lookup(name) ?? "").split(",").filter({ item => !item.is_empty() }) }
+
+/// What decides where the imports of a referenced project lead.
+priv fn Project.scope(p: Project) -> tsbl.modules.Scope {
+    tsbl.modules.Scope {
+        aliases: p.aliases.clone(), paths_dir: p.paths_dir.clone(), mappers: p.mappers.clone(),
+        // An empty suffix means the plain file.
+        suffixes: if p.values.lookup("--moduleSuffixes") is .Some(text) { text.split(",") } else { [] },
+        conditions: p.listed("--customConditions"), root_dirs: p.listed("--rootDirs"),
+        preserve_symlinks: p.flags.lookup("--preserveSymlinks") ?? false
+    }
+}
+
+/// A consuming project checks a referenced package through its declarations.
+/// Restrict redirects to configured inputs, including transitive references.
+pub fn redirects(project: Project) -> References needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = References {}
+    let pending = project.references.clone()
+    let seen: Set<str> = Set.new()
+    while !pending.is_empty() {
+        let reference = pending.pop() ?? ""
+        let path = if reference.ends_with(".json") { reference.clone() } else { rooted(reference, "tsconfig.json") }
+        if !seen.insert(path.clone()) || !std.sys.Fs.exists(path)? { continue }
+        let base = std.path.parent(path) ?? "."
+        let dependency = load(path, base, project.case_sensitive)?
+        if !dependency.error.is_empty() { continue }
+        for child in dependency.references { pending.push(child.clone()) }
+        for extension in dependency.mappers.own { if !result.extensions.contains(extension) { result.extensions.push(extension.clone()) } }
+        let root = dependency.values.lookup("--rootDir") ?? base.clone()
+        let out = dependency.values.lookup("--declarationDir") ?? dependency.out_dir.clone()
+        let owner = result.scopes.projects.len()
+        result.scopes.projects.push(dependency.scope())
+        for source in roots(dependency, base)? {
+            if source.ends_with(".json") || !std.sys.Fs.exists(source)? { continue }
+            let target = if out.is_empty() { source.clone() } else { rooted(out, std.path.relative(root, source)) }
+            let key = tsbl.modules.path_key(std.path.resolve(source)?, project.case_sensitive)
+            result.scopes.owners.insert(key.clone(), owner)
+            if source.ends_with(".d.ts") || source.ends_with(".d.cts") || source.ends_with(".d.mts") {
+                // Declaration inputs are not copied to the output directory.
+                if source != target { result.outputs.insert(tsbl.modules.path_key(target, project.case_sensitive), source.clone()) }
+                continue
+            }
+            let claim = dependency.mappers.claim(std.path.resolve(source)?)
+            let output = if claim is .Some(found) { dependency.mappers.declarations(target, found.extension) } else { tsbl.modules.declaration_path(target) }
+            if claim.is_some() { result.sources.insert(key.clone()) }
+            result.scopes.owners.insert(tsbl.modules.path_key(std.path.resolve(output)?, project.case_sensitive), owner)
+            result.outputs.insert(move key, output)
+        }
+    }
+    result
+}
+
+/// Includes recognized options whose behavior is still being implemented.
+/// Names come from the pinned TypeScript tsoptions declarations.
+priv fn known_option(name: str) -> bool {
+    let names: Vec<str> = [
+        "all", "allowArbitraryExtensions", "allowImportingTsExtensions", "allowJs", "allowSyntheticDefaultImports", "allowUmdGlobalAccess",
+        "allowUnreachableCode", "allowUnusedLabels", "alwaysStrict", "assumeChangesOnlyAffectDirectDependencies", "baseUrl", "checkJs",
+        "checkers", "composite", "customConditions", "declaration", "declarationDir", "declarationMap",
+        "deduplicatePackages", "diagnostics", "disableDynamicImportExtensionRewriting", "disableReferencedProjectLoad", "disableSizeLimit", "disableSolutionSearching",
+        "disableSourceOfProjectReferenceRedirect", "downlevelIteration", "emitBOM", "emitDeclarationOnly", "emitDecoratorMetadata", "erasableSyntaxOnly",
+        "esModuleInterop", "exactOptionalPropertyTypes", "experimentalDecorators", "explainFiles", "extendedDiagnostics", "forceConsistentCasingInFileNames",
+        "generateCpuProfile", "generateTrace", "help", "ignoreConfig", "ignoreDeprecations", "importHelpers",
+        "incremental", "init", "inlineSourceMap", "inlineSources", "isolatedDeclarations", "isolatedModules",
+        "jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "lib", "libReplacement",
+        "listEmittedFiles", "listFiles", "listFilesOnly", "locale", "mapRoot", "maxNodeModuleJsDepth",
+        "module", "moduleDetection", "moduleResolution", "moduleSuffixes", "newLine", "noCheck",
+        "noEmit", "noEmitHelpers", "noEmitOnError", "noErrorTruncation", "noFallthroughCasesInSwitch", "noImplicitAny",
+        "noImplicitOverride", "noImplicitReturns", "noImplicitThis", "noLib", "noPropertyAccessFromIndexSignature", "noResolve",
+        "noUncheckedIndexedAccess", "noUncheckedSideEffectImports", "noUnusedLocals", "noUnusedParameters", "outDir", "outFile",
+        "paths", "plugins", "pprofDir", "preserveConstEnums", "preserveSymlinks", "preserveWatchOutput",
+        "pretty", "project", "quiet", "reactNamespace", "removeComments", "resolveJsonModule",
+        "resolvePackageJsonExports", "resolvePackageJsonImports", "rewriteRelativeImportExtensions", "rootDir", "rootDirs", "runExternalCode",
+        "showConfig", "singleThreaded", "skipDefaultLibCheck", "skipLibCheck", "sourceMap", "sourceRoot",
+        "stableTypeOrdering", "strict", "strictBindCallApply", "strictBuiltinIteratorReturn", "strictFunctionTypes", "strictNullChecks",
+        "strictPropertyInitialization", "stripInternal", "target", "traceResolution", "tsBuildInfoFile", "typeRoots",
+        "types", "useDefineForClassFields", "useUnknownInCatchVariables", "verbatimModuleSyntax", "version", "watch",
+    ]
+    names.contains(name)
+}
+
+pub struct OptionIssue { pub start: u64, pub code: u64, pub message: str }
+
+fn json_string(text: str) -> str {
+    if text.len() < 2 || !text.starts_with("\"") { return "" }
+    let value: str = std.json.Cursor.new(text).decode() ?? ""
+    value
+}
+
+/// Walk the original JSONC tokens so comments and trailing commas do not
+/// shift the diagnostic. Nested option data, such as paths, has its own keys.
+pub fn option_issues(source: str) -> Vec<OptionIssue> {
+    let tokens = tsbl.scan.scan(source)
+    let issues: Vec<OptionIssue> = []
+    let depth: u64 = 0
+    let options = false
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let text = source[t.start..t.end]
+        if lacks_comma(source, tokens, i) { issues.push(OptionIssue { start: t.start, code: 1005, message: "',' expected." }) }
+        if text == "{" || text == "[" { depth += 1; continue }
+        if text == "}" || text == "]" {
+            if depth == 2 { options = false }
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if i+2 >= tokens.len() || source[tokens[i+1].start..tokens[i+1].end] != ":" { continue }
+        let name = json_string(text)
+        let at = tokens[i+2]
+        let value = source[at.start..at.end]
+        if depth == 1 {
+            options = name == "compilerOptions" && value == "{"
+            if (name == "files" || name == "include" || name == "exclude" || name == "references") && value != "[" && value != "null" {
+                issues.push(OptionIssue { start: at.start, code: 5024, message: "Compiler option '$name' requires a value of type Array." })
+            }
+            continue
+        }
+        if !options || depth != 2 || name.is_empty() { continue }
+        if !known_option(name) {
+            issues.push(OptionIssue { start: t.start, code: 5023, message: "Unknown compiler option '$name'." })
+        } else if name == "lib" && value == "[" {
+            for j in i+3..tokens.len() {
+                let item = tokens[j]
+                let raw = source[item.start..item.end]
+                if raw == "]" { break }
+                if raw.starts_with("\"") && !tsbl.libindex.valid_option(json_string(raw)) {
+                    issues.push(OptionIssue { start: item.start, code: 6046, message: tsbl.libindex.option_message() })
+                }
+            }
+        } else if name == "target" && value.starts_with("\"") {
+            let target = json_string(value).lower()
+            let year = if target.len() == 6 && target.starts_with("es") { std.num.parse_u64(target[2..]) ?? 0 } else { 0 }
+            if target != "esnext" && target != "es6" && target != "es5" && (year < 2015 || year > 2026) {
+                issues.push(OptionIssue { start: at.start, code: 6046, message: "Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext'." })
+            }
+        }
+    }
+    issues
+}
+
+test "globs and lists of files follow the case sensitivity" {
+    let config = parse(r#"{"include":["SRC/**/*"],"exclude":["src/Skip"]}"#)?
+    assert !included(config, "src/a.ts")
+    assert included(config, "SRC/skip/a.ts") && !config.excludes("SRC/skip")
+    config.case_sensitive = false
+    assert included(config, "src/a.ts")
+    assert config.excludes("SRC/skip")
+    config.include = []
+    config.files = ["A.ts", "a.ts", "b.ts"]
+    provide { std.sys.MemFs } { assert roots(config, "/p")? == ["/p/a.ts", "/p/b.ts"] }
+}
+
+test "a list of another type is an error and has no effect" {
+    let source = r#"{"files": "a.ts", "include": null, "exclude": {}, "references": []}"#
+    let found = option_issues(source)
+    assert found.len() == 2
+    assert found[0].code == 5024 && found[0].start == source.find("\"a.ts")?
+    assert found[1].message == "Compiler option 'exclude' requires a value of type Array."
+    assert parse(source)?.include == ["**/*"]
+}

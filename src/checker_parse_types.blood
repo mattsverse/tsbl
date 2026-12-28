@@ -1,0 +1,814 @@
+namespace tsbl.checker
+
+@derive(Copy)
+priv struct TupleElement {
+    token: u64
+    node: u64
+    rest: bool
+    optional: bool
+}
+
+// ---------------------------------------------------------------- parser
+
+pub fn Checker.spell(mut c: Checker, text: str) -> u32 {
+    if c.spelling_ids.lookup(text) is .Some(id) { return id }
+    let id = c.spellings.len().to_u32()
+    c.spellings.push(text.clone())
+    c.spelling_ids.insert(text.clone(), id)
+    id
+}
+pub fn Checker.add_tokens(mut c: Checker, source: str, tokens: Vec<tsbl.scan.Token>, offset: u64) {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let text = c.spell(token_text(source, t))
+        let line = i == 0 || source[tokens[i-1].end..t.start].contains("\n")
+        c.tok.push(Lexeme { start: offset + t.start, end: offset + t.end, text, kind: t.kind, line })
+    }
+}
+pub fn Checker.at(c: Checker, i: u64) -> str { if i < c.tok.len() { c.spellings[c.tok[i].text.to_u64()].clone() } else { "" } }
+pub fn Checker.cur_is(c: Checker, s: str) -> bool { c.p < c.tok.len() && c.spellings[c.tok[c.p].text.to_u64()] == s }
+pub fn Checker.kind(c: Checker, i: u64) -> str { if i < c.tok.len() { c.tok[i].kind.name() } else { "eof" } }
+pub fn Checker.eof(c: Checker) -> bool { c.p >= c.tok.len() }
+pub fn Checker.eat(mut c: Checker, s: str) -> bool {
+    if c.cur_is(s) {
+        c.p += 1
+        true
+    } else { false }
+}
+pub fn Checker.add(mut c: Checker, move n: Node) -> u64 {
+    let m = n
+    if c.js && m.kind == .Parameter { m.fl = m.fl | JS_PARAM }
+    if m.kind == .Function && m.a != 0 && c.n[m.a].kind == .TypePredicate &&
+        !has(m.fl, GET | REST) && !(has(m.fl, METHOD) && one_of(m.s, "new constructor")) {
+        c.n[m.a].c = c.n.len()
+    }
+    if m.kind == .ConstructSignature && c.n[m.a].a != 0 && c.n[c.n[m.a].a].kind == .TypePredicate {
+        c.n[c.n[m.a].a].c = 0
+    }
+    if m.e == 0 { m.e = c.p }
+    c.n.push(move m)
+    c.n.len() - 1
+}
+pub fn Checker.node(c: Checker, i: u64) -> Node { c.n[i].clone() }
+pub fn Checker.wordy(c: Checker, i: u64) -> bool {
+    let s = c.at(i)
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b == '#' || b >= 128
+}
+pub fn Checker.nl(c: Checker, i: u64) -> bool { i < c.tok.len() && c.tok[i].line }
+pub fn Checker.take_txt(mut c: Checker) -> str {
+    let s = c.at(c.p)
+    c.p += 1
+    s
+}
+pub fn Checker.close_angle(mut c: Checker) {
+    let s = c.at(c.p)
+    if s == ">" { c.p += 1 } else if s.starts_with(">") { c.tok[c.p].text = c.spell(s[1..s.len()].clone()) }
+}
+priv fn unquote(s: str) -> str {
+    if s.is_empty() || !(s.byte(0) == '"' || s.byte(0) == '\'' || s.byte(0) == '`') { return s.clone() }
+    let end = if s.len() > 1 && s.byte(s.len()-1) == s.byte(0) { s.len()-1 } else { s.len() }
+    let body = tsbl.scan.join_literal_lines(s[1..end].clone())
+    if !body.contains("\\") { return body }
+    // Literal types retain escape spellings for control characters and
+    // unpaired UTF-16 surrogates. Quoting a delimiter does not change it.
+    let text = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i+1 < body.len() {
+        if body.byte(i) != '\\' { i += 1; continue }
+        let ch = body.byte(i+1)
+        if ch == '"' || ch == '\'' || ch == '`' {
+            text.push(body[start..i])
+            start = i+1
+        }
+        i += 2
+    }
+    text.push(body[start..])
+    text
+}
+/// Index just past the bracket that closes the one at `i`.
+pub fn Checker.skip_group(c: Checker, i: u64) -> u64 {
+    let d: u64 = 0
+    let j = i
+    while j < c.tok.len() {
+        let s = c.spellings[c.tok[j].text.to_u64()]
+        if s == "(" || s == "[" || s == "{" { d += 1 }
+        if s == ")" || s == "]" || s == "}" {
+            if d <= 1 { return j + 1 }
+            d -= 1
+        }
+        j += 1
+    }
+    j
+}
+pub fn Checker.angle_expression(c: Checker, i: u64) -> bool {
+    let d: u64 = 0
+    let j = i
+    while j < c.tok.len() {
+        let s = c.spellings[c.tok[j].text.to_u64()]
+        if s == "<" { d += 1 } else if s.starts_with(">") {
+            if s.contains("=") || s.len() > d { return false }
+            d -= s.len()
+            if d == 0 {
+                let next = c.at(j + 1)
+                return next.is_empty() || next.starts_with("`") || one_of(next, "( ) , ; ] } : ? = as satisfies") || c.nl(j + 1) && next != "{" && next != "implements"
+            }
+        } else if s == "(" || s == "{" || s == "[" {
+            // Nested signatures, object types and tuples own their delimiters.
+            // Neither arrows nor comparisons inside them close this type list.
+            j = c.skip_group(j)
+            continue
+        } else if !c.wordy(j) && !one_of(s, ", . | & : ? => -") && !one_of(c.kind(j), "string number template") { return false }
+        j += 1
+    }
+    false
+}
+
+pub fn Checker.tparams(mut c: Checker, owner: NodeKind) -> Vec<u64> {
+    let r: Vec<u64> = []
+    if !c.eat("<") { return r }
+    if !c.in_comment && c.cur_is(">") { c.grammar_error(c.p-1, 1098, "Type parameter list cannot be empty.") }
+    if c.in_comment && c.cur_is(">") { c.grammar_error(c.p-1, 1099, "Type argument list cannot be empty.") }
+    while !c.eof() && !c.at(c.p).starts_with(">") {
+        if c.cur_is("(") || c.cur_is(")") || c.cur_is("{") || c.cur_is("}") { break }
+        let before = c.p
+        let input = false
+        let output = false
+        while one_of(c.at(c.p), "const in out public private protected readonly static abstract declare async override accessor") && c.wordy(c.p + 1) && c.at(c.p + 1) != "extends" {
+            if !one_of(c.at(c.p), "const in out") {
+                c.grammar_error(c.p, 1273, "'${c.at(c.p)}' modifier cannot appear on a type parameter")
+            } else if c.cur_is("in") && input || c.cur_is("out") && output {
+                c.grammar_error(c.p, 1030, "'${c.at(c.p)}' modifier already seen.")
+            } else if c.cur_is("in") && output {
+                c.grammar_error(c.p, 1029, "'in' modifier must precede 'out' modifier.")
+            } else if c.cur_is("const") && (owner is .Interface | .TypeAlias) {
+                c.grammar_error(c.p, 1277, "'const' modifier can only appear on a type parameter of a function, method or class")
+            } else if owner == .Function && !c.cur_is("const") {
+                c.grammar_error(c.p, 1274, "'${c.at(c.p)}' modifier can only appear on a type parameter of a class, interface or type alias")
+            }
+            input = input || c.cur_is("in")
+            output = output || c.cur_is("out")
+            c.p += 1
+        }
+        let t = c.p
+        let s = c.take_txt()
+        let a: u64 = 0
+        let b: u64 = 0
+        if c.eat("extends") { a = c.type_expr() }
+        if c.eat("=") { b = c.type_expr() }
+        if r.any({ x => c.n[x].s == s }) { c.err(t, 2300, "Duplicate identifier '$s'.") }
+        r.push(c.add(Node { kind: .TypeParameter, s, t, a, b }))
+        c.eat(",")
+        if c.p == before { c.p += 1 }
+    }
+    c.close_angle()
+    c.check_constraint_cycles(r)
+    r
+}
+
+/// Follow only naked type parameters. A reference through a type constructor,
+/// as in T extends Comparable<T>, is a valid recursive constraint.
+priv fn Checker.check_constraint_cycles(mut c: Checker, params: Vec<u64>) {
+    for start in params {
+        let bound = c.n[start].a
+        if c.n[bound].kind == .MappedType {
+            // The mapped key needs its domain before the containing
+            // constraint exists. A keyof query, in contrast, can wait.
+            let domain = c.n[bound].a
+            let parts: Vec<u64> = if c.n[domain].kind is .UnionType | .IntersectionType { c.n[domain].xs.clone() } else { [domain] }
+            if parts.any({ p => c.n[p].kind == .TypeName && c.n[p].xs.is_empty() && c.n[p].s == c.n[start].s }) {
+                c.n[start].fl = c.n[start].fl | CIRCULAR_BOUND
+                c.err(c.n[bound].t, 2313, "Type parameter '${c.n[start].s}' has a circular constraint.")
+                c.err(c.n[domain].t, 2313, "Type parameter '${c.n[bound].s}' has a circular constraint.")
+            }
+        }
+        let current = start
+        for _ in 0..params.len() {
+            let bound = c.n[current].a
+            if bound == 0 || c.n[bound].kind != .TypeName || !c.n[bound].xs.is_empty() { break }
+            let name = c.n[bound].s.clone()
+            let next = for param in params {
+                if c.n[param].s == name { break param }
+            } else { 0 }
+            if next == 0 { break }
+            if next == start {
+                c.n[start].fl = c.n[start].fl | CIRCULAR_BOUND
+                c.err(c.n[c.n[start].a].t, 2313, "Type parameter '$name' has a circular constraint.")
+                break
+            }
+            current = next
+        }
+    }
+}
+pub fn Checker.type_args(mut c: Checker) -> Vec<u64> {
+    let r: Vec<u64> = []
+    // In a type argument list the second '<' can open the type
+    // parameters of an unparenthesized generic call signature.
+    if c.cur_is("<<") { c.tok[c.p].text = c.spell("<") }
+    else if !c.eat("<") { return r }
+    // Dynamic imports reject the entire type argument list with TS1326.
+    let dynamic = c.p >= 2 && c.at(c.p-2) == "import" || c.p >= 4 && c.at(c.p-4) == "import" && c.at(c.p-3) == "." && c.at(c.p-2) == "source"
+    if !dynamic && c.at(c.p).starts_with(">") { c.grammar_error(c.p-1, 1099, "Type argument list cannot be empty.") }
+    while !c.eof() && !c.at(c.p).starts_with(">") {
+        let before = c.p
+        r.push(c.type_expr())
+        c.eat(",")
+        if c.p == before { c.p += 1 }
+    }
+    c.close_angle()
+    r
+}
+/// The type arguments of a type, which start on its line.
+priv fn Checker.own_type_args(mut c: Checker) -> Vec<u64> { if c.nl(c.p) { [] } else { c.type_args() } }
+pub fn Checker.type_ann(mut c: Checker) -> u64 { if c.eat(":") { c.type_expr() } else { 0 } }
+
+pub fn Checker.type_expr(mut c: Checker) -> u64 {
+    let t = c.p
+    let plain = c.plain_extends
+    // Predicates: `x is T`, `asserts x is T`.
+    let asserts = c.cur_is("asserts") && c.wordy(c.p + 1) && c.at(c.p + 1) != "is"
+    if asserts { c.p += 1 }
+    if asserts || c.wordy(c.p) && c.at(c.p + 1) == "is" && !c.nl(c.p + 1) {
+        let name = c.p
+        c.p += 1
+        let a = if c.eat("is") { c.type_expr() } else { 0 }
+        let predicate = c.add(Node { kind: .TypePredicate, t, a, b: name, s: c.at(name), fl: if asserts { ASSERTS } else { 0 } })
+        c.predicates.push(predicate)
+        return predicate
+    }
+    if c.cur_is("new") || c.cur_is("abstract") && c.at(c.p + 1) == "new" {
+        let abs = c.eat("abstract")
+        c.eat("new")
+        let ys = c.tparams(.Function)
+        if !c.cur_is("(") { return c.add(Node { kind: .OtherType, t }) }
+        let xs = c.params()
+        c.reject_parameter_decorators(xs)
+        c.eat("=>")
+        c.plain_extends = false
+        let a = c.type_expr()
+        c.plain_extends = plain
+        let sig = c.add(Node { kind: .Function, t, xs: move xs, ys: move ys, a, fl: AMBIENT })
+        return c.add(Node { kind: .ConstructSignature, t, a: sig, fl: if abs { ABS } else { 0 } })
+    }
+    // A parenthesized return annotation can itself be followed by the
+    // arrow of the enclosing expression. Look for a parameter list first.
+    let params = one_of(c.at(t+1), ") ... @ public private protected readonly override") || c.wordy(t+1) && one_of(c.at(t+2), ": ? , = )") ||
+        one_of(c.at(t+1), "{ [") && one_of(c.at(c.skip_group(t+1)), ": ? , = )")
+    if c.cur_is("<") || c.cur_is("(") && params && c.at(c.skip_group(c.p)) == "=>" {
+        let ys = c.tparams(.Function)
+        let xs = c.params()
+        c.reject_parameter_decorators(xs)
+        c.eat("=>")
+        c.plain_extends = false
+        let a = c.type_expr()
+        c.plain_extends = plain
+        return c.add(Node { kind: .Function, t, xs: move xs, ys: move ys, a, fl: AMBIENT | TYPE_SIGNATURE })
+    }
+    let r = c.type_union()
+    if c.cur_is("extends") && !c.plain_extends && !c.nl(c.p) {
+        c.p += 1
+        c.plain_extends = true
+        let constraint = c.type_expr()
+        c.plain_extends = false
+        if c.eat("?") {
+            let yes = c.type_expr()
+            c.eat(":")
+            let no = c.type_expr()
+            return c.add(Node { kind: .ConditionalType, t, a: r, b: constraint, c: yes, xs: [no] })
+        }
+        return c.add(Node { kind: .OtherType, t })
+    }
+    r
+}
+/// A following extends clause in a heritage list starts a new clause,
+/// while type arguments still allow complete conditional types.
+pub fn Checker.type_union(mut c: Checker) -> u64 {
+    let t = c.p
+    c.eat("|")
+    let xs: Vec<u64> = [c.type_inter()]
+    while c.eat("|") { xs.push(c.type_inter()) }
+    if xs.len() == 1 { xs[0] } else { c.add(Node { kind: .UnionType, t, xs: move xs }) }
+}
+
+priv fn Checker.type_inter(mut c: Checker) -> u64 {
+    let t = c.p
+    c.eat("&")
+    let xs: Vec<u64> = [c.type_post()]
+    while c.eat("&") { xs.push(c.type_post()) }
+    if xs.len() == 1 { xs[0] } else { c.add(Node { kind: .IntersectionType, t, xs: move xs }) }
+}
+priv fn Checker.type_post(mut c: Checker) -> u64 {
+    let t = c.p
+    let named = c.at(c.p + 1) == "."
+    if !named && c.eat("keyof") {
+        let a = c.type_post()
+        return c.add(Node { kind: .KeyOf, t, a })
+    }
+    if !named && c.eat("infer") {
+        let name = c.take_txt()
+        let bound: u64 = 0
+        let end = c.p
+        if c.eat("extends") {
+            let plain = std.mem.replace(mut c.plain_extends, true)
+            bound = c.type_expr()
+            c.plain_extends = plain
+            // In `(infer T extends U ? X : Y)` the name is what is checked.
+            if !plain && c.cur_is("?") { c.p = end; bound = 0 }
+        }
+        return c.add(Node { kind: .InferType, t, s: name, a: bound })
+    }
+    if !named && c.cur_is("unique") {
+        c.p += 1
+        let operand = c.type_post()
+        if c.n[operand].kind != .TypeName || c.n[operand].s != "symbol" {
+            c.err(t+1, 1005, "'symbol' expected.")
+            return c.add(Node { kind: .OtherType, t })
+        }
+        let unique = c.add(Node { kind: .UniqueType, t })
+        c.unique_types.push(unique)
+        return unique
+    }
+    if !named && c.cur_is("readonly") {
+        c.p += 1
+        let marked = c.in_comment && c.cur_is("!")
+        let a = c.type_post()
+        // A tuple that the checker does not model keeps no kind of its own.
+        let list = (c.n[a].kind is .ArrayType | .TupleType) || c.n[a].kind == .OtherType && c.at(c.n[a].t) == "["
+        if marked || !list { c.grammar_error(t, 1354, "'readonly' type modifier is only permitted on array and tuple literal types.") }
+        return c.add(Node { kind: .ReadonlyType, t, a })
+    }
+    let r = c.type_prim()
+    // A bracket on the next line begins a computed member name.
+    while !c.nl(c.p) && (c.cur_is("[") || c.in_comment && (c.cur_is("!") || c.cur_is("?") && !c.starts_type(c.p+1))) {
+        if c.eat("!") { continue }
+        if c.cur_is("?") && c.tuple_item_start == t && one_of(c.at(c.p+1), ", ]") { break }
+        if c.eat("?") { r = c.nullable(r, t); continue }
+        c.p += 1
+        if c.eat("]") { r = c.add(Node { kind: .ArrayType, t, a: r }) } else {
+            let b = c.type_expr()
+            c.eat("]")
+            r = c.add(Node { kind: .IndexedAccessType, t, a: r, b })
+        }
+    }
+    r
+}
+priv fn Checker.type_prim(mut c: Checker) -> u64 {
+    // Brackets of any kind can hold a conditional type of their own.
+    let plain = std.mem.replace(mut c.plain_extends, false)
+    defer { c.plain_extends = plain }
+    let t = c.p
+    if c.js && (c.eat("?") || c.eat("??")) {
+        if one_of(c.at(c.p), "> , ) ] } = |") { return c.add(Node { kind: .TypeName, s: "any", t }) }
+        let inner = c.type_post()
+        return c.nullable(inner, t)
+    }
+    if c.in_comment && c.eat("!") { return c.type_post() }
+    if c.in_comment && (c.cur_is("*") || c.cur_is("*=")) {
+        if !c.eat("*") { c.tok[c.p].text = c.spell("=") }
+        return c.add(Node { kind: .TypeName, s: "any", t })
+    }
+    let s = c.at(t)
+    let k = c.kind(t)
+    if s == "(" {
+        c.p += 1
+        let r = c.type_expr()
+        c.eat(")")
+        return r
+    }
+    if s == "[" {
+        c.p += 1
+        let xs: Vec<u64> = []
+        let odd = false
+        let tail: u64 = 0
+        let optional: u64 = 0
+        let spreads: Vec<u64> = []
+        let elements: Vec<TupleElement> = []
+        let labels: Vec<str> = []
+        while !c.eof() && !c.cur_is("]") {
+            let b = c.p
+            if tail != 0 { odd = true }
+            let rest = c.eat("...")
+            let labeled_optional = c.wordy(c.p) && c.at(c.p+1) == "?" && c.at(c.p+2) == ":"
+            labels.push(if labeled_optional || c.wordy(c.p) && c.at(c.p+1) == ":" { c.at(c.p).clone() } else { "" })
+            if labeled_optional { c.p += 3 }
+            else if c.wordy(c.p) && c.at(c.p + 1) == ":" { c.p += 2 }
+            let labeled = !labels[labels.len()-1].is_empty()
+            let misplaced = labeled && c.cur_is("...")
+            if misplaced {
+                c.grammar_error(c.p, 5087, "A labeled tuple element is declared as rest with a '...' before the name, rather than before the type.")
+                c.p += 1
+            }
+            if rest && labeled_optional { c.grammar_error(b, 5085, "A tuple member cannot be both optional and rest.") }
+            let start = c.p
+            // The outer postfix ? on a JSDoc tuple element denotes an
+            // optional slot. Parenthesized nullable types stay nullable.
+            let outer = std.mem.replace(mut c.tuple_item_start, c.p)
+            let item = c.type_expr()
+            c.tuple_item_start = outer
+            if rest { tail = item; spreads.push(item) } else { xs.push(item) }
+            let suffix = c.eat("?")
+            if suffix && !c.in_comment {
+                if misplaced || rest {
+                    let text = ""
+                    for i in start..c.p-1 { text.push(c.at(i)) }
+                    let hint = if c.options.strict_nulls { "$text | undefined" } else { text }
+                    c.err(start, 17019, "'?' at the end of a type is not valid TypeScript syntax. Did you mean to write '$hint'?")
+                } else if labeled {
+                    c.grammar_error(start, 5086, "A labeled tuple element is declared as optional with a question mark after the name and before the colon, rather than after the type.")
+                }
+            }
+            let opt = labeled_optional || suffix && !labeled && !rest
+            elements.push(TupleElement { token: b, node: item, rest, optional: opt })
+            if opt {
+                if !rest { optional += 1 }
+            } else if !rest && optional != 0 { odd = true }
+            c.eat(",")
+            if c.p == b { c.p += 1 }
+        }
+        c.eat("]")
+        if !c.in_comment && (optional != 0 || !spreads.is_empty()) { c.tuple_elements.insert(t, move elements) }
+        if labels.any({ label => !label.is_empty() }) { c.tuple_labels.insert(t, move labels) }
+        return c.add(Node { kind: if odd { .OtherType } else { .TupleType }, t, a: tail, b: optional, xs: move xs, ys: move spreads })
+    }
+    if s == "{" {
+        let q = c.p + 1
+        while one_of(c.at(q), "readonly + -") { q += 1 }
+        if c.at(q) == "[" && c.at(q + 2) == "in" {
+            let key = c.at(q+1)
+            c.p = q + 3
+            let keys = c.type_expr()
+            let remap = if c.eat("as") { c.type_expr() } else { 0 }
+            c.eat("]")
+            let fl: u64 = 0
+            if q > t + 1 { fl = if c.at(t+1) == "-" { 4 } else { RO } }
+            let remove = c.eat("-")
+            c.eat("+")
+            if c.eat("?") { fl = fl | (if remove { 8 } else { OPT }) }
+            let value = c.type_ann()
+            c.eat(";")
+            c.eat("}")
+            return c.add(Node { kind: .MappedType, t, s: key, a: keys, b: value, c: remap, fl })
+        }
+        let xs = c.members(.Literal)
+        return c.add(Node { kind: .ObjectType, t, xs: move xs })
+    }
+    if s == "typeof" && c.at(t+1) == "import" && c.at(t+2) == "(" {
+        c.import_type_argument(t+3)
+        c.p = c.skip_group(t+2)
+        while c.eat(".") { c.p += 1 }
+        let xs = c.own_type_args()
+        return c.add(Node { kind: .OtherType, t, xs: move xs })
+    }
+    if s == "typeof" {
+        c.p += 2
+        while c.eat(".") { c.p += 1 }
+        let ys = c.own_type_args()
+        return c.add(Node { kind: .TypeQuery, t, s: c.at(t + 1), ys: move ys })
+    }
+    if s == "import" {
+        if c.at(t+1) == "(" { c.import_type_argument(t+2) }
+        c.p = c.skip_group(c.p + 1)
+        while c.eat(".") { c.p += 1 }
+        let first = c.n.len()
+        let xs = c.own_type_args()
+        // The import checks argument constraints, but does not visit
+        // projections inside those arguments as standalone type nodes.
+        for x in first..c.n.len() { if c.n[x].kind == .IndexedAccessType { c.import_projections.insert(x) } }
+        return c.add(Node { kind: .OtherType, t, xs: move xs })
+    }
+    if k == "string" || k == "number" || k == "bigint" || s == "true" || s == "false" {
+        c.p += 1
+        if k == "bigint" { c.type_literals.insert(t) }
+        return c.add(Node { kind: .LiteralType, t, s })
+    }
+    if s == "-" {
+        c.p += 2
+        c.type_literals.insert(t + 1)
+        return c.add(Node { kind: .LiteralType, t, s: "-${c.at(t + 1)}" })
+    }
+    if s.starts_with("`") {
+        let spans: Vec<u64> = []
+        let pieces: Vec<u64> = []
+        while !c.eof() && c.kind(c.p) == "template" {
+            pieces.push(c.p)
+            let piece = c.take_txt()
+            if piece.ends_with("`") { break }
+            spans.push(c.type_expr())
+        }
+        return c.add(Node { kind: .Template, t, xs: move spans, ys: move pieces })
+    }
+    if !c.wordy(t) {
+        return c.add(Node { kind: .OtherType, t })
+    }
+    c.p += 1
+    let dotted = false
+    while c.cur_is(".") && c.at(c.p+1) != "<" {
+        dotted = true
+        c.p += 1
+        // A missing qualified name must not swallow a declaration on
+        // the next line. Its binding may be needed for name suggestions.
+        if !c.wordy(c.p) || c.nl(c.p) && c.wordy(c.p+1) && one_of(c.at(c.p), "namespace module class function var let const type interface enum declare export import") { break }
+        c.p += 1
+    }
+    if s == "this" && !dotted && !c.receiver_type_allowed && !c.js && !c.in_comment {
+        c.err(t, 2526, "A 'this' type is available only in a non-static member of a class or interface.")
+    }
+    // JSDoc also writes `Array.<T>`.
+    if c.js { c.eat(".") }
+    let xs = c.own_type_args()
+    c.add(Node { kind: if dotted { .OtherType } else { .TypeName }, t, s, xs: move xs, fl: if c.in_comment { DECLARED } else { 0 } })
+}
+
+/// Whether the token there can begin a type, so that a question mark before
+/// it belongs to a conditional type.
+priv fn Checker.starts_type(c: Checker, i: u64) -> bool {
+    c.wordy(i) && !one_of(c.at(i), "extends is as") || one_of(c.at(i), "( [ { < | & ? ! * - ...") || one_of(c.kind(i), "string number bigint template")
+}
+
+priv fn Checker.nullable(mut c: Checker, ty: u64, t: u64) -> u64 {
+    let nil = c.add(Node { kind: .TypeName, s: "null", t })
+    c.add(Node { kind: .UnionType, t, xs: [ty, nil] })
+}
+
+pub fn Checker.modifiers(mut c: Checker) -> u64 {
+    let f: u64 = 0
+    let access = false
+    let reported = false
+    while !c.eof() {
+        if c.cur_is("@") {
+            c.decorator(if f == 0 { 0 } else { TRAILING })
+            continue
+        }
+        let nx = c.at(c.p + 1)
+        if one_of(nx, "( : ? ! = ; , } < )") || nx == "" { break }
+        let s = c.at(c.p)
+        let b = if s == "public" { ACC } else if s == "private" { PRIV | ACC } else if s == "protected" { PROT | ACC } else if s == "static" { STATIC } else if s == "readonly" { RO | ACC } else if s == "abstract" { ABS } else if s == "async" { ASYNC } else if s == "override" { OVERRIDE } else if s == "accessor" { AUTO_ACCESSOR } else if s == "declare" { AMBIENT } else if s == "get" { GET } else if s == "set" { REST } else { 1 }
+        if b == 1 || (b == ABS || b == AUTO_ACCESSOR) && c.nl(c.p+1) { break }
+        let accessibility = one_of(s, "public private protected")
+        if !reported {
+            let after = ""
+            if accessibility && access {
+                c.grammar_error(c.p, 1028, "Accessibility modifier already seen.")
+                reported = true
+            } else if !accessibility && !has(b, GET | REST) && has(f, b & ~ACC) {
+                c.grammar_error(c.p, 1030, "'$s' modifier already seen.")
+                reported = true
+            } else if b == AUTO_ACCESSOR && has(f, RO | AMBIENT) || has(f, AUTO_ACCESSOR) && one_of(s, "readonly declare") {
+                let other = if b != AUTO_ACCESSOR { "accessor" } else if has(f, RO) { "readonly" } else { "declare" }
+                c.grammar_error(c.p, 1243, "'$s' modifier cannot be used with '$other' modifier.")
+                reported = true
+            } else if b == AMBIENT && has(f, OVERRIDE) {
+                c.grammar_error(c.p, 1040, "'override' modifier cannot be used in an ambient context.")
+                reported = true
+            } else if b == OVERRIDE && has(f, AMBIENT) {
+                c.grammar_error(c.p, 1243, "'override' modifier cannot be used with 'declare' modifier.")
+                reported = true
+            } else if b == ABS && has(f, OVERRIDE) {
+                after = "override"
+            } else if b == ABS && has(f, AUTO_ACCESSOR) {
+                after = "accessor"
+            } else if b == ABS && has(f, PRIV | STATIC | ASYNC) || has(f, ABS) && one_of(s, "private static async") {
+                let other = if b != ABS { s.clone() } else if has(f, PRIV) { "private" } else if has(f, STATIC) { "static" } else { "async" }
+                let token = if b == ABS && other == "async" && c.p > 0 { c.p-1 } else { c.p }
+                c.grammar_error(token, 1243, "'$other' modifier cannot be used with 'abstract' modifier.")
+                reported = true
+            } else if accessibility {
+                after = if has(f, OVERRIDE) { "override" } else if has(f, STATIC) { "static" }
+                    else if has(f, AUTO_ACCESSOR) { "accessor" } else if has(f, RO) { "readonly" }
+                    else if has(f, ASYNC) { "async" } else if has(f, ABS) { "abstract" } else { "" }
+            } else if b == STATIC || b == OVERRIDE {
+                after = if has(f, RO) { "readonly" } else if has(f, ASYNC) { "async" }
+                    else if has(f, AUTO_ACCESSOR) { "accessor" } else if has(f, OVERRIDE) { "override" } else { "" }
+            }
+            if !after.is_empty() {
+                c.grammar_error(c.p, 1029, "'$s' modifier must precede '$after' modifier.")
+                reported = true
+            }
+        }
+        if accessibility { access = true }
+        f = f | b
+        c.p += 1
+    }
+    f
+}
+
+/// Distinguish an index signature from a computed property name before
+/// reporting a modifier error, since the two use different diagnostics.
+priv fn Checker.starts_index_signature(c: Checker, t: u64) -> bool {
+    if c.at(t) != "[" { return false }
+    let first = c.at(t + 1)
+    first == "]" || first == "..." || c.wordy(t + 1) && (one_of(c.at(t + 2), ": ,") ||
+        c.at(t + 2) == "?" && one_of(c.at(t + 3), ": , ]") ||
+        one_of(first, "public protected private readonly") && c.wordy(t + 2))
+}
+
+/// Members of a class, an interface or a type literal, braces included.
+@derive(Copy, Eq)
+pub enum MemberContext { Class, Interface, Literal }
+
+pub fn Checker.members(mut c: Checker, context: MemberContext) -> Vec<u64> {
+    let in_class = context == .Class
+    let outer = c.receiver_type_allowed
+    defer { c.receiver_type_allowed = outer }
+    let r: Vec<u64> = []
+    c.eat("{")
+    while !c.eof() && !c.cur_is("}") {
+        let before = c.p
+        if c.eat(";") || c.eat(",") { continue }
+        // A static block has a keyword, but never accepts modifiers.
+        let keyword = before
+        while one_of(c.at(keyword), "async public private protected readonly abstract declare override") { keyword += 1 }
+        if in_class && keyword > before && c.at(keyword) == "static" && c.at(keyword+1) == "{" {
+            c.grammar_error(before, 1184, "Modifiers cannot appear here.")
+            c.p = keyword
+        }
+        let fl = if one_of(c.at(before), "public private protected") && c.nl(before+1) { 0 } else { c.modifiers() }
+        if !in_class && before < c.p && one_of(c.at(before), "public private protected static abstract declare override async accessor") && !c.starts_index_signature(c.p) {
+            c.grammar_error(before, 1070, "'${c.at(before)}' modifier cannot appear on a type member.")
+        }
+        if in_class && one_of(c.at(c.p), "const export in out") && !c.nl(c.p+1) &&
+            (c.wordy(c.p+1) || c.at(c.p+1) == "[" || c.kind(c.p+1) == "private_identifier") {
+            let at = c.p
+            let modifier = c.take_txt()
+            fl = fl | c.modifiers()
+            if modifier == "const" { c.grammar_error(c.p, 1248, "A class member cannot have the 'const' keyword.") }
+            else if modifier == "in" || modifier == "out" { c.grammar_error(at, 1274, "'$modifier' modifier can only appear on a type parameter of a class, interface or type alias") }
+            else if !c.starts_index_signature(c.p) { c.grammar_error(at, 1031, "'export' modifier cannot appear on class elements of this kind.") }
+        }
+        c.receiver_type_allowed = context != .Literal && !has(fl, STATIC)
+        let decorators = c.take_decorators(before)
+        if c.eat("*") { fl = fl | GEN }
+        let t = c.p
+        if c.kind(t) == "private_identifier" {
+            if !in_class { c.err(t, 18016, "Private identifiers are not allowed outside class bodies.") }
+            for i in before..t {
+                if one_of(c.at(i), "public private protected") { c.grammar_error(i, 18010, "An accessibility modifier cannot be used with a private identifier.") }
+                if c.at(i) == "abstract" || c.at(i) == "declare" && !one_of(c.at(t+1), "( <") { c.grammar_error(i, 18019, "'${c.at(i)}' modifier cannot be used with a private identifier.") }
+            }
+        }
+        if !in_class && !decorators.is_empty() { c.grammar_error(before, 1206, NOT_VALID) }
+        if c.cur_is("{") && has(fl, STATIC) || c.cur_is("static") && c.at(c.p + 1) == "{" {
+            c.eat("static")
+            let block = c.block()
+            r.push(c.decorate(c.add(Node { kind: .StaticBlock, t, a: block, fl: STATIC }), decorators))
+            continue
+        }
+        if in_class && has(fl, GEN) && (c.eof() || c.cur_is("}")) {
+            if c.options.implicit_any { c.err_at(c.tok[t-1].end, 7010, "'(Missing)', which lacks return-type annotation, implicitly has an 'any' return type.") }
+            break
+        }
+        let name = ""
+        let computed: u64 = 0
+        if c.cur_is("(") || c.cur_is("<") { name = "()" } else if c.cur_is("[") {
+            if c.starts_index_signature(t) {
+                if !in_class && has(fl, STATIC) { fl -= STATIC }
+                for i in before..t {
+                    if one_of(c.at(i), "public private protected abstract declare override export") || !in_class && c.at(i) == "static" {
+                        c.grammar_error(i, 1071, "'${c.at(i)}' modifier cannot appear on an index signature.")
+                        break
+                    }
+                }
+                c.p += 1
+                let parameters = c.parameters_until("]")
+                let key: u64 = if parameters.is_empty() { 0 } else { c.n[parameters[0]].a }
+                let a = c.type_ann()
+                r.push(c.decorate(c.add(Node { kind: .IndexSignature, t: before, a, c: key, fl, xs: move parameters }), decorators))
+                continue
+            }
+            let after = c.skip_group(c.p)
+            c.p += 1
+            computed = c.expr()
+            if c.n[computed].kind == .Binary && c.n[computed].s == "," {
+                c.grammar_error(c.n[computed].t, 1171, "A comma expression is not allowed in a computed property name.")
+            }
+            c.p = after
+            name = c.computed_name(computed)
+        } else if c.cur_is("new") && c.at(c.p + 1) == "(" {
+            c.p += 1
+            name = "new"
+        } else if c.kind(c.p) == "number" {
+            name = tsbl.numeric.show_number(tsbl.numeric.read_number(c.take_txt()))
+        } else { name = unquote(c.take_txt()) }
+        if c.eat("?") {
+            if in_class && has(fl, AUTO_ACCESSOR) { c.grammar_error(c.p-1, 1276, "An 'accessor' property cannot be declared optional.") }
+            fl = fl | OPT
+        }
+        if c.eat("!") { fl = fl | DEFINITE }
+        if has(fl, ASYNC) && (has(fl, GET | REST) || !c.cur_is("(") && !c.cur_is("<")) {
+            for i in before..t { if c.at(i) == "async" { c.grammar_error(i, 1042, "'async' modifier cannot be used here."); break } }
+            fl = fl ^ ASYNC
+        }
+        if c.cur_is("(") || c.cur_is("<") {
+            if in_class && has(fl, AUTO_ACCESSOR) {
+                for i in before..t {
+                    if c.at(i) == "accessor" { c.grammar_error(i, 1275, "'accessor' modifier can only appear on a property declaration."); break }
+                }
+            } else if has(fl, RO | AMBIENT) {
+                for i in before..t {
+                    if c.at(i) == "readonly" { c.grammar_error(i, 1024, "'readonly' modifier can only appear on a property declaration or index signature."); break }
+                    if in_class && c.at(i) == "declare" { c.grammar_error(i, 1031, "'declare' modifier cannot appear on class elements of this kind."); break }
+                }
+            }
+            let kind = if in_class { METHOD | CLASS_METHOD } else if name == "new" || has(fl, GET | REST) { METHOD } else { METHOD | TYPE_SIGNATURE }
+            let parameters = c.p
+            let f = c.func(t, name.clone(), (fl & (ASYNC | GEN | STATIC | GET | REST)) | kind, c.receiver_type_allowed)
+            if in_class && name == "constructor" && c.at(t) == "constructor" && !has(fl, GET | REST) {
+                if has(fl, STATIC | OVERRIDE) {
+                    for i in before..t {
+                        if one_of(c.at(i), "static override") {
+                            c.grammar_error(i, 1089, "'${c.at(i)}' modifier cannot appear on a constructor declaration.")
+                            break
+                        }
+                    }
+                } else if c.at(parameters) == "<" {
+                    let before_error = c.out.len()
+                    c.grammar_error(parameters+1, 1092, "Type parameters cannot appear on a constructor declaration.")
+                    if c.out.len() > before_error && c.at(parameters+1) == ">" { c.out[before_error].start = c.tok[parameters].end }
+                }
+                else if c.n[f].a != 0 { c.grammar_error(c.n[c.n[f].a].t, 1093, "Type annotation cannot appear on a constructor declaration.") }
+            }
+            if !in_class { c.ambient_body(f) }
+            r.push(c.decorate(c.add(Node { kind: .Method, s: name, t, a: f, c: computed, fl }), decorators))
+        } else {
+            let a = c.type_ann()
+            if c.n[a].kind == .UniqueType {
+                c.n[a].s = name.clone()
+                c.n[a].a = t
+                if in_class && !(has(fl, STATIC) && has(fl, RO)) {
+                    c.grammar_error(t, 1331, "A property of a class whose type is a 'unique symbol' type must be both 'static' and 'readonly'.")
+                } else if !in_class && !has(fl, RO) {
+                    c.grammar_error(t, 1330, "A property of an interface or type literal whose type is a 'unique symbol' type must be 'readonly'.")
+                }
+            }
+            let b: u64 = 0
+            if c.eat("=") { b = c.assign() }
+            r.push(c.decorate(c.add(Node { kind: .Property, s: name, t, a, b, c: computed, fl }), decorators))
+        }
+        if c.reject_bigint_name(t) { let _ = r.pop() ?? 0 }
+        if c.p == before { c.p += 1 }
+    }
+    c.eat("}")
+    r
+}
+
+/// Check placement once the surrounding declarations are complete.
+/// Predicates record their owning signature, unique symbols their binding.
+pub fn Checker.check_type_positions(mut c: Checker) {
+    for x in std.mem.take(mut c.predicates) {
+        if c.n[x].c == 0 {
+            c.err(c.n[x].t, 1228, "A type predicate is only allowed in return type position for functions and methods.")
+        }
+    }
+    for x in std.mem.take(mut c.unique_types) {
+        if c.n[x].a == 0 { c.grammar_error(c.n[x].t, 1335, "'unique symbol' types are not allowed here.") }
+    }
+}
+
+/// Only a string literal type can identify the module in an import type.
+priv fn Checker.import_type_argument(mut c: Checker, token: u64) {
+    if c.kind(token) != "string" || !one_of(c.at(token+1), ") ,") {
+        c.err(token, 1141, "String literal expected.")
+        return
+    }
+    if c.at(token+1) == "," && c.at(token+2) == "{" && one_of(c.at(token+3), "with assert") && c.at(token+4) == ":" && c.at(token+5) == "{" {
+        let _ = c.resolution_attribute(token+6, c.skip_group(token+5), true)
+        let saved = std.mem.replace(mut c.p, token+5)
+        let obj = c.primary()
+        c.p = saved
+        c.import_attributes.insert(token+5, obj)
+        for id in c.n[obj].xs.clone() {
+            let item = c.node(id)
+            if item.kind == .PropertyAssignment && c.n[item.a].kind != .StringLiteral {
+                c.grammar_error(c.n[item.a].t, 2858, "Import attribute values must be string literal expressions.")
+            }
+        }
+    }
+}
+
+/// The first resolution-mode attribute selects a module branch. Values
+/// are validated only when the import is exclusively a type reference.
+pub fn Checker.resolution_attribute(mut c: Checker, start: u64, end: u64, type_only: bool) -> bool {
+    let j = start
+    while j+2 < end && c.at(j+1) == ":" {
+        if unquote(c.at(j)) == "resolution-mode" {
+            if c.kind(j+2) != "string" { return false }
+            if one_of(unquote(c.at(j+2)), "import require") { return true }
+            if type_only { c.grammar_error(j+2, 1453, "`resolution-mode` should be either `require` or `import`.") }
+            return false
+        }
+        if c.at(j+3) != "," { break }
+        j += 4
+    }
+    false
+}
+
+/// A bigint token is an expression in a computed name, but cannot
+/// directly name a property. A quoted string like "1n" remains valid.
+pub fn Checker.reject_bigint_name(mut c: Checker, token: u64) -> bool {
+    if c.kind(token) != "bigint" { return false }
+    c.type_literals.insert(token)
+    c.err(token, 1539, "A 'bigint' literal cannot be used as a property name.")
+    true
+}

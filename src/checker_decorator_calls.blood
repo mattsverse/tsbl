@@ -1,0 +1,465 @@
+namespace tsbl.checker
+
+// What decorators evaluate to: each one is called with a description of its declaration.
+
+@derive(Copy, Eq)
+pub enum DecoratorSite { None, Class, Property, Method, Parameter }
+
+/// The call that the runtime makes for a decorator.
+priv struct DecoratorCall {
+    site: DecoratorSite
+    args: Vec<Prop>
+    /// The fewest arguments that a decorator with fewer parameters still gets.
+    least: u64
+    /// What it can return instead of nothing.
+    replacement: u64
+}
+
+/// How a signature takes the arguments of a call. `param` is the type that argument `failed` does not fit.
+@derive(Copy)
+priv struct Applied { ret: u64, fits: bool = true, failed: u64 = 0, param: u64 = 0 }
+
+pub fn Checker.check_decorators(mut c: Checker, x: u64, sym: u64) {
+    if c.decorators.is_empty() || sym == 0 { return }
+    let n = c.node(x)
+    let name = c.syms[sym].name.clone()
+    let class = c.mk(Ty { kind: .Constructor, name: name.clone(), sym })
+    let outer = c.decorated_class
+    let outer_site = c.decorator_site
+    c.decorated_class = x
+    defer { c.decorated_class = outer; c.decorator_site = outer_site }
+    for d in c.decorators_of(x) {
+        let call = DecoratorCall { site: .Class, args: [argument("target", class)], least: 1, replacement: class }
+        if !c.options.legacy_decorators { call.args.push(argument("context", c.decorator_type("ClassDecoratorContext", [class]))) }
+        c.check_decorator(d, call)
+    }
+    let scope = c.enter_types(0)
+    c.bind_tparams(n.ys, [])
+    let args: Vec<u64> = []
+    for y in n.ys { args.push(c.type_key(y)) }
+    let instance = c.mk(Ty { kind: .Reference, name, xs: move args, sym })
+    // Decorators run outside the class, but can use its private names.
+    c.enclosing_classes.push(sym)
+    for m in n.xs {
+        let q = c.node(m)
+        let owner = if has(q.fl, STATIC) { class } else { instance }
+        let list = c.decorators_of(m)
+        if !list.is_empty() {
+            let call = if c.options.legacy_decorators { c.legacy_member_call(q, owner) } else { c.member_call(q, owner) }
+            for d in list { c.check_decorator(d, call) }
+        }
+        if q.kind != .Method { continue }
+        let index: u64 = 0
+        for p in c.n[q.a].xs.clone() {
+            if c.n[p].s == "this" { continue }
+            let constructor = q.s == "constructor" && !has(q.fl, STATIC)
+            for d in c.decorators_of(p) {
+                let target = argument("target", if constructor { class } else { owner })
+                let key = argument("propertyKey", if constructor { UNDEF } else { c.decorated_key(q) })
+                let position = argument("parameterIndex", c.lit(.NumberLiteral, "$index"))
+                c.check_decorator(d, DecoratorCall { site: .Parameter, args: [target, key, position], least: 3, replacement: VOID })
+            }
+            index += 1
+        }
+    }
+    let _ = c.enclosing_classes.pop() ?? 0
+    c.leave_types(scope)
+}
+
+priv fn argument(name: str, ty: u64) -> Prop { Prop { name: name.clone(), ty } }
+
+/// An instance of a generic type of the decorator library.
+priv fn Checker.decorator_type(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
+    let .Some(sym) = c.sc[0].types.lookup(name) else {
+        if c.options.no_lib && c.options.legacy_decorators && c.quiet == 0 && c.seen.insert("2318:$name") {
+            c.out.push(Diagnostic { start: std.u64.MAX, code: 2318, message: "Cannot find global type '$name'." })
+        }
+        return ANY
+    }
+    if c.n[c.syms[sym].node].ys.len() != args.len() { return ANY }
+    c.mk(Ty { kind: .Reference, name: name.clone(), xs: args.clone(), sym })
+}
+
+/// The name of a member as a type.
+priv fn Checker.decorated_key(mut c: Checker, member: Node) -> u64 {
+    if member.c == 0 { return c.lit(.StringLiteral, member.s) }
+    let key = c.peek(member.c, 0)
+    if c.is_k(key, .StringLiteral) && !c.options.legacy_decorators { return key }
+    if key == ANY || key == SYMB || c.is_k(key, .UniqueSymbol) { key } else { STR }
+}
+
+priv fn Checker.decorated_type(mut c: Checker, member: Node, owner: u64) -> u64 {
+    if member.kind == .Method && !has(member.fl, GET | REST) && !c.options.legacy_decorators { return c.fn_type(member.a) }
+    if c.prop(owner, c.bound_name(member)) is .Some(p) { p.ty } else { ANY }
+}
+
+priv fn Checker.legacy_member_call(mut c: Checker, member: Node, owner: u64) -> DecoratorCall {
+    let args: Vec<Prop> = [argument("target", owner), argument("propertyKey", c.decorated_key(member))]
+    let field = member.kind == .Property
+    if field && !has(member.fl, AUTO_ACCESSOR) { return DecoratorCall { site: .Property, args, least: 2, replacement: VOID } }
+    let descriptor = c.decorator_type("TypedPropertyDescriptor", [c.decorated_type(member, owner)])
+    args.push(argument("descriptor", descriptor))
+    if field { return DecoratorCall { site: .Property, args, least: 3, replacement: VOID } }
+    DecoratorCall { site: .Method, args, least: 2, replacement: descriptor }
+}
+
+priv fn Checker.member_call(mut c: Checker, member: Node, owner: u64) -> DecoratorCall {
+    let value = c.decorated_type(member, owner)
+    let accessor = has(member.fl, AUTO_ACCESSOR)
+    let context = if member.kind == .Property { if accessor { "ClassAccessorDecoratorContext" } else { "ClassFieldDecoratorContext" } }
+        else if has(member.fl, GET) { "ClassGetterDecoratorContext" }
+        else if has(member.fl, REST) { "ClassSetterDecoratorContext" } else { "ClassMethodDecoratorContext" }
+    let described = c.decorator_type(context, [owner, value])
+    if described != ANY {
+        let details: Vec<Prop> = [
+            argument("name", c.decorated_key(member)),
+            argument("private", if member.s.starts_with("#") { TRUE } else { FALSE }),
+            argument("static", if has(member.fl, STATIC) { TRUE } else { FALSE }),
+        ]
+        described = c.mk(Ty { kind: .Object, xs: [described, c.mk(Ty { kind: .Object, ps: move details })] })
+    }
+    let target = value
+    if has(member.fl, GET) { target = c.mk(Ty { kind: .Function, ret: value }) }
+    if has(member.fl, REST) { target = c.mk(Ty { kind: .Function, ps: [argument("value", value)], ret: VOID }) }
+    let replacement = target
+    if member.kind == .Property {
+        target = if accessor { c.decorator_type("ClassAccessorDecoratorTarget", [owner, value]) } else { UNDEF }
+        replacement = if accessor { c.decorator_type("ClassAccessorDecoratorResult", [owner, value]) }
+            else { c.mk(Ty { kind: .Function, this_ty: owner, ps: [argument("value", value)], ret: value }) }
+    }
+    let site: DecoratorSite = if member.kind == .Property { .Property } else { .Method }
+    DecoratorCall { site, args: [argument("target", target), argument("context", described)], least: 1, replacement }
+}
+
+priv fn Checker.check_decorator(mut c: Checker, d: u64, call: DecoratorCall) {
+    let n = c.node(d)
+    c.decorator_site = call.site
+    c.decorator_grammar(n.a)
+    c.early_names(n.a, call.site, false)
+    let expected = c.union([VOID, call.replacement])
+    let value = c.ex(n.a, c.mk(Ty { kind: .Function, ps: call.args.clone(), ret: expected }))
+    let expression = c.n[n.a].t
+    let .Some(signatures) = c.decorator_signatures(value) else { return }
+    if signatures.is_empty() {
+        let bad = c.parts(value).find({ part => c.decorator_signatures(part) == .Some([]) }) ?? value
+        let none = "Type '${c.apparent_name(bad)}' has no call signatures."
+        let why = if bad == value { none } else { "Not all constituents of type '${c.show(value)}' are callable.\n    $none" }
+        c.unresolved(call.site, expression, "This expression is not callable.\n  $why")
+        return
+    }
+    if c.n[n.a].kind != .Parenthesized && signatures.all({ s => c.uncalled(c.ty[s], call) }) {
+        let text = c.source_of(n.a)
+        c.err(n.t, 1329, "'$text' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@$text()'?")
+        return
+    }
+    let candidates = signatures.filter { s => c.takes(c.ty[s], call) }
+    let last = Applied { ret: ANY }
+    if candidates.is_empty() {
+        c.wrong_arity(n, signatures, call)
+        // The only signature still says what the decorator returns.
+        if signatures.len() == 1 { last.ret = c.apply_decorator(signatures[0], call).ret }
+    }
+    for s in candidates {
+        last = c.apply_decorator(s, call)
+        if last.fits { break }
+    }
+    if !last.fits {
+        let why = c.argument_problem(call.args[last.failed].ty, last.param)
+        if candidates.len() > 1 { why = "No overload matches this call.\n  The last overload gave the following error.\n    ${why.replace("\n", "\n    ")}" }
+        c.unresolved(call.site, expression, why)
+    }
+    if c.decorator_fits(last.ret, expected) { return }
+    let returned = c.show(last.ret)
+    let detail = ""
+    if c.is_k(last.ret, .Union) {
+        let part = c.parts(last.ret).find({ part => !c.decorator_fits(part, expected) }) ?? last.ret
+        detail = "\n  Type '${c.show(part)}' is not assignable to type '${c.show(expected)}'."
+    } else if c.is_k(last.ret, .Function) && c.is_k(call.replacement, .Function) {
+        detail = "\n  Type '$returned' is not assignable to type '${c.show(call.replacement)}'.${c.relation_detail(last.ret, call.replacement, "    ")}"
+    }
+    if call.site == .Parameter || call.site == .Property && c.options.legacy_decorators {
+        c.err(expression, 1271, "Decorator function return type is '$returned' but is expected to be 'void' or 'any'.$detail")
+    } else { c.err(expression, 1270, "Decorator function return type '$returned' is not assignable to type '${c.show(expected)}'.$detail") }
+}
+
+priv fn Checker.unresolved(mut c: Checker, site: DecoratorSite, token: u64, why: str) {
+    let kind = match site { .Class => "class", .Parameter => "parameter", .Property => "property", _ => "method" }
+    let code: u64 = match site { .Class => 1238, .Parameter => 1239, .Property => 1240, _ => 1241 }
+    c.err(token, code, "Unable to resolve signature of $kind decorator when called as an expression.\n  ${why.replace("\n", "\n  ")}")
+}
+
+/// Everything but a parenthesized expression has to be a name, its members and at most one call.
+priv fn Checker.decorator_grammar(mut c: Checker, x: u64) {
+    let i = x
+    let callable = true
+    let valid = loop {
+        let n = c.node(i)
+        match n.kind {
+            .Parenthesized => break i == x,
+            .Identifier => break true,
+            .NonNull | .Instantiation => {}
+            .Call => {
+                let tagged = !n.xs.is_empty() && c.n[n.xs[0]].kind == .TemplateStrings
+                if !callable || tagged || has(n.fl, OPT) { break false }
+                callable = false
+            }
+            .PropertyAccess => {
+                if has(n.fl, OPT) { break false }
+                callable = false
+            }
+            _ => break false,
+        }
+        i = n.a
+    }
+    if !valid { c.err(c.n[x].t, 1497, "Expression must be enclosed in parentheses to be used as a decorator.") }
+}
+
+/// Reports names that a decorator uses while it is evaluated, before their declaration has run.
+/// Functions defer that unless they are called on the spot.
+priv fn Checker.early_names(mut c: Checker, x: u64, site: DecoratorSite, called: bool) {
+    let n = c.node(x)
+    if n.kind == .Function && !called { return }
+    if n.kind == .Identifier && !c.options.legacy_decorators {
+        let id = c.find_val(n.s)
+        if id != 0 && c.syms[id].kind == .Class && c.syms[id].node == c.decorated_class {
+            c.err(n.t, 2449, "Class '${n.s}' used before its declaration.")
+        }
+    }
+    if n.kind == .PropertyAccess && site == .Property && c.n[n.a].kind == .Identifier {
+        let id = c.find_val(c.n[n.a].s)
+        if id != 0 && c.syms[id].kind == .Enum && c.syms[id].pos > n.t && (c.file_end == 0 || c.syms[id].pos < c.file_end) {
+            c.err(n.c, 2729, "Property '${n.s}' is used before its initialization.")
+        }
+    }
+    let callee = if n.kind == .Call { n.a } else { 0 }
+    for y in c.children(x) { c.early_names(y, site, y == callee && callee != 0 || called && n.kind == .Parenthesized) }
+}
+
+/// Whether reading the variable `declaration` before it is initialized is an error of its own.
+pub fn Checker.needs_value(mut c: Checker, declaration: Node) -> bool {
+    if declaration.a == 0 && (c.n[declaration.b].kind is .Function | .Class) { return true }
+    let ty = if declaration.a != 0 { c.resolve(declaration.a) } else if declaration.b != 0 { c.peek(declaration.b, 0) } else { ANY }
+    ty != ANY && !c.ok(UNDEF, ty)
+}
+
+/// The signatures of a decorator, or nothing if its type is not known well enough to tell.
+priv fn Checker.decorator_signatures(mut c: Checker, ty: u64) -> Option<Vec<u64>> {
+    if ty == ANY || ty == NEVER { return .None }
+    let y = c.t(ty)
+    if y.kind == .Function { return .Some([ty]) }
+    if y.kind == .Overloads { return .Some(y.xs) }
+    if y.kind == .TypeParameter {
+        let .Some(bound) = c.bounds.lookup(y.sym) else { return .None }
+        return c.decorator_signatures(bound)
+    }
+    if y.kind == .Object && !y.xs.is_empty() {
+        let all: Vec<u64> = []
+        for part in y.xs {
+            let .Some(some) = c.decorator_signatures(part) else { return .None }
+            for s in some { all.push(s) }
+        }
+        return .Some(all)
+    }
+    if y.kind is .Object | .Reference {
+        let members = c.members_of(ty)
+        if members.any({ p => p.name == "?" }) { return .None }
+        if members.find({ p => p.name == "()" }) is .Some(p) { return c.decorator_signatures(p.ty) }
+        return .Some([])
+    }
+    if y.kind == .Union {
+        // A union needs one call that suits every part, which is not worked out here.
+        return if y.xs.any({ part => c.decorator_signatures(part) == .Some([]) }) { .Some([]) } else { .None }
+    }
+    if y.kind is .Constructor | .EnumObject | .StringLiteral | .NumberLiteral | .Array | .Tuple | .Enum | .EnumLiteral { return .Some([]) }
+    if y.kind == .Primitive { return .Some([]) }
+    .None
+}
+
+priv fn required_count(s: Ty) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.ps.len() { if !has(s.ps[i].fl, OPT | REST) { count = i + 1 } }
+    count
+}
+
+priv fn has_rest(s: Ty) -> bool { s.ps.any({ p => has(p.fl, REST) }) }
+
+/// How many arguments a decorator with signature `s` gets.
+priv fn argument_count(s: Ty, call: DecoratorCall) -> u64 { std.num.clamp(s.ps.len(), call.least, call.args.len()) }
+
+priv fn Checker.uncalled(c: Checker, s: Ty, call: DecoratorCall) -> bool {
+    required_count(s) == 0 && !has_rest(s) && s.ps.len() < argument_count(s, call)
+}
+
+priv fn Checker.takes(c: Checker, s: Ty, call: DecoratorCall) -> bool {
+    let count = argument_count(s, call)
+    count >= required_count(s) && (has_rest(s) || count <= s.ps.len())
+}
+
+priv fn Checker.wrong_arity(mut c: Checker, decorator: Node, signatures: Vec<u64>, call: DecoratorCall) {
+    let got = call.args.len()
+    let min = std.u64.MAX
+    let max: u64 = 0
+    let below: u64 = 0
+    let above = std.u64.MAX
+    let rest = false
+    for id in signatures {
+        let s = c.t(id)
+        let required = required_count(s)
+        min = std.num.min(min, required)
+        max = std.num.max(max, s.ps.len())
+        if required < got { below = std.num.max(below, required) }
+        if got < s.ps.len() { above = std.num.min(above, s.ps.len()) }
+        rest = rest || has_rest(s)
+    }
+    let why = if min < got && got < max { "No overload expects $got arguments, but overloads do exist that expect either $below or $above arguments." } else {
+        let range = if rest { "at least $min" } else if min < max { "$min-$max" } else { "$min" }
+        "The runtime will invoke the decorator with $got arguments, but the decorator expects $range."
+    }
+    c.unresolved(call.site, if got > max { c.n[decorator.a].t } else { decorator.t }, why)
+}
+
+/// The type of argument `i` that `s` accepts.
+priv fn Checker.decorator_parameter(mut c: Checker, s: Ty, i: u64) -> u64 {
+    let last = s.ps.len() - 1
+    let p = s.ps[std.num.min(i, last)]
+    if !has(p.fl, REST) { return if has(p.fl, OPT) { c.union([p.ty, UNDEF]) } else { p.ty } }
+    if c.is_k(p.ty, .Array) { return c.ty[p.ty].xs[0] }
+    if c.is_k(p.ty, .Tuple) && i - last < c.ty[p.ty].xs.len() { return c.tuple_item(p.ty, i - last) }
+    ANY
+}
+
+priv fn Checker.apply_decorator(mut c: Checker, signature: u64, call: DecoratorCall) -> Applied {
+    let s = c.t(signature)
+    let count = if has_rest(s) { argument_count(s, call) } else { std.num.min(argument_count(s, call), s.ps.len()) }
+    let bindings: Map<u64, u64> = Map.new()
+    if !s.xs.is_empty() {
+        for i in 0..count { c.infer_decorated(c.decorator_parameter(s, i), call.args[i].ty, mut bindings) }
+        for y in s.xs {
+            let key = c.type_key(y)
+            let bound = c.subst(c.bounds.lookup(y) ?? UNKNOWN, bindings, false)
+            let found = bindings.lookup(key) ?? c.defaults.lookup(y) ?? bound
+            bindings.insert(key, if c.decorator_fits(found, bound) { found } else { bound })
+        }
+    }
+    let ret = c.subst(s.ret, bindings, false)
+    for i in 0..count {
+        let param = c.subst(c.decorator_parameter(s, i), bindings, false)
+        if !c.decorator_fits(call.args[i].ty, param) { return Applied { ret, fits: false, failed: i, param } }
+    }
+    Applied { ret }
+}
+
+/// Infers from the parameters of functions too. The types of a decorated method are often spelled out
+/// as `(this: This, ...args: Args) => Return`.
+priv fn Checker.infer_decorated(mut c: Checker, p: u64, a: u64, mut m: Map<u64, u64>) {
+    let x = c.t(p)
+    let y = c.t(a)
+    if x.kind == .Reference && y.kind == .Object {
+        for part in y.xs { if c.is_k(part, .Reference) && c.ty[part].sym == x.sym { c.infer_decorated(p, part, mut m) } }
+        return
+    }
+    if x.kind == .Reference && y.kind == .Reference && x.sym == y.sym {
+        for i in 0..std.num.min(x.xs.len(), y.xs.len()) { c.infer_decorated(x.xs[i], y.xs[i], mut m) }
+        return
+    }
+    if x.kind == .Reference && (y.kind is .Reference | .Constructor) && c.depth < 12 {
+        c.deepen()
+        defer { c.depth -= 1 }
+        for q in c.members_of(p) {
+            if one_of(q.name, "() new [] ?") { continue }
+            if c.prop(a, q.name) is .Some(found) { c.infer_decorated(q.ty, found.ty, mut m) }
+        }
+        return
+    }
+    if x.kind != .Function || y.kind != .Function { c.infer(p, a, mut m, 0); return }
+    if x.this_ty != 0 && y.this_ty != 0 { c.infer_decorated(x.this_ty, y.this_ty, mut m) }
+    for i in 0..x.ps.len() {
+        let q = x.ps[i]
+        if has(q.fl, REST) {
+            if c.is_k(q.ty, .TypeParameter) && !m.contains(q.ty) { m.insert(q.ty, c.rest_tuple(y, i)) }
+            break
+        }
+        if i >= y.ps.len() || has(y.ps[i].fl, REST) { break }
+        c.infer_decorated(q.ty, y.ps[i].ty, mut m)
+    }
+    c.infer_decorated(x.ret, y.ret, mut m)
+}
+
+/// The parameters of `s` from `first` on, as a tuple.
+priv fn Checker.rest_tuple(mut c: Checker, s: Ty, first: u64) -> u64 {
+    let items: Vec<u64> = []
+    let optional: u64 = 0
+    let tail: u64 = 0
+    for i in first..s.ps.len() {
+        let p = s.ps[i]
+        if has(p.fl, REST) {
+            if items.is_empty() { return p.ty }
+            tail = c.element_type(p.ty) ?? ANY
+            break
+        }
+        items.push(p.ty)
+        if has(p.fl, OPT) { optional += 1 }
+    }
+    c.mk(Ty { kind: .Tuple, xs: move items, tuple_optional: optional, tuple_rest: tail })
+}
+
+/// Assignability that also rejects what `ok` leaves open: values that are not functions, and values
+/// that share nothing with a type whose members are all optional.
+priv fn Checker.decorator_fits(mut c: Checker, s: u64, t: u64) -> bool {
+    if s == t || s == ANY || t == ANY { return true }
+    if c.is_k(s, .Union) { return c.parts(s).all({ part => c.decorator_fits(part, t) }) }
+    if c.is_k(t, .Union) { return c.parts(t).any({ part => c.decorator_fits(s, part) }) }
+    let structural = c.ty[s].kind is .Object | .Reference
+    if c.is_k(t, .Library) && c.ty[t].name == "Function" && structural { return c.has_signature(s, "()") || c.has_signature(s, "new") }
+    if c.is_k(t, .Constructor) && c.is_k(s, .Library) { return false }
+    let value = (c.ty[s].kind is .StringLiteral | .NumberLiteral) || c.is_k(s, .Library) && c.ty[s].name == "Function" || s >= NUM && s <= FALSE && s != OBJECT
+    if (c.ty[t].kind is .Object | .Reference) && (structural || value || (c.ty[s].kind is .Function | .Constructor | .Overloads)) {
+        let want = c.members_of(t)
+        let have = c.members_of(s)
+        let weak = !want.is_empty() && want.all({ p => has(p.fl, OPT) && p.name != "[]" })
+        if weak && !(structural && have.is_empty()) && !have.any({ p => p.name == "?" || want.any({ q => q.name == p.name }) }) { return false }
+    }
+    c.ok(s, t)
+}
+
+priv fn Checker.has_signature(mut c: Checker, ty: u64, name: str) -> bool {
+    c.members_of(ty).any({ p => p.name == name || p.name == "?" })
+}
+
+priv fn Checker.argument_problem(mut c: Checker, s: u64, t: u64) -> str {
+    if c.is_k(t, .Library) && c.ty[t].name == "Function" && (c.ty[s].kind is .Object | .Reference) {
+        let missing: Vec<str> = []
+        for name in "apply call bind prototype length arguments caller name [Symbol.hasInstance]".split(" ") {
+            if c.prop(s, name) is .None { missing.push(name.clone()) }
+        }
+        return missing_message(missing, c.show(s), "Function")
+    }
+    c.explain(s, t, true).message
+}
+
+/// The text of an expression. Tokens do not keep what is between them, so comments become spaces.
+priv fn Checker.source_of(c: Checker, x: u64) -> str {
+    let text = ""
+    for i in c.n[x].t..c.n[x].e {
+        if i > c.n[x].t { for _ in c.tok[i - 1].end..c.tok[i].start { text.push(" ") } }
+        text.push(c.at(i))
+    }
+    text
+}
+
+/// Collects the runtime helpers that the code emitted for decorator `d` needs.
+pub fn Checker.decorator_helpers(c: Checker, d: Node, mut uses: Vec<HelperUse>) {
+    let names = if c.options.legacy_decorators { "__decorate" } else if c.options.target < 9999 { "__esDecorate __runInitializers" } else { return }
+    for name in names.split(" ") { uses.push(HelperUse { name: name.clone(), token: d.t }) }
+}
+
+/// Whether `x` is a name that is `any` by declaration, and not a value the checker could not infer.
+pub fn Checker.declared_any(c: Checker, x: u64) -> bool {
+    // The prototype of a function is `any`.
+    if c.n[x].kind == .PropertyAccess && c.n[x].s == "prototype" { return true }
+    if c.n[x].kind != .Identifier { return false }
+    let id = c.find_val(c.n[x].s)
+    if id == 0 { return true }
+    let declaration = c.n[c.syms[id].node]
+    declaration.kind != .Variable || declaration.b == 0 || declaration.a != 0
+}

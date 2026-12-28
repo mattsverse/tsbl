@@ -1,0 +1,365 @@
+/// `using` and `await using` for targets before ESNext, ported from upstream's `estransforms/using.go`. It's the first
+/// pass of `Tx.downlevel`: a block with such a declaration becomes a `try` whose `finally` disposes the resources.
+namespace tsbl.emit
+
+/// These take the highest bits, away from the low ones where other helpers get added.
+const H_ADD_RESOURCE: u32 = 0x40000000
+const H_DISPOSE: u32 = 0x80000000
+
+@derive(Copy, Eq)
+enum Disposal { None, Sync, Async }
+
+/// What a file with a `using` at its top level declares outside of the `try`.
+struct TopLevel {
+    /// Declarations that stay outside.
+    out: Vec<u32> = []
+    /// `export { a }`, by the name of the variable.
+    specs: Map<str, u32>
+    order: Vec<str> = []
+    /// The variables of `export let`.
+    vars: Vec<u32> = []
+    /// The variables behind `export default` and `export =`, or "".
+    default: str = ""
+    equals: str = ""
+}
+
+fn Tx.rewrite_using(mut x: Tx, mut s: Down, l: u32) {
+    let found: Map<u32, bool> = Map.new()
+    let kind = x.list_disposal(l)
+    if kind != .None { x.using_file(mut s, mut found, l, kind) } else { x.using_list(mut s, mut found, 0, l) }
+}
+fn Tx.disposal(x: Tx, list: u32) -> Disposal {
+    if x.t.kind(list) != .VarDeclList { return .None }
+    match x.t.at(list).op { .KwUsing => .Sync, .KwAwait => .Async, _ => .None }
+}
+fn Tx.statement_disposal(x: Tx, n: u32) -> Disposal { if x.t.kind(n) == .VariableStmt { x.disposal(x.t.at(n).a) } else { .None } }
+/// How a block has to wait for its resources. One `await using` is enough for all of them.
+fn Tx.list_disposal(x: Tx, l: u32) -> Disposal {
+    let r: Disposal = .None
+    for n in x.t.items(l) {
+        let kind = x.statement_disposal(n)
+        if kind == .Async { return kind }
+        if kind == .Sync { r = kind }
+    }
+    r
+}
+
+// Visiting
+
+fn Tx.contains_using(x: Tx, mut found: Map<u32, bool>, n: u32) -> bool {
+    if found.lookup(n) is .Some(known) { return known }
+    let r = x.disposal(n) != .None
+    if !r && x.t.kind(n) != .NotEmitted { for p in x.parts(n) { if x.contains_using(mut found, x.part_at(n, p)) { r = true; break } } }
+    found.insert(n, r)
+    r
+}
+fn Tx.using_list(mut x: Tx, mut s: Down, mut found: Map<u32, bool>, n: u32, l: u32) {
+    for p in x.list_parts(l) {
+        let new = x.using_node(mut s, mut found, x.part_at(n, p))
+        x.put_part(n, p, new)
+    }
+}
+/// Visits `n`, and returns what replaces it.
+fn Tx.using_node(mut x: Tx, mut s: Down, mut found: Map<u32, bool>, n: u32) -> u32 {
+    if n == 0 || !x.contains_using(mut found, n) { return n }
+    match x.t.kind(n) {
+        .Block => {
+            let kind = x.list_disposal(x.t.at(n).list)
+            if kind != .None { x.using_block(mut s, mut found, n, kind); return n }
+        }
+        .For => if x.disposal(x.t.at(n).a) != .None { return x.using_for(mut s, mut found, n) },
+        .ForOf => if x.disposal(x.t.at(n).a) != .None { x.using_each(mut s, n) },
+        _ => {}
+    }
+    for p in x.parts(n) {
+        let new = x.using_node(mut s, mut found, x.part_at(n, p))
+        x.put_part(n, p, new)
+    }
+    n
+}
+fn Tx.using_block(mut x: Tx, mut s: Down, mut found: Map<u32, bool>, n: u32, kind: Disposal) {
+    let l = x.t.at(n).list
+    let old = x.t.items(l).to_vec()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < old.len() && x.is_directive(old[i]) { out.push(old[i]); i += 1 }
+    let env = mint_numbered(mut s, "env", false)
+    let body: Vec<u32> = []
+    while i < old.len() { x.using_statement(mut s, mut found, old[i], env, mut body); i += 1 }
+    x.disposing_try(mut s, env, move body, kind == .Async, mut out)
+    x.set_items(l, move out)
+    x.t.flag(n, UPDATED)
+}
+/// `for (using a = b; c; d) { }` becomes `{ using a = b; for (; c; d) { } }`, which then gets its `try`.
+fn Tx.using_for(mut x: Tx, mut s: Down, mut found: Map<u32, bool>, n: u32) -> u32 {
+    let kind = x.disposal(x.t.at(n).a)
+    let first = x.make(Node { kind: .VariableStmt, a: x.t.at(n).a }, 0)
+    x.t.nodes[n.to_u64()].a = 0
+    x.t.flag(n, UPDATED)
+    let block = x.block_of([first, n], 0)
+    x.using_block(mut s, mut found, block, kind)
+    block
+}
+/// `for (using a of b) { }` becomes `for (const a_1 of b) { using a = a_1; }`.
+fn Tx.using_each(mut x: Tx, mut s: Down, n: u32) {
+    let i = n.to_u64()
+    let head = x.t.at(n).a
+    let op = x.t.at(head).op
+    let given = x.t.items(x.t.at(head).list).to_vec()
+    let v = if given.is_empty() { let a = x.placeholder(mut s); x.make(Node { kind: .VarDecl, a }, 0) } else { given[0] }
+    let name = x.name_after(mut s, x.t.at(v).a, false)
+    let value = x.ident(name)
+    x.t.nodes[v.to_u64()].c = value
+    x.t.flag(v, UPDATED)
+    let first = x.var_stmt([v], op, 0)
+    let list = x.make_list([x.var_named(name, 0)])
+    let each = x.make(Node { kind: .VarDeclList, op: .KwConst, list }, 0)
+    x.t.nodes[i].a = each
+    let body = x.t.at(n).c
+    if x.t.kind(body) == .Block {
+        let statements = x.make_list(prepend(first, x.t.items(x.t.at(body).list).to_vec()))
+        x.t.nodes[body.to_u64()].list = statements
+        x.t.flag(body, UPDATED)
+    } else {
+        body = x.block_of([first, body], MULTILINE)
+        x.t.nodes[i].c = body
+    }
+    x.t.flag(n, UPDATED)
+}
+
+// Resources
+
+/// Visits a statement of a block that has resources in the variable `env`.
+fn Tx.using_statement(mut x: Tx, mut s: Down, mut found: Map<u32, bool>, n: u32, env: str, mut out: Vec<u32>) {
+    let kind = x.statement_disposal(n)
+    if kind == .None { out.push(x.using_node(mut s, mut found, n)); return }
+    let list = x.t.at(n).a
+    let vars = x.t.items(x.t.at(list).list).to_vec()
+    // Patterns are an error here, and such a statement stays.
+    let names: u64 = 0
+    while names < vars.len() && x.t.kind(x.t.at(vars[names]).a) == .Identifier { names += 1 }
+    if vars.is_empty() || names < vars.len() {
+        // Upstream asks for the helper before it finds the pattern.
+        if names > 0 { x.t.need(H_ADD_RESOURCE); let _ = x.helper_ref("__addDisposableResource") }
+        out.push(x.using_node(mut s, mut found, n))
+        return
+    }
+    for v in vars {
+        let old = x.t.at(v).c
+        if old != 0 { let named = x.name_value(mut s, old, name_of(x.t, x.t.at(v).a)); x.t.nodes[v.to_u64()].c = named }
+        let value = if old == 0 { x.nothing() } else { x.using_node(mut s, mut found, x.t.at(v).c) }
+        let holder = x.ident(env)
+        let waits = x.flag_value(kind == .Async)
+        let call = x.helper(H_ADD_RESOURCE, "__addDisposableResource", [holder, value, waits])
+        x.t.nodes[v.to_u64()].c = call
+        x.t.flag(v, UPDATED)
+    }
+    x.t.nodes[list.to_u64()].op = .KwConst
+    x.t.flag(list, UPDATED)
+    x.t.nodes[n.to_u64()].mods = 0
+    x.t.flag(n, UPDATED)
+    out.push(n)
+}
+/// Gives an anonymous function or class the name that it had from its place, which it's about to leave.
+fn Tx.name_value(mut x: Tx, mut s: Down, value: u32, name: str) -> u32 {
+    let inner = x.skip_outer(value)
+    if !(x.t.kind(inner) is .FunctionExpr | .ArrowFn | .ClassExpr) || (x.t.kind(inner) != .ArrowFn && x.t.at(inner).a != 0) { return value }
+    let text = x.text(name)
+    if x.t.kind(inner) == .ClassExpr { x.insert_name(mut s, inner, text, name); return value }
+    let call = x.helper(H_SET_NAME, "__setFunctionName", [inner, text])
+    x.rewrap(value, call)
+}
+/// Adds to `out` the variable `env`, and the `try` around `body` that disposes what's in it.
+fn Tx.disposing_try(mut x: Tx, mut s: Down, env: str, move body: Vec<u32>, waits: bool, mut out: Vec<u32>) {
+    let empty = x.make_list([])
+    let stack = x.make(Node { kind: .ArrayLit, list: empty }, 0)
+    let nothing = x.nothing()
+    let no = x.flag_value(false)
+    let record = x.object([x.prop("stack", stack), x.prop("error", nothing), x.prop("hasError", no)])
+    out.push(x.var_stmt([x.var_named(env, record)], .KwConst, 0))
+
+    let a = x.block_of(move body, MULTILINE)
+    let error = mint_numbered(mut s, "e", false)
+    let caught = x.ident(error)
+    let keep = x.binary(x.member_of(env, "error"), .Eq, caught, 0)
+    let yes = x.flag_value(true)
+    let mark = x.binary(x.member_of(env, "hasError"), .Eq, yes, 0)
+    let handler = x.block_of([x.expr_stmt(keep, 0), x.expr_stmt(mark, 0)], MULTILINE)
+    let b = x.make(Node { kind: .CatchClause, a: x.var_named(error, 0), b: handler }, 0)
+
+    let result = if waits { mint_numbered(mut s, "result", false) } else { "" }
+    let holder = x.ident(env)
+    let dispose = x.helper(H_DISPOSE, "__disposeResources", [holder])
+    let last: Vec<u32> = []
+    if waits {
+        last.push(x.var_stmt([x.var_named(result, dispose)], .KwConst, 0))
+        let check = x.ident(result)
+        let value = x.ident(result)
+        let wait = x.make(Node { kind: .Await, a: value }, 0)
+        let then = x.expr_stmt(wait, 0)
+        last.push(x.make(Node { kind: .If, a: check, b: then }, 0))
+    } else { last.push(x.expr_stmt(dispose, 0)) }
+    let c = x.block_of(move last, MULTILINE)
+    out.push(x.make(Node { kind: .Try, a, b, c }, 0))
+}
+
+// The top level
+
+/// Imports, exports and functions can't go into a `try`, and code outside can read the variables. So these stay
+/// outside, and only the assignments go in.
+fn Tx.using_file(mut x: Tx, mut s: Down, mut found: Map<u32, bool>, l: u32, kind: Disposal) {
+    let top = TopLevel { specs: Map.new() }
+    let old = x.t.items(l).to_vec()
+    let i: u64 = 0
+    while x.statement_disposal(old[i]) == .None { top.out.push(x.using_node(mut s, mut found, old[i])); i += 1 }
+    let env = mint_numbered(mut s, "env", false)
+    let body: Vec<u32> = []
+    while i < old.len() {
+        let visited: Vec<u32> = []
+        x.using_statement(mut s, mut found, old[i], env, mut visited)
+        for n in visited { x.hoist(mut s, mut top, n, mut body) }
+        i += 1
+    }
+    let TopLevel { out, specs, order, vars, equals, .. } = move top
+    if !order.is_empty() {
+        let items: Vec<u32> = []
+        for name in order { items.push(specs.lookup(name) ?? 0) }
+        let list = x.make_list(move items)
+        let a = x.make(Node { kind: .NamedExports, list }, 0)
+        out.push(x.make(Node { kind: .ExportDecl, a }, 0))
+    }
+    if !s.vars.is_empty() { let own = std.mem.replace(mut s.vars, []); out.push(x.temps_stmt(own)) }
+    if !vars.is_empty() {
+        let n = x.var_stmt(move vars, .KwLet, 0)
+        let word = x.make(Node { kind: .KwExport }, 0)
+        let mods = x.make_list([word])
+        x.t.nodes[n.to_u64()].mods = mods
+        out.push(n)
+    }
+    x.disposing_try(mut s, env, move body, kind == .Async, mut out)
+    if !equals.is_empty() { let a = x.ident(equals); out.push(x.make(Node { kind: .ExportAssign, a, flags: EXPORT_EQUALS }, 0)) }
+    x.set_items(l, move out)
+    // Upstream makes a list without a place, which loses the comments at the end of the file.
+    x.t.lists[l.to_u64()].pos = -1
+    x.t.lists[l.to_u64()].end = -1
+}
+/// Takes the statement `n` apart: what has to be outside goes to `top`, and the rest to `body`.
+fn Tx.hoist(mut x: Tx, mut s: Down, mut top: TopLevel, n: u32, mut body: Vec<u32>) {
+    match x.t.kind(n) {
+        .ImportDecl | .ImportEquals | .ExportDecl | .FunctionDecl => top.out.push(n),
+        .ExportAssign => {
+            let a = x.t.at(n).a
+            let equals = x.t.has(n, EXPORT_EQUALS)
+            // Only the first one counts, and more are an error.
+            if !(if equals { top.equals.is_empty() } else { top.default.is_empty() }) { body.push(n); return }
+            let name = mint_unique(mut s, "_default", "")
+            if equals { x.declare_var(mut s, name); top.equals = name.clone() } else { x.hoist_default(mut s, mut top, name) }
+            let e = x.binary(x.default_target(name), .Eq, a, 0)
+            body.push(x.expr_stmt(e, 0))
+        }
+        .ClassDecl => x.hoist_class(mut s, mut top, n, mut body),
+        .VariableStmt => x.hoist_variables(mut s, mut top, n, mut body),
+        _ => body.push(n),
+    }
+}
+/// The variable behind `export default`, whose symbol lets the module transform find its export.
+fn Tx.default_target(mut x: Tx, name: str) -> u32 {
+    let id = x.ident(name)
+    let symbol = x.scopes[0].names.lookup(name) ?? 0
+    if symbol != 0 { x.refs.insert(id, symbol) }
+    id
+}
+fn Tx.hoist_default(mut x: Tx, mut s: Down, mut top: TopLevel, name: str) {
+    top.default = name.clone()
+    x.syms.push(Symbol { name: name.clone(), flags: S_VALUE, decl: 0, members: Map.new() })
+    x.out.resource_default = (x.syms.len() - 1).to_u32()
+    x.scopes[0].names.insert(name.clone(), x.out.resource_default)
+    x.declare_var(mut s, name)
+    let a = x.ident("default")
+    let b = x.ident(name)
+    top.export_as(name, x.make(Node { kind: .ExportSpecifier, a, b }, 0))
+}
+fn TopLevel.export_as(mut top: TopLevel, name: str, spec: u32) {
+    if !top.specs.contains(name) { top.order.push(name.clone()) }
+    top.specs.insert(name.clone(), spec)
+}
+/// How a declaration that moves out of the `try` is exported.
+@derive(Copy)
+enum Export {
+    No
+    /// `export var a;`
+    Declared
+    /// `export { a };`
+    Listed
+}
+/// Declares a variable outside of the `try`, for the declared name `id`.
+fn Tx.hoist_name(mut x: Tx, mut s: Down, mut top: TopLevel, id: u32, export: Export) {
+    let copy = x.t.add(x.t.nodes[id.to_u64()].clone())
+    if export is .Declared {
+        // Not a generated node: the module transform takes those for the variable of an enum or namespace.
+        top.vars.push(x.t.add(Node { kind: .VarDecl, a: copy, flags: FRESH | UPDATED }))
+        return
+    }
+    if export is .Listed {
+        let a = x.ident(name_of(x.t, id))
+        x.place_declared(a, id)
+        top.export_as(name_of(x.t, id), x.make(Node { kind: .ExportSpecifier, a }, 0))
+    }
+    s.vars.push(copy)
+}
+/// Says which symbol a declared name stands for, now that it's assigned to.
+fn Tx.refer(mut x: Tx, id: u32) {
+    let symbol = x.lookup(name_of(x.t, id), 0, false).sym
+    if symbol != 0 { x.refs.insert(id, symbol) }
+}
+/// `class A { }` becomes `A = class A { };`.
+fn Tx.hoist_class(mut x: Tx, mut s: Down, mut top: TopLevel, n: u32, mut body: Vec<u32>) {
+    let a = x.t.at(n).a
+    if a == 0 && !top.default.is_empty() { body.push(n); return }
+    let exported = x.t.modified(n, .KwExport)
+    let default = x.t.modified(n, .KwDefault)
+    if x.t.at(n).mods != 0 { x.unexport(n, true) }
+    x.t.nodes[n.to_u64()].kind = .ClassExpr
+    let _ = s.decorators.declared.insert(n)
+    x.t.flag(n, UPDATED)
+    let e = n
+    if a != 0 {
+        x.hoist_name(mut s, mut top, a, if exported && !default { Export.Listed } else { Export.No })
+        let target = x.ident(name_of(x.t, a))
+        x.refer(target)
+        // It isn't exported anymore, so its name has a place in CommonJS code too.
+        x.place_like(a, a)
+        e = x.binary(target, .Eq, e, n)
+        x.place_like(e, n)
+    }
+    if default && top.default.is_empty() {
+        let name = mint_unique(mut s, "_default", "")
+        x.hoist_default(mut s, mut top, name)
+        if a == 0 { e = x.name_value(mut s, e, "default") }
+        e = x.binary(x.default_target(name), .Eq, e, 0)
+    }
+    body.push(x.expr_stmt(e, 0))
+}
+/// `let a = b, c;` becomes `a = b;`.
+fn Tx.hoist_variables(mut x: Tx, mut s: Down, mut top: TopLevel, n: u32, mut body: Vec<u32>) {
+    let exported = x.t.modified(n, .KwExport)
+    let parts: Vec<u32> = []
+    for v in x.t.items(x.t.at(x.t.at(n).a).list).to_vec() {
+        let (a, c) = (x.t.at(v).a, x.t.at(v).c)
+        for id in x.names_in_pattern(a) {
+            let export = if !exported { Export.No } else if x.t.has(id, GENERATED) { Export.Listed } else { Export.Declared }
+            x.hoist_name(mut s, mut top, id, export)
+            x.refer(id)
+        }
+        if c == 0 { continue }
+        let e = x.binary(x.assignment_target(a), .Eq, c, v)
+        x.place_like(e, v)
+        parts.push(e)
+    }
+    if parts.is_empty() { return }
+    let e = x.inline(parts)
+    let made = x.expr_stmt(e, n)
+    // The variable of a class with decorators already has a place.
+    if x.out.places.lookup(n) is .Some(place) { x.place(made, place.pos, place.end) } else { x.place_like(made, n) }
+    body.push(made)
+}

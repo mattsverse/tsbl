@@ -1,0 +1,350 @@
+/// Runs content mappers. Each one is a child process that answers JSON-RPC requests on its standard
+/// streams. Ported from `internal/contentmapper/hostimpl.go`, and from `internal/compiler/fileloader.go`
+/// for how failures are counted.
+namespace tsbl.mappers
+
+const INITIALIZE_SECONDS: u64 = 5
+/// How often a mapper can fail before the compiler gives up on it.
+const FAILURES: u64 = 5
+
+/// A diagnostic of the program that a mapper caused. `start` counts in the configuration file.
+pub struct Notice { pub start: Option<u64> = .None, pub source: str = "", pub code: i64, pub message: str }
+
+/// What the mappers need to know about the project.
+pub struct Setting {
+    /// The absolute path of the configuration file.
+    pub config: str
+    /// The compiler options, as JSON.
+    pub options: str
+    /// Whether `--runExternalCode` allows mappers to run.
+    pub allowed: bool
+    pub origin: tsbl.config.Origin = tsbl.config.Origin {}
+    /// Whether the project itself declares its mappers rather than a configuration it extends.
+    pub declared: bool = true
+    /// The index of each mapper in `contentMappers`.
+    pub places: Vec<u64> = []
+}
+
+/// A mapper that has a running process.
+struct Session {
+    identity: str
+    child: std.sys.IoChild
+    /// What came from the process after the last message.
+    rest: std.bytes.Bytes
+    next: u64
+    wide: bool
+    source: str
+}
+
+/// Why a request got no result. `ended` tells that the process closed its output.
+enum Trouble { Ended, Late, Refused { message: str } }
+
+/// How far a mapper got. `Broken` mappers have reported their problem and are left alone.
+@derive(Copy, Eq)
+enum State { New, Open, Broken }
+
+struct Progress { state: State = .New, session: u64 = 0, failures: u64 = 0, handle: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct InitializeParams { position_encodings: Vec<str> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct InitializeResult { @std.Json(omit_empty) position_encoding: str = "", @std.Json(omit_empty) diagnostic_source: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct TransformParams { file_name: str, content: str, project_handle: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct CloseParams { project_handle: str }
+
+/// Splits the first message off `bytes`. Returns none until all of it has arrived.
+fn take_message(mut bytes: std.bytes.Bytes) -> Option<str> fails { Trouble } {
+    let head = std.text.from_utf8_lossy(bytes.view_range(0, std.num.min(bytes.len(), 4096)))
+    let .Some(end) = (try head.find("\r\n\r\n")).ok() else { return .None }
+    let length: Option<u64> = .None
+    let headers = head[0..end].clone()
+    for line in headers.split("\r\n") {
+        let parts = line.split(":")
+        if parts.len() == 2 && parts[0].trim().lower() == "content-length" { length = (try std.num.parse_u64(parts[1].trim())).ok() }
+    }
+    let .Some(size) = length else { fail Trouble.Refused { message: "missing Content-Length header" } }
+    if bytes.len() < end + 4 + size { return .None }
+    let text = std.text.from_utf8_lossy(bytes.view_range(end + 4, end + 4 + size))
+    bytes.consume(end + 4 + size)
+    .Some(text)
+}
+
+fn Session.send(mut s: Session, text: str) fails { Trouble } {
+    s.child.write_all(std.bytes.of_str("Content-Length: ${text.len()}\r\n\r\n$text")) catch { std.sys.IoError { .. } => fail Trouble.Ended }
+}
+
+/// Sends a request and waits for its result. Without `limit`, a mapper can take as long as it wants.
+fn Session.call(mut s: Session, method: str, params: str, limit: Option<u64>) -> str needs { std.sys.Clock } fails { Trouble } {
+    s.next += 1
+    let id = s.next
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")?
+    let started = std.sys.Clock.now()
+    loop {
+        while take_message(mut s.rest)? is .Some(text) {
+            let message = std.json.Cursor.new(text)
+            let method_name = message.opt_str("method") ?? .None
+            let number = message.get_field("id") ?? .None
+            if method_name.is_some() {
+                // The compiler offers nothing that a mapper could ask for.
+                if number is .Some(asked) {
+                    let raw = std.text.from_utf8_lossy(asked.raw() ?? [])
+                    s.send("{\"jsonrpc\":\"2.0\",\"id\":$raw,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}")?
+                }
+                continue
+            }
+            if (message.opt_u64("id") ?? .None) != .Some(id) { continue }
+            if (message.get_field("error") ?? .None) is .Some(error) {
+                if !((error.kind() ?? std.json.Kind.Null) is .Null) { fail Trouble.Refused { message: (error.opt_str("message") ?? .None) ?? "" } }
+            }
+            let .Some(result) = message.get_field("result") ?? .None else { return "null" }
+            return std.text.from_utf8_lossy(result.raw() ?? [])
+        }
+        let count: u64 = if limit is .Some(most) {
+            let spent = std.sys.Clock.now() - started
+            if spent >= most { fail Trouble.Late }
+            s.child.read_stdout_within(mut s.rest, most - spent) catch { std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { fail Trouble.Late }
+                fail Trouble.Ended
+            } }
+        } else { s.child.read_stdout_some(mut s.rest) catch { std.sys.IoError { .. } => fail Trouble.Ended } }
+        if count == 0 { fail Trouble.Ended }
+    }
+}
+
+/// Checks the answer to `initialize`. Returns whether the mapper counts UTF-16 units, and its name for codes.
+fn introduction(result: str) -> (bool, str) fails { Failure } {
+    let answer: InitializeResult = std.json.decode(result) catch {
+        std.json.Bad { .. } => fail Failure { code: 18103, message: "The content mapper returned an 'initialize' response that could not be decoded: invalid JSON value" }
+    }
+    let encoding = answer.position_encoding
+    if encoding != "utf-8" && encoding != "utf-16" { fail Failure { code: 18087, message: "The content mapper selected unsupported position encoding '$encoding'." } }
+    let source = answer.diagnostic_source
+    if source.trim().is_empty() { fail Failure { code: 18088, message: "The content mapper diagnostic source must not be empty." } }
+    let name = source.lower()
+    if name == "typescript" || name == "tsc" || reserved(".$name") && !name.contains(".") || name == "d.ts" || name == "d.mts" || name == "d.cts" {
+        fail Failure { code: 18089, message: "The content mapper diagnostic source '$source' is reserved by TypeScript." }
+    }
+    (encoding == "utf-16", source.clone())
+}
+
+fn command(mapper: Mapper) -> std.sys.Command {
+    let program = mapper.exec[0].clone()
+    // A path is relative to the package, wherever the compiler runs.
+    if program.contains("/") && !program.starts_with("/") { program = std.path.normalize(std.path.join(mapper.directory, program)) }
+    let command = std.sys.command(program)
+    command.args = mapper.exec.slice(1, mapper.exec.len())
+    command.cwd = mapper.directory.clone()
+    command
+}
+
+fn start_problem(error: std.sys.IoError, program: str) -> str {
+    match error.kind {
+        .NotFound => "exec: \"$program\": executable file not found in ${"$"}PATH",
+        .Denied => "exec: \"$program\": permission denied",
+        _ => "exec: \"$program\" failed",
+    }
+}
+
+/// Starts the process of a mapper and introduces the compiler to it.
+fn start(mapper: Mapper) -> Session needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false }
+    let child = std.sys.spawn_io(command(mapper), options) catch {
+        std.sys.IoError { kind, path } => {
+            let program = mapper.exec[0]
+            let detail = start_problem(std.sys.IoError { kind, path }, program)
+            fail Failure { code: 18100, message: "The content mapper command '$program' could not be started: $detail" }
+        }
+    }
+    let session = Session { identity: mapper.identity(), child: move child, rest: std.bytes.Bytes.new(), next: 0, wide: false, source: "" }
+    let params = std.json.encode(InitializeParams { position_encodings: ["utf-8", "utf-16"] })
+    let outcome = try session.call("initialize", params, .Some(INITIALIZE_SECONDS * 1000000000))
+    let problem: Option<Failure> = .None
+    match outcome {
+        .Ok(result) => match try introduction(result) {
+            .Ok((wide, source)) => { session.wide = wide; session.source = source }
+            .Err(found) => problem = .Some(found)
+        }
+        .Err(.Late) => problem = .Some(Failure { code: 18102, message: "The content mapper did not respond to the 'initialize' request within $INITIALIZE_SECONDS seconds." })
+        .Err(.Refused { message }) => problem = .Some(Failure { code: 18104, message: "The content mapper's 'initialize' request failed: $message" })
+        .Err(.Ended) => {
+            let Session { child: process, .. } = move session
+            let ended = process.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            let code: i64 = match ended { .Code { code } => code.to_i64(), _ => -1 }
+            fail Failure { code: 18101, message: "The content mapper process exited before responding to the 'initialize' request (exit code $code)." }
+        }
+    }
+    if problem is .Some(found) {
+        let Session { child: process, .. } = move session
+        process.abort()
+        fail found
+    }
+    session
+}
+
+/// The answer to `openProject`, apart from its diagnostics about options.
+fn project_problem(mapper: Mapper, answer: std.json.Cursor) -> Option<str> {
+    let malformed = "The content mapper returned a project response that could not be decoded."
+    if !((answer.kind() ?? std.json.Kind.Null) is .Object | .Null) { return .Some(malformed) }
+    let identity = ""
+    let watched: Vec<str> = []
+    if (answer.kind() ?? std.json.Kind.Null) is .Object {
+        identity = (answer.opt_str("configIdentity") catch { std.json.Bad { .. } => return .Some(malformed) }) ?? ""
+        if (answer.get_field("watchedFiles") ?? .None) is .Some(list) {
+            if !((list.kind() ?? std.json.Kind.Null) is .Null) { watched = list.decode() catch { std.json.Bad { .. } => return .Some(malformed) } }
+        }
+    }
+    let only = "which is only allowed when it declares '\"dynamicConfig\": true' in its package.json."
+    if mapper.dynamic && identity.is_empty() { return .Some("The content mapper did not return 'configIdentity', which is required when the content mapper has '\"dynamicConfig\": true' in its package.json.") }
+    if !mapper.dynamic && !identity.is_empty() { return .Some("The content mapper returned 'configIdentity', $only") }
+    if !mapper.dynamic && !watched.is_empty() { return .Some("The content mapper returned 'watchedFiles', $only") }
+    if watched.any({ path => !path.starts_with("/") }) { return .Some("The content mapper returned a non-absolute path in 'watchedFiles'.") }
+    .None
+}
+
+/// Reads the diagnostics about options in the answer to `openProject`, or returns none if they are malformed.
+fn option_notices(answer: std.json.Cursor, setting: Setting, place: u64, source: str) -> Option<Vec<Notice>> {
+    let out: Vec<Notice> = []
+    let .Some(list) = answer.get_field("optionDiagnostics") ?? .None else { return .Some(out) }
+    let kind = list.kind() ?? std.json.Kind.Null
+    if kind is .Null { return .Some(out) }
+    if !(kind is .Array) { return .None }
+    while (list.next_elem() ?? .None) is .Some(item) {
+        let steps: Vec<tsbl.config.Step> = [.Item { index: place }, .Key { name: "options" }]
+        if (item.get_field("path") ?? .None) is .Some(list_of_steps) {
+            let path = list_of_steps
+            while (path.next_elem() ?? .None) is .Some(part) {
+                match part.kind() ?? std.json.Kind.Null {
+                    .Str => steps.push(.Key { name: part.as_str() ?? "" })
+                    .Number => {
+                        let index: u64 = part.decode() catch { std.json.Bad { .. } => return .None }
+                        steps.push(.Item { index })
+                    }
+                    _ => { return .None }
+                }
+            }
+        }
+        let code: i64 = if (item.get_field("code") ?? .None) is .Some(value) { value.decode() ?? 0 } else { 0 }
+        out.push(Notice { start: if setting.declared { setting.origin.locate(steps) } else { .None }, source: source.clone(), code, message: (item.opt_str("messageText") ?? .None) ?? "" })
+    }
+    .Some(out)
+}
+
+/// The running mappers of one project.
+struct Host { sessions: Vec<Session>, progress: Vec<Progress>, notices: Vec<Notice> }
+
+/// The session of a mapper. Mappers with the same name and version share one process.
+fn Host.connect(mut h: Host, mapper: Mapper) -> u64 needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    for i in 0..h.sessions.len() { if h.sessions[i].identity == mapper.identity() { return i } }
+    let session = start(mapper)?
+    h.sessions.push_linear(move session)
+    h.sessions.len() - 1
+}
+
+/// Starts mapper `index` and tells it about the project. The error is the detail for the file that
+/// needed the mapper. Without one, the program has a notice already.
+fn Host.open(mut h: Host, index: u64, mapper: Mapper, setting: Setting) needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let label = mapper.name
+    let session = h.connect(mapper) catch { Failure { message, .. } => {
+        h.progress[index].state = .Broken
+        h.notices.push(Notice { code: 18099, message: "The content mapper '$label' could not be initialized.\n  $message" })
+        fail Failure { code: 0, message: "" }
+    } }
+    let handle = "${mapper.identity()}:$index"
+    let options = if mapper.options.is_empty() { "" } else { ",\"options\":${mapper.options}" }
+    let params = "{\"configFileName\":${std.json.encode(setting.config)},\"projectHandle\":${std.json.encode(handle)}$options,\"compilerOptions\":${setting.options}}"
+    let failed = "The content mapper process failed while handling the project request."
+    let result = h.sessions[session].call("openProject", params, .None) catch { _ => fail broken(label, failed) }
+    let answer = std.json.Cursor.new(result)
+    if project_problem(mapper, answer) is .Some(detail) { fail broken(label, detail) }
+    let place = if index < setting.places.len() { setting.places[index] } else { index }
+    let .Some(notices) = option_notices(answer, setting, place, h.sessions[session].source) else {
+        fail broken(label, "The content mapper returned a project response that could not be decoded.")
+    }
+    for notice in notices { h.notices.push(notice.clone()) }
+    h.progress[index] = Progress { state: .Open, session, failures: h.progress[index].failures, handle }
+}
+
+/// Lets mapper `index` turn the file at `path` into TypeScript.
+fn Host.request(mut h: Host, index: u64, mapper: Mapper, setting: Setting, path: str) -> Transform
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    if h.progress[index].state == .New { h.open(index, mapper, setting)? }
+    let session = h.progress[index].session
+    let label = mapper.name
+    let text = tsbl.modules.read_source(path) catch { std.sys.IoError { .. } => fail broken(label, "The content mapper process failed while handling the transform request.") }
+    let params = std.json.encode(TransformParams { file_name: path.clone(), content: text.clone(), project_handle: h.progress[index].handle.clone() })
+    let result = h.sessions[session].call("transform", params, .None) catch { _ => fail broken(label, "The content mapper process failed while handling the transform request.") }
+    let made = decode(label, result, text, h.sessions[session].wide, h.sessions[session].source)?
+    for i in 0..made.extra.len() {
+        let name = "$path.$i${made.extra[i].extension}"
+        if tsbl.modules.kind_of(name) is .Some(.File) { fail broken(label, "Content mapper supplemental output file '$name' conflicts with an existing file.") }
+    }
+    made
+}
+
+/// Transforms a file, or returns an empty one and notes why.
+fn Host.transform(mut h: Host, index: u64, mapper: Mapper, setting: Setting, path: str) -> Transform needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if h.progress[index].state == .Broken { return Transform { failed: true } }
+    if !setting.allowed {
+        h.progress[index].state = .Broken
+        h.notices.push(Notice { start: if setting.declared { setting.origin.key() } else { .None }, code: 18068, message: "Content mappers require the '--runExternalCode' command line flag to be enabled." })
+        return Transform { failed: true }
+    }
+    h.request(index, mapper, setting, path) catch { Failure { code, message } => {
+        if h.progress[index].state == .Broken { return Transform { failed: true } }
+        h.progress[index].failures += 1
+        if h.progress[index].failures == FAILURES {
+            h.progress[index].state = .Broken
+            h.notices.push(Notice { code: 18070, message: "The content mapper '${mapper.name}' failed $FAILURES times and will not be used." })
+        }
+        Transform { failed: true, failure: .Some(Failure { code, message }) }
+    } }
+}
+
+/// Closes the projects and ends the processes.
+fn Host.close(move h: Host) -> Vec<Notice> needs { std.sys.Process, std.sys.Clock } {
+    for item in h.progress {
+        if item.handle.is_empty() { continue }
+        // The program is complete, so that a mapper that fails now changes nothing.
+        h.sessions[item.session].call("closeProject", std.json.encode(CloseParams { project_handle: item.handle.clone() }), .Some(INITIALIZE_SECONDS * 1000000000)) catch { Trouble.Ended | Trouble.Late | Trouble.Refused { .. } => continue }
+    }
+    let Host { sessions, notices, .. } = move h
+    sessions.drain_with { move session =>
+        let Session { child, .. } = move session
+        child.abort()
+    }
+    notices
+}
+
+pub struct Loaded { pub program: tsbl.modules.Program, pub notices: Vec<Notice> }
+
+/// Loads a program as `tsbl.modules.load_program` does, and runs the content mappers of its files. What
+/// a file imports is only known once its mapper has run, so this loads the program until it is complete.
+pub fn load_mapped(paths: Vec<str>, resolution: tsbl.modules.Resolution, setting: Setting) -> Loaded
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let options = resolution.clone()
+    let program = tsbl.modules.load_program(paths, options)?
+    if program.unmapped.is_empty() { return Loaded { program, notices: [] } }
+    let host = Host { sessions: Vec.new_linear<Session>(), progress: [], notices: [] }
+    for _ in options.mappers.mappers { host.progress.push(Progress {}) }
+    let problem: Option<std.sys.IoError> = .None
+    while !program.unmapped.is_empty() && problem.is_none() {
+        for file in program.unmapped {
+            let path = std.path.resolve(".") ?? "."
+            let full = if file.path.starts_with("/") { file.path.clone() } else { std.path.normalize(std.path.join(path, file.path)) }
+            let made = host.transform(file.mapper, options.mappers.mappers[file.mapper], setting, full)
+            options.transforms.insert(tsbl.modules.path_key(full, options.case_sensitive), made)
+        }
+        match try tsbl.modules.load_program(paths, options) {
+            .Ok(next) => program = next
+            .Err(error) => problem = .Some(error)
+        }
+    }
+    let notices = host.close()
+    if problem is .Some(error) { fail error }
+    Loaded { program, notices }
+}

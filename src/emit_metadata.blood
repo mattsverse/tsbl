@@ -1,0 +1,342 @@
+/// `emitDecoratorMetadata`, ported from upstream's `tstransforms/metadata.go` and `typeserializer.go`.
+///
+/// It adds decorators like `__metadata("design:type", String)` to classes and members that have some, before their
+/// types go away. `emit_legacy_decorators.blood` puts them into the calls of `__decorate`.
+namespace tsbl.emit
+
+/// What the types of one declaration turn into.
+struct Serializer {
+    /// The temporary variables of the current decorator.
+    vars: Vec<str> = []
+    /// Inside a branch of a conditional type.
+    branch: bool = false
+}
+
+/// Adds the metadata of class `n` and its members.
+fn Tx.add_metadata(mut x: Tx, n: u32) {
+    if x.is_legacy_class(n) {
+        x.mark_class_types(n)
+        let made = x.class_metadata(n)
+        if !made.is_empty() { x.insert_metadata(n, move made) }
+    }
+    let old = x.cur
+    x.cur = x.scope_of[n.to_u64()]
+    let members = x.t.items(x.t.at(n).list).to_vec()
+    for m in members { x.mark_member_types(n, m) }
+    for m in members {
+        if !x.has_legacy_decorators(m) || x.t.kind(m) == .Constructor { continue }
+        if x.t.kind(m) is .GetAccessor | .SetAccessor && x.decorated_half(x.halves_of(n, m)) != m { continue }
+        let made = x.member_metadata(n, m)
+        x.insert_metadata(m, move made)
+    }
+    x.cur = old
+}
+/// Puts `made` after the decorators of `n`. Its other modifiers follow, except an `export` that was first.
+fn Tx.insert_metadata(mut x: Tx, n: u32, move made: Vec<u32>) {
+    let l = x.t.at(n).mods
+    let old = x.t.items(l).to_vec()
+    if old.is_empty() { x.t.nodes[n.to_u64()].mods = x.make_list(move made); x.t.flag(n, UPDATED); return }
+    let out: Vec<u32> = []
+    let first: u64 = 0
+    if x.t.kind(n) == .ClassDecl {
+        while first < 2 && first < old.len() && x.t.kind(old[first]) is .KwExport | .KwDefault { out.push(old[first]); first += 1 }
+    }
+    for m in old { if x.t.kind(m) == .Decorator { out.push(m) } }
+    for m in made { out.push(m) }
+    for i in first..old.len() { if x.t.kind(old[i]) != .Decorator { out.push(old[i]) } }
+    x.set_items(l, move out)
+    x.t.flag(n, UPDATED)
+}
+
+// Which types
+
+fn Tx.class_metadata(mut x: Tx, n: u32) -> Vec<u32> {
+    let built = x.first_constructor(n)
+    if built == 0 { return [] }
+    [x.parameter_metadata(built)]
+}
+fn Tx.member_metadata(mut x: Tx, class: u32, m: u32) -> Vec<u32> {
+    let s = Serializer {}
+    match x.t.kind(m) {
+        .Property => {
+            let value = x.serialized(mut s, x.t.at(m).d)
+            [x.metadata_decorator(mut s, "design:type", value)]
+        }
+        .Method => {
+            let value = x.ident("Function")
+            let first = x.metadata_decorator(mut s, "design:type", value)
+            let second = x.parameter_metadata(m)
+            let d = x.t.at(m).d
+            let result = if d != 0 { x.serialized(mut s, d) }
+                else if x.t.modified(m, .KwAsync) && x.t.at(m).b == 0 { x.ident("Promise") }
+                else { x.nothing() }
+            [first, second, x.metadata_decorator(mut s, "design:returntype", result)]
+        }
+        _ => {
+            let both = x.halves_of(class, m)
+            let value = x.serialized(mut s, x.accessor_type(both))
+            let first = x.metadata_decorator(mut s, "design:type", value)
+            [first, x.parameter_metadata(if both.set != 0 { both.set } else { m })]
+        }
+    }
+}
+/// The type of a getter and setter: that of the value it's set to, or what it returns.
+fn Tx.accessor_type(x: Tx, both: Halves) -> u32 {
+    if both.set != 0 {
+        let list = x.t.items(x.t.at(both.set).params)
+        if !list.is_empty() {
+            let d = x.t.at(if list.len() >= 2 && x.is_this_param(list[0]) { list[1] } else { list[0] }).d
+            if d != 0 { return d }
+        }
+    }
+    if both.get != 0 { x.t.at(both.get).d } else { 0 }
+}
+fn Tx.parameter_metadata(mut x: Tx, m: u32) -> u32 {
+    let s = Serializer {}
+    let out: Vec<u32> = []
+    let list = x.t.items(x.t.at(m).params).to_vec()
+    for i in 0..list.len() {
+        if i == 0 && x.is_this_param(list[i]) { continue }
+        out.push(x.serialized(mut s, x.parameter_type(list[i])))
+    }
+    let value = x.array(move out)
+    x.metadata_decorator(mut s, "design:paramtypes", value)
+}
+/// The type of parameter `q`, or of one item if it's `...q`.
+fn Tx.parameter_type(x: Tx, q: u32) -> u32 {
+    let d = x.t.at(q).d
+    if x.t.at(q).b == 0 || d == 0 { return d }
+    let node = x.t.at(d)
+    if node.kind == .TypeNode && node.op == .OpenBracket { return node.a }
+    if node.kind != .TypeRef || x.t.count(node.list) == 0 { return 0 }
+    x.t.items(node.list)[0]
+}
+fn Tx.metadata_decorator(mut x: Tx, mut s: Serializer, key: str, value: u32) -> u32 {
+    let name = x.text(key)
+    let a = x.helper(H_METADATA, "__metadata", [name, value])
+    let d = x.make(Node { kind: .Decorator, a }, 0)
+    x.metadata.insert(d, std.mem.take(mut s.vars))
+    d
+}
+
+// Values
+
+/// What type `n` is at run time, as an expression.
+fn Tx.serialized(mut x: Tx, mut s: Serializer, n: u32) -> u32 {
+    let ty = x.bare_type(n)
+    if ty == 0 { return x.ident("Object") }
+    let (kind, op, a, b, list) = (x.t.kind(ty), x.t.at(ty).op, x.t.at(ty).a, x.t.at(ty).b, x.t.at(ty).list)
+    if kind == .FunctionType { return x.ident("Function") }
+    if kind == .TypeRef { return x.serialized_name(mut s, a) }
+    match op {
+        .KwVoid | .KwUndefined | .KwNever | .KwNull | .KwAsserts => x.nothing(),
+        .KwIs | .KwBoolean | .KwTrue | .KwFalse => x.ident("Boolean"),
+        // `A[B]` has another operator.
+        .OpenBracket => x.ident("Array"),
+        .KwString | .String | .NoSubst | .TemplateHead => x.ident("String"),
+        .KwNumber | .Number => x.ident("Number"),
+        .KwBigint | .BigInt => x.bigint_class(),
+        .KwSymbol => x.ident("Symbol"),
+        .Bar | .Amp => x.serialized_parts(mut s, x.t.items(list).to_vec(), op == .Amp),
+        .KwExtends => {
+            let old = std.mem.replace(mut s.branch, true)
+            let r = x.serialized_parts(mut s, [a, b], false)
+            s.branch = old
+            r
+        }
+        .KwReadonly | .Question | .Bang => x.serialized(mut s, a),
+        _ => x.ident("Object"),
+    }
+}
+fn Tx.bare_type(x: Tx, n: u32) -> u32 {
+    let ty = n
+    while x.t.kind(ty) == .ParenType { ty = x.t.at(ty).a }
+    ty
+}
+/// `null` or `undefined`, which types include anyway without `strictNullChecks`.
+fn Tx.is_nothing_type(x: Tx, n: u32) -> bool { x.t.kind(n) == .TypeNode && x.t.at(n).op is .KwNull | .KwUndefined }
+
+/// The value that the parts of a union or an intersection have in common, or `Object`.
+fn Tx.serialized_parts(mut x: Tx, mut s: Serializer, parts: Vec<u32>, all: bool) -> u32 {
+    let common: u32 = 0
+    for part in parts {
+        let n = x.bare_type(part)
+        let op = if x.t.kind(n) == .TypeNode { x.t.at(n).op } else { K.Unknown }
+        if op == .KwNever { if all { return x.nothing() }; continue }
+        if op == .KwUnknown { if !all { return x.ident("Object") }; continue }
+        if op == .KwAny { return x.ident("Object") }
+        if !x.strict_nulls && x.is_nothing_type(n) { continue }
+        let value = x.serialized(mut s, n)
+        if x.t.kind(value) == .Identifier && source_of(x.t, value) == "Object" { return value }
+        if common == 0 { common = value }
+        else if !x.equal_values(common, value) { return x.ident("Object") }
+    }
+    if common == 0 { x.nothing() } else { common }
+}
+/// Whether two serialized types are the same, whatever their temporary variables are called.
+fn Tx.equal_values(x: Tx, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 { return a == b }
+    let left = x.t.at(a)
+    let right = x.t.at(b)
+    if left.kind != right.kind || left.op != right.op { return false }
+    match left.kind {
+        .Identifier => {
+            let made = is_placeholder(left)
+            if made || is_placeholder(right) { made == is_placeholder(right) } else { name_of(x.t, a) == name_of(x.t, b) }
+        }
+        .String | .Number => left.text == right.text,
+        _ => x.equal_values(left.a, right.a) && x.equal_values(left.c, right.c) && x.equal_values(left.e, right.e),
+    }
+}
+/// `BigInt`, which targets before ES2020 can lack.
+fn Tx.bigint_class(mut x: Tx) -> u32 {
+    let name = x.ident("BigInt")
+    if x.target >= 2020 { return name }
+    let again = x.ident("BigInt")
+    x.function_or_object(name, again)
+}
+/// `typeof value === "function" ? result : Object`
+fn Tx.function_or_object(mut x: Tx, value: u32, result: u32) -> u32 {
+    let a = x.make(Node { kind: .TypeOf, a: value }, 0)
+    let c = x.text("function")
+    let check = x.binary(a, .EqEqEq, c, 0)
+    let other = x.ident("Object")
+    let node = x.choose(check, result, other)
+    x.make(move node, 0)
+}
+fn Tx.serialized_name(mut x: Tx, mut s: Serializer, name: u32) -> u32 {
+    let start = start_of(x.t, name)
+    match x.references.lookup(start) ?? .Unknown {
+        .Constructor => x.named_value(name),
+        .Void => x.nothing(),
+        .Boolean => x.ident("Boolean"),
+        .Number => x.ident("Number"),
+        .BigInt => x.bigint_class(),
+        .String => x.ident("String"),
+        .Array => x.ident("Array"),
+        .Symbol => x.ident("Symbol"),
+        .Function => x.ident("Function"),
+        .Promise => x.ident("Promise"),
+        .Object => x.ident("Object"),
+        .Unknown => {
+            if s.branch { return x.ident("Object") }
+            let (known, value) = x.checked_entity(mut s, name)
+            let found = x.binary(known, .AmpAmp, value, 0)
+            let temp = x.metadata_temp(mut s)
+            let held = x.assign(temp, found)
+            let result = x.ident(temp)
+            x.function_or_object(held, result)
+        }
+    }
+}
+fn Tx.metadata_temp(mut x: Tx, mut s: Serializer) -> str {
+    // Every one is different in the whole file.
+    let name = "\u{1}m${x.t.nodes.len()}"
+    s.vars.push(name.clone())
+    name
+}
+/// The name of a type as an expression. It keeps its place, and is a use of the name like others.
+fn Tx.named_value(mut x: Tx, name: u32) -> u32 {
+    if x.t.kind(name) != .QualifiedName { return x.t.add(x.t.nodes[name.to_u64()].clone()) }
+    let a = x.named_value(x.t.at(name).a)
+    x.make(Node { kind: .PropAccess, a, c: x.t.at(name).b }, 0)
+}
+/// `typeof A !== "undefined"` and `A.B`, which together give nothing that throws. For more names, the first part is
+/// `typeof A !== "undefined" && (_a = A.B) !== void 0` and the second one `_a.C`.
+fn Tx.checked_entity(mut x: Tx, mut s: Serializer, name: u32) -> (u32, u32) {
+    let left = x.t.at(name).a
+    if x.t.kind(name) == .QualifiedName && x.t.kind(left) == .QualifiedName {
+        let (known, value) = x.checked_entity(mut s, left)
+        let temp = x.metadata_temp(mut s)
+        let held = x.assign(temp, value)
+        let nothing = x.nothing()
+        let check = x.binary(held, .NotEqEq, nothing, 0)
+        let a = x.ident(temp)
+        let part = x.make(Node { kind: .PropAccess, a, c: x.t.at(name).b }, 0)
+        return (x.binary(known, .AmpAmp, check, 0), part)
+    }
+    let root = x.named_value(if x.t.kind(name) == .QualifiedName { left } else { name })
+    let a = x.make(Node { kind: .TypeOf, a: root }, 0)
+    let c = x.text("undefined")
+    let known = x.binary(a, .NotEqEq, c, 0)
+    (known, x.named_value(name))
+}
+
+// Imports
+
+/// Keeps the imports that the types of a class or member need. Upstream's checker decides this apart from what
+/// gets written, and only asks for what has a decorator itself.
+fn Tx.mark_class_types(mut x: Tx, n: u32) {
+    let built = x.first_constructor(n)
+    if built == 0 { return }
+    let any = x.decorated(n)
+    for q in x.t.items(x.t.at(built).params) { if x.decorated(q) { any = true } }
+    if any { x.mark_signature(built, false) }
+}
+fn Tx.mark_member_types(mut x: Tx, class: u32, m: u32) {
+    if !x.has_legacy_decorators(m) { return }
+    let kind = x.t.kind(m)
+    if kind == .Constructor { return }
+    if x.params_decorated(m) { x.mark_signature(m, true) }
+    if !x.decorated(m) { return }
+    match kind {
+        .Property => x.mark_type(x.t.at(m).d),
+        .Method => x.mark_signature(m, true),
+        _ => {
+            let both = x.halves_of(class, m)
+            let own = Halves { get: if kind == .GetAccessor { m } else { 0 }, set: if kind == .SetAccessor { m } else { 0 }, ..both }
+            let d = x.accessor_type(own)
+            x.mark_type(if d != 0 { d } else { x.accessor_type(both) })
+        }
+    }
+}
+fn Tx.mark_signature(mut x: Tx, m: u32, result: bool) {
+    for q in x.t.items(x.t.at(m).params).to_vec() { x.mark_type(x.parameter_type(q)) }
+    if result { x.mark_type(x.t.at(m).d) }
+}
+fn Tx.mark_type(mut x: Tx, n: u32) {
+    let name = x.type_entity(n)
+    if name == 0 { return }
+    while x.t.kind(name) == .QualifiedName { name = x.t.at(name).a }
+    let s = x.lookup(name_of(x.t, name), x.cur, true).sym
+    // The metadata of a const enum is `Number` or `String`, even if the enum is preserved.
+    if s != 0 && x.is_real(s, false) { x.mark(s) }
+}
+/// The one name in a type that its value can come from, or 0.
+fn Tx.type_entity(x: Tx, n: u32) -> u32 {
+    let node = x.t.at(n)
+    if node.kind == .ParenType { return x.type_entity(node.a) }
+    if node.kind == .TypeRef { return node.a }
+    if node.kind != .TypeNode { return 0 }
+    let parts: Vec<u32> = if node.op is .Bar | .Amp { x.t.items(node.list).to_vec() } else if node.op == .KwExtends { [node.a, node.b] } else { return 0 }
+    let common: u32 = 0
+    for part in parts {
+        if x.t.kind(part) == .TypeNode && x.t.at(part).op == .KwNever || !x.strict_nulls && x.is_nothing_type(part) { continue }
+        let name = x.type_entity(part)
+        if name == 0 { return 0 }
+        if common == 0 { common = name }
+        else if x.t.kind(common) != .Identifier || x.t.kind(name) != .Identifier || name_of(x.t, common) != name_of(x.t, name) { return 0 }
+    }
+    common
+}
+
+// Variables
+
+/// Declares the temporary variables, each before the code of the function around its class.
+fn Tx.rewrite_metadata(mut x: Tx, mut s: Down, l: u32) {
+    if x.metadata.values().all({ names => names.is_empty() }) { return }
+    x.down_list(mut s, 0, l)
+    x.declare_temps(mut s, l)
+}
+fn Tx.declare_metadata(mut x: Tx, mut s: Down, n: u32) {
+    match x.t.kind(n) {
+        .NotEmitted => {}
+        .Decorator => {
+            for name in x.metadata.lookup(n) ?? [] { x.declare_var(mut s, name); s.made += 1 }
+            x.down_children(mut s, n)
+        }
+        .Method | .GetAccessor | .SetAccessor => if x.decorated(n) || x.params_decorated(n) { x.down_children(mut s, n) } else { x.down_function(mut s, n) },
+        .FunctionDecl | .FunctionExpr | .ArrowFn | .Constructor => x.down_function(mut s, n),
+        _ => x.down_children(mut s, n),
+    }
+}

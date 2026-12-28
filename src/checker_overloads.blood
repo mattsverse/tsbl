@@ -1,0 +1,268 @@
+namespace tsbl.checker
+
+/// Declarations of one function in the bodies of a reopened namespace.
+priv struct ReopenedFunction {
+    /// How many of `declarations` belong to the first of those bodies.
+    first: u64
+    declarations: Vec<u64>
+}
+
+priv fn Checker.implemented(c: Checker, x: u64) -> bool { c.n[c.n[x].a].b != 0 }
+
+/// A computed `constructor` is an ordinary method.
+priv fn is_constructor(member: Node) -> bool {
+    member.kind == .Method && member.c == 0 && member.s == "constructor"
+}
+
+/// The name under which a function or method shares a symbol with its
+/// overloads, apart from `static`. Names known only at run time have none.
+priv fn Checker.overload_name(c: Checker, x: u64) -> Option<str> {
+    let q = c.n[x]
+    if q.kind == .Method {
+        let name = c.bound_name(q)
+        // Recovery reads stray parentheses in a class as a call signature.
+        let missing = if q.c == 0 { name.is_empty() || name == "()" } else { name == "[]" }
+        return if missing { .None } else { .Some(name) }
+    }
+    if c.default_export(x).is_some() { return .Some("@default") }
+    if !q.s.is_empty() { .Some(q.s.clone()) } else { .None }
+}
+
+/// Where an error about an overload goes. Constructors have no name, so it
+/// goes to their first modifier.
+priv fn Checker.overload_site(c: Checker, x: u64) -> u64 {
+    let q = c.n[x]
+    if q.kind == .FunctionDeclaration { return if q.s.is_empty() { c.default_export(x) ?? q.t } else { q.t } }
+    if is_constructor(q) { c.modified_start(q.t) } else { q.t }
+}
+
+/// The first modifier of the member whose name is at `name`.
+priv fn Checker.modified_start(c: Checker, name: u64) -> u64 {
+    let at = name
+    while at > 0 && one_of(c.at(at-1), MODIFIERS) { at -= 1 }
+    at
+}
+
+/// Checks the functions of a statement list or the methods of a class.
+/// Declarations of one name form an overload list wherever they appear.
+pub fn Checker.check_implementations(mut c: Checker, xs: Vec<u64>, ambient: bool) {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..xs.len() {
+        let q = c.node(xs[i])
+        if q.kind != .FunctionDeclaration && q.kind != .Method { continue }
+        let f = c.node(q.a)
+        let declared = ambient || has(q.fl, AMBIENT)
+        // Private ambient signatures supply no public inference contract.
+        let hidden = q.kind == .Method && (has(q.fl, PRIV) || q.s.starts_with("#")) && (declared || c.declaration_file || c.ambient_scope)
+        if hidden { c.n[q.a].fl = c.n[q.a].fl | PRIV | AMBIENT }
+        if has(f.fl, GEN) && f.t != 0 {
+            if declared {
+                c.err(f.t-1, 1221, "Generators are not allowed in an ambient context.")
+            } else if f.b == 0 {
+                c.err(f.t-1, 1222, "An overload signature cannot be declared as a generator.")
+            }
+        }
+        if q.kind == .Method && has(q.fl, GET | REST) {
+            if f.b == 0 && !declared && !has(q.fl, ABS | OPT) { c.err_at(c.tok[f.e-1].end, 1005, "'{' expected.") }
+            continue
+        }
+        let ctor = is_constructor(q)
+        if f.b == 0 && !ctor && !hidden && f.a == 0 && c.options.implicit_any {
+            if q.s.is_empty() && q.t > 0 && !(q.t > 1 && c.at(q.t-2) == "default") {
+                c.err_at(c.tok[q.t-1].end, 7010, "'(Missing)', which lacks return-type annotation, implicitly has an 'any' return type.")
+            } else {
+                c.err(q.t, 7010, "'${q.s}', which lacks return-type annotation, implicitly has an 'any' return type.")
+            }
+        }
+        let .Some(name) = c.overload_name(xs[i]) else { continue }
+        let key = if ctor { "new" } else if has(q.fl, STATIC) { "static:$name" } else { "instance:$name" }
+        let group = groups.lookup(key) ?? []
+        group.push(i)
+        groups.insert(move key, move group)
+    }
+    if !ambient && !groups.contains("new") {
+        // The keyword begins a constructor even if no parameters follow.
+        for x in xs {
+            let q = c.n[x]
+            if q.kind == .Property && q.c == 0 && c.at(q.t) == "constructor" {
+                c.err(c.modified_start(q.t), 2390, "Constructor implementation is missing.")
+                break
+            }
+        }
+    }
+    let implied = !xs.any({ x => c.n[x].kind is .LocalExport | .ReExport | .ExportAssignment })
+    for key in groups.keys() { c.check_overloads(xs, groups.lookup(key) ?? [], ambient, implied) }
+}
+
+/// `group` holds the positions in `xs` of the declarations of one symbol.
+priv fn Checker.check_overloads(mut c: Checker, xs: Vec<u64>, group: Vec<u64>, ambient: bool, implied: bool) {
+    let declarations: Vec<u64> = []
+    let body: u64 = 0
+    let duplicate = false
+    let previous: Option<u64> = .None
+    // The last declaration outside an ambient context needs an implementation.
+    let last: Option<u64> = .None
+    for i in group {
+        let x = xs[i]
+        let declared = ambient || has(c.n[x].fl, AMBIENT)
+        // Other declarations can separate ambient overloads.
+        if declared { previous = .None }
+        if body != 0 && c.implemented(x) { duplicate = true }
+        else if previous is .Some(before) && !c.adjoins(xs, before, i) { c.missing_implementation(xs, before) }
+        if body == 0 && c.implemented(x) { body = x }
+        previous = .Some(i)
+        if !declared { last = .Some(i) }
+        declarations.push(x)
+    }
+    if duplicate { c.duplicate_implementations(declarations) }
+    if last is .Some(i) && !c.implemented(xs[i]) && !has(c.n[xs[i]].fl, ABS | OPT) && c.ends_signature(xs[i]) { c.missing_implementation(xs, i) }
+    if declarations.all({ x => c.implemented(x) }) { return }
+    // The implementation determines the modifiers of its overloads. Without
+    // one, the first signature determines them.
+    c.check_overload_modifiers(declarations, if body != 0 { body } else { declarations[0] }, implied)
+    if body != 0 {
+        let function = c.n[body].a
+        if !is_constructor(c.n[body]) && (c.n[function].a == 0 || c.n[c.n[function].a].kind == .OtherType) {
+            // Inferred returns and qualified names from namespace bodies
+            // may not be available during the initial hoisting pass.
+            c.pending_overloads.insert(function, move declarations)
+        } else { c.check_overload_body(declarations, function) }
+    }
+}
+
+/// Whether nothing separates two declarations. Recovery from a stray comma
+/// leaves neighbors in the list that the source does not join.
+priv fn Checker.adjoins(c: Checker, xs: Vec<u64>, before: u64, after: u64) -> bool {
+    before+1 == after && (c.js || c.at(c.n[c.n[xs[before]].a].e) != ",")
+}
+
+/// Whether the source ends the signature of `x` as a declaration without a
+/// body. Anything else in its place is a syntax error in the body.
+priv fn Checker.ends_signature(c: Checker, x: u64) -> bool {
+    let end = c.n[c.n[x].a].e
+    c.js || end >= c.tok.len() || c.nl(end) || one_of(c.at(end), "; }")
+}
+
+/// Explains why no implementation follows the declaration at `i`.
+priv fn Checker.missing_implementation(mut c: Checker, xs: Vec<u64>, i: u64) {
+    let q = c.node(xs[i])
+    let ctor = is_constructor(q)
+    if i+1 < xs.len() && c.adjoins(xs, i, i+1) {
+        let next = c.node(xs[i+1])
+        if next.kind == q.kind && is_constructor(next) == ctor && !(next.kind == .Method && has(next.fl, GET | REST)) {
+            let name = c.overload_name(xs[i])
+            if name.is_some() && name == c.overload_name(xs[i+1]) {
+                if has(q.fl, STATIC) && !has(next.fl, STATIC) { c.err(next.t, 2387, "Function overload must be static.") }
+                else if !has(q.fl, STATIC) && has(next.fl, STATIC) { c.err(next.t, 2388, "Function overload must not be static.") }
+                return
+            }
+            // An abstract method has no implementation to misname.
+            if c.implemented(xs[i+1]) && !has(q.fl, ABS) {
+                let written = if q.c == 0 { c.at(q.t) } else { c.member_label(q) }
+                c.err(next.t, 2389, "Function implementation name must be '$written'.")
+                return
+            }
+        }
+    }
+    let site = c.overload_site(xs[i])
+    if ctor { c.err(site, 2390, "Constructor implementation is missing.") }
+    else if has(q.fl, ABS) { c.err(site, 2516, "All declarations of an abstract method must be consecutive.") }
+    else { c.err(site, 2391, "Function implementation is missing or not immediately following the declaration.") }
+}
+
+/// Every declaration of the symbol is at fault, overloads included.
+/// Redeclaring a function in JavaScript replaces it.
+priv fn Checker.duplicate_implementations(mut c: Checker, declarations: Vec<u64>) {
+    if c.js { return }
+    for x in declarations {
+        let site = c.overload_site(x)
+        if is_constructor(c.n[x]) { c.err(site, 2392, "Multiple constructor implementations are not allowed.") }
+        else { c.err(site, 2393, "Duplicate function implementation.") }
+    }
+}
+
+/// The modifiers on which overloads must agree. An ambient context exports
+/// its functions unless it has an export list, which `implied` tells.
+priv fn Checker.overload_modifiers(c: Checker, x: u64, implied: bool) -> u64 {
+    let q = c.n[x]
+    if q.kind == .Method { return q.fl & (PRIV | PROT | ABS | OPT) }
+    let modifiers = q.fl & (EXPORTED | AMBIENT)
+    if !implied || modifiers != AMBIENT { return modifiers }
+    let at = q.t
+    while at > 0 && one_of(c.at(at-1), "* function async") { at -= 1 }
+    if at > 0 && c.at(at-1) == "declare" { AMBIENT } else { AMBIENT | EXPORTED }
+}
+
+priv fn Checker.check_overload_modifiers(mut c: Checker, declarations: Vec<u64>, canonical: u64, implied: bool) {
+    let expected = c.overload_modifiers(canonical, implied)
+    for x in declarations {
+        let deviation = c.overload_modifiers(x, implied) ^ expected
+        let site = c.overload_site(x)
+        if has(deviation, EXPORTED) { c.err(site, 2383, "Overload signatures must all be exported or non-exported.") }
+        else if has(deviation, AMBIENT) { c.err(site, 2384, "Overload signatures must all be ambient or non-ambient.") }
+        else if has(deviation, PRIV | PROT) { c.err(site, 2385, "Overload signatures must all be public, private or protected.") }
+        else if has(deviation, ABS) { c.err(site, 2512, "Overload signatures must all be abstract or non-abstract.") }
+        if has(deviation, OPT) { c.err(site, 2386, "Overload signatures must all be optional or required.") }
+    }
+}
+
+priv fn Checker.overload_fits(mut c: Checker, overload: u64, body: u64) -> bool {
+    let a = c.t(c.without_parameters(overload))
+    let b = c.t(c.without_parameters(body))
+    if a.ret != VOID && !c.ok(a.ret, b.ret) && !c.ok(b.ret, a.ret) { return false }
+    c.parameters_fit(b, a)
+}
+
+pub fn Checker.check_overload_body(mut c: Checker, declarations: Vec<u64>, implementation: u64) {
+    c.quiet += 1
+    let body = c.fn_type(implementation)
+    let failed = for x in declarations {
+        if c.implemented(x) { continue }
+        let signature = c.fn_type(c.n[x].a)
+        if !c.overload_fits(signature, body) { break x }
+    } else { 0 }
+    c.quiet -= 1
+    if failed != 0 { c.err(c.overload_site(failed), 2394, "This overload signature is not compatible with its implementation signature.") }
+}
+
+/// The functions that the bodies of a namespace export under one name are
+/// overloads of each other. `xs` is another body of the namespace `scope`.
+pub fn Checker.check_reopened_functions(mut c: Checker, scope: u64, xs: Vec<u64>, implicit_exports: bool) {
+    if c.quiet > 0 { return }
+    let added: Map<str, Vec<u64>> = Map.new()
+    for x in xs {
+        let n = c.node(x)
+        if n.kind != .FunctionDeclaration || n.s.is_empty() || !implicit_exports && !has(n.fl, EXPORTED) { continue }
+        let same = added.lookup(n.s) ?? []
+        same.push(x)
+        added.insert(n.s, move same)
+    }
+    for name in added.keys() {
+        let declarations = added.lookup(name) ?? []
+        // Overloads in different files can have different modifiers.
+        let key = "$scope:${c.file_start}:$name"
+        let .Some(function) = c.reopened_functions.lookup(key) else {
+            c.reopened_functions.insert(move key, ReopenedFunction { first: declarations.len(), declarations: move declarations })
+            continue
+        }
+        if function.declarations.contains(declarations[0]) { continue }
+        for x in declarations { function.declarations.push(x) }
+        c.check_reopened(function)
+        c.reopened_functions.insert(move key, move function)
+    }
+}
+
+priv fn Checker.check_reopened(mut c: Checker, function: ReopenedFunction) {
+    let bodies = function.declarations.filter({ x => c.implemented(x) })
+    if bodies.len() > 1 { c.duplicate_implementations(function.declarations) }
+    if bodies.len() == function.declarations.len() { return }
+    let canonical = function.declarations[0]
+    // An implementation in another body does not determine the modifiers.
+    for i in 0..function.first {
+        if c.implemented(function.declarations[i]) { canonical = function.declarations[i]; break }
+    }
+    let expected = has(c.n[canonical].fl, AMBIENT)
+    for x in function.declarations {
+        if has(c.n[x].fl, AMBIENT) != expected { c.err(c.n[x].t, 2384, "Overload signatures must all be ambient or non-ambient.") }
+    }
+}

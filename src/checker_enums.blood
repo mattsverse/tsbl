@@ -1,0 +1,464 @@
+namespace tsbl.checker
+
+pub fn Checker.ambient_const_enum(c: Checker, id: u64) -> bool {
+    let symbol = c.syms[id]
+    symbol.kind == .Enum && symbol.pos >= 2 && c.at(symbol.pos-2) == "const" && has(c.n[symbol.node].fl, AMBIENT)
+}
+
+pub fn Checker.enum_member(c: Checker, sym: u64, name: str) -> u64 {
+    for d in c.syms[sym].decls {
+        for m in c.n[d].xs { if c.n[m].s == name { return m } }
+    }
+    0
+}
+pub fn Checker.enum_literal(mut c: Checker, sym: u64, member: u64) -> u64 {
+    c.mk(Ty { kind: .EnumLiteral, sym, name: "${c.syms[sym].name}.${c.n[member].s}" })
+}
+/// A constant enum member has both its declared enum type and the literal
+/// value used for object property identity.
+pub fn Checker.enum_value(c: Checker, ty: u64) -> u64 {
+    let member = c.ty[ty]
+    if member.kind != .EnumLiteral { return ANY }
+    let id = c.enum_member(member.sym, member.name.split(".")[1])
+    c.rcache.lookup(id) ?? ANY
+}
+
+pub fn Checker.qualified_symbol(c: Checker, sym: u64) -> str {
+    let name = c.syms[sym].name.clone()
+    let scope = c.syms[sym].scope
+    let owner = c.sc[scope].namespace_owner
+    while owner != 0 {
+        name = "${c.syms[owner].name}.$name"
+        scope = c.syms[owner].scope
+        owner = c.sc[scope].namespace_owner
+    }
+    if has(c.n[c.syms[sym].node].fl, EXPORTED) && c.module_names.lookup(scope) is .Some(path) {
+        return "import(\"$path\").$name"
+    }
+    name
+}
+
+/// Regular enums of the same name compare directionally. Every source
+/// member must exist in the target. An unknown value is presumed numeric.
+pub fn Checker.enum_difference(c: Checker, source: u64, target: u64) -> Option<str> {
+    if source == target { return .None }
+    let from = c.syms[source]
+    let to = c.syms[target]
+    if from.name != to.name || from.pos >= 2 && c.at(from.pos-2) == "const" ||
+        to.pos >= 2 && c.at(to.pos-2) == "const" { return .Some("") }
+    for d in from.decls {
+        if c.n[d].kind != .Enum { continue }
+        for m in c.n[d].xs {
+            let key = c.n[m].s
+            let other = c.enum_member(target, key)
+            if other == 0 { return .Some("Property '$key' is missing in type '${c.qualified_symbol(target)}'.") }
+            let a = c.rcache.lookup(m) ?? ANY
+            let b = c.rcache.lookup(other) ?? ANY
+            if a == b { continue }
+            if a != ANY && b != ANY {
+                return .Some("Each declaration of '${to.name}.$key' differs in its value, where '${c.show(b)}' was expected but '${c.show(a)}' was given.")
+            }
+            if c.is_k(a, .StringLiteral) || c.is_k(b, .StringLiteral) {
+                let value = c.show(if a == ANY { b } else { a })
+                return .Some("One value of '${to.name}.$key' is the string '$value', and the other is assumed to be an unknown numeric value.")
+            }
+        }
+    }
+    .None
+}
+
+pub fn Checker.enum_accepts(c: Checker, a: Ty, b: Ty, source: u64) -> bool {
+    if (a.kind is .Enum | .EnumLiteral) {
+        if a.sym != b.sym && c.enum_difference(a.sym, b.sym).is_some() { return false }
+        if b.kind == .Enum { return true }
+        if a.kind == .Enum { return false }
+        let left = c.enum_member(a.sym, a.name.split(".")[1])
+        let right = c.enum_member(b.sym, b.name.split(".")[1])
+        let v = c.rcache.lookup(left) ?? ANY
+        return v != ANY && c.rcache.lookup(right) == .Some(v)
+    }
+    if source != NUM && a.kind != .NumberLiteral { return false }
+    for d in c.syms[b.sym].decls {
+        for m in c.n[d].xs {
+            if b.kind == .EnumLiteral && b.name != "${c.syms[b.sym].name}.${c.n[m].s}" { continue }
+            let value = c.rcache.lookup(m) ?? ANY
+            if value == ANY || value == source || source == NUM && c.is_k(value, .NumberLiteral) { return true }
+        }
+    }
+    false
+}
+
+/// The constant value of an expression in an enum, with what `isolatedModules` needs to know.
+@derive(Copy)
+priv struct Constant {
+    /// A literal type, or `ANY` if the value is unknown.
+    value: u64
+    /// Whether the syntax alone shows that the value is a string.
+    text: bool = false
+    /// Whether the value comes from another file.
+    foreign: bool = false
+}
+
+/// The literal type of an expression whose value is known without running it, or `ANY`.
+pub fn Checker.known_value(mut c: Checker, x: u64) -> u64 {
+    c.quiet += 1
+    let value = c.enum_constant(0, x, x, 0).value
+    c.quiet -= 1
+    value
+}
+
+/// Evaluates `x`, which is in the declaration `current`. `sym` is the enum whose members are in scope.
+priv fn Checker.enum_constant(mut c: Checker, sym: u64, x: u64, current: u64, depth: u64) -> Constant {
+    let unknown = Constant { value: ANY }
+    if depth > 64 { return unknown }
+    let n = c.node(x)
+    match n.kind {
+        .Parenthesized => c.enum_constant(sym, n.a, current, depth + 1),
+        .NumberLiteral => {
+            if n.s.ends_with("n") { return unknown }
+            Constant { value: c.lit(.NumberLiteral, tsbl.numeric.show_number(tsbl.numeric.read_number(n.s))) }
+        }
+        .StringLiteral => Constant { value: c.lit(.StringLiteral, unquote(n.s)), text: true },
+        .Template => c.template_constant(sym, n, current, depth),
+        .Identifier => {
+            if one_of(n.s, "NaN Infinity") && c.find_val(n.s) == 0 { return Constant { value: c.lit(.NumberLiteral, n.s) } }
+            if sym != 0 && c.enum_member(sym, n.s) != 0 {
+                let member = c.enum_member(sym, n.s)
+                if (c.options.isolated || c.options.verbatim) && c.crosses_file(c.n[member].t, n.t) && !has(c.n[current].fl, AMBIENT) && !c.ambient_scope {
+                    let option = if c.options.verbatim { "verbatimModuleSyntax" } else { "isolatedModules" }
+                    c.err(n.t, 1281, "Cannot access '${n.s}' from another file without qualification when '$option' is enabled. Use '${c.syms[sym].name}.${n.s}' instead.")
+                }
+                return c.member_constant(sym, n.s, n.t, current)
+            }
+            c.variable_constant(n, current, depth)
+        }
+        .PropertyAccess | .ElementAccess => {
+            let owner = c.enum_named(n.a)
+            if owner == 0 || c.syms[owner].kind != .Enum { return unknown }
+            if n.kind == .PropertyAccess { return c.member_constant(owner, n.s, n.t, current) }
+            let key = c.node(n.b)
+            if key.kind == .StringLiteral { c.member_constant(owner, unquote(key.s), n.t, current) }
+            else if key.kind == .Template && key.xs.is_empty() { c.member_constant(owner, unquote(c.at(key.t)), n.t, current) }
+            else { unknown }
+        }
+        .Unary => {
+            let a = c.enum_constant(sym, n.a, current, depth + 1)
+            if !one_of(n.s, "+ - ~") || !c.is_k(a.value, .NumberLiteral) { return Constant { value: ANY, foreign: a.foreign } }
+            let num = std.num.parse_f64(c.ty[a.value].name) ?? 0.0
+            let v = if n.s == "-" { -num } else if n.s == "~" { -tsbl.numeric.to_int32(num).to_f64() - 1.0 } else { num }
+            Constant { value: c.lit(.NumberLiteral, tsbl.numeric.show_number(v)), foreign: a.foreign }
+        }
+        .Binary => {
+            let a = c.enum_constant(sym, n.a, current, depth + 1)
+            let b = c.enum_constant(sym, n.b, current, depth + 1)
+            let value = c.fold_constants(n.s, a.value, b.value)
+            Constant { value, text: n.s == "+" && (a.text || b.text), foreign: a.foreign || b.foreign }
+        }
+        _ => unknown,
+    }
+}
+
+/// The symbol of the type that `a` or `a.b` refers to, or 0.
+priv fn Checker.enum_named(c: Checker, x: u64) -> u64 {
+    if c.n[x].kind == .Identifier { return c.find_type(c.n[x].s) }
+    let path: Vec<str> = []
+    let root = x
+    while c.n[root].kind == .PropertyAccess {
+        path.push(c.n[root].s.clone())
+        root = c.n[root].a
+    }
+    if c.n[root].kind != .Identifier || path.is_empty() { return 0 }
+    let owner = c.find_val(c.n[root].s)
+    // An enclosing namespace is not complete yet, but its members are in scope by name.
+    while path.len() > 1 {
+        let .Some(scope) = c.namespace_scopes.lookup(owner) else { return c.find_type(path[0]) }
+        owner = c.sc[scope].vals.lookup(path.pop() ?? "") ?? 0
+    }
+    let .Some(scope) = c.namespace_scopes.lookup(owner) else { return c.find_type(path[0]) }
+    c.sc[scope].types.lookup(path[0]) ?? c.find_type(path[0])
+}
+
+priv fn Checker.fold_constants(mut c: Checker, operator: str, a: u64, b: u64) -> u64 {
+    if a == ANY || b == ANY { return ANY }
+    if operator == "+" && (c.is_k(a, .StringLiteral) || c.is_k(b, .StringLiteral)) { return c.lit(.StringLiteral, "${c.ty[a].name}${c.ty[b].name}") }
+    if !c.is_k(a, .NumberLiteral) || !c.is_k(b, .NumberLiteral) { return ANY }
+    let op: tsbl.numeric.Operator = match operator {
+        "+" => .Plus, "-" => .Minus, "*" => .Star, "/" => .Slash, "%" => .Percent, "**" => .StarStar,
+        "|" => .Bar, "&" => .Amp, "^" => .Caret, "<<" => .Shl, ">>>" => .Ushr, ">>" => .Shr, _ => return ANY,
+    }
+    let v = tsbl.numeric.fold(op, std.num.parse_f64(c.ty[a].name) ?? 0.0, std.num.parse_f64(c.ty[b].name) ?? 0.0)
+    c.lit(.NumberLiteral, tsbl.numeric.show_number(v))
+}
+
+priv fn Checker.template_constant(mut c: Checker, sym: u64, n: Node, current: u64, depth: u64) -> Constant {
+    if n.xs.is_empty() { return Constant { value: c.lit(.StringLiteral, template_text(c.at(n.t)) ?? ""), text: true } }
+    let text = template_text(c.at(n.t)) ?? ""
+    let foreign = false
+    for x in n.xs {
+        let part = c.enum_constant(sym, x, current, depth + 1)
+        if part.value == ANY { return Constant { value: ANY, text: true } }
+        foreign = foreign || part.foreign
+        // The text after the expression runs from its `}` to the next `${` or the end.
+        text.push(c.ty[part.value].name)
+        text.push(template_text(c.at(c.n[x].e)) ?? "")
+    }
+    Constant { value: c.lit(.StringLiteral, text), text: true, foreign }
+}
+
+priv fn Checker.member_constant(mut c: Checker, sym: u64, name: str, token: u64, current: u64) -> Constant {
+    let m = c.enum_member(sym, name)
+    if m == 0 { return Constant { value: ANY } }
+    if m == current {
+        c.err(token, 2565, "Property '$name' is used before being assigned.")
+        return Constant { value: ANY }
+    }
+    let other_file = c.crosses_file(c.n[current].t, c.n[m].t)
+    if c.n[m].t > c.n[current].t && !other_file {
+        c.err(token, 2651, "A member initializer in a enum declaration cannot reference members declared after it, including members defined in other enums.")
+        return Constant { value: c.lit(.NumberLiteral, "0") }
+    }
+    Constant { value: c.rcache.lookup(m) ?? ANY, text: has(c.n[m].fl, STRING_SYNTAX), foreign: has(c.n[m].fl, FOREIGN_VALUE) }
+}
+
+/// The value of a `const` without a type annotation, which can be imported.
+priv fn Checker.variable_constant(mut c: Checker, n: Node, current: u64, depth: u64) -> Constant {
+    let id = c.find_val(n.s)
+    let hops: u64 = 0
+    while c.syms[id].origin != 0 && hops < 64 { id = c.syms[id].origin; hops += 1 }
+    let foreign = hops != 0 || c.crosses_file(c.syms[id].pos, n.t)
+    let variable = c.node(c.syms[id].node)
+    if id == 0 || c.syms[id].kind != .Const || variable.kind != .Variable || variable.a != 0 || variable.b == 0 { return Constant { value: ANY } }
+    if !foreign && c.syms[id].pos >= n.t { return Constant { value: ANY } }
+    let scope = c.cur
+    c.cur = c.syms[id].scope
+    let result = c.enum_constant(0, variable.b, c.syms[id].node, depth + 1)
+    c.cur = scope
+    if foreign { Constant { value: result.value, foreign } } else { result }
+}
+
+pub fn Checker.check_enum(mut c: Checker, n: Node) {
+    let sym = c.find_type(n.s)
+    if sym == 0 || c.syms[sym].kind != .Enum { return }
+    let constant = n.t >= 2 && c.at(n.t-2) == "const"
+    // Only earlier declarations count here. Namespace bodies bind their
+    // exported members as they open, while scripts hoist the entire file.
+    for d in c.syms[sym].decls.clone() {
+        let prior = c.node(d)
+        if prior.t == n.t { break }
+        if prior.kind != .Enum { continue }
+        if constant != (prior.t >= 2 && c.at(prior.t-2) == "const") {
+            let message = "Enum declarations can only merge with namespace or other enum declarations."
+            c.err(prior.t, 2567, message)
+            c.err(n.t, 2567, message)
+            break
+        }
+        if !n.xs.is_empty() && c.n[n.xs[0]].b == 0 && !prior.xs.is_empty() && c.n[prior.xs[0]].b == 0 {
+            c.err(c.n[n.xs[0]].t, 2432, "In an enum with multiple declarations, only one declaration can omit an initializer for its first enum element.")
+            break
+        }
+    }
+    let ambient = has(n.fl, AMBIENT)
+    let outer = std.mem.replace(mut c.namespace_this, true)
+    let scope = std.mem.replace(mut c.ambient_scope, ambient || c.ambient_scope)
+    defer { c.namespace_this = outer; c.ambient_scope = scope }
+    let old = c.push_scope(0)
+    defer { c.cur = old }
+    let external: Set<str> = Set.new()
+    let next = if ambient && !constant { ANY } else { c.lit(.NumberLiteral, "0") }
+    for m in n.xs {
+        let q = c.node(m)
+        if c.enum_member(sym, q.s) == m { c.declare(q.s, .EnumMember, c.enum_literal(sym, m), m, q.t) }
+    }
+    let previous: u64 = 0
+    for m in n.xs {
+        let q = c.node(m)
+        let first = c.enum_member(sym, q.s)
+        if c.at(q.t).starts_with("#") { c.err(q.t, 18024, "An enum member cannot be named with a private identifier.") }
+        if q.a != 0 && !(c.n[q.a].kind is .StringLiteral | .NumberLiteral) {
+            c.err(q.t, 1164, "Computed property names are not allowed in enums.")
+            c.ex(q.a, 0)
+        } else if one_of(c.kind(q.t), "number bigint") || !one_of(q.s, "Infinity -Infinity NaN") && tsbl.numeric.numeric_name(q.s) {
+            c.err(q.t, 2452, "An enum member cannot have a numeric name.")
+        } else if first != 0 && first != m {
+            c.err(c.n[first].t, 2300, "Duplicate identifier '${q.s}'.")
+            c.err(q.t, 2300, "Duplicate identifier '${q.s}'.")
+        }
+        let value = next
+        if q.b != 0 {
+            if c.options.isolated_declarations && !ambient && (!c.external || has(n.fl, EXPORTED)) && c.external_enum_reference(q.b, sym, external) {
+                external.insert(q.s.clone())
+                c.err(q.t, 9020, "Enum member initializers must be computable without references to external symbols with --isolatedDeclarations.")
+            }
+            let top = q.b
+            while c.n[top].kind == .Parenthesized { top = c.n[top].a }
+            if c.n[top].kind == .Binary && one_of(c.n[top].s, "<< >> >>>") {
+                let shift = c.node(top)
+                c.shift_count(shift, shift.s, true)
+            }
+            let result = c.enum_constant(sym, q.b, m, 0)
+            value = result.value
+            if result.text { c.n[m].fl = c.n[m].fl | STRING_SYNTAX }
+            if result.foreign { c.n[m].fl = c.n[m].fl | FOREIGN_VALUE }
+            let initializer = c.node(q.b)
+            // An error about `a satisfies T` goes to the operator.
+            let pos = if initializer.kind == .Satisfies { c.n[initializer.a].e } else { initializer.t }
+            if c.options.isolated && c.is_k(value, .StringLiteral) && !result.text {
+                c.err(pos, 18055, "'${n.s}.${q.s}' has a string type, but must have syntactically recognizable string syntax when 'isolatedModules' is enabled.")
+            }
+            if value == ANY {
+                if constant { c.err(pos, 2474, "const enum member initializers must be constant expressions.") }
+                else if ambient { c.err(pos, 1066, "In ambient enum declarations member initializer must be constant expression.") }
+                let actual = c.ex(q.b, 0)
+                if !constant && !ambient && !c.ok(actual, NUM) {
+                    let shown = c.widen(actual)
+                    let detail = c.relation_detail(shown, NUM, "  ")
+                    c.err(pos, 18033, "Type '${c.show(shown)}' is not assignable to type 'number' as required for computed enum member values.$detail")
+                }
+            } else if constant && c.is_k(value, .NumberLiteral) {
+                if c.ty[value].name == "NaN" { c.err(pos, 2478, "'const' enum member initializer was evaluated to disallowed value 'NaN'.") }
+                else if c.ty[value].name.ends_with("Infinity") { c.err(pos, 2477, "'const' enum member initializer was evaluated to a non-finite value.") }
+            }
+        } else if value == ANY && !ambient { c.err(q.t, 1061, "Enum member must have initializer.") }
+        else if c.options.isolated && previous != 0 && has(c.n[previous].fl, FOREIGN_VALUE) {
+            c.err(q.t, 18056, "Enum member following a non-literal numeric member must have an initializer when 'isolatedModules' is enabled.")
+        }
+        previous = m
+        c.rcache.insert(m, value)
+        next = if c.is_k(value, .NumberLiteral) { c.lit(.NumberLiteral, tsbl.numeric.show_number((std.num.parse_f64(c.ty[value].name) ?? 0.0) + 1.0)) } else { ANY }
+    }
+}
+
+priv fn Checker.external_enum_reference(c: Checker, x: u64, sym: u64, external: Set<str>) -> bool {
+    let n = c.n[x]
+    if n.kind == .Identifier {
+        return external.contains(n.s) || c.enum_member(sym, n.s) == 0 && !one_of(n.s, "NaN Infinity")
+    }
+    if n.kind is .PropertyAccess | .ElementAccess {
+        if c.n[n.a].s != c.syms[sym].name { return true }
+        return external.contains(if n.kind == .PropertyAccess { n.s.clone() } else { unquote(c.n[n.b].s) })
+    }
+    if n.kind is .Parenthesized | .Unary { return c.external_enum_reference(n.a, sym, external) }
+    n.kind == .Binary && (c.external_enum_reference(n.a, sym, external) || c.external_enum_reference(n.b, sym, external))
+}
+
+/// Only numeric enum members produce a reverse mapping at runtime.
+pub fn Checker.numeric_enum(c: Checker, sym: u64) -> bool {
+    let empty = true
+    for decl in c.syms[sym].decls {
+        for member in c.n[decl].xs {
+            empty = false
+            if !c.is_k(c.rcache.lookup(member) ?? ANY, .StringLiteral) { return true }
+        }
+    }
+    empty
+}
+
+pub fn Checker.enum_index(mut c: Checker, access: Node, owner: Ty, key: Ty, numeric: bool) -> Option<u64> {
+    let pos = c.syms[owner.sym].pos
+    let at = c.n[access.b].t
+    let constant = pos >= 2 && c.at(pos-2) == "const"
+    if constant && c.n[access.b].kind != .StringLiteral && !(c.n[access.b].kind == .Template && c.n[access.b].xs.is_empty()) {
+        c.err(at, 2476, "A const enum member can only be accessed using a string literal.")
+        return .Some(ANY)
+    }
+    if key.kind == .StringLiteral {
+        let member = c.enum_member(owner.sym, key.name)
+        if member != 0 { return .Some(c.enum_literal(owner.sym, member)) }
+        for field in owner.ps { if field.name == key.name { return .Some(field.ty) } }
+        if constant {
+            c.err(at, 2339, "Property '${key.name}' does not exist on type 'typeof ${owner.name}'.")
+            return .Some(ANY)
+        }
+    }
+    if !c.numeric_enum(owner.sym) { return .None }
+    if numeric || (key.kind is .EnumLiteral | .Enum) && c.numeric_enum(key.sym) {
+        return .Some(if c.options.unchecked_index { c.union([STR, UNDEF]) } else { STR })
+    }
+    if c.options.implicit_any { c.err(at, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'.") }
+    .Some(ANY)
+}
+
+/// Number shifts use only the low five bits of the count. Enum initializers
+/// elevate the editor suggestion to a compiler error.
+pub fn Checker.shift_count(mut c: Checker, n: Node, operator: str, member: bool) {
+    c.quiet += 1
+    let value = c.enum_constant(0, n.b, n.b, 0).value
+    c.quiet -= 1
+    if !c.is_k(value, .NumberLiteral) { return }
+    let count = std.num.parse_f64(c.ty[value].name) ?? 0.0
+    if count.abs() < 32.0 { return }
+    let amount = tsbl.numeric.show_number(count % 32.0)
+    let left = ""
+    for i in c.n[n.a].t..c.n[n.a].e { left.push(c.at(i)) }
+    let before = c.out.len()
+    c.err(n.t, 6807, "This operation can be simplified. This shift is identical to `$left $operator $amount`.")
+    if !member && c.out.len() > before { c.out[before].suggestion = true }
+}
+
+/// Numeric enum members contribute a reverse index as well as a named
+/// property. String members only contribute their declared name.
+pub fn Checker.enum_shape(mut c: Checker, object: u64) -> u64 {
+    let owner = c.ty[object].sym
+    let fields = c.ty[object].ps.clone()
+    let reverse = false
+    for d in c.syms[owner].decls.clone() {
+        if c.n[d].kind != .Enum { continue }
+        for m in c.n[d].xs.clone() {
+            let name = c.n[m].s.clone()
+            let ty = c.enum_literal(owner, m)
+            if !c.is_k(c.enum_value(ty), .StringLiteral) { reverse = true }
+            fields.push(Prop { name, ty, fl: RO })
+        }
+    }
+    if reverse { fields.push(Prop { name: "[]", ty: STR, fl: RO, index_key: NUM }) }
+    c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+/// Equal constant values denote a single enum member type. Its first name
+/// represents the value, or the enum itself if it has no other values.
+pub fn Checker.enum_type_name(c: Checker, member: Ty) -> str {
+    let index = member.name.find(".") ?? return member.name.clone()
+    let node = c.enum_member(member.sym, member.name[index + 1..member.name.len()])
+    let value = c.rcache.lookup(node) ?? ANY
+    let representative = node
+    let multiple = false
+    for d in c.syms[member.sym].decls {
+        for m in c.n[d].xs {
+            if m == node { continue }
+            if value == ANY || c.rcache.lookup(m) != .Some(value) { multiple = true }
+            else if m < representative { representative = m }
+        }
+    }
+    if !multiple && node != 0 { return c.syms[member.sym].name.clone() }
+    if representative != node { return "${c.syms[member.sym].name}.${c.n[representative].s}" }
+    member.name.clone()
+}
+
+/// Print the enum name for a union containing every one of its members.
+/// Preserve the individual types for control flow and indexed access.
+pub fn Checker.group_enum_members(c: Checker, mut items: Vec<u64>) {
+    let visited: Set<u64> = Set.new()
+    let complete: Set<u64> = Set.new()
+    for part in items {
+        if !c.is_k(part, .EnumLiteral) { continue }
+        let owner = c.ty[part].sym
+        if !visited.insert(owner) { continue }
+        let symbol = c.syms[owner]
+        if !c.is_k(symbol.ty, .Enum) { continue }
+        if items.contains(symbol.ty) || symbol.decls.all({ d =>
+            c.n[d].kind != .Enum || c.n[d].xs.all({ m =>
+                items.any({ t => c.is_k(t, .EnumLiteral) && c.ty[t].sym == owner && c.ty[t].name == "${symbol.name}.${c.n[m].s}" })
+            })
+        }) { complete.insert(owner) }
+    }
+    if complete.is_empty() { return }
+    let result: Vec<u64> = []
+    for part in items {
+        let owner = c.ty[part].sym
+        if (c.ty[part].kind is .EnumLiteral | .Enum) && complete.contains(owner) {
+            let ty = c.syms[owner].ty
+            if !result.contains(ty) { result.push(ty) }
+        } else { result.push(part) }
+    }
+    items = move result
+}

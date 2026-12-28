@@ -1,0 +1,190 @@
+namespace tsbl.checker
+
+/// Check the syntax required by a single-file declaration emitter. Only
+/// declarations reachable from the exported surface require annotations.
+pub fn Checker.check_declaration_surface(mut c: Checker, unit: Unit) {
+    let exported: Set<str> = Set.new()
+    for (_, name) in unit.exports.entries() { exported.insert(name.clone()) }
+    let functions: Set<str> = Set.new()
+    for x in unit.statements {
+        let n = c.node(x)
+        if has(n.fl, AMBIENT) { continue }
+        if n.kind == .VariableStatement {
+            for id in n.xs {
+                let v = c.node(id)
+                if c.external && !exported.contains(v.s) && !has(n.fl, EXPORTED) { continue }
+                if v.a != 0 && c.n[v.c].kind == .BindingIdentifier { continue }
+                if c.n[v.b].kind == .Function { functions.insert(v.s.clone()) }
+                if c.n[v.c].kind != .BindingIdentifier {
+                    for element in c.n[v.c].xs.clone() {
+                        if element != 0 && c.n[element].b != 0 { c.err(c.n[element].t, 9019, "Binding elements with initializers can't be exported directly with --isolatedDeclarations.") }
+                    }
+                } else { c.isolated_value(v.b, v.t, 9010, n.s == "const") }
+            }
+        } else if n.kind == .ExpressionStatement && c.at(n.t) == "export" {
+            if c.n[n.a].kind != .Identifier { c.isolated_value(n.a, c.n[n.a].t, 9037, true) }
+        } else if !c.external || exported.contains(n.s) || has(n.fl, EXPORTED) {
+            if n.kind == .FunctionDeclaration {
+                functions.insert(n.s.clone())
+                let sym = c.find_val(n.s)
+                if sym == 0 || c.syms[sym].decls.is_empty() || c.n[n.a].b == 0 { c.isolated_signature(n.a) }
+            } else if n.kind == .Interface {
+                for member in n.xs {
+                    let method = c.n[member]
+                    if method.kind == .Method && method.c != 0 && c.n[method.a].a == 0 {
+                        c.err(method.t, 9013, "Expression type can't be inferred with --isolatedDeclarations.")
+                    }
+                }
+            } else if n.kind == .Class {
+                if n.a != 0 && !(c.n[n.a].kind is .Identifier | .PropertyAccess) {
+                    c.err(c.n[n.a].t, 9021, "Extends clause can't contain an expression with --isolatedDeclarations.")
+                }
+                c.isolated_members(n.xs, false)
+            }
+        }
+    }
+    let properties: Set<str> = Set.new()
+    for x in unit.statements {
+        if c.n[x].kind != .ExpressionStatement { continue }
+        let assignment = c.n[x].a
+        if c.n[assignment].kind != .Assignment { continue }
+        let lhs = c.n[assignment].a
+        if !(c.n[lhs].kind is .PropertyAccess | .ElementAccess) { continue }
+        let owner = c.n[lhs].a
+        if c.n[owner].kind == .Identifier && functions.contains(c.n[owner].s) {
+            let property = c.n[lhs]
+            if property.kind == .ElementAccess && !(c.n[property.b].kind is .PropertyAccess | .StringLiteral | .NumberLiteral) { continue }
+            let key = if property.kind == .PropertyAccess { property.s.clone() } else { c.n[property.b].s.clone() }
+            if !properties.insert("${c.n[owner].s}:$key") { continue }
+            c.err(c.n[lhs].t, 9023, "Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.")
+        }
+    }
+}
+
+/// A single return expression with a syntactically knowable type can be
+/// serialized without checking the implementation's control flow.
+priv fn Checker.simple_return(c: Checker, f: Node) -> bool {
+    let x = f.b
+    if c.n[x].kind == .Block {
+        if c.n[x].xs.len() != 1 || c.n[c.n[x].xs[0]].kind != .Return { return false }
+        x = c.n[c.n[x].xs[0]].a
+    }
+    while c.n[x].kind == .Parenthesized { x = c.n[x].a }
+    c.n[x].kind is .NumberLiteral | .StringLiteral | .True | .False | .Null | .Undefined | .As | .ObjectLiteral
+}
+
+priv fn Checker.isolated_signature(mut c: Checker, id: u64) {
+    let f = c.node(id)
+    if f.a == 0 && !c.simple_return(f) && !has(f.fl, GET | REST) && f.s != "constructor" {
+        if has(f.fl, METHOD) { c.err(f.t, 9008, "Method must have an explicit return type annotation with --isolatedDeclarations.") }
+        else { c.err(f.t, 9007, "Function must have an explicit return type annotation with --isolatedDeclarations.") }
+    }
+    for i in 0..f.xs.len() {
+        let p = c.node(f.xs[i])
+        if p.a == 0 && c.n[p.b].kind == .As && c.n[c.n[p.b].b].kind == .TypeName && c.options.strict_nulls {
+            let name = c.n[c.n[p.b].b].s.clone()
+            if c.find_type(name) != 0 {
+                for j in i+1..f.xs.len() {
+                    if c.n[f.xs[j]].b == 0 && !has(c.n[f.xs[j]].fl, OPT | REST) {
+                        c.err(p.t, 9025, "Declaration emit for this parameter requires implicitly adding undefined to its type. This is not supported with --isolatedDeclarations.")
+                        break
+                    }
+                }
+            }
+        }
+        if p.a == 0 && !has(f.fl, REST) { c.isolated_value(p.b, if p.b == 0 { p.t } else { c.n[p.b].t }, 9011, false) }
+    }
+}
+
+priv fn Checker.isolated_members(mut c: Checker, members: Vec<u64>, constant: bool) {
+    for x in members {
+        let m = c.node(x)
+        if has(m.fl, PRIV) || m.s.starts_with("#") || m.kind == .StaticBlock { continue }
+        if m.kind == .Spread {
+            c.err(m.t, 9015, "Objects that contain spread assignments can't be inferred with --isolatedDeclarations.")
+            continue
+        }
+        if has(m.fl, JS_ASSIGNMENT) {
+            c.err(m.t, 9013, "Expression type can't be inferred with --isolatedDeclarations.")
+            continue
+        }
+        if m.c != 0 && !c.isolated_key(m) {
+            if c.n[m.c].kind == .Identifier {
+                let symbol = c.find_val(c.n[m.c].s)
+                if symbol != 0 && c.syms[symbol].kind == .Let {
+                    let local = c.n[c.syms[symbol].node]
+                    if local.a == 0 && c.n[local.b].kind == .Call && c.n[c.n[local.b].a].s == "Symbol" {
+                        c.err(local.t, 9010, "Variable must have an explicit type annotation with --isolatedDeclarations.")
+                    }
+                }
+            }
+            c.err(m.t, 9038, "Computed property names on class or object literals cannot be inferred with --isolatedDeclarations.")
+        }
+        if m.kind == .Property && m.a == 0 { c.isolated_value(m.b, m.t, 9012, has(m.fl, RO)) }
+        else if m.kind == .Method || m.kind == .PropertyAssignment && has(c.n[m.a].fl, METHOD) {
+            if has(m.fl, GET | REST) {
+                let annotated = false
+                let target = m.t
+                let first = x
+                for other in members {
+                    if c.n[other].s != m.s || !has(c.n[other].fl, GET | REST) { continue }
+                    let f = c.n[other].a
+                    if other < first { first = other }
+                    if has(c.n[other].fl, GET) && c.simple_return(c.n[f]) { annotated = true }
+                    if has(c.n[other].fl, REST) && !c.n[f].xs.is_empty() { target = c.n[c.n[f].xs[0]].t }
+                    if c.n[f].a != 0 || !c.n[f].xs.is_empty() && c.n[c.n[f].xs[0]].a != 0 { annotated = true }
+                }
+                if first == x && !annotated { c.err(target, 9009, "At least one accessor must have an explicit type annotation with --isolatedDeclarations.") }
+            } else { c.isolated_signature(m.a) }
+        } else if m.kind == .PropertyAssignment {
+            if c.n[m.a].t == m.t && c.n[m.a].kind == .Identifier {
+                c.err(m.t, 9016, "Objects that contain shorthand properties can't be inferred with --isolatedDeclarations.")
+            } else { c.isolated_value(m.a, c.n[m.a].t, 9013, constant) }
+        }
+    }
+}
+
+priv fn Checker.isolated_value(mut c: Checker, id: u64, pos: u64, code: u64, literal: bool) {
+    let x = id
+    let constant = literal && code == 9013
+    while c.n[x].kind is .Parenthesized | .As {
+        if c.n[x].kind == .As {
+            if c.n[x].b != 0 && c.n[c.n[x].b].s != "const" { return }
+            constant = true
+        }
+        x = c.n[x].a
+    }
+    let n = c.node(x)
+    if n.kind is .NumberLiteral | .StringLiteral | .True | .False | .Null | .Undefined { return }
+    if n.kind == .Unary && one_of(n.s, "- +") && c.n[n.a].kind == .NumberLiteral { return }
+    if n.kind == .Template && (!constant && !literal || !c.at(n.t).contains("$${")) { return }
+    if n.kind == .Function { c.isolated_signature(x); return }
+    if n.kind == .ObjectLiteral { c.isolated_members(n.xs, constant); return }
+    if n.kind == .Class { c.err(if n.t > 0 { n.t - 1 } else { n.t }, 9022, "Inference from class expressions is not supported with --isolatedDeclarations."); return }
+    if n.kind == .ArrayLiteral {
+        if !constant { c.err(n.t, 9017, "Only const arrays can be inferred with --isolatedDeclarations."); return }
+        for y in n.xs {
+            if c.n[y].kind == .Spread { c.err(c.n[y].t, 9018, "Arrays with spread elements can't inferred with --isolatedDeclarations.") }
+            else if y != 0 { c.isolated_value(y, c.n[y].t, 9013, true) }
+        }
+        return
+    }
+    let message = match code {
+        9010 => "Variable must have an explicit type annotation",
+        9011 => "Parameter must have an explicit type annotation",
+        9012 => "Property must have an explicit type annotation",
+        9037 => "Default exports can't be inferred",
+        _ => "Expression type can't be inferred",
+    }
+    c.err(if code == 9013 { n.t } else { pos }, code, "$message with --isolatedDeclarations.")
+}
+
+priv fn Checker.isolated_key(c: Checker, member: Node) -> bool {
+    let key = c.n[member.c]
+    if (key.kind is .StringLiteral | .NumberLiteral) || member.s.starts_with("[Symbol.") { return true }
+    if key.kind == .Unary && key.s == "-" && c.n[key.a].kind == .NumberLiteral { return true }
+    if member.kind == .PropertyAssignment || key.kind != .PropertyAccess { return false }
+    let base = key.a
+    while c.n[base].kind == .PropertyAccess { base = c.n[base].a }
+    c.n[base].kind == .Identifier
+}

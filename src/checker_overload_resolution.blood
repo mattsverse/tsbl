@@ -1,0 +1,270 @@
+namespace tsbl.checker
+
+/// How the arguments of the current call take part in choosing an overload.
+@derive(Copy, Eq)
+priv enum OverloadStep {
+    /// The call has one signature.
+    None,
+    /// The arguments are only compared, to see if a candidate applies.
+    Trial,
+    /// The candidate is chosen, and others do not count.
+    Chosen,
+    /// Every earlier candidate with this arity failed, so this one's errors
+    /// stand for all of them.
+    Last,
+}
+
+/// The signature that a call resolves to, or `ANY` after an arity error.
+@derive(Copy)
+priv struct Selection { signature: u64, step: OverloadStep = .Chosen }
+
+pub fn Checker.unparenthesized(c: Checker, x: u64) -> u64 {
+    let inner = x
+    while c.n[inner].kind == .Parenthesized { inner = c.n[inner].a }
+    inner
+}
+
+/// Whether an argument can fail against a parameter that its own type fits:
+/// a callback by what it returns, and a fresh object by an excess property.
+/// It makes no difference if only one signature takes this many arguments.
+pub fn Checker.needs_trial(c: Checker, call: Node, signatures: Vec<u64>) -> bool {
+    if !call.xs.any({ x => c.n[c.unparenthesized(x)].kind is .Function | .ObjectLiteral }) { return false }
+    let candidates: u64 = 0
+    for id in signatures { if c.takes_type_arguments(id, call.ys.len()) && c.takes_arguments(c.ty[id], call.xs.len()) { candidates += 1 } }
+    candidates > 1
+}
+
+/// Whether a signature takes `count` arguments, none of them spread.
+pub fn Checker.takes_arguments(c: Checker, f: Ty, count: u64) -> bool {
+    let required: u64 = 0
+    let rest = false
+    for i in 0..f.ps.len() {
+        if has(f.ps[i].fl, REST) { rest = true }
+        else if !c.omittable(f.ps[i]) { required = i + 1 }
+    }
+    count >= required && (rest || count <= f.ps.len())
+}
+
+/// Whether the arguments fit candidate `id`, with callbacks included. The first
+/// candidate that gets this far fixes the parameter types of the callbacks.
+pub fn Checker.overload_applies(mut c: Checker, call: Node, id: u64, explicit: Map<u64, u64>, context: u64) -> bool {
+    // Each level of nested callbacks repeats the trials of the levels below.
+    if c.overload_depth >= 3 { return true }
+    let signature = c.t(id)
+    let unassigned = c.unassigned.clone()
+    let narrowed = c.nar.len()
+    let assigned = c.asg.len()
+    c.overload_depth += 1
+    c.quiet += 1
+    c.overload_step = .Trial
+    let outcome = c.call_args(call, signature.ps, signature.xs, explicit, signature.ret, context)
+    c.quiet -= 1
+    c.overload_depth -= 1
+    c.unassigned = move unassigned
+    c.restore_narrow(narrowed)
+    while c.asg.len() > assigned { let _ = c.asg.pop() ?? Narrow { key: "", ty: 0 } }
+    !outcome.denied
+}
+
+/// The context of callback `x`. Later candidates keep the parameter types that
+/// the first one gave it.
+pub fn Checker.overload_context(mut c: Checker, x: u64, hint: u64, step: OverloadStep) -> u64 {
+    if step == .None || c.n[x].kind != .Function { return hint }
+    let .Some(first) = c.overload_hints.lookup(x) else {
+        if step == .Trial { c.overload_hints.insert(x, hint) }
+        return hint
+    }
+    if first == hint || !c.is_k(first, .Function) { return hint }
+    if !c.is_k(hint, .Function) { return first }
+    let merged = c.t(hint)
+    merged.ps = c.ty[first].ps.clone()
+    c.mk(move merged)
+}
+
+/// The type arguments that signature `f` requires at least.
+priv fn Checker.required_type_arguments(c: Checker, f: Ty) -> u64 {
+    let min = f.xs.len()
+    while min > 0 && c.n[f.xs[min - 1]].b != 0 { min -= 1 }
+    min
+}
+
+pub fn Checker.takes_type_arguments(c: Checker, signature: u64, count: u64) -> bool {
+    let f = c.ty[signature]
+    count == 0 || count <= f.xs.len() && count >= c.required_type_arguments(f)
+}
+
+/// Reports a number of type arguments that no signature takes.
+pub fn Checker.overload_type_arity(mut c: Checker, call: Node, signatures: Vec<u64>) -> bool {
+    let count = call.ys.len()
+    if signatures.any({ id => c.takes_type_arguments(id, count) }) { return false }
+    let below: Option<u64> = .None
+    let above: Option<u64> = .None
+    for id in signatures {
+        let min = c.required_type_arguments(c.ty[id])
+        let max = c.ty[id].xs.len()
+        if min > count { above = .Some(std.num.min(above ?? min, min)) }
+        else if max < count { below = .Some(std.num.max(below ?? max, max)) }
+    }
+    let at = c.n[call.ys[0]].t
+    if below is .Some(low) && above is .Some(high) {
+        c.err(at, 2743, "No overload expects $count type arguments, but overloads do exist that expect either $low or $high type arguments.")
+    } else {
+        c.err(at, 2558, "Expected ${below ?? above ?? 0} type arguments, but got $count.")
+    }
+    true
+}
+
+/// The type of a call that no overload accepts. Without type parameters it
+/// satisfies every signature. Otherwise it is that of the first signature with
+/// room for the arguments, which is unknown here if it is generic itself.
+pub fn Checker.overload_result(mut c: Checker, call: Node, signatures: Vec<u64>) -> u64 {
+    if signatures.all({ id => c.ty[id].xs.is_empty() }) {
+        let result = c.ty[signatures[0]].ret
+        for id in signatures { result = c.both(result, c.ty[id].ret) }
+        return result
+    }
+    let longest = signatures[0]
+    for id in signatures {
+        let f = c.ty[id]
+        let count = f.ps.len()
+        if count >= call.xs.len() || f.ps.any({ p => has(p.fl, REST) }) { longest = id; break }
+        if count > c.ty[longest].ps.len() { longest = id }
+    }
+    if c.ty[longest].xs.is_empty() { c.ty[longest].ret } else { ANY }
+}
+
+/// The signatures of a class whose constructor has overloads, each with the
+/// type parameters of the class. Empty for any other class.
+pub fn Checker.constructor_overloads(mut c: Checker, constructor: u64) -> Vec<u64> {
+    let y = c.t(constructor)
+    let result: Vec<u64> = []
+    if !c.is_k(constructor, .Constructor) || c.js { return result }
+    let old = c.cur
+    let was_static = std.mem.replace(mut c.static_context, false)
+    c.quiet += 1
+    defer { c.cur = old; c.static_context = was_static; c.quiet -= 1 }
+    let ys = c.n[c.syms[y.sym].node].ys.clone()
+    let params: Vec<u64> = []
+    for slot in ys { params.push(c.type_key(slot)) }
+    let ret = c.mk(Ty { kind: .Reference, name: y.name.clone(), sym: y.sym, captures: y.captures, xs: move params })
+    // What the type parameters of the current class are to the first one.
+    let bindings: Map<u64, u64> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let id = y.sym
+    while id != 0 && c.syms[id].kind == .Class && seen.insert(id) {
+        let class_ = c.node(c.syms[id].node)
+        let count: u64 = 0
+        let overloads: Vec<u64> = []
+        for m in class_.xs {
+            let member = c.n[m]
+            if member.kind != .Method || member.s != "constructor" { continue }
+            count += 1
+            if c.n[member.a].b == 0 { overloads.push(member.a) }
+        }
+        c.cur = c.syms[id].scope
+        if count == 1 { return result }
+        if count > 1 {
+            c.push_scope(0)
+            c.bind_tparams(class_.ys, [])
+            for f in overloads {
+                let ps = c.ty[c.fn_type(f)].ps.clone()
+                if !bindings.is_empty() { for i in 0..ps.len() { ps[i].ty = c.subst(ps[i].ty, bindings, false) } }
+                result.push(c.mk(Ty { kind: .Function, ps: move ps, xs: ys.clone(), ret }))
+            }
+            return result
+        }
+        if class_.a == 0 { return result }
+        let base = c.t(c.base_of(class_, false))
+        if base.kind != .Reference || base.sym == 0 { return result }
+        let next: Map<u64, u64> = Map.new()
+        let slots = c.n[c.syms[base.sym].node].ys.clone()
+        for i in 0..std.num.min(slots.len(), base.xs.len()) { next.insert(c.type_key(slots[i]), c.subst(base.xs[i], bindings, false)) }
+        bindings = move next
+        id = base.sym
+    }
+    result
+}
+
+/// Resolves `new` on a value with these construct signatures.
+pub fn Checker.construct_with(mut c: Checker, call: Node, signatures: Vec<u64>, context: u64) -> u64 {
+    let selection = if signatures.len() == 1 { Selection { signature: signatures[0], step: .None } } else { c.select_overload(call, signatures, context) }
+    if selection.signature == ANY || signatures.len() == 1 && c.overload_type_arity(call, signatures) {
+        for x in call.xs { c.ex(x, ANY) }
+        return ANY
+    }
+    let f = c.t(selection.signature)
+    let bindings: Map<u64, u64> = Map.new()
+    for i in 0..f.xs.len() {
+        if call.ys.is_empty() { break }
+        let value = if i < call.ys.len() { c.resolve(call.ys[i]) } else { c.subst(c.defaults.lookup(f.xs[i]) ?? UNKNOWN, bindings, false) }
+        bindings.insert(c.type_key(f.xs[i]), value)
+    }
+    let before = c.out.len()
+    for i in 0..call.ys.len() {
+        let .Some(bound) = c.bounds.lookup(f.xs[i]) else { continue }
+        c.check_bound(call.ys[i], bindings.lookup(c.type_key(f.xs[i])) ?? ANY, c.subst(bound, bindings, true))
+        if c.out.len() == before { continue }
+        for x in call.xs { c.ex(x, ANY) }
+        return c.subst(f.ret, bindings, true)
+    }
+    c.overload_step = selection.step
+    let outcome = c.call_args(call, f.ps, f.xs, bindings, f.ret, context)
+    if selection.step == .Last && outcome.denied { return c.overload_result(call, signatures) }
+    if f.xs.is_empty() { f.ret } else { c.subst(f.ret, outcome.types, true) }
+}
+
+/// Why overloads `s` do not fit `t`: the first signature speaks for the others.
+pub fn Checker.overload_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str {
+    let targets: Vec<u64> = if c.is_k(t, .Overloads) { c.ty[t].xs.clone() } else { [t] }
+    for target in targets {
+        let to = c.without_parameters(target)
+        let sources: Vec<u64> = []
+        for source in c.ty[s].xs.clone() { sources.push(c.without_parameters(source)) }
+        if !sources.any({ from => c.ok(from, to) }) { return c.relation_detail(sources[0], to, pad) }
+    }
+    ""
+}
+
+/// The construct signatures of an intersection of constructors. A mixin
+/// constructor, which takes any arguments, only adds to what the others make.
+/// Empty if `intersection` has no mixin or a part that is not modeled here.
+pub fn Checker.mixed_constructors(mut c: Checker, intersection: u64) -> Vec<u64> {
+    let plain: Vec<u64> = []
+    let mixins: Vec<u64> = []
+    let parts: Vec<u64> = []
+    for part in c.ty[intersection].xs {
+        // A mixin of a mixin is an intersection in an intersection.
+        if c.is_k(part, .Object) && !c.ty[part].xs.is_empty() { for inner in c.ty[part].xs { parts.push(inner) } }
+        else { parts.push(part) }
+    }
+    for part in parts {
+        let signature: u64 = 0
+        if c.is_k(part, .Constructor) {
+            let class_ = c.n[c.syms[c.ty[part].sym].node]
+            if !class_.ys.is_empty() || has(class_.fl, ABS) { return [] }
+            signature = c.construct_signature(part)
+            if signature == ANY {
+                let overloads = c.constructor_overloads(part)
+                if overloads.is_empty() { return [] }
+                for id in overloads { plain.push(id) }
+                continue
+            }
+        } else if c.prop(part, "new") is .Some(field) {
+            if has(field.fl, ABS) { return [] }
+            signature = field.ty
+        } else { continue }
+        if !c.is_k(signature, .Function) || !c.ty[signature].xs.is_empty() { return [] }
+        let f = c.ty[signature]
+        let any_arguments = f.ps.len() == 1 && has(f.ps[0].fl, REST) && c.is_k(f.ps[0].ty, .Array) && c.ty[f.ps[0].ty].xs[0] == ANY
+        if any_arguments { mixins.push(signature) } else { plain.push(signature) }
+    }
+    if mixins.is_empty() { return [] }
+    if plain.is_empty() { plain.push(mixins.pop() ?? ANY) }
+    let result: Vec<u64> = []
+    for id in plain {
+        let f = c.t(id)
+        for mixin in mixins { f.ret = c.both(c.ty[mixin].ret, f.ret) }
+        result.push(c.mk(move f))
+    }
+    result
+}

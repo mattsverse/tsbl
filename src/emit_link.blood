@@ -1,0 +1,365 @@
+/// What files of a program export, so the emitter can drop imported types and inline imported const enums.
+namespace tsbl.emit
+
+/// Marks a symbol id that is an index into `Facts.list` instead of the file's own symbols.
+const FOREIGN: u32 = 0x80000000
+/// The fact for every name that is only a type.
+const ONLY_TYPE: u32 = 1
+
+/// An exported or global name. `file` is one more than the index of the file `name` comes from, for an alias
+/// or, with the name `*`, for the module itself. With a `base`, the alias is for a member of that fact.
+struct Fact { flags: u32, members: Map<str, u32>, value: Const = Const {}, file: u64 = 0, name: str = "", base: u32 = 0, stars: Vec<Star> = [] }
+@derive(Copy)
+struct Star { file: u64, only: bool }
+struct Facts { list: Vec<Fact> = [], globals: Map<str, u32>, modules: Vec<u32> = [], ambient: Map<str, u64> }
+
+/// `modules` has the fact for each file, or 0 for a script, and then those for the `declare module "x"` blocks.
+fn Facts.new(files: u64) -> Facts {
+    let f = Facts { globals: Map.new(), modules: Vec.filled(files, 0u32), ambient: Map.new() }
+    f.add(0)
+    f.add(S_TYPE)
+    f
+}
+fn Facts.add(mut f: Facts, flags: u32) -> u32 {
+    f.list.push(Fact { flags, members: Map.new() })
+    (f.list.len() - 1).to_u32()
+}
+/// What a file exports under a name, past all aliases, or 0 if that isn't known.
+fn Facts.exported(f: Facts, file: u64, name: str, depth: u64) -> u32 {
+    let m = f.modules[file]
+    if m == 0 { return 0 }
+    let module = f.list[m.to_u64()]
+    let equals = module.members.lookup("export=") ?? 0
+    if name == "*" { return if equals != 0 { f.follow(equals, depth + 1) } else { m } }
+    let id = f.own(m, equals, name, depth)
+    if id != 0 || name == "default" { return id }
+    // Files can re-export each other in circles.
+    let seen: Set<u64> = Set.new()
+    seen.insert(file * 2)
+    let todo = module.stars.clone()
+    let only: u32 = 0
+    let i: u64 = 0
+    while i < todo.len() {
+        let s = todo[i]
+        i += 1
+        let next = f.modules[s.file]
+        if next == 0 || !seen.insert(s.file * 2 + (if s.only { 1 } else { 0 })) { continue }
+        let there = f.list[next.to_u64()]
+        let r = f.own(next, there.members.lookup("export=") ?? 0, name, depth)
+        if r == 0 { for t in there.stars { todo.push(Star { file: t.file, only: s.only || t.only }) } }
+        else if !s.only && r != ONLY_TYPE { return r }
+        else { only = ONLY_TYPE }
+    }
+    only
+}
+/// What a module exports under a name itself, not counting `export *`.
+fn Facts.own(f: Facts, m: u32, equals: u32, name: str, depth: u64) -> u32 {
+    let id = f.list[m.to_u64()].members.lookup(name) ?? 0
+    if id == 0 && equals != 0 {
+        let whole = f.follow(equals, depth + 1)
+        if name == "default" { return whole }
+        id = f.list[whole.to_u64()].members.lookup(name) ?? 0
+    }
+    if id == 0 { 0 } else { f.follow(id, depth + 1) }
+}
+fn Facts.follow(f: Facts, id: u32, depth: u64) -> u32 {
+    let x = f.list[id.to_u64()]
+    if x.flags & S_ALIAS == 0 || x.flags & S_VALUE != 0 { return id }
+    // An alias of itself has no value. A module that is its own `export =` isn't known, so it stays.
+    if depth > 24 { return if x.name == "*" { 0 } else { ONLY_TYPE } }
+    let r: u32 = 0
+    if x.base != 0 {
+        let base = f.follow(x.base, depth + 1)
+        if base != 0 { r = f.member_at(base, x.name, depth + 1) }
+        // `A.b` for a type `b` is also the member of a value `A`.
+        if base == 0 || (f.list[r.to_u64()].flags & S_VALUE == 0 && f.list[base.to_u64()].flags & S_VALUE != 0) { return 0 }
+    } else { r = f.exported(x.file - 1, x.name, depth + 1) }
+    // Other declarations of the name only matter if the alias is no value.
+    if r != 0 && r != ONLY_TYPE && f.list[r.to_u64()].flags & S_VALUE == 0 && x.flags & S_NAMESPACE != 0 { id } else { r }
+}
+fn Facts.member(f: Facts, id: u32, name: str) -> u32 { f.member_at(id, name, 0) }
+fn Facts.member_at(f: Facts, id: u32, name: str, depth: u64) -> u32 {
+    let x = f.list[id.to_u64()]
+    if x.name == "*" && x.base == 0 { return f.exported(x.file - 1, name, depth) }
+    let m = x.members.lookup(name) ?? 0
+    if m == 0 { 0 } else { f.follow(m, depth) }
+}
+
+/// The program file a specifier leads to, or -1.
+fn Tx.linked(x: Tx, spec: u32) -> i64 {
+    if !(x.t.kind(spec) is .String | .NoSubst) { return -1 }
+    // A suggested extension is not a resolved import. The same spelling
+    // may also have a real target at a require site in this file.
+    if !x.overrides.is_empty() && x.t.at(spec).pos >= 0 {
+        let start = start_of(x.t, spec)
+        for entry in x.overrides {
+            if entry.start == start { return if entry.target is .Some(to) { to.to_i64() } else { -1 } }
+        }
+    }
+    let name = cooked(source_of(x.t, spec))
+    let file = x.links.lookup(name) ?? x.facts.ambient.lookup(name) ?? std.u64.MAX
+    if file == std.u64.MAX { -1 } else { file.to_i64() }
+}
+/// Where an import gets its value: the file's index and the name there.
+fn Tx.source(x: Tx, n: u32) -> (i64, str) {
+    let from = x.up[n.to_u64()]
+    match x.t.kind(n) {
+        .ImportClause => (x.linked(x.t.at(from).b), "default"),
+        .NamespaceImport => (x.linked(x.t.at(from).b), "*"),
+        .ImportSpecifier => {
+            let name = if x.t.at(n).b != 0 { x.t.at(n).b } else { x.t.at(n).a }
+            (x.linked(x.t.at(from).b), x.prop_name(name))
+        }
+        .ImportEquals => if x.t.kind(x.t.at(n).b) == .ExternalModuleRef { (x.linked(x.t.at(x.t.at(n).b).a), "*") } else { (-1, "") },
+        _ => (-1, ""),
+    }
+}
+/// Looks up all the file's imports.
+fn Tx.link(mut x: Tx, files: Vec<tsbl.modules.File>, require_esm: bool) {
+    for i in 1..x.syms.len() {
+        if x.syms[i].flags & S_ALIAS == 0 {
+            if x.syms[i].flags & (S_NAMESPACE | S_ENUM) == 0 { continue }
+            // Other files can add to a global namespace or enum.
+            let name = x.syms[i].name.clone()
+            let owner = x.syms[i].owner.to_u64()
+            if owner != 0 { let up = x.syms[owner].ext; if up != 0 { x.syms[i].ext = x.facts.member(up, name) } }
+            else if !x.module && (x.scopes[0].names.lookup(name) ?? 0) == i.to_u32() { x.syms[i].ext = x.facts.globals.lookup(name) ?? 0 }
+            continue
+        }
+        let (file, name) = x.source(x.syms[i].alias)
+        if file < 0 { continue }
+        let target = file.to_u64()
+        let kind = x.t.kind(x.syms[i].alias)
+        // require() sees the value exported under "module.exports". This
+        // also applies to the namespace and default helpers around require().
+        if require_esm && (kind == .ImportEquals || x.cjs && files[target].esm && (name == "*" || name == "default")) {
+            let value = x.facts.exported(target, "module.exports", 0)
+            if value != 0 { x.syms[i].ext = value; continue }
+        }
+        x.syms[i].ext = x.facts.exported(target, name, 0)
+    }
+}
+
+/// The fact for one of the file's symbols, with its members.
+fn Tx.fact(mut x: Tx, s: u32) -> u32 {
+    if s == 0 { return 0 }
+    if s & FOREIGN != 0 { return s ^ FOREIGN }
+    let known = x.fact_of.lookup(s) ?? 0
+    if known != 0 { return known }
+    let flags = x.flags(s)
+    let n = x.syms[s.to_u64()].decl
+    if flags & S_ALIAS != 0 && flags & S_VALUE == 0 {
+        if flags & S_TYPE_ONLY != 0 { return ONLY_TYPE }
+        let (file, name) = x.source(x.syms[s.to_u64()].alias)
+        if file >= 0 {
+            let r = x.facts.add(flags)
+            x.facts.list[r.to_u64()].file = file.to_u64() + 1
+            x.facts.list[r.to_u64()].name = name
+            x.fact_of.insert(s, r)
+            return r
+        }
+        let t = x.target(s, 0)
+        return if t == 0 || t == s { 0 } else { x.fact(t) }
+    }
+    flags = flags & (0xFFFFFFFF ^ (S_ALIAS | S_TYPE_ONLY))
+    let r = x.facts.add(flags)
+    x.fact_of.insert(s, r)
+    if flags & S_MEMBER != 0 && x.t.modified(x.up[n.to_u64()], .KwConst) { x.facts.list[r.to_u64()].flags = flags | S_CONST_ENUM }
+    let names = x.syms[s.to_u64()].members.keys()
+    for name in names {
+        let m = x.fact(x.syms[s.to_u64()].members.lookup(name) ?? 0)
+        if m != 0 { x.facts.list[r.to_u64()].members.insert(name.clone(), m) }
+    }
+    r
+}
+fn Tx.export_fact(mut x: Tx, module: u32, name: str, id: u32) {
+    if id == 0 { return }
+    let old = x.facts.list[module.to_u64()].members.lookup(name) ?? 0
+    let both = if old == 0 { id } else { x.join(old, id, 0) }
+    x.facts.list[module.to_u64()].members.insert(name.clone(), both)
+}
+/// One fact for two declarations of a name.
+fn Tx.join(mut x: Tx, old: u32, new: u32, depth: u64) -> u32 {
+    if old == new { return old }
+    let a = x.facts.list[old.to_u64()].clone()
+    let b = x.facts.list[new.to_u64()].clone()
+    let (r, more) = if old == ONLY_TYPE || (new != ONLY_TYPE && a.flags & S_ALIAS == 0 && b.flags & S_ALIAS != 0) { (new, a) } else { (old, b) }
+    if r == ONLY_TYPE { return r }
+    if x.facts.list[r.to_u64()].name == "*" && x.facts.list[r.to_u64()].flags & S_ALIAS == 0 { return r }
+    x.facts.list[r.to_u64()].flags = x.facts.list[r.to_u64()].flags | (more.flags & (0xFFFFFFFF ^ S_ALIAS))
+    for m in more.members.keys() {
+        let v = more.members.lookup(m) ?? 0
+        let has = x.facts.list[r.to_u64()].members.lookup(m) ?? 0
+        let both = if has == 0 { v } else if depth > 8 { has } else { x.join(has, v, depth + 1) }
+        x.facts.list[r.to_u64()].members.insert(m.clone(), both)
+    }
+    r
+}
+/// Notes what the file exports, or adds to the globals if it's a script.
+fn Tx.publish(mut x: Tx, l: u32, file: u64, declaration: bool) {
+    if !x.module {
+        let names = x.scopes[0].names.keys()
+        for name in names {
+            let sym = x.scopes[0].names.lookup(name) ?? 0
+            let id = x.fact(sym)
+            // A script alias merges under its own name. Do not mutate the
+            // target namespace when a later script declares the same name.
+            if id != 0 && x.flags(sym) & S_ALIAS != 0 && !x.facts.globals.contains(name) {
+                let copy = x.facts.list[id.to_u64()].clone()
+                id = x.facts.list.len().to_u32()
+                x.facts.list.push(move copy)
+                x.fact_of.insert(sym, id)
+            }
+            x.global(name, id)
+        }
+        for s in x.t.items(l).to_vec() {
+            let a = x.t.at(s).a
+            let b = x.t.at(s).b
+            if x.t.kind(s) != .ModuleDecl || x.t.kind(a) != .String || b == 0 { continue }
+            let name = x.prop_name(a)
+            if x.facts.ambient.contains(name) { continue }
+            let index = x.facts.modules.len()
+            x.facts.modules.push(0)
+            x.facts.ambient.insert(name, index)
+            x.publish_module(x.t.at(b).list, index, true, x.scope_of[s.to_u64()])
+        }
+        return
+    }
+    x.publish_module(l, file, declaration, 0)
+    // An external module can add value declarations to another module's
+    // exports. Publish them even if the target file has not been visited yet.
+    for s in x.t.items(l).to_vec() {
+        let a = x.t.at(s).a
+        let b = x.t.at(s).b
+        if x.t.kind(s) != .ModuleDecl || x.t.kind(a) != .String || b == 0 { continue }
+        if x.links.lookup(x.prop_name(a)) is .Some(target) {
+            x.publish_module(x.t.at(b).list, target, true, x.scope_of[s.to_u64()])
+        }
+    }
+}
+/// Notes what a module exports, whose names are in `scope`.
+fn Tx.publish_module(mut x: Tx, l: u32, file: u64, declaration: bool, scope: u32) {
+    let module = x.facts.modules[file]
+    if module == 0 {
+        module = x.facts.add(S_NAMESPACE | S_VALUE | S_FULL)
+        x.facts.modules[file] = module
+    }
+    x.facts.list[module.to_u64()].file = file + 1
+    x.facts.list[module.to_u64()].name = "*"
+    let explicit = false
+    for s in x.t.items(l) { if x.t.kind(s) is .ExportAssign | .ExportDecl { explicit = true } }
+    for i in 0..x.t.count(l) {
+        let s = x.t.items(l)[i]
+        let kind = x.t.kind(s)
+        let a = x.t.at(s).a
+        let b = x.t.at(s).b
+        if kind == .ExportDecl { x.publish_export(module, s, scope) }
+        else if kind == .ExportAssign {
+            let name = if x.t.has(s, EXPORT_EQUALS) { "export=" } else { "default" }
+            let id = x.entity_fact(a, scope)
+            x.export_fact(module, name, id)
+        } else if kind == .ModuleDecl && x.t.at(s).op == .KwGlobal {
+            let inner = x.scope_of[s.to_u64()].to_u64()
+            let names = x.scopes[inner].names.keys()
+            for name in names { let id = x.fact(x.scopes[inner].names.lookup(name) ?? 0); x.global(name, id) }
+        } else if x.t.modified(s, .KwExport) || (declaration && !explicit) {
+            if x.t.modified(s, .KwDefault) {
+                let id = if a != 0 { x.fact(x.sym_of[s.to_u64()]) } else { x.facts.add(S_VALUE | S_FULL) }
+                x.export_fact(module, "default", id)
+            } else if kind == .VariableStmt { for v in x.t.items(x.t.at(a).list).to_vec() { x.publish_name(module, v) } }
+            else if kind != .ImportDecl && x.sym_of[s.to_u64()] != 0 {
+                let id = x.fact(x.sym_of[s.to_u64()])
+                x.export_fact(module, name_of(x.t, a), id)
+            }
+        }
+        let _ = b
+    }
+}
+/// The fact for an exported expression, which can be the name of a type or namespace.
+fn Tx.entity_fact(mut x: Tx, a: u32, scope: u32) -> u32 {
+    if x.t.kind(a) == .Identifier { return x.fact(x.lookup(name_of(x.t, a), scope, true).sym) }
+    if x.t.kind(a) != .PropAccess || x.t.kind(x.t.at(a).c) != .Identifier { return x.facts.add(S_VALUE | S_FULL) }
+    let base = x.entity_fact(x.t.at(a).a, scope)
+    if base == 0 { return 0 }
+    let r = x.facts.add(S_ALIAS)
+    x.facts.list[r.to_u64()].base = base
+    x.facts.list[r.to_u64()].name = name_of(x.t, x.t.at(a).c)
+    r
+}
+fn Tx.publish_name(mut x: Tx, module: u32, v: u32) {
+    let a = x.t.at(v).a
+    if x.t.kind(a) is .ObjectPattern | .ArrayPattern { for e in x.t.items(x.t.at(a).list).to_vec() { x.publish_name(module, e) }; return }
+    if a == 0 { return }
+    let id = x.fact(x.sym_of[v.to_u64()])
+    x.export_fact(module, name_of(x.t, a), id)
+}
+fn Tx.publish_export(mut x: Tx, module: u32, s: u32, scope: u32) {
+    let a = x.t.at(s).a
+    let b = x.t.at(s).b
+    let only = x.t.has(s, TYPE_ONLY)
+    let file = if b == 0 { -1i64 } else { x.linked(b) }
+    if b != 0 && file < 0 { return }
+    if a == 0 { x.facts.list[module.to_u64()].stars.push(Star { file: file.to_u64(), only }); return }
+    if x.t.kind(a) == .NamespaceExport {
+        x.export_fact(module, x.prop_name(x.t.at(a).a), if only { ONLY_TYPE } else { x.alias_fact(file, "*") })
+        return
+    }
+    for e in x.t.items(x.t.at(a).list).to_vec() {
+        let from = if x.t.at(e).b != 0 { x.t.at(e).b } else { x.t.at(e).a }
+        let name = x.prop_name(from)
+        let id = if only || x.t.has(e, TYPE_ONLY) { ONLY_TYPE }
+            else if b != 0 { x.alias_fact(file, name) }
+            else { x.fact(x.lookup(name, scope, true).sym) }
+        x.export_fact(module, x.prop_name(x.t.at(e).a), id)
+    }
+}
+fn Tx.alias_fact(mut x: Tx, file: i64, name: str) -> u32 {
+    let r = x.facts.add(S_ALIAS)
+    x.facts.list[r.to_u64()].file = file.to_u64() + 1
+    x.facts.list[r.to_u64()].name = name.clone()
+    r
+}
+fn Tx.global(mut x: Tx, name: str, id: u32) {
+    if id == 0 { return }
+    let old = x.facts.globals.lookup(name) ?? 0
+    if old == 0 { x.facts.globals.insert(name.clone(), id); return }
+    // Declarations of one global in several files merge.
+    let r = x.join(old, id, 0)
+    x.facts.globals.insert(name.clone(), r)
+}
+/// Works out the file's constants again, and says whether other files can now read more of them.
+fn Tx.publish_values(mut x: Tx) -> bool {
+    x.values = Map.new()
+    for i in 1..x.up.len() { if x.t.nodes[i].kind == .EnumMember && !x.values.contains(i.to_u32()) { x.enum_values(x.up[i]) } }
+    let changed = false
+    let ids = x.fact_of.keys()
+    for s in ids {
+        let f = x.flags(s)
+        if f & (S_MEMBER | S_CONST) == 0 { continue }
+        let id = (x.fact_of.lookup(s) ?? 0).to_u64()
+        if x.facts.list[id].value.kind != 0 { continue }
+        let n = x.syms[s.to_u64()].decl
+        let v = if f & S_MEMBER != 0 { x.member_value(n) } else { x.const_value(n) }
+        if v.kind != 0 { x.facts.list[id].value = move v; changed = true }
+    }
+    changed
+}
+/// The value of `const x = <constant>` with no type written, if `n` is that.
+fn Tx.const_value(mut x: Tx, n: u32) -> Const {
+    if x.t.kind(n) != .VarDecl || x.t.at(n).d != 0 || x.t.at(n).c == 0 { return Const {} }
+    x.eval(x.t.at(n).c, x.up[n.to_u64()], x.t.at(n).pos)
+}
+
+/// A re-export of an imported const enum merged with a local namespace
+/// keeps a runtime name. Its members still refer to the original constants.
+fn Facts.merge_aliases(mut f: Facts) {
+    for i in 1..f.list.len() {
+        let flags = f.list[i].flags
+        if flags & (S_ALIAS | S_NAMESPACE) != (S_ALIAS | S_NAMESPACE) { continue }
+        let target = f.follow(i.to_u32(), 0).to_u64()
+        if target == 0 || f.list[target].flags & S_CONST_ENUM == 0 { continue }
+        let members = f.list[target].members.clone()
+        f.list[i].members = move members
+        f.list[i].flags = flags | S_VALUE | S_FULL | S_ENUM
+    }
+}

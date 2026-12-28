@@ -1,0 +1,934 @@
+namespace tsbl.checker
+
+pub fn Checker.params(mut c: Checker) -> Vec<u64> {
+    if !c.eat("(") { return [] }
+    c.parameters_until(")")
+}
+
+pub fn Checker.parameters_until(mut c: Checker, close: str) -> Vec<u64> {
+    let r: Vec<u64> = []
+    while !c.eof() && !c.cur_is(close) {
+        if c.cur_is("}") || c.cur_is(";") { break }
+        let before = c.p
+        let fl = c.modifiers()
+        let decorators = c.take_decorators(before)
+        if c.cur_is("export") && c.wordy(c.p+1) { c.p += 1 }
+        if close == ")" {
+            let i = before
+            for decorator in decorators {
+                if i == c.n[decorator].t { i = c.n[decorator].e }
+            }
+            for token in i..c.p {
+                if one_of(c.at(token), "static declare export async abstract accessor") {
+                    c.grammar_error(token, 1090, "'${c.at(token)}' modifier cannot appear on a parameter.")
+                    break
+                }
+            }
+        }
+        fl = fl & (ACC | PRIV | PROT | RO | OVERRIDE)
+        if has(fl, OVERRIDE) { fl = fl | ACC }
+        if c.eat("...") { fl = fl | REST }
+        // Preserve the closing delimiter after a missing parameter.
+        if c.cur_is(close) { break }
+        if !c.wordy(c.p) && !c.cur_is("{") && !c.cur_is("[") {
+            c.p += 1
+            continue
+        }
+        let t = c.p
+        let pat = c.binding()
+        let s = c.n[pat].s.clone()
+        if c.eat("?") { fl = fl | OPT }
+        let a = c.type_ann()
+        let b: u64 = 0
+        if c.eat("=") { b = c.assign() }
+        r.push(c.decorate(c.add(Node { kind: .Parameter, s, t, a, b, c: pat, fl, xs: [before] }), decorators))
+        c.eat(",")
+        if c.p == before { c.p += 1 }
+    }
+    c.eat(close)
+    r
+}
+/// A binding name or pattern: "bid" with a name, or "bobj"/"barr" with elements.
+pub fn Checker.binding(mut c: Checker) -> u64 {
+    let t = c.p
+    let o = c.cur_is("{")
+    if !o && !c.cur_is("[") {
+        let s = c.take_txt()
+        return c.add(Node { kind: .BindingIdentifier, t, s })
+    }
+    c.p += 1
+    let xs: Vec<u64> = []
+    while !c.eof() && !c.cur_is("}") && !c.cur_is("]") {
+        let before = c.p
+        if !o && c.cur_is(",") {
+            c.p += 1
+            xs.push(0)
+            continue
+        }
+        let rest = c.eat("...")
+        let et = c.p
+        let key = if o && c.kind(et) == "number" { tsbl.numeric.show_number(tsbl.numeric.read_number(c.at(et))) } else { unquote(c.at(et)) }
+        if o && c.at(et).starts_with("#") { c.err(et, 18064, "Private identifiers cannot be used in destructuring patterns.") }
+        let a: u64 = 0
+        let computed: u64 = 0
+        if o && c.at(c.p + 1) == ":" {
+            c.p += 2
+            a = c.binding()
+        } else if o && c.cur_is("[") {
+            let after = c.skip_group(c.p)
+            c.p += 1
+            computed = c.expr()
+            c.p = after
+            c.eat(":")
+            key = "[]"
+            a = c.binding()
+        } else { a = c.binding() }
+        let b: u64 = 0
+        if c.eat("=") {
+            if rest { c.grammar_error(c.p-1, 1186, "A rest element cannot have an initializer.") }
+            b = c.assign()
+        }
+        xs.push(c.add(Node { kind: .BindingElement, s: key, t: et, a, b, c: computed, fl: if rest { REST } else { 0 } }))
+        c.eat(",")
+        if c.p == before { c.p += 1 }
+    }
+    c.p += 1
+    c.add(Node { kind: if o { .ObjectBinding } else { .ArrayBinding }, t, xs: move xs })
+}
+/// Signature and optional body, starting at the type parameters.
+pub fn Checker.func(mut c: Checker, t: u64, move s: str, fl: u64, receiver: bool) -> u64 {
+    let enclosing = c.receiver_type_allowed
+    c.receiver_type_allowed = receiver && !(has(fl, CLASS_METHOD) && s == "constructor")
+    defer { c.receiver_type_allowed = enclosing }
+    let outer = c.yield_context
+    c.yield_context = has(fl, GEN)
+    let sync = std.mem.replace(mut c.sync_function, !has(fl, ASYNC))
+    defer { c.yield_context = outer; c.sync_function = sync }
+    let ys = c.tparams(.Function)
+    let xs = c.params()
+    if !has(fl, CLASS_METHOD) { c.reject_parameter_decorators(xs) }
+    let a = c.type_ann()
+    c.receiver_type_allowed = receiver
+    let b: u64 = 0
+    if c.cur_is("{") { b = c.block() }
+    c.add(Node { kind: .Function, s, t, xs: move xs, ys: move ys, a, b, fl })
+}
+
+pub fn Checker.block(mut c: Checker) -> u64 { c.statement_block(false) }
+
+priv fn Checker.statement_block(mut c: Checker, module_body: bool) -> u64 {
+    let t = c.p
+    c.eat("{")
+    let xs: Vec<u64> = []
+    while !c.eof() && !c.cur_is("}") {
+        let before = c.p
+        let statement = c.statement_item(module_body)
+        xs.push(statement)
+        if !module_body {
+            let item = c.n[statement]
+            if item.kind is .Import | .LocalExport | .ReExport {
+                let import_decl = item.kind == .Import
+                let base: u64 = if c.js { 1473 } else { 1232 }
+                let context = if c.js { "module" } else { "namespace or module" }
+                let label = if import_decl { "import" } else { "export" }
+                c.grammar_error(item.t, if import_decl { base } else { base+1 }, "An $label declaration can only be used at the top level of a $context.")
+            } else if item.kind == .Namespace {
+                c.grammar_error(before, 1235, "A namespace declaration is only allowed at the top level of a namespace or module.")
+            } else if item.kind is .AmbientModule | .Augmentation {
+                c.grammar_error(before, 1234, "An ambient module declaration is only allowed at the top level in a file.")
+            } else if item.kind == .ExportAssignment {
+                c.grammar_error(before, 1231, "An export assignment must be at the top level of a file or module declaration.")
+            } else if item.kind == .ExpressionStatement && c.at(before) == "export" && c.at(before+1) == "default" {
+                c.grammar_error(before, 1258, "A default export must be at the top level of a file or module declaration.")
+            } else if one_of(c.at(before), "declare export") && (item.kind is .FunctionDeclaration | .Class | .VariableStatement | .Interface | .TypeAlias | .Enum) {
+                c.grammar_error(before, 1184, "Modifiers cannot appear here.")
+                if item.kind == .FunctionDeclaration && has(item.fl, AMBIENT) { c.ambient_body(item.a) }
+            }
+        }
+        let modifier = if c.at(before) == "export" { before+1 } else { before }
+        if c.at(modifier) == "declare" && c.wordy(modifier+1) {
+            c.declare_modifiers.insert(statement, modifier)
+        }
+        if c.p == before { c.p += 1 }
+    }
+    c.eat("}")
+    c.add(Node { kind: .Block, t, xs: move xs })
+}
+priv fn Checker.resource_binding(mut c: Checker, awaited: bool) -> u64 {
+    let pattern = c.binding()
+    if c.n[pattern].kind != .BindingIdentifier {
+        let name = if awaited { "await using" } else { "using" }
+        c.grammar_error(c.n[pattern].t, 1492, "'$name' declarations may not have binding patterns.")
+    }
+    pattern
+}
+
+priv fn Checker.vars(mut c: Checker) -> u64 {
+    let t = c.p
+    let awaited = c.eat("await")
+    let keyword = c.take_txt()
+    let s = if keyword == "using" { "const" } else { keyword.clone() }
+    let xs: Vec<u64> = []
+    if c.eof() || c.cur_is(";") || c.cur_is("}") {
+        c.err_at(c.tok[c.p-1].end, 1123, "Variable declaration list cannot be empty.")
+        return c.add(Node { kind: .VariableStatement, s, t })
+    }
+    loop {
+        let dt = c.p
+        let pat = if keyword == "using" { c.resource_binding(awaited) } else { c.binding() }
+        let ds = c.n[pat].s.clone()
+        let fl: u64 = 0
+        if c.eat("!") { fl = DEFINITE }
+        if keyword == "using" { fl = fl | RESOURCE }
+        if awaited { fl = fl | AWAIT_RESOURCE }
+        let a = c.type_ann()
+        if c.n[a].kind == .UniqueType {
+            c.n[a].a = dt
+            c.n[a].s = ds.clone()
+            if c.n[pat].kind != .BindingIdentifier {
+                c.grammar_error(c.n[a].t, 1333, "'unique symbol' types may not be used on a variable declaration with a binding name.")
+            } else if s != "const" {
+                c.grammar_error(dt, 1332, "A variable whose type is a 'unique symbol' type must be 'const'.")
+            }
+        }
+        let b: u64 = 0
+        if c.eat("=") { b = c.assign() }
+        xs.push(c.add(Node { kind: .Variable, s: ds, t: dt, a, b, c: pat, fl }))
+        if !c.eat(",") { break }
+        if c.eof() || one_of(c.at(c.p), "; } return") {
+            c.grammar_error(c.p-1, 1009, "Trailing comma not allowed.")
+            break
+        }
+    }
+    let fl: u64 = if keyword != "using" { 0 } else if awaited { RESOURCE | AWAIT_RESOURCE } else { RESOURCE }
+    c.add(Node { kind: .VariableStatement, s, t, xs: move xs, fl })
+}
+/// Whether the braces after `extends` are the body of the class. They can only
+/// be an object literal if another clause or the body follows them.
+priv fn Checker.empty_heritage(c: Checker) -> bool {
+    c.cur_is("{") && (c.at(c.p+1) != "}" || !one_of(c.at(c.p+2), ", { extends implements"))
+}
+
+/// Parse a comma separated list without consuming the class or interface
+/// body as a type when a heritage clause is incomplete.
+priv fn Checker.heritage_types(mut c: Checker, keyword: str) -> Vec<u64> {
+    let items: Vec<u64> = []
+    if !c.eat(keyword) { return items }
+    if c.empty_heritage() {
+        c.err_at(c.tok[c.p-1].end, 1097, "'$keyword' list cannot be empty.")
+        return items
+    }
+    items.push(c.type_union())
+    while c.eat(",") {
+        if c.empty_heritage() {
+            c.grammar_error(c.p-1, 1009, "Trailing comma not allowed.")
+            break
+        }
+        items.push(c.type_union())
+    }
+    items
+}
+
+pub fn Checker.class_(mut c: Checker, fl: u64, expression: bool) -> u64 {
+    let decorators = c.take_decorators(c.p)
+    c.eat("class")
+    let t = c.p
+    let s = ""
+    if c.wordy(c.p) && !one_of(c.at(c.p), "extends implements") { s = c.take_txt() }
+    let ys = c.tparams(.Class)
+    let a: u64 = 0
+    let targs: Vec<u64> = []
+    if c.eat("extends") {
+        if c.empty_heritage() || c.cur_is("implements") { c.err_at(c.tok[c.p-1].end, 1097, "'extends' list cannot be empty.") }
+        else {
+            a = c.unary()
+            targs = c.type_args()
+            let extra = false
+            while c.eat(",") {
+                if c.empty_heritage() || c.cur_is("implements") {
+                    c.grammar_error(c.p-1, 1009, "Trailing comma not allowed.")
+                    break
+                }
+                if !extra { c.grammar_error(c.p, 1174, "Classes can only extend a single class.") }
+                extra = true
+                c.unary()
+                c.type_args()
+            }
+        }
+    }
+    let implemented = c.cur_is("implements")
+    let im = c.heritage_types("implements")
+    while c.cur_is("extends") || c.cur_is("implements") {
+        if c.cur_is("extends") {
+            if a != 0 { c.grammar_error(c.p, 1172, "'extends' clause already seen.") }
+            else { c.grammar_error(c.p, 1173, "'extends' clause must precede 'implements' clause.") }
+            c.p += 1
+            if c.empty_heritage() { break }
+            let parent = c.unary()
+            let args = c.type_args()
+            if a == 0 { a = parent; targs = move args }
+        } else {
+            if implemented { c.grammar_error(c.p, 1175, "'implements' clause already seen.") }
+            let more = c.heritage_types("implements")
+            if !implemented { im = move more; implemented = true }
+        }
+    }
+    let b = c.add(Node { kind: .Heritage, t, xs: move im, ys: move targs })
+    let first = c.n.len()
+    let xs = c.members(.Class)
+    if !s.is_empty() {
+        for field in xs {
+            let annotation = c.n[field].a
+            if c.n[field].kind == .Property && has(c.n[field].fl, STATIC) && c.n[annotation].kind == .UniqueType {
+                c.n[annotation].s = "$s.${c.n[field].s}"
+            }
+        }
+    }
+    if c.js { c.js_class_fields(first, mut xs) }
+    let x = c.decorate(c.add(Node { kind: .Class, s, t, xs: move xs, ys: move ys, a, b, fl }), decorators)
+    c.place_decorators(x, expression)
+    x
+}
+
+// In a specifier, "type as as" aliases the value named type,
+// whereas "type as as X" aliases the type named as.
+priv fn Checker.specifier_modifier(c: Checker, i: u64) -> bool {
+    if c.at(i) != "type" { return false }
+    if c.at(i+1) != "as" { return c.wordy(i+1) || c.kind(i+1) == "string" }
+    if one_of(c.at(i+2), ", }") { return true }
+    c.at(i+2) == "as" && (c.wordy(i+3) || c.kind(i+3) == "string")
+}
+
+/// Recover a declaration after a misplaced member modifier. A line
+/// break instead ends the expression statement containing the identifier.
+pub fn Checker.statement_item(mut c: Checker, module_body: bool) -> u64 {
+    let t = c.p
+    let s = c.at(t)
+    let nx = c.at(t+1)
+    if module_body && one_of(s, "export declare abstract") && one_of(nx, "export declare abstract") &&
+        (t == c.file_start || t == 0 || !one_of(c.at(t-1), "export declare abstract")) {
+        let start = t
+        while one_of(c.at(start), "export declare abstract") { start += 1 }
+        if c.at(start) == "=" && c.at(start-1) == "export" {
+            c.grammar_error(t, 1120, "An export assignment cannot have modifiers.")
+        }
+        if one_of(c.at(start), "class interface type enum namespace module var const let function import") {
+            let seen: Set<str> = Set.new()
+            for i in t..start {
+                let modifier = c.at(i)
+                if !seen.insert(modifier.clone()) {
+                    c.grammar_error(i, 1030, "'$modifier' modifier already seen.")
+                    break
+                }
+                if modifier == "export" && seen.contains("declare") {
+                    // Imports also check whether the enclosing block is ambient.
+                    if c.at(start) != "import" { c.grammar_error(i, 1029, "'export' modifier must precede 'declare' modifier.") }
+                    break
+                }
+            }
+        }
+    }
+    let start = c.p
+    let modifier = c.at(start)
+    if !one_of(modifier, "public private protected static readonly accessor") { return c.stmt() }
+    let next = start + 1
+    while !c.nl(next) && one_of(c.at(next), "public private protected static readonly accessor") { next += 1 }
+    if c.nl(next) { return c.stmt() }
+    let keyword = c.at(next)
+    if !one_of(keyword, "var const function class enum import export") &&
+        !(one_of(keyword, "let type interface module namespace declare abstract async") && c.wordy(next+1)) {
+        return c.stmt()
+    }
+    if !module_body { c.grammar_error(start, 1184, "Modifiers cannot appear here.") }
+    else if modifier == "accessor" { c.grammar_error(start, 1275, "'accessor' modifier can only appear on a property declaration.") }
+    else if modifier == "readonly" { c.grammar_error(start, 1024, "'readonly' modifier can only appear on a property declaration or index signature.") }
+    else { c.grammar_error(start, 1044, "'$modifier' modifier cannot appear on a module or namespace element.") }
+    c.p = next
+    c.stmt()
+}
+
+pub fn Checker.stmt(mut c: Checker) -> u64 {
+    let t = c.p
+    let s = c.at(t)
+    let nx = c.at(t + 1)
+    if s == "abstract" && nx == "declare" && !c.nl(t+1) && !c.nl(t+2) && c.at(t+2) == "class" {
+        c.grammar_error(t+1, 1029, "'declare' modifier must precede 'abstract' modifier.")
+        c.p += 1
+        let r = c.stmt()
+        c.n[r].fl = c.n[r].fl | ABS
+        return r
+    }
+    if s == "abstract" && nx == "abstract" && !c.nl(t+1) && c.at(t+2) == "class" {
+        c.p += 1
+        return c.stmt()
+    }
+    if s == "async" && !c.nl(t+1) && one_of(nx, "class namespace module enum interface") && (nx == "class" || c.wordy(t+2)) {
+        c.grammar_error(t, 1042, "'async' modifier cannot be used here.")
+        c.p += 1
+        return c.stmt()
+    }
+    if s == "{" { return c.block() }
+    if s == "debugger" {
+        c.p += 1
+        c.eat(";")
+        return c.add(Node { kind: .Debugger, t })
+    }
+    if s == ";" {
+        c.p += 1
+        return c.add(Node { kind: .Empty, t })
+    }
+    if s == "@" { return c.decorated_statement() }
+    if s == "export" {
+        c.p += 1
+        if c.cur_is("as") && c.at(c.p+1) == "namespace" && c.wordy(c.p+2) {
+            c.p += 3
+            c.eat(";")
+            return c.add(Node { kind: .NamespaceExport, t, s: c.at(t+3) })
+        }
+        if c.eat("default") {
+            if one_of(c.at(c.p), "function class async abstract interface @") { return c.stmt() }
+            let a = c.expr()
+            c.eat(";")
+            return c.add(Node { kind: .ExpressionStatement, t, a })
+        }
+        if c.eat("=") {
+            let a = c.expr()
+            c.eat(";")
+            return c.add(Node { kind: .ExportAssignment, t, a })
+        }
+        if c.cur_is("{") || c.cur_is("*") || c.cur_is("type") && one_of(c.at(c.p+1), "{ *") {
+            c.eat("type")
+            let start = c.p
+            if c.cur_is("*") && c.at(start+1) == "as" && c.at(start+3) == "from" && c.kind(start+4) == "string" {
+                c.p = start + 5
+                c.module_attributes()
+                c.eat(";")
+                return c.add(Node { kind: .ReExport, t, a: start+4, b: start, c: start+2, s: unquote(c.at(start+2)) })
+            }
+            let after = if c.cur_is("{") { c.skip_group(start) } else { start+1 }
+            if c.cur_is("{") && c.at(after-1) != "}" {
+                // In an unterminated re-export the module clause is
+                // still outside the list, even without the closing brace.
+                for k in start+1..after {
+                    if c.at(k) == "from" && c.kind(k+1) == "string" { after = k; break }
+                }
+            }
+            let from_module = c.at(after) == "from" && c.kind(after+1) == "string"
+            if !from_module && c.at(after) == "from" && c.wordy(after+1) { c.err(after+1, 1141, "String literal expected.") }
+            if from_module || c.cur_is("{") {
+                let xs: Vec<u64> = []
+                let j = start+1
+                while j+1 < after {
+                    if c.at(j) == "," { j += 1; continue }
+                    let only = c.specifier_modifier(j)
+                    if only {
+                        if c.at(t+1) == "type" { c.err(j, 2207, "The 'type' modifier cannot be used on a named export when 'export type' is used on its export statement.") }
+                        j += 1
+                    }
+                    let remote = j
+                    if c.at(j+1) == "as" { j += 2 }
+                    // A numeric token cannot name an export. Leave it for
+                    // expression recovery, preserving a preceding local.
+                    if one_of(c.kind(remote), "number bigint") || one_of(c.kind(j), "number bigint") {
+                        c.p = if one_of(c.kind(remote), "number bigint") { remote } else { j }
+                        if c.p != remote { xs.push(c.add(Node { kind: .BindingIdentifier, t: remote, s: c.at(remote), a: remote })) }
+                        return c.add(Node { kind: .LocalExport, t, b: start, xs: move xs })
+                    }
+                    xs.push(c.add(Node { kind: .BindingIdentifier, t: j, s: unquote(c.at(j)), a: remote, fl: if only { TYPE_EXPORT } else { 0 } }))
+                    j += 1
+                }
+                if !from_module {
+                    c.p = after
+                    c.eat(";")
+                    return c.add(Node { kind: .LocalExport, t, b: start, xs: move xs })
+                }
+                c.p = after+2
+                c.module_attributes()
+                c.eat(";")
+                return c.add(Node { kind: .ReExport, t, a: after+1, b: start, xs: move xs })
+            }
+            c.skip_line()
+            return c.add(Node { kind: .Empty, t })
+        }
+        let stmt = c.statement_item(true)
+        if c.n[stmt].kind == .Import && c.n[stmt].t == t+1 {
+            let start = c.n[stmt].t
+            let alias = c.at(start+2) == "=" || c.at(start+1) == "type" && c.at(start+3) == "="
+            if !alias { c.grammar_error(t, 1191, "An import declaration cannot have modifiers.") }
+        }
+        c.n[stmt].fl = c.n[stmt].fl | EXPORTED
+        if c.n[stmt].kind == .VariableStatement {
+            for d in c.n[stmt].xs.clone() { c.n[d].fl = c.n[d].fl | EXPORTED }
+        }
+        return stmt
+    }
+    if s == "import" && nx != "(" && nx != "." && nx != "<" {
+        let xs: Vec<u64> = []
+        c.p += 1
+        // In 'import source from "m"', source is a default binding. The
+        // second 'from' in 'import source from from "m"' makes it a modifier.
+        let phase = c.cur_is("source") && !one_of(c.at(c.p+1), "= ,") && (c.at(c.p+1) != "from" || c.at(c.p+2) == "from")
+        if phase { c.p += 1 }
+        if c.cur_is("defer") && !one_of(c.at(c.p+1), "= ,") && (c.at(c.p+1) != "from" || c.at(c.p+2) == "from") {
+            c.p += 1
+            if c.kind(c.p) == "string" { c.grammar_error(c.p-1, 18117, "A deferred import must specify a namespace binding.") }
+            else if c.cur_is("{") { c.grammar_error(c.p-1, 18059, "Named imports are not allowed in a deferred import.") }
+            else if !c.cur_is("*") { c.grammar_error(c.p-1, 18058, "Default imports are not allowed in a deferred import.") }
+            else if !c.options.deferred_imports { c.grammar_error(c.p-1, 18060, "Deferred imports are only supported when the '--module' flag is set to 'esnext' or 'preserve'.") }
+        }
+        if c.kind(c.p) != "string" {
+            let type_only = !phase && c.cur_is("type") && !one_of(c.at(c.p+1), "from = ,")
+            if type_only { c.p += 1 }
+            let flags: u64 = if type_only { TYPE_IMPORT } else { 0 }
+            if c.wordy(c.p) {
+                let name = c.p
+                c.p += 1
+                xs.push(c.add(Node { kind: .BindingIdentifier, s: c.at(name), t: name, fl: flags }))
+                c.eat(",")
+            }
+            if c.eat("*") {
+                let remote = c.p-1
+                if c.eat("as") && c.wordy(c.p) {
+                    xs.push(c.add(Node { kind: .BindingIdentifier, s: c.at(c.p), t: c.p, a: remote, fl: flags }))
+                    c.p += 1
+                }
+            } else if c.eat("{") {
+                while !c.eof() && !c.cur_is("}") {
+                    if c.eat(",") { continue }
+                    let local = flags
+                    if c.specifier_modifier(c.p) {
+                        if type_only { c.err(c.p, 2206, "The 'type' modifier cannot be used on a named import when 'import type' is used on its import statement.") }
+                        local = TYPE_IMPORT
+                        c.p += 1
+                    }
+                    let remote = c.p
+                    c.p += 1
+                    let name = remote
+                    if c.eat("as") { name = c.p; c.p += 1 }
+                    if one_of(c.kind(remote), "number bigint") || one_of(c.kind(name), "number bigint") {
+                        let invalid = if one_of(c.kind(remote), "number bigint") { remote } else { name }
+                        c.err(invalid, 1141, "String literal expected.")
+                        c.p = invalid
+                        // The failed list leaves the next expression in
+                        // module-specifier position, not a value statement.
+                        let recovered = c.expr()
+                        return c.add(Node { kind: .Import, t, c: recovered, xs: move xs })
+                    }
+                    xs.push(c.add(Node { kind: .BindingIdentifier, s: c.at(name), t: name, a: remote, fl: local }))
+                }
+                c.eat("}")
+            }
+        }
+        if c.cur_is("=") && c.at(c.p+1) == "require" && c.at(c.p+2) == "(" && c.kind(c.p+3) != "string" {
+            c.err(c.p+3, 1141, "String literal expected.")
+        }
+        let spec = if c.kind(c.p) == "string" { c.p }
+            else if c.cur_is("from") && c.kind(c.p+1) == "string" { c.p+1 }
+            else if c.cur_is("=") && c.at(c.p+1) == "require" && c.kind(c.p+3) == "string" { c.p+3 }
+            else { 0 }
+        if spec != 0 && c.at(spec+1) == "with" && c.at(spec+2) == "{" {
+            c.p = spec+1
+            c.module_attributes()
+            c.eat(";")
+        } else { c.skip_line() }
+        return c.add(Node { kind: .Import, t, a: spec, b: if phase { t+1 } else { 0 }, xs: move xs })
+    }
+    if s == "global" && nx == "{" || s == "declare" && !c.nl(t+1) && nx == "global" && c.at(t+2) == "{" {
+        let declared = c.eat("declare")
+        let name = c.p
+        c.p += 1
+        let first = c.n.len()
+        let body = c.statement_block(true)
+        for id in first..c.n.len() { c.n[id].fl = c.n[id].fl | AMBIENT }
+        return c.add(Node { kind: .Augmentation, t: name, a: body, fl: if declared { AMBIENT } else { 0 } })
+    }
+    if s == "module" && !c.nl(t+1) && c.kind(t+1) == "string" && c.at(t+2) == "{" {
+        c.p += 2
+        let name = unquote(nx)
+        c.ambient_modules.insert(name.clone())
+        let first = c.n.len()
+        let body = c.statement_block(true)
+        for id in first..c.n.len() { c.n[id].fl = c.n[id].fl | AMBIENT }
+        return c.add(Node { kind: .AmbientModule, t: t+1, s: name, a: body, fl: AMBIENT })
+    }
+    if s == "declare" && !c.nl(t+1) && c.wordy(t + 1) {
+        defer {
+            if c.options.target < 2020 {
+                for i in t..c.p { if c.kind(i) == "bigint" { c.type_literals.insert(i) } }
+            }
+        }
+        c.p += 1
+        if one_of(c.at(c.p), "namespace module") && c.wordy(c.p+1) {
+            let first = c.n.len()
+            let r = c.stmt()
+            for id in first..c.n.len() { c.n[id].fl = c.n[id].fl | AMBIENT }
+            return r
+        }
+        if c.cur_is("module") && c.kind(c.p+1) == "string" {
+            let spec = c.p + 1
+            let name = unquote(c.at(spec))
+            if c.augmentation_names.contains(name) && c.at(spec+1) == "{" {
+                c.p = spec + 1
+                let body = c.statement_block(true)
+                return c.add(Node { kind: .Augmentation, t: spec, s: name, a: body, fl: AMBIENT })
+            }
+            if c.options.import_helpers && name == "tslib" {
+                if c.at(spec + 1) != "{" { c.untyped_helpers = true }
+                else {
+                    c.p = spec + 1
+                    let body = c.statement_block(true)
+                    for d in c.n[body].xs.clone() {
+                        let decl = c.node(d)
+                        if (decl.kind is .VariableStatement | .LocalExport | .ReExport) {
+                            for child in decl.xs { c.ambient_helpers.insert(c.n[child].s.clone()) }
+                        } else if (decl.kind is .FunctionDeclaration | .Class | .Namespace) {
+                            c.ambient_helpers.insert(decl.s.clone())
+                        }
+                    }
+                    c.ambient_modules.insert(move name)
+                    return c.add(Node { kind: .Empty, t })
+                }
+            }
+            if c.at(spec+1) == "{" { return c.stmt() }
+            c.ambient_modules.insert(move name)
+            if one_of(c.at(spec + 1), "with assert") && c.at(spec + 2) == "{" {
+                c.p = spec + 2
+                let attrs = c.type_expr()
+                let first = c.n.len()
+                let body = if c.cur_is("{") { c.statement_block(true) } else { 0 }
+                for id in first..c.n.len() { c.n[id].fl = c.n[id].fl | AMBIENT }
+                c.eat(";")
+                return c.add(Node { kind: .AmbientModule, t: spec, s: unquote(c.at(spec)), a: body, b: attrs, fl: AMBIENT })
+            }
+            if c.at(spec + 1) != "{" {
+                c.p = spec + 1
+                c.eat(";")
+                return c.add(Node { kind: .Empty, t })
+            }
+        }
+        if one_of(c.at(c.p), "module global namespace") {
+            while !c.eof() && !c.cur_is("{") { c.p += 1 }
+            c.p = c.skip_group(c.p)
+            return c.add(Node { kind: .Empty, t })
+        }
+        let r = c.stmt()
+        if c.n[r].kind == .Import { c.declare_modifiers.insert(r, t) }
+        c.n[r].fl = c.n[r].fl | AMBIENT
+        if c.n[r].kind == .VariableStatement {
+            for d in c.n[r].xs.clone() { c.n[d].fl = c.n[d].fl | AMBIENT }
+        }
+        return r
+    }
+    // Braces start a binding pattern, while using[key] is element access.
+    let resource = s == "using" && (c.wordy(t+1) || nx == "{") && !c.nl(t+1) ||
+        s == "await" && nx == "using" && !c.nl(t+1) && (c.wordy(t+2) || c.at(t+2) == "{") && !c.nl(t+2)
+    if resource || s == "var" || s == "let" && (c.wordy(t + 1) || nx == "{" || nx == "[") || s == "const" && nx != "enum" {
+        let r = c.vars()
+        c.eat(";")
+        return r
+    }
+    if s == "function" || s == "async" && nx == "function" {
+        let fl: u64 = if s == "async" { ASYNC } else { 0 }
+        c.eat("async")
+        c.p += 1
+        if c.eat("*") { fl = fl | GEN }
+        let nt = c.p
+        let name = if c.wordy(c.p) { c.take_txt() } else { "" }
+        let a = c.func(nt, name.clone(), fl, false)
+        c.eat(";")
+        return c.add(Node { kind: .FunctionDeclaration, s: name, t: nt, a, fl })
+    }
+    if s == "class" { return c.class_(0, false) }
+    if s == "abstract" && !c.nl(t+1) && one_of(nx, "interface enum function type namespace module const let var") && c.wordy(t+2) {
+        c.grammar_error(t, 1242, "'abstract' modifier can only appear on a class, method, or property declaration.")
+        c.p += 1
+        return c.stmt()
+    }
+    if s == "abstract" && nx == "class" && !c.nl(t+1) {
+        c.p += 1
+        return c.class_(ABS, false)
+    }
+    if s == "interface" && c.wordy(t + 1) {
+        c.p += 1
+        let nt = c.p
+        let name = c.take_txt()
+        let ys = c.tparams(.Interface)
+        let ex = c.heritage_types("extends")
+        while c.cur_is("extends") || c.cur_is("implements") {
+            if c.cur_is("implements") {
+                c.grammar_error(c.p, 1176, "Interface declaration cannot have 'implements' clause.")
+                let _ = c.heritage_types("implements")
+            } else {
+                c.grammar_error(c.p, 1172, "'extends' clause already seen.")
+                let _ = c.heritage_types("extends")
+            }
+        }
+        let b = c.add(Node { kind: .Heritage, t: nt, xs: move ex })
+        let xs = c.members(.Interface)
+        return c.add(Node { kind: .Interface, s: name, t: nt, xs: move xs, ys: move ys, b })
+    }
+    if s == "type" && c.wordy(t + 1) && (c.at(t + 2) == "=" || c.at(t + 2) == "<" || !c.nl(t+1) && c.at(t+2) == ";") {
+        c.p += 1
+        let nt = c.p
+        let name = c.take_txt()
+        let ys = c.tparams(.TypeAlias)
+        if !c.eat("=") && c.eat(";") {
+            return c.add(Node { kind: .TypeAlias, s: name, t: nt, ys: move ys })
+        }
+        let intrinsic = c.cur_is("intrinsic") && c.at(c.p + 1) != "."
+        if intrinsic && !(ys.len() == 1 && (string_mapping_name(name) || name == "NoInfer") || ys.is_empty() && name == "BuiltinIteratorReturn") {
+            c.err(c.p, 2795, "The 'intrinsic' keyword can only be used to declare compiler provided intrinsic types.")
+        }
+        if intrinsic { c.p += 1 }
+        let a = if intrinsic { c.add(Node { kind: .TypeName, t: c.p - 1, s: "any" }) } else { c.type_expr() }
+        c.eat(";")
+        return c.add(Node { kind: .TypeAlias, s: name, t: nt, ys: move ys, a })
+    }
+    if s == "enum" || s == "const" && nx == "enum" {
+        c.eat("const")
+        c.p += 1
+        let nt = c.p
+        let name = c.take_txt()
+        c.eat("{")
+        let xs: Vec<u64> = []
+        while !c.eof() && !c.cur_is("}") {
+            let before = c.p
+            let mt = c.p
+            if c.kind(mt) == "bigint" { c.type_literals.insert(mt) }
+            let computed: u64 = 0
+            let m = ""
+            if c.eat("[") {
+                computed = c.assign()
+                if c.n[computed].kind is .StringLiteral | .NumberLiteral { m = unquote(c.n[computed].s) }
+                c.eat("]")
+            } else { m = unquote(c.take_txt()) }
+            let b: u64 = 0
+            if c.eat("=") { b = c.assign() }
+            xs.push(c.add(Node { kind: .EnumMember, s: m, t: mt, a: computed, b }))
+            c.eat(",")
+            if c.p == before { c.p += 1 }
+        }
+        c.eat("}")
+        return c.add(Node { kind: .Enum, s: name, t: nt, xs: move xs })
+    }
+    if one_of(s, "namespace module") && !c.nl(t+1) && c.wordy(t + 1) {
+        c.p += 2
+        let path: Vec<u64> = []
+        while c.eat(".") { path.push(c.p); c.p += 1 }
+        let a = c.statement_block(true)
+        // A.B.C is shorthand for nested exported namespaces.
+        for i in 0..path.len() {
+            let pos = path[path.len() - 1 - i]
+            let child = c.add(Node { kind: .Namespace, s: c.at(pos), t: pos, a, fl: EXPORTED })
+            a = c.add(Node { kind: .Block, t: pos, xs: [child] })
+        }
+        return c.add(Node { kind: .Namespace, s: nx, t: t + 1, a })
+    }
+    if s == "if" {
+        c.p += 1
+        c.eat("(")
+        let a = c.expr()
+        c.eat(")")
+        let b = c.stmt()
+        let e: u64 = 0
+        if c.eat("else") { e = c.stmt() }
+        return c.add(Node { kind: .If, t, a, b, c: e })
+    }
+    if s == "while" || s == "with" {
+        c.p += 1
+        c.eat("(")
+        let a = c.expr()
+        c.eat(")")
+        // The checker skips the body of a with statement, including
+        // semantic grammar checks performed while binding statements.
+        if s == "with" { c.quiet += 1 }
+        let b = c.stmt()
+        if s == "with" { c.quiet -= 1 }
+        return c.add(Node { kind: if s == "with" { .With } else { .While }, t, a, b })
+    }
+    if s == "do" {
+        c.p += 1
+        let b = c.stmt()
+        c.eat("while")
+        c.eat("(")
+        let a = c.expr()
+        c.eat(")")
+        c.eat(";")
+        return c.add(Node { kind: .DoWhile, t, a, b })
+    }
+    if s == "for" {
+        c.p += 1
+        c.eat("await")
+        c.eat("(")
+        let init: u64 = 0
+        let awaited = c.cur_is("await") && c.at(c.p+1) == "using"
+        if awaited { c.p += 1 }
+        if one_of(c.at(c.p), "var let const using") {
+            let vt = c.p
+            let q = if c.at(vt + 1) == "{" || c.at(vt + 1) == "[" { c.skip_group(vt + 1) } else { vt + 2 }
+            let empty = c.at(vt+1) == "in" || c.at(vt+1) == "of" && c.wordy(q) && c.at(q+1) == ")"
+            if empty {
+                c.err_at(c.tok[vt].end, 1123, "Variable declaration list cannot be empty.")
+                c.p += 1
+                init = c.add(Node { kind: .VariableStatement, s: c.at(vt), t: vt })
+            } else if c.at(q) == "of" || c.at(q) == "in" {
+                if c.at(vt) == "using" && c.at(q) == "in" {
+                    if awaited { c.err(vt-1, 1494, "The left-hand side of a 'for...in' statement cannot be an 'await using' declaration.") }
+                    else { c.grammar_error(vt, 1493, "The left-hand side of a 'for...in' statement cannot be a 'using' declaration.") }
+                }
+                let vs = c.take_txt()
+                let dt = c.p
+                let pat = if vs == "using" { c.resource_binding(awaited) } else { c.binding() }
+                let ds = c.n[pat].s.clone()
+                let d = c.add(Node { kind: .Variable, s: ds, t: dt, c: pat })
+                init = c.add(Node { kind: .VariableStatement, s: vs, t: vt, xs: [d] })
+            } else { if awaited { c.p -= 1 }; init = c.vars() }
+        } else if !c.cur_is(";") {
+            init = if c.at(c.p + 1) == "of" || c.at(c.p + 1) == "in" { c.primary() } else { c.expr() }
+        }
+        // An expression initializer may have consumed the in operator
+        // after a property or element access. Parenthesized tests stay expressions.
+        let membership = c.n[init].kind == .Binary && c.n[init].s == "in" && c.cur_is(")")
+        if membership || c.cur_is("of") || c.cur_is("in") {
+            let op = if membership { "in" } else { c.take_txt() }
+            let b = if membership { c.n[init].b } else { c.expr() }
+            if membership { init = c.n[init].a }
+            c.eat(")")
+            let body = c.stmt()
+            return c.add(Node { kind: .ForOf, s: op, t, a: init, b, c: body })
+        }
+        c.eat(";")
+        let cond: u64 = 0
+        let upd: u64 = 0
+        if !c.cur_is(";") { cond = c.expr() }
+        c.eat(";")
+        if !c.cur_is(")") { upd = c.expr() }
+        c.eat(")")
+        let body = c.stmt()
+        return c.add(Node { kind: .For, t, a: init, b: cond, c: body, xs: [upd] })
+    }
+    if s == "return" || s == "throw" {
+        c.p += 1
+        let a: u64 = 0
+        if !c.eof() && !c.cur_is(";") && !c.cur_is("}") && !c.nl(c.p) { a = c.expr() }
+        c.eat(";")
+        return c.add(Node { kind: if s == "return" { .Return } else { .Throw }, t, a })
+    }
+    if s == "break" || s == "continue" {
+        c.p += 1
+        let label = if c.wordy(c.p) && !c.nl(c.p) { c.take_txt() } else { "" }
+        c.eat(";")
+        return c.add(Node { kind: if s == "break" { .Break } else { .Continue }, t, s: label })
+    }
+    if s == "try" {
+        c.p += 1
+        let a = c.block()
+        let h: u64 = 0
+        let f: u64 = 0
+        let xs: Vec<u64> = []
+        let annotation: u64 = 0
+        if c.eat("catch") {
+            if c.eat("(") {
+                xs.push(c.binding())
+                annotation = c.type_ann()
+                c.eat(")")
+            }
+            h = c.block()
+        }
+        if c.eat("finally") { f = c.block() }
+        return c.add(Node { kind: .Try, t, a, b: h, c: f, ys: [annotation], xs: move xs })
+    }
+    if s == "switch" {
+        c.p += 1
+        c.eat("(")
+        let a = c.expr()
+        c.eat(")")
+        c.eat("{")
+        let xs: Vec<u64> = []
+        while !c.eof() && !c.cur_is("}") {
+            let ct = c.p
+            let e: u64 = 0
+            if c.eat("case") { e = c.expr() } else { c.p += 1 }
+            c.eat(":")
+            let ss: Vec<u64> = []
+            while !c.eof() && !one_of(c.at(c.p), "case default }") {
+                let before = c.p
+                ss.push(c.stmt())
+                if c.p == before { c.p += 1 }
+            }
+            xs.push(c.add(Node { kind: .Case, t: ct, a: e, xs: move ss }))
+        }
+        c.eat("}")
+        return c.add(Node { kind: .Switch, t, a, xs: move xs })
+    }
+    if c.wordy(t) && nx == ":" {
+        c.p += 2
+        let child = c.stmt()
+        if c.options.unused_labels {
+            let used = for i in t+2..c.p {
+                if one_of(c.at(i), "break continue") && c.at(i+1) == s && !c.nl(i+1) { break true }
+            } else { false }
+            if !used { c.err(t, 7028, "Unused label.") }
+        }
+        return c.add(Node { kind: .Label, t, a: child, s })
+    }
+    let a = c.expr()
+    c.eat(";")
+    c.add(Node { kind: .ExpressionStatement, t, a })
+}
+/// Skips a module declaration up to its `;` or line end.
+priv fn Checker.module_attributes(mut c: Checker) {
+    if one_of(c.at(c.p), "with assert") && c.at(c.p+1) == "{" {
+        let token = c.p
+        c.p += 1
+        let obj = c.primary()
+        c.import_attributes.insert(token, obj)
+    }
+}
+
+priv fn Checker.skip_line(mut c: Checker) {
+    while !c.eof() {
+        if c.eat(";") { return }
+        if c.cur_is("{") { c.p = c.skip_group(c.p) } else { c.p += 1 }
+        if c.nl(c.p) && !c.cur_is("from") { return }
+    }
+}
+
+// The scanner leaves each right angle separate for nested type arguments.
+// Recombine contiguous tokens only when looking for an expression operator.
+pub fn Checker.operator(c: Checker) -> str {
+    if !c.cur_is(">") { return c.at(c.p) }
+    let op = ">"
+    let i = c.p + 1
+    while i < c.tok.len() && c.tok[i-1].end == c.tok[i].start {
+        if c.at(i) == "=" { op.push("="); break }
+        if c.at(i) != ">" || op.len() == 3 { break }
+        op.push(">")
+        i += 1
+    }
+    op
+}
+
+pub fn Checker.generic_arrow(mut c: Checker) -> bool {
+    let pos = c.p
+    let level: u64 = 1
+    let i = pos + 1
+    while i < c.tok.len() {
+        let s = c.at(i)
+        if s == "<" { level += 1 }
+        else if s == ">" {
+            level -= 1
+            if level == 0 {
+                c.p = i + 1
+                let result = c.is_arrow()
+                c.p = pos
+                return result
+            }
+        } else if one_of(s, "{ ( [") {
+            i = c.skip_group(i)
+            continue
+        } else if one_of(s, "; / } ) ]") { return false }
+        i += 1
+    }
+    false
+}

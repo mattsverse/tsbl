@@ -1,0 +1,863 @@
+namespace tsbl.checker
+
+const ERROR_TYPES: str = "Error EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError"
+const STR_MEMBERS: str = "toString charAt charCodeAt concat indexOf lastIndexOf localeCompare match replace search slice split substring toLowerCase toLocaleLowerCase toUpperCase toLocaleUpperCase trim length substr valueOf codePointAt includes endsWith normalize repeat startsWith anchor big blink bold fixed fontcolor fontsize italics link small strike sub sup padStart padEnd trimStart trimEnd trimLeft trimRight matchAll replaceAll at isWellFormed toWellFormed"
+const NUM_MEMBERS: str = "toFixed toPrecision toExponential toString valueOf toLocaleString"
+const ARR_MEMBERS: str = "length push pop shift unshift concat join reverse slice sort splice indexOf lastIndexOf every some forEach map filter reduce reduceRight find findIndex findLast findLastIndex fill copyWithin entries keys values includes flat flatMap at toReversed toSorted toSpliced with toString toLocaleString"
+const OBJ_MEMBERS: str = "constructor toString toLocaleString valueOf hasOwnProperty isPrototypeOf propertyIsEnumerable"
+
+/// Whether the library declares the global type `name`.
+pub fn Checker.global_type(c: Checker, name: str) -> bool { c.library.types.contains(name) }
+
+pub fn Checker.owns_arguments(c: Checker, scope: u64) -> bool {
+    let f = c.sc[scope].func
+    f != 0 && c.n[f].kind == .Function && !has(c.n[f].fl, ARROW) && c.n[f].b != 0
+}
+
+pub fn Checker.global_value(c: Checker, name: str) -> bool {
+    // The implicit arguments object belongs to a non-arrow function.
+    // Scope-dependent answers must bypass the shared library cache.
+    if name == "arguments" {
+        let scope = c.cur
+        while scope != 0 {
+            if c.owns_arguments(scope) { return true }
+            scope = c.sc[scope].parent
+        }
+        return false
+    }
+    name == "globalThis" || c.library_declares(name)
+}
+
+/// Whether the library declares the value `name`, not counting those that the checker always knows.
+pub fn Checker.library_declares(c: Checker, name: str) -> bool { c.library.values.contains(name) }
+
+/// The library of a program: the files that its options select and those that its sources refer to.
+/// A loaded file can stand in for a file of the library.
+fn program_library(files: Vec<tsbl.modules.File>, options: Options) -> tsbl.libindex.Library {
+    let roots = options.library.clone()
+    let replaced: Set<str> = Set.new()
+    for file in files {
+        if !options.no_lib { for name in file.library { roots.push(name.clone()) } }
+        if !file.replaces.is_empty() { replaced.insert(file.replaces.clone()) }
+    }
+    tsbl.libindex.new_library(roots, replaced)
+}
+
+/// Whether the program has a global type that some syntax depends on. Its absence is reported once,
+/// without a position.
+pub fn Checker.require_global(mut c: Checker, name: str) -> bool {
+    if c.global_type(name) || c.sc[0].types.contains(name) { return true }
+    if c.quiet == 0 && c.seen.insert("2318:$name") {
+        c.out.push(Diagnostic { start: std.u64.MAX, code: 2318, message: "Cannot find global type '$name'." })
+    }
+    false
+}
+
+const PRIMITIVE_NAMES: str = "any string number boolean never unknown object symbol bigint"
+
+/// Reports a value that no scope and no library file declares.
+pub fn Checker.missing_value(mut c: Checker, pos: u64, name: str, shorthand: bool) {
+    if one_of(name, PRIMITIVE_NAMES) || c.find_type(name) != 0 || c.global_type(name) {
+        let hint = if one_of(name, "Promise Symbol Map WeakMap Set WeakSet") {
+            " Do you need to change your target library? Try changing the 'lib' compiler option to es2015 or later."
+        } else { "" }
+        c.err(pos, if hint.is_empty() { 2693 } else { 2585 }, "'$name' only refers to a type, but is being used as a value here.$hint")
+        return
+    }
+    c.missing_name(pos, name, .Value, shorthand)
+}
+
+/// Reports a name without a declaration. An edition of the library that has the name comes first,
+/// then a similar name, then a package that may declare it. This is the order of
+/// `onFailedToResolveSymbol` in `internal/checker/checker.go`.
+pub fn Checker.missing_name(mut c: Checker, pos: u64, name: str, sought: Sought, shorthand: bool) {
+    if c.quiet > 0 { return }
+    let edition = tsbl.libindex.suggested_library(name)
+    if edition.is_empty() {
+        let similar = c.similar_name(name, sought)
+        if !similar.is_empty() { c.err(pos, 2552, "Cannot find name '$name'. Did you mean '$similar'?"); return }
+    }
+    if name == "document" || name == "console" {
+        c.err(pos, 2584, "Cannot find name '$name'. Do you need to change your target library? Try changing the 'lib' compiler option to include 'dom'.")
+    } else if name == "$" { c.missing_package(pos, name, Typings { of: "jQuery", install: "`npm i --save-dev @types/jquery`", entry: "'jquery'", short: 2581, long: 2592 }) }
+    else if one_of(name, "beforeEach describe suite it test") {
+        c.missing_package(pos, name, Typings { of: "a test runner", install: "`npm i --save-dev @types/jest` or `npm i --save-dev @types/mocha`", entry: "'jest' or 'mocha'", short: 2582, long: 2593 })
+    } else if one_of(name, "process require Buffer module NodeJS") { c.missing_package(pos, name, Typings { of: "node", install: "`npm i --save-dev @types/node`", entry: "'node'", short: 2580, long: 2591 }) }
+    else if name == "Bun" { c.missing_package(pos, name, Typings { of: "Bun", install: "`npm i --save-dev @types/bun`", entry: "'bun'", short: 2867, long: 2868 }) }
+    else if one_of(name, "Map Set Promise Symbol WeakMap WeakSet Iterator AsyncIterator SharedArrayBuffer Atomics AsyncIterable AsyncIterableIterator AsyncGenerator AsyncGeneratorFunction BigInt Reflect BigInt64Array BigUint64Array") {
+        c.err(pos, 2583, "Cannot find name '$name'. Do you need to change your target library? Try changing the 'lib' compiler option to '$edition' or later.")
+    } else if shorthand { c.err(pos, 18004, "No value exists in scope for the shorthand property '$name'. Either declare one or provide an initializer.") }
+    else { c.err(pos, 2304, "Cannot find name '$name'.") }
+}
+
+/// The package to suggest for a global name. `short` is the code for a program whose `types` option
+/// includes every package, and `long` the one that also names the entry to add to that option.
+priv struct Typings { of: str, install: str, entry: str, short: u64, long: u64 }
+
+priv fn Checker.missing_package(mut c: Checker, pos: u64, name: str, typings: Typings) {
+    let message = "Cannot find name '$name'. Do you need to install type definitions for ${typings.of}? Try ${typings.install}"
+    if c.options.wildcard_types { c.err(pos, typings.short, "$message.") }
+    else { c.err(pos, typings.long, "$message and then add ${typings.entry} to the types field in your tsconfig.") }
+}
+
+pub fn Checker.iterator_method(mut c: Checker, family: str, method: str, key: u64, value: u64) -> u64 {
+    let element = if method == "keys" { key } else if method == "entries" {
+        c.mk(Ty { kind: .Tuple, xs: [key, value] })
+    } else { value }
+    let iterator = c.mk(Ty { kind: .Library, name: family.clone(), xs: [element] })
+    c.mk(Ty { kind: .Function, ret: iterator })
+}
+
+pub fn Checker.iterator_result(mut c: Checker, element: u64, done: u64) -> u64 {
+    let yielded = c.mk(Ty { kind: .Object, name: "IteratorYieldResult<${c.show(element)}>", ps: [
+        Prop { name: "done", ty: FALSE, fl: OPT }, Prop { name: "value", ty: element }
+    ] })
+    let returned = c.mk(Ty { kind: .Object, name: "IteratorReturnResult<${c.show(done)}>", ps: [
+        Prop { name: "done", ty: TRUE }, Prop { name: "value", ty: done }
+    ] })
+    c.union([yielded, returned])
+}
+
+/// DOM declares the browsing context as both a Window and the global
+/// object. Frames accessed through parent or top need not share its globals.
+const GLOBAL_WINDOW: str = "Window & typeof globalThis"
+
+pub fn Checker.global_value_type(mut c: Checker, name: str) -> u64 {
+    if name == "Infinity" || name == "NaN" { return NUM }
+    if one_of(name, ERROR_TYPES) && c.library_declares(name) {
+        let signature = c.error_signature(name)
+        let fields: Vec<Prop> = [
+            Prop { name: "new", ty: signature }, Prop { name: "()", ty: signature },
+            Prop { name: "prototype", ty: c.ty[signature].ret, fl: RO }
+        ]
+        // The standard derived constructors extend ErrorConstructor,
+        // including properties added by global declarations.
+        if c.sc[0].types.lookup("ErrorConstructor") is .Some(id) && c.syms[id].kind == .Interface {
+            let base = c.mk(Ty { kind: .Reference, name: "ErrorConstructor", sym: id })
+            if name == "Error" { return base }
+            for field in c.members_of(base) {
+                if !one_of(field.name, "new () prototype") { fields.push(field.clone()) }
+            }
+        }
+        return c.mk(Ty { kind: .Object, name: "${name}Constructor", ps: move fields })
+    }
+    if name == "BigInt" {
+        let truncate = c.mk(Ty { kind: .Function, ps: [Prop { name: "bits", ty: NUM }, Prop { name: "int", ty: BIG }], ret: BIG })
+        let statics = c.mk(Ty { kind: .Object, name: "BigIntConstructor", ps: [
+            Prop { name: "asIntN", ty: truncate }, Prop { name: "asUintN", ty: truncate },
+            Prop { name: "prototype", ty: c.mk(Ty { kind: .Library, name: "BigInt" }), fl: RO }
+        ] })
+        let input = c.union([STR, NUM, BIG, BOOL])
+        return c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: input }], ret: BIG, statics })
+    }
+    if name == "console" && (c.library.dom || c.library.worker) { return c.mk(Ty { kind: .Library, name: "Console" }) }
+    if name == "globalThis" { return c.mk(Ty { kind: .Library, name: "typeof globalThis" }) }
+    if name == "Symbol" { return c.mk(Ty { kind: .Library, name: "SymbolConstructor" }) }
+    if name == "importScripts" {
+        return c.mk(Ty { kind: .Function, ps: [Prop { name: "urls", ty: c.arr(STR), fl: REST }], ret: VOID })
+    }
+    if name == "arguments" { return c.mk(Ty { kind: .Library, name: "IArguments" }) }
+    if c.library.dom { return c.dom_global(name) }
+    ANY
+}
+
+priv fn Checker.dom_global(mut c: Checker, name: str) -> u64 {
+    if name == "console" { return c.mk(Ty { kind: .Library, name: "Console" }) }
+    if one_of(name, "window self") { return c.mk(Ty { kind: .Library, name: GLOBAL_WINDOW }) }
+    if one_of(name, "frames parent top") {
+        let frame = c.mk(Ty { kind: .Library, name: "Window" })
+        return if name == "top" { c.union([frame, NULL]) } else { frame }
+    }
+    if one_of(name, "innerWidth innerHeight outerWidth outerHeight devicePixelRatio length scrollX scrollY screenX screenY pageXOffset pageYOffset") { return NUM }
+    if one_of(name, "closed crossOriginIsolated isSecureContext") { return BOOL }
+    if one_of(name, "origin status") { return STR }
+    ANY
+}
+
+/// A frame has only Window members. The global window additionally
+/// exposes top-level var and function declarations from scripts.
+pub fn Checker.window_member(mut c: Checker, owner: u64, name: str) -> Option<u64> {
+    if c.augmented_member(owner, name) is .Some(value) { return .Some(value) }
+    if one_of(name, tsbl.libindex.built_in_members("Window")) { return .Some(c.library_member(owner, name)) }
+    if c.ty[owner].name == GLOBAL_WINDOW {
+        if c.sc[0].vals.lookup(name) is .Some(id) && !(c.syms[id].kind is .Let | .Const | .Class) { return .Some(c.sym_type(id)) }
+        if c.global_value(name) { return .Some(c.global_value_type(name)) }
+    }
+    .None
+}
+
+pub fn Checker.library_member(mut c: Checker, owner: u64, name: str) -> u64 {
+    let ty = c.t(owner)
+    if ty.name == "NumberFormat" && name == "format" { return c.number_format_method() }
+    if ty.name == "Console" { return c.primitive_method(ty.name, name) }
+    if one_of(ty.name, "Function CallableFunction NewableFunction") {
+        if name == "length" { return NUM }
+        if name == "name" { return STR }
+    }
+    if ty.name == GLOBAL_WINDOW || ty.name == "Window" {
+        if name == "name" { return STR }
+        return c.dom_global(name)
+    }
+    if ty.name == "DataView" {
+        let method = c.primitive_method(ty.name, name)
+        if method != 0 { return method }
+    }
+    if buffer_type(ty.name) || buffer_view(ty.name) {
+        if name == "byteLength" || name == "maxByteLength" || name == "byteOffset" || name == "length" || name == "BYTES_PER_ELEMENT" { return NUM }
+        if one_of(name, "resizable detached growable") { return BOOL }
+        if name == "buffer" && !ty.xs.is_empty() { return ty.xs[0] }
+        if name == "slice" || name == "subarray" {
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "start", ty: NUM, fl: OPT }, Prop { name: "end", ty: NUM, fl: OPT }], ret: owner })
+        }
+    }
+    if !ty.xs.is_empty() && one_of(ty.name, "IteratorObject ArrayIterator SetIterator MapIterator StringIterator Generator") {
+        let item = ty.xs[0]
+        if name == "toArray" { return c.mk(Ty { kind: .Function, ret: c.arr(item) }) }
+        if name == "take" || name == "drop" {
+            let key = if name == "take" { "limit" } else { "count" }
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: key, ty: NUM }], ret: c.iterator_object(item) })
+        }
+        if c.library.year == 9999 || c.library.files.contains("esnext.iterator") {
+            if name == "chunks" {
+                return c.mk(Ty { kind: .Function, ps: [Prop { name: "chunkSize", ty: NUM }], ret: c.iterator_object(c.arr(item)) })
+            }
+            if name == "join" {
+                return c.mk(Ty { kind: .Function, ps: [Prop { name: "separator", ty: STR, fl: OPT }], ret: STR })
+            }
+        }
+    }
+    let primitive = unboxed(ty.name)
+    if primitive != 0 {
+        if name == "valueOf" { return c.mk(Ty { kind: .Function, ret: primitive }) }
+        if name == "toString" { return c.mk(Ty { kind: .Function, ret: STR }) }
+        if primitive == STR && name == "length" { return NUM }
+    }
+    if ty.name == "RegExp" {
+        if name == "exec" || name == "test" {
+            let result = if name == "test" { BOOL } else { c.union([c.mk(Ty { kind: .Library, name: "RegExpExecArray" }), NULL]) }
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "string", ty: STR }], ret: result })
+        }
+        if one_of(name, "flags source") { return STR }
+        if name == "lastIndex" { return NUM }
+        if one_of(name, "global ignoreCase multiline dotAll sticky unicode hasIndices unicodeSets") { return BOOL }
+    }
+    if one_of(ty.name, ERROR_TYPES) {
+        if ty.name == "AggregateError" && name == "errors" { return c.arr(ANY) }
+        if one_of(name, "name message") { return STR }
+        if name == "stack" { return c.union([STR, UNDEF]) }
+        if name == "cause" { return UNKNOWN }
+    }
+    if ty.name == "Date" && (name.starts_with("get") || name == "valueOf") {
+        return c.mk(Ty { kind: .Function, ret: NUM })
+    }
+    if ty.name == "CustomEvent" && name == "detail" && !ty.xs.is_empty() { return ty.xs[0] }
+    if one_of(ty.name, "RegExpExecArray RegExpMatchArray TemplateStringsArray") {
+        if name == "length" { return NUM }
+        if ty.name != "TemplateStringsArray" && one_of(name, "index input") {
+            let value = if name == "input" { STR } else { NUM }
+            return if ty.name == "RegExpMatchArray" { c.union([value, UNDEF]) } else { value }
+        }
+        if name == "slice" {
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "start", ty: NUM, fl: OPT }, Prop { name: "end", ty: NUM, fl: OPT }], ret: c.arr(STR) })
+        }
+    }
+    if c.platform_field(owner, name) is .Some(p) { return if has(p.fl, OPT) { c.union([p.ty, UNDEF]) } else { p.ty } }
+    if ty.xs.is_empty() { return ANY }
+    let key = ty.xs[0]
+    if ty.name == "Promise" && one_of(name, "then catch finally") || ty.name == "PromiseLike" && name == "then" {
+        return c.mk(Ty { kind: .Callback, name: name.clone(), xs: [key] })
+    }
+    if ty.name == "ArrayLike" && name == "length" { return NUM }
+    let map = one_of(ty.name, "Map ReadonlyMap WeakMap")
+    let set = one_of(ty.name, "Set ReadonlySet WeakSet")
+    if map || set {
+        let value = if map && ty.xs.len() == 2 { ty.xs[1] } else { key }
+        if name == "size" { return NUM }
+        if one_of(name, "keys values entries") {
+            return c.iterator_method(if map { "MapIterator" } else { "SetIterator" }, name, key, value)
+        }
+        let param = Prop { name: if map { "key" } else { "value" }, ty: key }
+        if name == "has" || name == "delete" { return c.mk(Ty { kind: .Function, ps: [param], ret: BOOL }) }
+        if map && name == "get" { return c.mk(Ty { kind: .Function, ps: [param], ret: c.union([value, UNDEF]) }) }
+        if map && one_of(name, "getOrInsert getOrInsertComputed") {
+            let computed = name == "getOrInsertComputed"
+            let fallback = if computed { c.mk(Ty { kind: .Function, ps: [param.clone()], ret: value }) } else { value }
+            let arg = Prop { name: if computed { "callback" } else { "defaultValue" }, ty: fallback }
+            return c.mk(Ty { kind: .Function, ps: [param, arg], ret: value })
+        }
+        if map && name == "set" { return c.mk(Ty { kind: .Function, ps: [param, Prop { name: "value", ty: value }], ret: owner }) }
+        if set && name == "add" { return c.mk(Ty { kind: .Function, ps: [param], ret: owner }) }
+    }
+    if one_of(ty.name, "Generator AsyncGenerator") && !ty.xs.is_empty() {
+        let asynchronous = ty.name == "AsyncGenerator"
+        let iterator = if asynchronous { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }
+        if name == iterator {
+            if ty.xs.len() < 3 {
+                ty.xs.reserve(3 - ty.xs.len())
+                while ty.xs.len() < 3 { ty.xs.push(ANY) }
+            }
+            return c.mk(Ty { kind: .Function, ret: c.mk(move ty) })
+        }
+        if one_of(name, "next return throw") {
+            let done = if ty.xs.len() > 1 { ty.xs[1] } else { ANY }
+            let next = if ty.xs.len() > 2 { ty.xs[2] } else { ANY }
+            let result = c.aliased(c.iterator_result(key, done), "IteratorResult", [key, done])
+            if asynchronous { result = c.mk(Ty { kind: .Library, name: "Promise", xs: [result] }) }
+            let input = if name == "next" { next } else if name == "throw" { ANY } else if asynchronous {
+                c.union([done, c.mk(Ty { kind: .Library, name: "PromiseLike", xs: [done] })])
+            } else { done }
+            let p = Prop { name: if name == "throw" { "e" } else { "value" }, ty: input, fl: if name == "next" { OPT } else { 0 } }
+            return c.mk(Ty { kind: .Function, ps: [p], ret: result })
+        }
+    }
+    let builtin = one_of(ty.name, "ArrayIterator SetIterator MapIterator StringIterator")
+    if name == "next" && (builtin || one_of(ty.name, "Iterator IteratorObject IterableIterator Generator AsyncGenerator AsyncIterator AsyncIterableIterator")) {
+        let done = if builtin && c.options.strict_iterator_return { UNDEF } else if ty.xs.len() > 1 { ty.xs[1] } else { ANY }
+        let next = if ty.xs.len() > 2 { ty.xs[2] } else { ANY }
+        let result = c.iterator_result(key, done)
+        if ty.name.starts_with("Async") { result = c.mk(Ty { kind: .Library, name: "Promise", xs: [result] }) }
+        return c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: next, fl: OPT }], ret: result })
+    }
+    ANY
+}
+
+/// Await unwraps a promise repeatedly and distributes over unions.
+pub fn Checker.awaited(mut c: Checker, source: u64) -> u64 {
+    let todo: Vec<u64> = [source]
+    let seen: Set<u64> = Set.new()
+    let values: Vec<u64> = []
+    while !todo.is_empty() {
+        let t = todo.pop() ?? ANY
+        if !seen.insert(t) { continue }
+        if c.is_k(t, .Library) && one_of(c.ty[t].name, "Promise PromiseLike") && !c.ty[t].xs.is_empty() {
+            todo.push(c.ty[t].xs[0])
+        } else if c.is_k(t, .Union) {
+            let parts = c.parts(t)
+            for i in 0..parts.len() { todo.push(parts[parts.len()-1-i]) }
+        } else { values.push(t) }
+    }
+    c.union(values)
+}
+
+/// Promise.resolve preserves the fulfilled value of an existing promise.
+/// A rejected promise has no fulfilled value unless its type is supplied.
+pub fn Checker.promise_factory(mut c: Checker, n: Node, rejected: bool, context: u64) -> u64 {
+    let explicit = if n.ys.is_empty() { 0 } else { c.resolve(n.ys[0]) }
+    let item = if rejected { NEVER } else { VOID }
+    let hint = explicit
+    if !rejected && hint == 0 && context != 0 {
+        let owner = c.sc[c.cur].func
+        if c.is_k(context, .Library) && one_of(c.ty[context].name, "Promise PromiseLike") {
+            hint = c.awaited(context)
+        } else if owner != 0 && has(c.n[owner].fl, ASYNC) && c.return_context == context {
+            hint = context
+        }
+    }
+    for i in 0..n.xs.len() {
+        let arg = n.xs[i]
+        let value = c.ex(arg, if rejected { 0 } else { hint })
+        if i == 0 && !rejected {
+            item = c.awaited(value)
+            if explicit != 0 { c.assignable(arg, item, c.awaited(explicit), c.n[arg].t, true) }
+            else if !c.is_k(value, .Library) && c.widening(arg) { item = c.contextual_widen(item, hint) }
+        }
+    }
+    if explicit != 0 { item = if rejected { explicit } else { c.awaited(explicit) } }
+    c.mk(Ty { kind: .Library, name: "Promise", xs: [item] })
+}
+
+/// Consult merged global interfaces after checking built-in members.
+/// Wrapper interfaces take the receiver's type arguments, including the
+/// union of possible element types when the receiver is a tuple.
+pub fn Checker.augmented_member(mut c: Checker, receiver: u64, name: str) -> Option<u64> {
+    let kind = c.ty[receiver].kind
+    let wide = c.widen(receiver)
+    let wrapper = if kind == .Array || kind == .Tuple { if c.ty[receiver].readonly { "ReadonlyArray" } else { "Array" } }
+        else if kind == .Library && (c.ty[receiver].name == GLOBAL_WINDOW || c.ty[receiver].name == "Window") { "Window" }
+        else if wide == STR { "String" } else if wide == NUM { "Number" }
+        else if wide == BOOL { "Boolean" } else if wide == SYMB { "Symbol" }
+        else { return .None }
+    let id = c.sc[0].types.lookup(wrapper) ?? 0
+    if id == 0 || c.syms[id].kind != .Interface { return .None }
+    let args: Vec<u64> = []
+    if kind == .Array || kind == .Tuple { args.push(c.element_type(receiver) ?? ANY) }
+    let ref = c.mk(Ty { kind: .Reference, sym: id, name: wrapper.clone(), xs: move args })
+    if c.prop(ref, name) is .Some(member) {
+        return .Some(if has(member.fl, OPT) { c.union([member.ty, UNDEF]) } else { member.ty })
+    }
+    .None
+}
+
+/// Boxed primitives share their instance members with primitive values, but
+/// assignment from a wrapper to its primitive requires an explicit conversion.
+pub fn unboxed(name: str) -> u64 {
+    if name == "Boolean" { return BOOL }
+    if name == "String" { return STR }
+    if name == "Number" { return NUM }
+    if name == "BigInt" { return BIG }
+    if name == "Symbol" { return SYMB }
+    0
+}
+
+priv fn Checker.web_property(mut c: Checker, key: str, code: u8, flags: u8) -> Prop {
+    let ty = match code {
+        's' | 'S' => STR,
+        'n' | 'N' => NUM,
+        'b' | 'B' => BOOL,
+        _ => ANY,
+    }
+    if ty != ANY && code < 'a' { ty = c.union([ty, NULL]) }
+    let fl = if flags == '1' || flags == '3' { RO } else { 0 }
+    if flags >= '2' { fl = fl | OPT }
+    Prop { name: key.clone(), ty, fl }
+}
+
+/// Materialize the structural type once per referenced element interface.
+/// Own properties precede inherited properties for missing-property errors.
+pub fn Checker.element_shape(mut c: Checker, name: str) -> u64 {
+    if c.web_shapes.lookup(name) is .Some(ty) { return ty }
+    let fields: Vec<Prop> = []
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = [name.clone()]
+    while !pending.is_empty() {
+        let owner = pending.pop() ?? ""
+        if owner.is_empty() || !seen.insert(owner.clone()) { continue }
+        let table = tsbl.libindex.dom_members(owner)
+        let at = table.find("\n$owner|") ?? std.u64.MAX
+        if at == std.u64.MAX { continue }
+        let tail = table[at + owner.len() + 2..table.len()]
+        let end = tail.find("\n") ?? std.u64.MAX
+        if end == std.u64.MAX { continue }
+        let row = tail[0..end]
+        let split = row.find("|") ?? std.u64.MAX
+        if split == std.u64.MAX { continue }
+        let bases: Vec<str> = []
+        for base in row[0..split].clone().split(" ") { bases.push(base.clone()) }
+        while !bases.is_empty() { pending.push(bases.pop() ?? "") }
+        for item in row[split+1..end].clone().split(" ") {
+            let sep = item.find(":") ?? std.u64.MAX
+            if sep == std.u64.MAX || sep + 2 >= item.len() { continue }
+            let key = item[0..sep].clone()
+            if !seen.insert(".$key") { continue }
+            fields.push(c.web_property(key, item.byte(sep+1), item.byte(sep+2)))
+        }
+    }
+    if fields.is_empty() { return ANY }
+    let ty = c.mk(Ty { kind: .Object, name: name.clone(), ps: move fields })
+    c.web_shapes.insert(name.clone(), ty)
+    ty
+}
+
+/// The declarations from a web library and user global augmentations contribute
+/// to the same interface. Search own fields before following the library bases.
+priv fn Checker.web_field(mut c: Checker, owner: str, key: str, worker: bool, depth: u64) -> Option<Prop> {
+    if depth > 16 || owner.is_empty() { return .None }
+    let table = if worker { tsbl.libindex.webworker_members(owner) } else { tsbl.libindex.dom_members(owner) }
+    let at = table.find("\n$owner|") ?? std.u64.MAX
+    if at == std.u64.MAX { return .None }
+    let tail = table[at + owner.len() + 2..table.len()]
+    let end = tail.find("\n") ?? std.u64.MAX
+    if end == std.u64.MAX { return .None }
+    let row = tail[0..end]
+    let i = row.find(" $key:") ?? std.u64.MAX
+    if i != std.u64.MAX {
+        let start = i + key.len() + 2
+        let code = row.byte(start)
+        let flags = row.byte(start + 1)
+        return .Some(c.web_property(key, code, flags))
+    }
+    let split = row.find("|") ?? std.u64.MAX
+    if split == std.u64.MAX { return .None }
+    for base in row[0..split].clone().split(" ") {
+        if c.web_field(base, key, worker, depth + 1) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn Checker.platform_field(mut c: Checker, t: u64, key: str) -> Option<Prop> {
+    if key.is_empty() || key.contains(" ") || key.contains(":") { return .None }
+    let owner = c.ty[t].name.clone()
+    if c.is_k(t, .Reference) {
+        let id = c.ty[t].sym
+        if c.syms[id].kind != .Interface || (c.sc[0].types.lookup(owner) ?? 0) != id { return .None }
+    } else if !c.is_k(t, .Library) { return .None }
+    if owner == "Console" && (c.library.dom || c.library.worker) {
+        let ty = c.primitive_method(owner, key)
+        if ty != 0 { return .Some(Prop { name: key.clone(), ty }) }
+    }
+    if unboxed(owner) != 0 && c.global_type(owner) {
+        let ty = if key == "valueOf" { c.mk(Ty { kind: .Function, ret: unboxed(owner) }) }
+            else if owner == "String" && key == "length" { NUM }
+            else { c.primitive_method(owner, key) }
+        if ty == 0 && owner == "String" && one_of(key, STR_MEMBERS) { ty = c.lib_method(STR, key) }
+        if ty != 0 { return .Some(Prop { name: key.clone(), ty }) }
+    }
+    if c.library.dom {
+        if c.web_field(owner, key, false, 0) is .Some(p) { return .Some(p) }
+    }
+    if c.library.worker { return c.web_field(owner, key, true, 0) }
+    .None
+}
+
+/// Suggest the edition that contributes a missing member, unless a selected
+/// library fragment or an augmentation already supplies it.
+pub fn Checker.missing_feature(mut c: Checker, access: Node, receiver: u64) -> bool {
+    if c.options.no_lib || c.library.year == 9999 { return false }
+    let base = c.node(access.a)
+    let owner = ""
+    let display = ""
+    if c.is_k(receiver, .Array) || c.is_k(receiver, .Tuple) {
+        owner = "Array"
+        if base.kind == .ArrayLiteral && base.xs.is_empty() && !c.options.strict_nulls { display = "undefined[]" }
+    } else if c.widen(receiver) == STR { owner = "String" }
+    else if receiver == SYMB { owner = "Symbol"; display = "symbol" }
+    else if c.is_k(receiver, .Library) { owner = c.ty[receiver].name.clone() }
+    else if base.kind == .Identifier && c.find_val(base.s) == 0 && c.global_value(base.s) {
+        owner = if one_of(base.s, "Atomics JSON Math Intl Reflect") { base.s.clone() } else { "${base.s}Constructor" }
+        display = if owner == "Intl" { "typeof Intl" } else { owner.clone() }
+    } else if base.kind == .New && c.n[base.a].kind == .Identifier {
+        let name = c.n[base.a].s.clone()
+        if c.find_val(name) != 0 || !c.global_value(name) { return false }
+        owner = name.clone()
+        display = if name == "DataView" || name.ends_with("Array") && name != "Array" { "$name<ArrayBuffer>" }
+            else if name == "Promise" { "Promise<unknown>" } else { name.clone() }
+    } else { return false }
+    let year = tsbl.libindex.required_year(owner, access.s, c.library.files)
+    if year <= c.library.year { return false }
+    if c.sc[0].types.lookup(owner) is .Some(id) {
+        for d in c.syms[id].decls { for x in c.n[d].xs { if c.n[x].s == access.s { return false } } }
+    }
+    if display.is_empty() { display = c.show(receiver) }
+    let lib = if year == 9999 { "esnext" } else { "es$year" }
+    c.err(access.c, 2550, "Property '${access.s}' does not exist on type '$display'. Do you need to change your target library? Try changing the 'lib' compiler option to '$lib' or later.")
+    true
+}
+
+/// Array literals passed to Map are contextually typed as pairs. Inference
+/// considers each column independently before checking any entry against it.
+pub fn Checker.collection_constructor(mut c: Checker, call: Node, name: str, explicit: Vec<u64>, context: u64) -> u64 {
+    let map = name == "Map" || name == "WeakMap"
+    let width: u64 = if map { 2 } else { 1 }
+    if !explicit.is_empty() && explicit.len() != width {
+        c.err(c.n[call.ys[0]].t, 2558, "Expected $width type arguments, but got ${explicit.len()}.")
+        for arg in call.xs { c.ex(arg, 0) }
+        return ANY
+    }
+    let args = explicit.clone()
+    // The zero-argument Map constructor has a non-generic overload.
+    if args.is_empty() && !(map && call.xs.is_empty()) && c.is_k(context, .Library) && (c.ty[context].name == name || c.ty[context].name == "Readonly$name") && c.ty[context].xs.len() == width {
+        args = c.ty[context].xs.clone()
+    }
+    if args.is_empty() { args = Vec.filled(width, if map && call.xs.is_empty() { ANY } else { UNKNOWN }) }
+    if call.xs.is_empty() { return c.mk(Ty { kind: .Library, name: name.clone(), xs: move args }) }
+    let source = c.node(call.xs[0])
+    let pairs = source.kind == .ArrayLiteral && source.xs.all({ id =>
+        if map { c.n[id].kind == .ArrayLiteral && c.n[id].xs.len() == 2 && !c.n[id].xs.any({ x => c.n[x].kind == .Spread }) }
+        else { c.n[id].kind != .Spread }
+    })
+    if pairs {
+        let values: Vec<u64> = []
+        let nodes: Vec<u64> = []
+        for id in source.xs {
+            let entries: Vec<u64> = if map { c.n[id].xs.clone() } else { [id] }
+            for i in 0..width {
+                let hint = if args[i] == UNKNOWN { 0 } else { args[i] }
+                let item = c.ex(entries[i], hint)
+                values.push(c.contextual_widen(item, hint))
+                nodes.push(entries[i])
+            }
+        }
+        if explicit.is_empty() {
+            for i in 0..width {
+                let column: Vec<u64> = []
+                for j in 0..values.len() { if j % width == i { column.push(values[j]) } }
+                if map && column.is_empty() { continue }
+                let candidate = c.union(column)
+                if map && c.is_k(candidate, .Union) {
+                    let parts = c.parts(candidate)
+                    if parts.all({ t => t == STR || t == NUM || t == BOOL || t == BIG || t == SYMB }) { candidate = parts[0] }
+                }
+                args[i] = candidate
+            }
+        }
+        for i in 0..values.len() {
+            let target = args[i % width]
+            if !c.ok(values[i], target) {
+                c.err(c.n[nodes[i]].t, 2769, "No overload matches this call.\n  The last overload gave the following error.\n    Type '${c.show(values[i])}' is not assignable to type '${c.show(target)}'.")
+            }
+        }
+    } else {
+        // The iterable supplies the shape for callback results such as
+        // new Map(items.map(item => [item.id, item])). The two columns
+        // retain independent inference even without type arguments.
+        let element = if map { c.mk(Ty { kind: .Tuple, xs: args.clone() }) } else { args[0] }
+        // The iterable parameter accepts null and undefined. Only its
+        // present branches can supply elements for type inference.
+        let input = c.without(c.ex(call.xs[0], c.arr(element)), [NULL, UNDEF])
+        if explicit.is_empty() && input != NEVER && c.element_type(input) is .Some(item) {
+            if !map { args[0] = item }
+            else if c.is_k(item, .Tuple) && c.ty[item].xs.len() == 2 { args = c.ty[item].xs.clone() }
+        }
+    }
+    c.mk(Ty { kind: .Library, name: name.clone(), xs: move args })
+}
+
+/// A callable then member must accept a fulfillment callback. A non-callable
+/// property of the same name leaves the value unchanged.
+@derive(Copy)
+priv enum Fulfillment { Plain, Invalid, Value(u64) }
+
+priv fn Checker.fulfillment(mut c: Checker, t: u64) -> Fulfillment {
+    if c.is_k(t, .Library) && one_of(c.ty[t].name, "Promise PromiseLike") { return .Value(c.awaited(t)) }
+    if !(c.ty[t].kind is .Object | .Reference) { return .Plain }
+    let .Some(p) = c.prop(t, "then") else { return .Plain }
+    if p.index_key != 0 { return .Plain }
+    if c.is_k(p.ty, .Callback) && c.ty[p.ty].name == "then" { return .Value(c.ty[p.ty].xs[0]) }
+    let signatures = c.call_signatures(p.ty, "()")
+    if signatures.is_empty() { return .Plain }
+    let result: Vec<u64> = []
+    for sig in signatures {
+        if c.ty[sig].ps.is_empty() { continue }
+        let first = c.ty[sig].ps[0].ty
+        if first == ANY { return .Value(ANY) }
+        for part in c.parts(first) {
+            for callback in c.call_signatures(part, "()") {
+                if c.ty[callback].ps.is_empty() { result.push(UNKNOWN) }
+                else { result.push(c.ty[callback].ps[0].ty) }
+            }
+        }
+    }
+    if result.is_empty() { .Invalid } else { .Value(c.union(result)) }
+}
+
+pub fn Checker.async_return_site(c: Checker, f: u64, tok: u64) -> u64 {
+    let n = c.n[f]
+    if n.a != 0 { return tok }
+    if n.s.is_empty() { return n.t }
+    for i in n.t..std.num.min(n.t + 4, n.e) {
+        if c.at(i) == n.s { return i }
+    }
+    n.t
+}
+
+/// A repeated type on the active path is circular. Completed branches
+/// can share a fulfillment type without creating a cycle.
+@derive(Copy, Eq)
+pub enum AwaitContext { Utility, Operand, Return }
+
+pub fn Checker.unwrap_await(mut c: Checker, t: u64, tok: u64, context: AwaitContext) -> u64 {
+    let seen: Map<u64, u64> = Map.new()
+    c.unwrap_part(t, tok, context, mut seen, 0)
+}
+
+priv fn Checker.unwrap_part(mut c: Checker, t: u64, tok: u64, context: AwaitContext, mut seen: Map<u64, u64>, depth: u64) -> u64 {
+    if t == ANY || t == NEVER { return t }
+    if c.is_k(t, .Reference) && c.syms[c.ty[t].sym].kind == .TypeAlias {
+        let body = c.syms[c.ty[t].sym].ty
+        if body != 0 && c.is_k(body, .Union) { return c.unwrap_part(body, tok, context, mut seen, depth) }
+    }
+    if context != .Utility && c.awaited_unions.lookup(t) is .Some(known) { return known }
+    let prior = seen.lookup(t)
+    if prior is .Some(done) && done != 0 { return done }
+    if prior is .Some(_) || depth >= 100 {
+        if context == .Utility { c.err(tok, 2589, "Type instantiation is excessively deep and possibly infinite.") }
+        else { c.err(tok, 1062, "Type is referenced directly or indirectly in the fulfillment callback of its own 'then' method.") }
+        return if context == .Utility { ANY } else { NEVER }
+    }
+    seen.insert(t, 0)
+    let result = t
+    if c.is_k(t, .Union) {
+        let values: Vec<u64> = []
+        for part in c.parts(t) { values.push(c.unwrap_part(part, tok, context, mut seen, depth + 1)) }
+        if values != c.ty[t].xs { result = c.union(values) }
+        if context != .Utility && c.quiet == 0 && c.fixed[t] { c.awaited_unions.insert(t, result) }
+    } else if c.is_k(t, .Library) && one_of(c.ty[t].name, "Promise PromiseLike") && !c.ty[t].xs.is_empty() {
+        result = c.unwrap_part(c.ty[t].xs[0], tok, context, mut seen, depth + 1)
+    } else if context == .Utility && c.deferred(t) {
+        result = c.mk(Ty { kind: .SignatureUtility, name: "Awaited", xs: [t] })
+    } else {
+        match c.fulfillment(t) {
+            .Plain => {},
+            .Value(value) => { result = c.unwrap_part(value, tok, context, mut seen, depth + 1) },
+            .Invalid => {
+                result = if context == .Utility { NEVER } else { ANY }
+                if context == .Return { c.err(tok, 1058, "The return type of an async function must either be a valid promise or must not contain a callable 'then' member.") }
+                if context == .Operand { c.err(tok, 1320, "Type of 'await' operand must either be a valid promise or must not contain a callable 'then' member.") }
+            }
+        }
+    }
+    seen.insert(t, result)
+    result
+}
+
+pub fn Checker.checked_await(mut c: Checker, t: u64, tok: u64, returning: bool) -> u64 {
+    c.unwrap_await(t, tok, if returning { .Return } else { .Operand })
+}
+
+/// A subclass is awaitable but is not the global Promise constructor used by
+/// an async function. Resolve its base argument in the class's own scope.
+priv fn Checker.promise_base(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .Reference) { return 0 }
+    let ty = c.t(t)
+    let sym = c.syms[ty.sym].clone()
+    let n = c.node(sym.node)
+    if n.kind != .Class || c.n[n.a].s != "Promise" || c.n[n.b].ys.len() != 1 { return 0 }
+    let old = std.mem.replace(mut c.cur, sym.scope)
+    let mark = c.enter_types(0)
+    c.bind_tparams(n.ys, ty.xs)
+    let arg = c.resolve(c.n[n.b].ys[0])
+    c.leave_types(mark)
+    c.cur = old
+    arg
+}
+
+pub fn Checker.async_annotation(mut c: Checker, x: u64, t: u64) -> u64 {
+    if t == 0 || t == ANY && !c.any_keyword(x) { return t }
+    if c.is_k(t, .Library) && c.ty[t].name == "Promise" { return c.awaited(t) }
+    let value = c.promise_base(t)
+    if value == 0 {
+        value = match c.fulfillment(t) {
+            .Plain => c.awaited(t),
+            .Value(v) => c.awaited(v),
+            .Invalid => VOID,
+        }
+    }
+    c.err(c.n[x].t, 1064, "The return type of an async function or method must be the global Promise<T> type. Did you mean to write 'Promise<${c.show(value)}>'?")
+    value
+}
+
+/// Array.concat accepts each argument as either an element or a sequence
+/// of elements. Both overloads return a fresh mutable array.
+pub fn Checker.concat_arguments(mut c: Checker, call: Node, element: u64) -> u64 {
+    let result = c.arr(element)
+    let failed = false
+    for id in call.xs {
+        let n = c.node(id)
+        let hint = if n.kind == .ArrayLiteral && !c.is_k(element, .Array) { result } else { element }
+        let source = c.ex(id, hint)
+        if failed || source == ANY || c.ok(source, element) || n.kind == .Spread { continue }
+        let before = c.out.len()
+        let sequence = c.ty[source].kind is .Array | .Tuple
+        let item = if sequence { c.element_type(source) ?? ANY } else { 0 }
+        if sequence && c.ok(item, element) { continue }
+        if n.kind == .ArrayLiteral && !n.xs.all({ x => c.n[x].kind == .Spread }) {
+            c.assignable(id, source, result, n.t, false)
+        } else if sequence || c.primitive_operand(source) || source == UNKNOWN {
+            let given = c.show(c.present_source(source, element))
+            let array = "ConcatArray<${c.show(element)}>"
+            let target = if element == NEVER { array } else { "${c.show(element)} | $array" }
+            let message = "Argument of type '$given' is not assignable to parameter of type '$target'."
+            if sequence {
+                message.push("\n  Type '$given' is not assignable to type '$array'.\n    The types returned by 'slice(...)' are incompatible between these types.")
+                message.push(c.nested_detail(c.arr(item), result, "      "))
+            }
+            c.err(n.t, 2345, message)
+        }
+        if c.out.len() != before { c.overload_diagnostics(before); failed = true }
+    }
+    result
+}
+
+/// Array literals infer tuples for Promise.all. Map each position before
+/// removing readonly so optional slots, labels and variadic tails survive.
+pub fn Checker.promise_sequence(mut c: Checker, arg: u64, race: bool, context: u64) -> u64 {
+    let output = if context == 0 { 0 } else { c.awaited(context) }
+    let shape = if !race && c.is_k(output, .Array) { c.arr(UNKNOWN) }
+        else { c.mk(Ty { kind: .Tuple, tuple_rest: UNKNOWN }) }
+    let input = c.ex(arg, shape)
+    let result = UNKNOWN
+    if !race && c.is_k(input, .Tuple) {
+        let tuple = c.t(input)
+        tuple.readonly = false
+        tuple.alias = 0
+        for i in 0..tuple.xs.len() { tuple.xs[i] = c.unwrap_await(tuple.xs[i], c.n[arg].t, .Utility) }
+        if tuple.tuple_rest != 0 { tuple.tuple_rest = c.unwrap_await(tuple.tuple_rest, c.n[arg].t, .Utility) }
+        result = c.mk(move tuple)
+    } else {
+        let item = c.element_type(input) ?? UNKNOWN
+        let value = c.unwrap_await(item, c.n[arg].t, .Utility)
+        result = if race { value } else { c.arr(value) }
+    }
+    c.mk(Ty { kind: .Library, name: "Promise", xs: [result] })
+}
+
+/// Missing handlers forward the previous fulfillment or rejection. Only
+/// a handler that returns normally contributes to the next fulfilled type.
+pub fn Checker.promise_chain(mut c: Checker, call: Node, method: str, item: u64) -> u64 {
+    let values: Vec<u64> = []
+    if method != "then" || call.xs.is_empty() { values.push(item) }
+    let explicit: Vec<u64> = []
+    for y in call.ys { explicit.push(c.resolve(y)) }
+    for i in 0..call.xs.len() {
+        let success = i == 0 && method == "then"
+        let params: Vec<Prop> = []
+        if method != "finally" { params.push(Prop { name: if success { "value" } else { "reason" }, ty: if success { item } else { ANY } }) }
+        let hint = if i < explicit.len() { explicit[i] } else { ANY }
+        let cb = c.mk(Ty { kind: .Function, ps: move params, ret: hint })
+        let arg = call.xs[i]
+        if method != "finally" { c.dependencies.callbacks.insert(arg) }
+        let handler = c.ex(arg, cb)
+        if method == "finally" { continue }
+        if i < explicit.len() { values.push(hint) }
+        else if c.is_k(handler, .Function) { values.push(c.awaited(c.widen(c.ty[handler].ret))) }
+        else if handler == NULL || handler == UNDEF { if success { values.push(item) } }
+        else { values.push(ANY) }
+    }
+    c.mk(Ty { kind: .Library, name: "Promise", xs: [c.union(values)] })
+}
+
+/// The same accessor signatures contextualize descriptor literals and
+/// the third argument of Object.defineProperty.
+pub fn Checker.property_descriptor(mut c: Checker, contextual: bool) -> u64 {
+    let getter = c.mk(Ty { kind: .Function, ret: ANY })
+    let setter = c.mk(Ty { kind: .Function, ps: [Prop { name: "v", ty: ANY }], ret: VOID })
+    let name = if contextual { "PropertyDescriptor & ThisType<any>" } else { "PropertyDescriptor" }
+    let flag = BOOL
+    if !c.options.exact_optional {
+        getter = c.union([getter, UNDEF])
+        setter = c.union([setter, UNDEF])
+        flag = c.union([BOOL, UNDEF])
+    }
+    c.mk(Ty { kind: .Object, name, this_ty: if contextual { ANY } else { 0 }, ps: [
+        Prop { name: "configurable", ty: flag, fl: OPT }, Prop { name: "enumerable", ty: flag, fl: OPT },
+        Prop { name: "value", ty: ANY, fl: OPT }, Prop { name: "writable", ty: flag, fl: OPT },
+        Prop { name: "get", ty: getter, fl: OPT }, Prop { name: "set", ty: setter, fl: OPT },
+    ] })
+}
+
+pub fn Checker.define_property(mut c: Checker) -> u64 {
+    let descriptor = c.property_descriptor(true)
+    let keys = c.t(c.union([STR, NUM, SYMB]))
+    keys.alias = c.mk(Ty { kind: .Library, name: "PropertyKey" })
+    let key = c.mk(move keys)
+    c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: ANY }, Prop { name: "p", ty: key }, Prop { name: "attributes", ty: descriptor }], ret: ANY })
+}
+
+/// NumberFormat is callable with or without new. Later library fragments
+/// extend format with bigint and numeric string overloads.
+pub fn Checker.number_format_constructor(mut c: Checker) -> u64 {
+    let instance = c.mk(Ty { kind: .Library, name: "NumberFormat" })
+    let create = c.mk(Ty { kind: .Function, ps: [Prop { name: "locales", ty: ANY, fl: OPT }, Prop { name: "options", ty: ANY, fl: OPT }], ret: instance })
+    c.mk(Ty { kind: .Object, name: "NumberFormatConstructor", ps: [
+        Prop { name: "()", ty: create }, Prop { name: "new", ty: create }, Prop { name: "prototype", ty: instance, fl: RO },
+        Prop { name: "supportedLocalesOf", ty: ANY }
+    ] })
+}
+
+priv fn Checker.number_format_method(mut c: Checker) -> u64 {
+    let inputs: Vec<u64> = [NUM]
+    if c.library.files.contains("es2020.bigint") { inputs.push(c.union([NUM, BIG])) }
+    if c.library.files.contains("es2023.intl") {
+        let empty = c.lit(.StringLiteral, "")
+        let numeric = c.mk(Ty { kind: .TemplateLiteral, xs: [empty, NUM, empty] })
+        let strings = c.union([numeric, c.lit(.StringLiteral, "Infinity"), c.lit(.StringLiteral, "-Infinity"), c.lit(.StringLiteral, "+Infinity")])
+        let named = c.t(strings)
+        named.alias = c.mk(Ty { kind: .Object, name: "StringNumericLiteral" })
+        inputs.push(c.union([NUM, BIG, c.mk(move named)]))
+    }
+    let signatures: Vec<u64> = []
+    for value in inputs {
+        signatures.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: value }], ret: STR }))
+    }
+    if signatures.len() == 1 { signatures[0] } else { c.mk(Ty { kind: .Overloads, xs: move signatures, merged_overloads: true }) }
+}

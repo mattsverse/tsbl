@@ -1,0 +1,159 @@
+namespace tsbl.checker
+
+// Parsing and placement of decorators. `checker_decorator_calls.blood` checks what they evaluate to.
+
+/// On a decorator that follows a modifier of its declaration. Other flags are not on decorators.
+const TRAILING: u64 = 1
+const NOT_VALID: str = "Decorators are not valid here."
+
+/// Parses the decorator at the cursor. The declaration that follows takes it.
+pub fn Checker.decorator(mut c: Checker, fl: u64) {
+    let t = c.p
+    // The expression can hold a class with decorators of its own.
+    let before = std.mem.take(mut c.pending_decorators)
+    c.p += 1
+    c.decorating = true
+    let a = c.postfix()
+    c.decorating = false
+    before.push(c.add(Node { kind: .Decorator, t, a, fl }))
+    c.pending_decorators = move before
+}
+
+/// Whether the expression that starts here is a decorator. One leaves `[` for a computed name after it.
+pub fn Checker.starts_decorator(mut c: Checker) -> bool { std.mem.replace(mut c.decorating, false) }
+
+/// The decorators parsed for a declaration whose first token is `first`.
+pub fn Checker.take_decorators(mut c: Checker, first: u64) -> Vec<u64> {
+    let list = std.mem.take(mut c.pending_decorators)
+    for d in list { c.n[d].b = first }
+    list
+}
+
+pub fn Checker.decorate(mut c: Checker, x: u64, list: Vec<u64>) -> u64 {
+    if !list.is_empty() {
+        c.n[x].fl = c.n[x].fl | DECORATED
+        c.decorators.insert(x, list.clone())
+    }
+    x
+}
+
+pub fn Checker.decorators_of(c: Checker, x: u64) -> Vec<u64> {
+    if !has(c.n[x].fl, DECORATED) { return [] }
+    c.decorators.lookup(x) ?? []
+}
+
+/// A statement that starts with a decorator, or the rest of one that has it after `export`.
+pub fn Checker.decorated_statement(mut c: Checker) -> u64 {
+    let t = c.p
+    let before = if t == 0 { "" } else { c.at(t - 1) }
+    while c.cur_is("@") { c.decorator(if one_of(before, "export default") { TRAILING } else { 0 }) }
+    if before == "export" && c.cur_is("default") {
+        c.syntax_error(t, 1206, NOT_VALID)
+        c.p += 1
+    }
+    let start = c.p
+    while one_of(c.at(start), "export default abstract declare") { start += 1 }
+    if !one_of(c.at(start), "class @") {
+        c.syntax_error(t, 1206, NOT_VALID)
+        c.pending_decorators.clear()
+    }
+    c.stmt()
+}
+
+/// The first token of the statement `x` after its leading decorators, given its first token.
+pub fn Checker.after_decorators(c: Checker, x: u64, first: u64) -> u64 {
+    let start = first
+    for d in c.decorators_of(x) { if !has(c.n[d].fl, TRAILING) { start = c.n[d].e } }
+    start
+}
+
+/// Reports an error that JavaScript files have even when nothing else in them is checked.
+pub fn Checker.syntax_error(mut c: Checker, token: u64, code: u64, message: str) {
+    let quiet = c.quiet
+    let plain = std.mem.replace(mut c.plain, false)
+    if c.js { c.quiet = 0 }
+    if code == 1206 { c.grammar_error(token, code, message) } else { c.err(token, code, message) }
+    c.quiet = quiet
+    c.plain = plain
+}
+
+/// Checks where the decorators of a class and of its members are. Those that are not allowed are
+/// dropped, so that nothing evaluates them.
+pub fn Checker.place_decorators(mut c: Checker, x: u64, expression: bool) {
+    let n = c.node(x)
+    let legacy = c.options.legacy_decorators
+    let own = c.decorators_of(x)
+    if !own.is_empty() {
+        let leading = !has(c.n[own[0]].fl, TRAILING)
+        let trailing = own.find { d => has(c.n[d].fl, TRAILING) }
+        if expression && legacy {
+            c.grammar_error(c.n[own[0]].t, 1206, NOT_VALID)
+            c.decorators.remove(x)
+        } else if leading && trailing is .Some(d) {
+            c.syntax_error(c.n[d].t, 8038, "Decorators may not appear after 'export' or 'export default' if they also appear before 'export'.")
+        } else if legacy && n.xs.any({ m => has(c.n[m].fl, STATIC) && c.n[m].s.starts_with("#") }) {
+            c.grammar_error(c.n[own[0]].t, 18036, "Class decorators can't be used with static private identifier. Consider removing the experimental decorator.")
+        }
+    }
+    let accessors: Set<str> = Set.new()
+    for m in n.xs {
+        let q = c.node(m)
+        if q.kind == .Method { c.place_parameter_decorators(q, expression) }
+        let list = c.decorators_of(m)
+        if list.is_empty() { continue }
+        let first = c.n[list[0]].b
+        let bodiless = q.kind == .Method && c.n[q.a].b == 0
+        let accessor = has(q.fl, GET | REST)
+        if !(q.kind is .Method | .Property) || q.kind == .Method && q.s == "constructor" && !has(q.fl, STATIC) {
+            c.syntax_error(c.n[list[0]].t, 1206, NOT_VALID)
+        } else if bodiless && !accessor {
+            c.grammar_error(first, 1249, "A decorator can only decorate a method implementation, not an overload.")
+        } else if bodiless || legacy && (expression || q.s.starts_with("#")) || !legacy && q.kind == .Property && has(q.fl, ABS | AMBIENT) {
+            c.grammar_error(first, 1206, NOT_VALID)
+        } else {
+            let key = if has(q.fl, STATIC) { "static ${q.s}" } else { q.s.clone() }
+            if legacy && accessor && !accessors.insert(key) {
+                c.grammar_error(first, 1207, "Decorators cannot be applied to multiple get/set accessors of the same name.")
+            } else { c.check_trailing(list) }
+            continue
+        }
+        c.decorators.remove(m)
+        c.n[m].fl = c.n[m].fl | MISPLACED
+    }
+}
+
+/// A decorator goes before every modifier except `export` and `default`.
+priv fn Checker.check_trailing(mut c: Checker, list: Vec<u64>) {
+    if list.find({ d => has(c.n[d].fl, TRAILING) }) is .Some(d) { c.grammar_error(c.n[d].t, 1206, NOT_VALID) }
+}
+
+priv fn Checker.place_parameter_decorators(mut c: Checker, method: Node, expression: bool) {
+    let f = c.node(method.a)
+    if !c.options.legacy_decorators || expression || f.b == 0 || has(method.fl, GET) {
+        c.reject_parameter_decorators(f.xs)
+        return
+    }
+    for p in f.xs {
+        // The parser reports a decorated `this`.
+        if c.n[p].s == "this" { c.decorators.remove(p) } else { c.check_trailing(c.decorators_of(p)) }
+    }
+}
+
+/// Reports and drops decorators in a parameter list that can have none.
+pub fn Checker.reject_parameter_decorators(mut c: Checker, params: Vec<u64>) {
+    for p in params {
+        let list = c.decorators_of(p)
+        if list.is_empty() { continue }
+        c.decorators.remove(p)
+        if c.n[p].s == "this" { continue }
+        if c.options.legacy_decorators { c.grammar_error(c.n[list[0]].b, 1206, NOT_VALID) }
+        else { c.syntax_error(c.n[list[0]].b, 1206, NOT_VALID) }
+    }
+}
+
+/// The decorators of a class member and of its parameters.
+pub fn Checker.member_decorators(c: Checker, x: u64) -> Vec<u64> {
+    let list = c.decorators_of(x)
+    if c.n[x].kind == .Method { for p in c.n[c.n[x].a].xs { for d in c.decorators_of(p) { list.push(d) } } }
+    list
+}

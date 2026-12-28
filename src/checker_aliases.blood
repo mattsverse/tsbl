@@ -1,0 +1,215 @@
+namespace tsbl.checker
+
+@derive(Copy)
+priv struct AliasLink {
+    target: u64
+    token: u64
+}
+
+@derive(Copy)
+priv struct AliasAnnotation {
+    variable: u64
+    result: u64
+}
+
+priv struct AliasSite {
+    name: str
+    token: u64
+}
+
+/// An alias-only path has no value or type to anchor it. An import that
+/// resolves to a declaration ends the path, even inside a module cycle.
+pub fn Checker.link_alias(mut c: Checker, local: u64, target: u64, token: u64) {
+    if local == 0 || target == 0 || c.syms[local].kind != .Import || c.syms[target].kind != .Import { return }
+    c.import_aliases.insert(local, AliasLink { target, token })
+}
+
+pub fn Checker.alias_exports_of(mut c: Checker, statements: Vec<u64>) {
+    for x in statements {
+        if c.n[x].kind == .ExportAssignment {
+            let item = c.node(c.n[x].a)
+            if item.kind != .Identifier { continue }
+            let id = c.find_val(item.s)
+            if id != 0 && c.syms[id].kind == .Import {
+                c.alias_exports.insert(id, AliasSite { name: item.s.clone(), token: c.n[x].t })
+            }
+        } else if c.n[x].kind == .LocalExport {
+            for binding in c.n[x].xs.clone() {
+                let item = c.node(binding)
+                let id = c.find_val(c.at(item.a))
+                if id != 0 && c.syms[id].kind == .Import {
+                    c.alias_exports.insert(id, AliasSite { name: item.s.clone(), token: item.a })
+                }
+            }
+        }
+    }
+}
+
+/// Each alias has at most one direct target. Only nodes on the closed
+/// section of a path are cyclic. A prefix leading into that cycle is valid.
+priv fn cyclic_aliases(links: Map<u64,AliasLink>) -> Vec<u64> {
+    let visited: Set<u64> = Set.new()
+    let cycles: Vec<u64> = []
+    for first in links.keys_view() {
+        let path: Vec<u64> = []
+        let id = first
+        while visited.insert(id) {
+            let .Some(link) = links.lookup(id) else { break }
+            path.push(id)
+            id = link.target
+        }
+        let cycle = false
+        for symbol in path {
+            if symbol == id { cycle = true }
+            if cycle { cycles.push(symbol) }
+        }
+    }
+    cycles
+}
+
+pub fn Checker.report_alias_cycles(mut c: Checker) {
+    // All reopened namespaces have their exports now. Revisit aliases
+    // whose root was declared after the importing body.
+    let scope = c.cur
+    for (owner, node) in std.mem.take(mut c.pending_namespace_aliases) {
+        c.cur = owner
+        c.namespace_alias(node, false)
+    }
+    c.cur = scope
+    // Static fields run as the class is evaluated. Later declarations
+    // have a complete member list here, including merged namespace exports.
+    for (owner, token) in std.mem.take(mut c.pending_static_reads) {
+        let key = c.at(token)
+        let ty = c.sym_type(owner)
+        if c.syms[owner].kind == .Enum {
+            if c.enum_member(c.ty[ty].sym, key) == 0 {
+                if !one_of(key, OBJ_MEMBERS) { c.err(token, 2339, "Property '$key' does not exist on type 'typeof ${c.syms[owner].name}'.") }
+                continue
+            }
+        } else {
+            let .Some(field) = c.prop(ty, key) else { continue }
+            if has(field.fl, METHOD) || field.index_key != 0 { continue }
+            if c.syms[owner].kind == .Class && c.n[c.syms[owner].node].xs.any({ x =>
+                c.n[x].kind == .Method && c.n[x].s == key && has(c.n[x].fl, STATIC) && !has(c.n[x].fl, GET | REST)
+            }) { continue }
+        }
+        c.err(token, 2729, "Property '$key' is used before its initialization.")
+    }
+    // A namespace used before its first body had no value surface yet.
+    // Validate the access against the exports of all merged declarations.
+    for (owner, token) in std.mem.take(mut c.pending_namespace_reads) {
+        let ty = c.syms[owner].ty
+        let key = c.at(token)
+        if !c.is_k(ty, .Object) || c.prop(ty, key).is_some() || one_of(key, OBJ_MEMBERS) { continue }
+        let alternative = c.suggest_member(ty, key)
+        let message = "Property '$key' does not exist on type '${c.show(ty)}'."
+        if alternative.is_empty() { c.err(token, 2339, message) }
+        else { c.err(token, 2551, "$message Did you mean '$alternative'?") }
+    }
+    // A missing qualified type triggers a lookup on the value for a
+    // possible typeof suggestion. Wait for all namespace bodies to bind.
+    for id in std.mem.take(mut c.qualified_annotations) {
+        let .Some(scope) = c.namespace_scopes.lookup(id) else { continue }
+        let value = c.node(c.syms[id].node)
+        let at = c.n[value.a].t + 2
+        let key = c.at(at)
+        if c.sc[scope].types.contains(key) || c.sc[scope].vals.contains(key) { continue }
+        c.err(value.t, 2502, "'${value.s}' is referenced directly or indirectly in its own type annotation.")
+        c.err(at, 2694, "Namespace '${value.s}' has no exported member '$key'.")
+    }
+    let links = std.mem.replace(mut c.import_aliases, Map.new())
+    for symbol in cyclic_aliases(links) {
+        let .Some(link) = links.lookup(symbol) else { continue }
+        c.err(link.token, 2303, "Circular definition of import alias '${c.syms[symbol].name}'.")
+        if c.alias_exports.lookup(symbol) is .Some(site) {
+            c.err(site.token, 2303, "Circular definition of import alias '${site.name}'.")
+        }
+    }
+    let edges: Map<u64,AliasLink> = Map.new()
+    let annotations: Map<u64, AliasAnnotation> = Map.new()
+    for symbol in std.mem.take(mut c.direct_type_aliases) {
+        let target = c.direct_type_target(symbol, mut annotations)
+        if target != 0 && c.syms[target].kind == .TypeAlias {
+            edges.insert(symbol, AliasLink { target, token: c.syms[symbol].pos })
+        }
+    }
+    for symbol in cyclic_aliases(edges) {
+        let item = c.node(c.syms[symbol].node)
+        c.err(item.t, 2456, "Type alias '${item.s}' circularly references itself.")
+        if annotations.lookup(symbol) is .Some(site) {
+            let value = c.node(site.variable)
+            if site.result == 0 {
+                c.err(value.t, 2502, "'${value.s}' is referenced directly or indirectly in its own type annotation.")
+            } else {
+                if site.variable != 0 && c.options.implicit_any {
+                    c.err(value.t, 7022, "'${value.s}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+                }
+                c.err(c.n[site.result].t, 2577, "Return type annotation circularly references itself.")
+            }
+        }
+        let rhs = c.node(item.a)
+        if rhs.kind == .MappedType { c.err(c.n[rhs.a].t, 2313, "Type parameter '${rhs.s}' has a circular constraint.") }
+    }
+}
+
+/// Resolve direct edges after all files have populated their namespace
+/// scopes. A structural type such as an array ends a direct alias chain.
+priv fn Checker.direct_type_target(mut c: Checker, id: u64, mut annotations: Map<u64,AliasAnnotation>) -> u64 {
+    let declaration = c.node(c.syms[id].node)
+    let target = c.node(declaration.a)
+    // A spread needs the tuple's layout immediately. Fixed elements and
+    // array element types can instead refer back to the enclosing type.
+    if (target.kind is .TupleType | .OtherType) && c.at(target.t) == "[" && target.ys.len() == 1 { target = c.node(target.ys[0]) }
+    else if target.kind == .MappedType && c.n[target.a].kind == .KeyOf { target = c.node(c.n[target.a].a) }
+    if target.s.is_empty() || declaration.ys.any({ p => c.n[p].s == target.s }) { return 0 }
+    let old = c.cur
+    c.cur = c.syms[id].scope
+    defer { c.cur = old }
+    // A type query on a function does not require its result until it is
+    // called, or ReturnType explicitly asks for the result.
+    let result_query = target.kind == .TypeName && target.s == "ReturnType" && target.xs.len() == 1 && c.find_type(target.s) == 0
+    if result_query {
+        target = c.node(target.xs[0])
+        if target.kind != .TypeQuery { return 0 }
+    }
+    if target.kind == .TypeQuery && c.at(target.t+2) != "." {
+        let value = c.find_val(target.s)
+        if value == 0 || c.syms[value].scope != c.cur { return 0 }
+        let node = c.syms[value].node
+        let variable = c.n[node].kind == .Variable
+        let annotation = c.n[node].a
+        let site = AliasAnnotation { variable: if variable { node } else { 0 }, result: 0 }
+        if result_query && variable { return 0 }
+        if result_query || variable && annotation == 0 {
+            let f = if variable { c.called_declaration(node) } else { node }
+            if c.n[f].kind != .FunctionDeclaration { return 0 }
+            annotation = c.n[c.n[f].a].a
+            site.result = annotation
+        } else if !variable { return 0 }
+        if c.n[annotation].kind != .TypeName { return 0 }
+        annotations.insert(id, site)
+        return c.find_type(c.n[annotation].s)
+    }
+    if target.kind == .TypeName { return c.find_type(target.s) }
+    if c.at(target.t+1) != "." { return 0 }
+    let owner = c.find_val(target.s)
+    let at = target.t+2
+    loop {
+        if owner == 0 { return 0 }
+        if c.syms[owner].kind == .Import && c.syms[owner].origin != 0 { owner = c.syms[owner].origin }
+        let .Some(scope) = c.namespace_scopes.lookup(owner) else { return 0 }
+        let key = c.at(at)
+        if c.at(at+1) != "." { return c.sc[scope].types.lookup(key) ?? 0 }
+        owner = c.sc[scope].vals.lookup(key) ?? 0
+        at += 2
+    }
+}
+
+/// A bare call in a variable initializer, resolved where the alias is declared.
+priv fn Checker.called_declaration(c: Checker, decl: u64) -> u64 {
+    let call = c.n[decl].b
+    let callee = c.n[call].a
+    if c.n[call].kind != .Call || c.n[callee].kind != .Identifier { return 0 }
+    let id = c.find_val(c.n[callee].s)
+    if id != 0 && c.syms[id].scope == c.cur { c.syms[id].node } else { 0 }
+}

@@ -1,0 +1,912 @@
+namespace tsbl.checker
+
+// Type argument inference. Candidates are collected for every type parameter
+// first, and combined into a type only when something asks for the result.
+// This follows `internal/checker/inference.go` in TypeScript.
+
+/// How indirect a candidate is. Lower values win, and combine by bits.
+const DIRECT: i64 = 0
+const NAKED: i64 = 1
+const HOMOMORPHIC: i64 = 8
+const KEY_CONSTRAINT: i64 = 32
+const CONTRA_CONDITIONAL: i64 = 64
+const FROM_RETURN: i64 = 128
+const LITERAL_KEY: i64 = 256
+const NOTHING: i64 = 2048
+/// Lower than any priority, so that it wins over the results around it.
+const CIRCULAR: i64 = -1
+/// Candidates of these priorities each describe a part of the result.
+const COMBINED: i64 = 416
+
+/// What is known about one type parameter.
+pub struct Inference {
+    parameter: u64
+    candidates: Vec<u64> = []
+    contra: Vec<u64> = []
+    /// Candidates that come from object and array literals.
+    literals: Vec<u64> = []
+    /// Literal types that were declared, which never widen.
+    settled: Vec<u64> = []
+    priority: i64 = NOTHING
+    top_level: bool = true
+    /// The type that a callback parameter has already used, or 0.
+    fixed: u64 = 0
+    /// Whether a callback parameter is about to use the type.
+    closing: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+pub struct InferenceStep { source: u64, target: u64, priority: i64, contra: bool, bivariant: bool }
+
+pub struct Inferences {
+    slots: Vec<Inference>
+    /// The target that inference started from.
+    root: u64 = 0
+    priority: i64 = DIRECT
+    /// The best priority of an inference made since this was last reset.
+    reached: i64 = NOTHING
+    contra: bool = false
+    bivariant: bool = false
+    from_literal: bool = false
+    /// A function argument, and its parameters that took their types from the context.
+    callback: u64 = 0
+    untyped: Vec<u64> = []
+    settled: bool = false
+    visited: Map<InferenceStep, i64> = Map.new()
+    path: Vec<Relation> = []
+}
+
+pub fn Inferences.start(parameters: Vec<u64>) -> Inferences {
+    let slots: Vec<Inference> = []
+    for parameter in parameters { slots.push(Inference { parameter }) }
+    Inferences { slots: move slots }
+}
+pub fn Inferences.slot(n: Inferences, t: u64) -> Option<u64> {
+    for i in 0..n.slots.len() { if n.slots[i].parameter == t { return .Some(i) } }
+    .None
+}
+pub fn Inference.found(s: Inference) -> bool { s.fixed != 0 || !s.candidates.is_empty() || !s.contra.is_empty() }
+
+/// Adds what `source` says about the type parameters in `target`.
+pub fn Checker.collect(mut c: Checker, mut n: Inferences, source: u64, target: u64, priority: i64) {
+    n.root = target
+    n.priority = priority
+    n.reached = NOTHING
+    n.contra = false
+    n.bivariant = false
+    n.visited.clear()
+    c.infer_from(mut n, source, target)
+}
+
+pub fn Checker.infer_as(mut c: Checker, mut n: Inferences, source: u64, target: u64, extra: i64) {
+    let saved = n.priority
+    n.priority = n.priority | extra
+    c.infer_from(mut n, source, target)
+    n.priority = saved
+}
+
+pub fn Checker.infer_against(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    n.contra = !n.contra
+    c.infer_from(mut n, source, target)
+    n.contra = !n.contra
+}
+
+pub fn Checker.infer_from(mut c: Checker, mut n: Inferences, from: u64, to: u64) {
+    let source = c.unfold(from)
+    let target = c.unfold(to)
+    if c.fixed[target] { return }
+    if source == target && c.is_k(source, .Union) {
+        for part in c.parts(source) { c.infer_from(mut n, part, part) }
+        return
+    }
+    if n.slot(target) is .Some(i) { c.add_candidate(mut n, i, source); return }
+    let x = c.t(target)
+    let y = c.t(source)
+    if x.kind == .Union { c.infer_to_union(mut n, source, target); return }
+    if x.kind == .Object && !x.xs.is_empty() { c.infer_to_intersection(mut n, source, x); return }
+    if x.kind == .Keys {
+        if y.kind == .Keys { c.infer_against(mut n, y.xs[0], x.xs[0]) }
+        else if c.key_object(source) is .Some(object) {
+            let saved = n.priority
+            n.priority = n.priority | LITERAL_KEY
+            c.infer_against(mut n, object, x.xs[0])
+            n.priority = saved
+        }
+        return
+    }
+    if x.kind == .Indexed && y.kind == .Indexed || x.kind == .StringMapping && y.kind == .StringMapping && x.name == y.name {
+        for i in 0..std.num.min(x.xs.len(), y.xs.len()) { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+        return
+    }
+    if x.kind == .SignatureUtility {
+        // These are conditional types with the operand in one branch.
+        if one_of(x.name, "Exclude Extract NonNullable") {
+            if y.kind == .SignatureUtility && y.name == x.name {
+                for i in 0..std.num.min(x.xs.len(), y.xs.len()) { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+            } else { c.infer_as(mut n, source, x.xs[0], if n.slot(x.xs[0]).is_some() { NAKED } else { DIRECT }) }
+        }
+        return
+    }
+    if c.is_conditional(target) { c.infer_once(mut n, source, target); return }
+    if y.kind == .Union {
+        for part in y.xs { c.infer_from(mut n, part, target) }
+        return
+    }
+    if x.kind == .TemplateLiteral { c.infer_pieces(mut n, source, target); return }
+    if x.kind == .TypeParameter || source == ANY || source == NEVER || source == UNKNOWN { return }
+    if y.kind == .TypeParameter || y.kind == .Indexed || y.kind == .SignatureUtility {
+        let limit = if y.kind == .TypeParameter { c.constraint_of(source) } else { c.apparent(source) }
+        if limit != 0 && limit != source && limit != ANY { c.infer_from(mut n, limit, target) }
+        return
+    }
+    c.infer_once(mut n, source, target)
+}
+
+/// Compares the structure of a pair once, and stops where both sides keep
+/// growing into new instantiations of the same declaration.
+pub fn Checker.infer_once(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    let key = InferenceStep { source, target, priority: n.priority, contra: n.contra, bivariant: n.bivariant }
+    if n.visited.lookup(key) is .Some(known) {
+        n.reached = std.num.min(n.reached, known)
+        return
+    }
+    n.visited.insert(key, CIRCULAR)
+    let saved = n.reached
+    n.reached = NOTHING
+    let sources: u64 = 0
+    let targets: u64 = 0
+    for step in n.path {
+        if c.same_declaration(step.source, source) { sources += 1 }
+        if c.same_declaration(step.target, target) { targets += 1 }
+    }
+    if sources >= 2 && targets >= 2 || n.path.len() > 24 { n.reached = CIRCULAR }
+    else {
+        n.path.push(Relation { source, target })
+        if c.is_conditional(target) { c.infer_to_conditional(mut n, source, target) }
+        else { c.infer_structure(mut n, source, target) }
+        let _ = n.path.pop() ?? Relation { source: 0, target: 0 }
+    }
+    n.visited.insert(key, n.reached)
+    n.reached = std.num.min(n.reached, saved)
+}
+pub fn Checker.same_declaration(c: Checker, a: u64, b: u64) -> bool {
+    let x = c.ty[a]
+    let y = c.ty[b]
+    if x.kind != y.kind { return false }
+    if x.kind is .Reference | .Conditional | .ConditionalAlias { return x.sym == y.sym }
+    x.alias != 0 && y.alias != 0 && c.ty[x.alias].name == c.ty[y.alias].name
+}
+
+/// Stands for a callback whose type depends on the inference in progress.
+pub fn Checker.waiting(mut c: Checker) -> u64 { c.mk(Ty { kind: .Primitive, name: "(callback)" }) }
+
+/// Whether a type contains such a callback, and so is not known yet.
+pub fn Checker.awaits_context(c: Checker, t: u64, depth: u64) -> bool {
+    let x = c.ty[t]
+    if x.kind == .Primitive { return x.name == "(callback)" }
+    if depth > 4 || !(x.kind is .Object | .Array | .Tuple | .Union) { return false }
+    x.xs.any({ part => c.awaits_context(part, depth + 1) }) || x.ps.any({ p => c.awaits_context(p.ty, depth + 1) })
+}
+
+pub fn Checker.add_candidate(mut c: Checker, mut n: Inferences, i: u64, candidate: u64) {
+    if c.awaits_context(candidate, 0) { return }
+    if n.slots[i].fixed == 0 {
+        if n.priority < n.slots[i].priority {
+            n.slots[i].candidates.clear()
+            n.slots[i].contra.clear()
+            n.slots[i].top_level = true
+            n.slots[i].priority = n.priority
+        }
+        if n.priority == n.slots[i].priority {
+            if n.contra && !n.bivariant {
+                if !n.slots[i].contra.contains(candidate) { n.slots[i].contra.push(candidate) }
+            } else if !n.slots[i].candidates.contains(candidate) { n.slots[i].candidates.push(candidate) }
+            if n.from_literal && !n.slots[i].literals.contains(candidate) { n.slots[i].literals.push(candidate) }
+            if n.settled { n.slots[i].settled.push(candidate) }
+        }
+        let parameter = n.slots[i].parameter
+        if (n.priority & FROM_RETURN) == 0 && c.is_k(parameter, .TypeParameter) && !c.top_level(n.root, parameter, 0) {
+            n.slots[i].top_level = false
+        }
+    }
+    n.reached = std.num.min(n.reached, n.priority)
+}
+
+/// Whether `t` can be exactly the type parameter.
+pub fn Checker.top_level(mut c: Checker, t: u64, parameter: u64, depth: u64) -> bool {
+    if t == parameter { return true }
+    let x = c.t(t)
+    if x.kind == .Union || x.kind == .Object { return x.xs.any({ part => c.top_level(part, parameter, depth) }) }
+    if x.kind == .SignatureUtility && one_of(x.name, "Exclude Extract NonNullable") { return c.top_level(x.xs[0], parameter, depth) }
+    if !c.is_conditional(t) || depth >= 3 { return false }
+    c.conditional_branches(x).any({ part => c.top_level(part, parameter, depth + 1) })
+}
+
+/// The two results of a conditional alias whose condition is still open.
+pub fn Checker.conditional_branches(mut c: Checker, x: Ty) -> Vec<u64> {
+    if x.kind == .Conditional { return [x.xs[2], x.xs[3]] }
+    if c.syms[x.sym].open != 0 { return [] }
+    let condition = c.node(c.n[c.syms[x.sym].node].a)
+    let yes = c.alias_part(x.sym, x.xs, condition.c)
+    let no = c.alias_part(x.sym, x.xs, condition.xs[0])
+    [yes, no]
+}
+
+pub fn Checker.infer_to_conditional(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    let x = c.t(target)
+    let y = c.t(source)
+    if y.kind == .Conditional && x.kind == .Conditional {
+        for i in 0..4 { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+        return
+    }
+    if y.kind == .ConditionalAlias && x.kind == .ConditionalAlias && y.sym == x.sym {
+        for i in 0..x.xs.len() { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+        return
+    }
+    if c.is_conditional(source) {
+        // Different aliases can declare the same type. A recursive one meets
+        // itself again in its branches, which adds nothing.
+        if c.paired_aliases.any({ pair => pair.0 == y.sym && pair.1 == x.sym }) { return }
+        let from = c.conditional_form(source)
+        let to = c.conditional_form(target)
+        if c.is_k(from, .Conditional) && c.is_k(to, .Conditional) {
+            c.paired_aliases.push((y.sym, x.sym))
+            c.infer_to_conditional(mut n, from, to)
+            c.paired_aliases.truncate(c.paired_aliases.len() - 1)
+            return
+        }
+    }
+    let saved = n.priority
+    if n.contra { n.priority = n.priority | CONTRA_CONDITIONAL }
+    c.infer_to_each(mut n, source, c.conditional_branches(x))
+    n.priority = saved
+}
+
+/// Infers to the constituents that say more than a naked type parameter, and
+/// then to that parameter as a weaker candidate.
+pub fn Checker.infer_to_each(mut c: Checker, mut n: Inferences, source: u64, targets: Vec<u64>) {
+    for t in targets { if n.slot(t).is_none() { c.infer_from(mut n, source, t) } }
+    for t in targets { if n.slot(t).is_some() { c.infer_as(mut n, source, t, NAKED) } }
+}
+
+pub fn Checker.infer_to_union(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    let sources = c.parts(source)
+    let targets = c.parts(target)
+    if sources.contains(BOOL) && (targets.contains(TRUE) || targets.contains(FALSE)) {
+        sources = sources.filter { s => s != BOOL }
+        sources.push(TRUE)
+        sources.push(FALSE)
+    }
+    // Constituents on both sides cancel out.
+    let used: Vec<u64> = []
+    let done: Vec<u64> = []
+    for t in targets {
+        for s in sources {
+            if s != t && !(t == STR && c.is_k(s, .StringLiteral)) && !(t == NUM && c.is_k(s, .NumberLiteral)) { continue }
+            c.infer_from(mut n, s, t)
+            used.push(s)
+            done.push(t)
+        }
+    }
+    sources = sources.filter { s => !used.contains(s) }
+    targets = targets.filter { t => !done.contains(t) }
+    // So do instantiations of the same generic type, once they are inferred from.
+    used.clear()
+    done.clear()
+    for t in targets { for s in sources { if c.closely_matched(s, t) { used.push(s); done.push(t) } } }
+    let deepest = done.clone()
+    let depths: Map<u64, u64> = Map.new()
+    for t in deepest { depths.insert(t, c.nesting(t, 3)) }
+    deepest.sort_by { a, b => std.Ord.cmp(depths.lookup(b) ?? 0, depths.lookup(a) ?? 0) }
+    let visited: Set<u64> = Set.new()
+    for t in deepest {
+        if !visited.insert(t) { continue }
+        for s in used { if c.closely_matched(s, t) { c.infer_from(mut n, s, t) } }
+    }
+    sources = sources.filter { s => !used.contains(s) }
+    targets = targets.filter { t => !done.contains(t) }
+    if targets.is_empty() { return }
+    if sources.is_empty() {
+        // Everything matched. What remains gets the whole source, which is
+        // better than nothing.
+        c.infer_as(mut n, source, c.union(targets), NAKED)
+        return
+    }
+    if targets.len() == 1 { c.infer_from(mut n, c.union(sources), targets[0]); return }
+    let matched = Vec.filled(sources.len(), false)
+    let circular = false
+    let naked: Vec<u64> = []
+    for t in targets {
+        if n.slot(t).is_some() { naked.push(t); continue }
+        for i in 0..sources.len() {
+            let saved = n.reached
+            n.reached = NOTHING
+            c.infer_from(mut n, sources[i], t)
+            if n.reached == n.priority { matched[i] = true }
+            if n.reached == CIRCULAR { circular = true }
+            n.reached = std.num.min(n.reached, saved)
+        }
+    }
+    if naked.is_empty() {
+        // Inferring from `A | B` to `T & X | T & Y` gives `A | B` for `T`.
+        let shared: u64 = 0
+        for t in targets {
+            if !c.is_k(t, .Object) { return }
+            let found = c.ty[t].xs.find({ part => n.slot(part).is_some() }) ?? return
+            if shared != 0 && found != shared { return }
+            shared = found
+        }
+        c.infer_as(mut n, source, shared, NAKED)
+        return
+    }
+    if naked.len() == 1 && !circular {
+        let rest: Vec<u64> = []
+        for i in 0..sources.len() { if !matched[i] { rest.push(sources[i]) } }
+        if !rest.is_empty() { c.infer_from(mut n, c.union(rest), naked[0]); return }
+    }
+    let whole = c.union(sources)
+    for t in naked { c.infer_as(mut n, whole, t, NAKED) }
+}
+
+/// Whether two constituents instantiate the same generic declaration.
+pub fn Checker.closely_matched(c: Checker, s: u64, t: u64) -> bool {
+    let x = c.ty[s]
+    let y = c.ty[t]
+    if x.kind != y.kind { return false }
+    if x.kind == .Reference { return x.sym == y.sym }
+    if x.kind == .Library { return x.name == y.name }
+    if x.kind is .Array | .Tuple { return true }
+    x.alias != 0 && y.alias != 0 && !c.ty[x.alias].origin && !c.ty[x.alias].xs.is_empty() && c.ty[x.alias].name == c.ty[y.alias].name
+}
+/// How deeply type arguments nest, up to `limit`.
+pub fn Checker.nesting(c: Checker, t: u64, limit: u64) -> u64 {
+    if limit == 0 { return 0 }
+    let x = c.ty[t]
+    let args: Vec<u64> = if x.alias != 0 && !c.ty[x.alias].origin && !c.ty[x.alias].xs.is_empty() { c.ty[x.alias].xs.clone() }
+        else if x.kind is .Reference | .Library | .Array | .Tuple | .Union { x.xs.clone() } else { [] }
+    if args.is_empty() { return 0 }
+    let own: u64 = if x.kind == .Union && x.alias == 0 { 0 } else { 1 }
+    let most: u64 = 0
+    for arg in args { most = std.num.max(most, c.nesting(arg, limit - 1)) }
+    most + own
+}
+
+pub fn Checker.infer_to_intersection(mut c: Checker, mut n: Inferences, source: u64, x: Ty) {
+    let targets = x.xs.clone()
+    let rest = source
+    if !c.is_k(source, .Union) {
+        // Parts on both sides cancel out, as a brand does.
+        let sources: Vec<u64> = if c.is_k(source, .Object) && !c.ty[source].xs.is_empty() { c.ty[source].xs.clone() } else { [source] }
+        let shared = sources.filter { s => targets.contains(s) }
+        if !shared.is_empty() {
+            sources = sources.filter { s => !shared.contains(s) }
+            targets = targets.filter { t => !shared.contains(t) }
+            if sources.is_empty() || targets.is_empty() { return }
+            rest = if sources.len() == 1 { sources[0] } else { c.mk(Ty { kind: .Object, xs: move sources }) }
+            if targets.len() == 1 { c.infer_from(mut n, rest, targets[0]); return }
+        }
+    }
+    let naked = targets.filter { t => n.slot(t).is_some() }
+    for t in targets { if n.slot(t).is_none() { c.infer_from(mut n, rest, t) } }
+    if naked.len() == 1 { c.infer_as(mut n, rest, naked[0], NAKED) }
+}
+
+/// An object that has the keys that `keys` names.
+pub fn Checker.key_object(mut c: Checker, keys: u64) -> Option<u64> {
+    let fields: Vec<Prop> = []
+    for key in c.parts(keys) {
+        if key == STR { fields.push(Prop { name: "[]", index_key: STR, index_name: "x", ty: c.mk(Ty { kind: .Object }) }) }
+        else if c.is_k(key, .StringLiteral) { fields.push(Prop { name: c.ty[key].name.clone(), ty: ANY }) }
+    }
+    if fields.is_empty() { .None } else { .Some(c.mk(Ty { kind: .Object, ps: move fields })) }
+}
+
+pub fn Checker.infer_structure(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    let x = c.t(target)
+    let y = c.t(source)
+    if x.kind == .Mapped {
+        if y.kind == .Mapped {
+            c.infer_from(mut n, c.mapped_keys(y), c.mapped_keys(x))
+            let keys: Map<u64, u64> = Map.new()
+            keys.insert(y.xs[1], x.xs[1])
+            c.infer_from(mut n, c.subst(y.xs[2], keys, false), x.xs[2])
+            return
+        }
+        if x.xs[1] != x.xs[3] { return }
+        let generic = c.infer_to_mapped(mut n, source, x, c.mapped_keys(x))
+        // Keys that are known have a property to infer to even if others do not.
+        for key in c.parts(c.mapped_keys(x)) {
+            if !c.is_k(key, .StringLiteral) { continue }
+            let bindings: Map<u64, u64> = Map.new()
+            bindings.insert(x.xs[1], key)
+            if c.prop(source, c.ty[key].name.clone()) is .Some(q) {
+                // `Pick<X, K>` reads the property from `X`, which can be generic too.
+                let value = c.ty[x.xs[2]]
+                let direct = value.kind == .Indexed && value.xs[0] == x.xs[0] && value.xs[1] == x.xs[1]
+                let slot = if direct { c.open_slot(x.xs[0], c.ty[key].name.clone()) } else { c.subst(x.xs[2], bindings, false) }
+                c.infer_as(mut n, q.ty, slot, if generic { HOMOMORPHIC } else { DIRECT })
+            }
+        }
+        return
+    }
+    if x.kind == .Reference && y.kind == .Reference && x.sym == y.sym {
+        for i in 0..std.num.min(x.xs.len(), y.xs.len()) {
+            // The direction matters only if there can be an inference.
+            let param = x.xs[i]
+            if c.fixed[param] || c.is_k(param, .TypeParameter) && n.slot(param).is_none() { continue }
+            if c.contravariant(x.sym, i) { c.infer_against(mut n, y.xs[i], x.xs[i]) } else { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+        }
+        return
+    }
+    if x.kind == .Tuple {
+        if x.xs.any({ item => c.ty[item].spread_element }) && (y.kind is .Tuple | .Array) {
+            for i in 0..x.xs.len() {
+                let item = x.xs[i]
+                if !c.ty[item].spread_element { continue }
+                let parameter = c.ty[item].xs[0]
+                if !c.is_k(parameter, .TypeParameter) { return }
+                if y.kind == .Array { c.infer_from(mut n, source, parameter); return }
+                if y.xs.len() < x.xs.len()-1 { return }
+                let end = y.xs.len() - (x.xs.len()-1-i)
+                for j in 0..i { c.infer_from(mut n, y.xs[j], x.xs[j]) }
+                for j in end..y.xs.len() { c.infer_from(mut n, y.xs[j], x.xs[i+1+j-end]) }
+                let items: Vec<u64> = []
+                for j in i..end { items.push(y.xs[j]) }
+                c.infer_from(mut n, c.mk(Ty { kind: .Tuple, xs: move items, tuple_rest: y.tuple_rest }), parameter)
+                return
+            }
+        }
+        if y.kind == .Array {
+            for item in x.xs { c.infer_from(mut n, y.xs[0], item) }
+            if x.tuple_rest != 0 { c.infer_from(mut n, y.xs[0], x.tuple_rest) }
+        }
+        if y.kind != .Tuple { return }
+        if x.xs.len() - x.tuple_optional > y.xs.len() - y.tuple_optional || x.tuple_rest == 0 && (y.tuple_rest != 0 || x.xs.len() < y.xs.len()) { return }
+        for i in 0..std.num.min(x.xs.len(), y.xs.len()) { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+        if x.tuple_rest != 0 {
+            let rest: Vec<u64> = []
+            for i in x.xs.len()..y.xs.len() { rest.push(y.xs[i]) }
+            if y.tuple_rest != 0 { rest.push(y.tuple_rest) }
+            if !rest.is_empty() { c.infer_from(mut n, c.union(rest), x.tuple_rest) }
+        }
+        return
+    }
+    if x.kind == .Array {
+        if y.kind is .Array | .Tuple { c.infer_from(mut n, c.element_type(source) ?? ANY, x.xs[0]); return }
+        // An object such as a match result extends an array.
+        if y.kind == .Library && one_of(y.name, "RegExpExecArray RegExpMatchArray TemplateStringsArray") { c.infer_from(mut n, STR, x.xs[0]); return }
+        if (y.kind is .Object | .Reference) && c.index_candidate(source, NUM) != 0 { c.infer_from(mut n, c.index_candidate(source, NUM), x.xs[0]) }
+        return
+    }
+    if x.kind == .Library {
+        if y.kind == .Library && (x.name == y.name || x.name == "Readonly${y.name}" || x.name == "PromiseLike" && y.name == "Promise") {
+            for i in 0..std.num.min(x.xs.len(), y.xs.len()) { c.infer_from(mut n, y.xs[i], x.xs[i]) }
+            return
+        }
+        if x.xs.is_empty() { return }
+        if one_of(x.name, "Promise PromiseLike") {
+            let settled = c.awaited(source)
+            if settled != source && settled != ANY { c.infer_from(mut n, settled, x.xs[0]) }
+            return
+        }
+        if one_of(x.name, "AsyncIterable AsyncIterableIterator AsyncIterator") {
+            if c.async_item(source) is .Some(element) { c.infer_from(mut n, element, x.xs[0]) }
+            return
+        }
+        if one_of(x.name, "Iterable ArrayLike IterableIterator Iterator") && c.element_type(source) is .Some(element) {
+            c.infer_from(mut n, element, x.xs[0])
+            if y.kind == .Library { for i in 1..std.num.min(x.xs.len(), y.xs.len()) { c.infer_from(mut n, y.xs[i], x.xs[i]) } }
+        } else if x.name == "ArrayLike" && (y.kind is .Object | .Reference) {
+            let element = c.index_candidate(source, NUM)
+            if element != 0 { c.infer_from(mut n, element, x.xs[0]) }
+        }
+        return
+    }
+    if x.kind is .Function | .Overloads {
+        c.infer_from_calls(mut n, c.call_signatures(source, "()"), c.call_signatures(target, "()"))
+        return
+    }
+    if !(x.kind is .Object | .Reference) || c.shapes_differ(source, target) { return }
+    let members = c.members_of(target)
+    for p in members {
+        if p.name == "()" || p.name == "new" {
+            c.infer_from_calls(mut n, c.call_signatures(source, p.name), c.call_signatures(p.ty, "()"))
+            continue
+        }
+        if p.name == "[]" || p.name == "?" || c.fixed[p.ty] { continue }
+        if c.prop(source, p.name) is .Some(q) && q.name == p.name {
+            // Only one side can lack the property.
+            let from = if has(q.fl, OPT) && !has(p.fl, OPT) { c.union([q.ty, UNDEF]) } else if has(p.fl, OPT) && !c.options.exact_optional && !c.parts(p.ty).contains(UNDEF) { c.without(q.ty, [UNDEF]) } else { q.ty }
+            c.infer_from(mut n, if from == NEVER { q.ty } else { from }, p.ty)
+        }
+    }
+    for p in members {
+        if p.name != "[]" { continue }
+        let found = c.index_candidate(source, p.index_key)
+        if found != 0 { c.infer_from(mut n, found, p.ty) }
+    }
+}
+
+/// The signatures of a function, or of an object with call or construct signatures.
+pub fn Checker.call_signatures(mut c: Checker, t: u64, name: str) -> Vec<u64> {
+    let x = t
+    if name == "new" && c.is_k(t, .Constructor) {
+        // The type parameters of a class are those of its construct signatures.
+        let signature = c.t(c.construct_signature(t))
+        let owner = c.ty[t].sym
+        let params = c.n[c.syms[owner].node].ys.clone()
+        // A computed base or overloaded constructor can leave the parameter
+        // list unresolved. The constructed instance is still the derived class.
+        if signature.kind != .Function && owner != 0 && c.syms[owner].kind == .Class {
+            let args: Vec<u64> = []
+            for slot in params { args.push(c.type_key(slot)) }
+            let instance = c.mk(Ty { kind: .Reference, sym: owner, name: c.ty[t].name.clone(), captures: c.ty[t].captures, xs: move args })
+            signature = Ty { kind: .Function, ret: instance }
+        }
+        if signature.kind == .Function && signature.xs.is_empty() { signature.xs = params }
+        x = c.mk(move signature)
+    }
+    else if c.ty[t].kind is .Object | .Reference {
+        let .Some(field) = c.prop(t, name) else { return [] }
+        if field.name != name || field.index_key != 0 { return [] }
+        x = field.ty
+    } else if name == "new" { return [] }
+    if c.is_k(x, .Overloads) { return c.ty[x].xs.clone() }
+    if c.is_k(x, .Function) { [x] } else { [] }
+}
+
+/// Pairs signatures from the last one up. Extra targets use the first source.
+pub fn Checker.infer_from_calls(mut c: Checker, mut n: Inferences, sources: Vec<u64>, targets: Vec<u64>) {
+    if sources.is_empty() { return }
+    for i in 0..targets.len() {
+        let j = if sources.len() + i > targets.len() { sources.len() + i - targets.len() } else { 0 }
+        let target = c.without_parameters(targets[i])
+        if c.fixed[target] { continue }
+        c.infer_from_call(mut n, c.base_signature(sources[j]), target)
+    }
+}
+
+/// A signature with the constraints of its own type parameters in their place.
+pub fn Checker.base_signature(mut c: Checker, signature: u64) -> u64 {
+    if c.ty[signature].xs.is_empty() { return signature }
+    let x = c.t(signature)
+    let bindings: Map<u64, u64> = Map.new()
+    for param in x.xs { bindings.insert(c.type_key(param), UNKNOWN) }
+    let limits: Map<u64, u64> = Map.new()
+    for param in x.xs { limits.insert(c.type_key(param), c.subst(c.bounds.lookup(param) ?? UNKNOWN, bindings, false)) }
+    let base = c.t(c.subst(signature, limits, false))
+    base.xs = []
+    c.mk(move base)
+}
+
+pub fn Checker.infer_from_call(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    let x = c.t(target)
+    let y = c.t(source)
+    let saved = n.bivariant
+    n.bivariant = n.bivariant || x.bivariant
+    c.infer_parameters_of(mut n, y, x, if source == n.callback { n.untyped } else { [] })
+    n.bivariant = saved
+    if x.guard != 0 && y.guard != 0 && (x.ret == VOID) == (y.ret == VOID) { c.infer_from(mut n, y.guard, x.guard) }
+    else { c.infer_from(mut n, y.ret, x.ret) }
+}
+pub fn Checker.infer_parameters_of(mut c: Checker, mut n: Inferences, y: Ty, x: Ty, untyped: Vec<u64>) {
+    if x.this_ty != 0 && y.this_ty != 0 { c.infer_parameter(mut n, y.this_ty, x.this_ty) }
+    for i in 0..x.ps.len() {
+        if has(x.ps[i].fl, REST) {
+            if c.fixed[x.ps[i].ty] || untyped.any({ j => j >= i }) { return }
+            c.infer_parameter(mut n, c.argument_tuple(y, i), x.ps[i].ty)
+            return
+        }
+        if untyped.contains(i) { continue }
+        let from = if i < y.ps.len() && !has(y.ps[i].fl, REST) { y.ps[i].ty } else { c.parameter_context(y, i, false) }
+        if from == 0 { return }
+        c.infer_parameter(mut n, from, x.ps[i].ty)
+    }
+}
+pub fn Checker.infer_parameter(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    if c.options.strict_functions { c.infer_against(mut n, source, target) } else { c.infer_from(mut n, source, target) }
+}
+
+/// Whether each object lacks a property that the other requires, so that
+/// what their members have in common means nothing.
+pub fn Checker.shapes_differ(mut c: Checker, source: u64, target: u64) -> bool {
+    if !(c.ty[source].kind is .Object | .Reference) { return false }
+    let have = c.members_of(source)
+    let want = c.members_of(target)
+    if have.any({ p => p.name == "?" }) || want.any({ p => p.name == "?" }) { return false }
+    let missing = want.any({ p =>
+        if has(p.fl, OPT) || one_of(p.name, "[] () new") { false }
+        else {
+            match c.prop(source, p.name) {
+                .Some(q) => c.case_literal(p.ty) && c.case_literal(q.ty) && p.ty != q.ty,
+                .None => true,
+            }
+        }
+    })
+    missing && have.any({ p => !has(p.fl, OPT) && !one_of(p.name, "[] () new") && c.prop(target, p.name).is_none() })
+}
+
+/// The names that keys such as `keyof T & keyof X` allow, which a reversed `T`
+/// is limited to. Empty if nothing limits them.
+pub fn Checker.key_limit(mut c: Checker, keys: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in c.parts(keys) {
+        if !c.is_k(part, .Object) { return [] }
+        for item in c.ty[part].xs.clone() {
+            if c.is_k(item, .Keys) { continue }
+            for key in c.parts(item) {
+                if !c.is_k(key, .StringLiteral) { return [] }
+                names.push(c.ty[key].name.clone())
+            }
+        }
+    }
+    names
+}
+
+/// Infers to `{ [P in keys]: X }`. Returns whether the keys were generic.
+pub fn Checker.infer_to_mapped(mut c: Checker, mut n: Inferences, source: u64, x: Ty, keys: u64) -> bool {
+    if c.is_k(keys, .Union) || c.scalar_intersection(keys) {
+        let any = false
+        for part in c.ty[keys].xs.clone() { if c.infer_to_mapped(mut n, source, x, part) { any = true } }
+        return any
+    }
+    if c.is_k(keys, .Keys) {
+        let owner = c.ty[keys].xs[0]
+        // `keyof ({ x: X } & T)` infers to the lone `T`.
+        if c.is_k(owner, .Object) {
+            let naked = c.ty[owner].xs.filter { part => n.slot(part).is_some() }
+            if naked.len() == 1 { owner = naked[0] }
+        }
+        if n.slot(owner) is .Some(i) && n.slots[i].fixed == 0 && (c.ty[source].kind is .Object | .Reference | .Tuple | .Array) {
+            if c.reverse_mapped(x, owner, source) is .Some(whole) {
+                let found = whole
+                let limit = c.key_limit(c.mapped_keys(x))
+                if !limit.is_empty() && c.is_k(whole, .Object) {
+                    let shape = c.t(whole)
+                    shape.ps = shape.ps.filter { p => limit.contains(p.name) }
+                    found = c.mk(move shape)
+                }
+                c.infer_as(mut n, found, owner, HOMOMORPHIC)
+            }
+        }
+        return true
+    }
+    if !c.is_k(keys, .TypeParameter) { return false }
+    c.infer_as(mut n, c.key_type(source), keys, KEY_CONSTRAINT)
+    let bound = c.constraint_of(keys)
+    if bound != 0 && c.infer_to_mapped(mut n, source, x, bound) { return true }
+    let values: Vec<u64> = []
+    if c.ty[source].kind is .Object | .Reference | .EnumObject {
+        for p in c.members_of(source) { if !one_of(p.name, "() new ?") { values.push(p.ty) } }
+    } else if c.element_type(source) is .Some(element) { values.push(element) }
+    c.infer_from(mut n, c.union(values), x.xs[2])
+    true
+}
+
+/// Infers the placeholders of a template from the text they match.
+pub fn Checker.infer_pieces(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    for piece in c.inferred_pieces(source, target) { c.infer_from(mut n, piece.source, piece.target) }
+}
+
+// ---------------------------------------------------------------- results
+
+/// A contextual return can contain placeholders for arguments that the
+/// outer call has yet to infer. Prefer a concrete input of the same type.
+priv fn Checker.more_specific_input(c: Checker, input: u64, output: u64) -> bool {
+    if !c.is_k(input, .Reference) || !c.is_k(output, .Reference) || c.ty[input].sym != c.ty[output].sym { return false }
+    let left = c.ty[input].xs
+    let right = c.ty[output].xs
+    if left.len() != right.len() { return false }
+    let better = false
+    for i in 0..left.len() {
+        if left[i] == right[i] { continue }
+        if (right[i] == ANY || right[i] == UNKNOWN) && left[i] != ANY && left[i] != UNKNOWN { better = true }
+        else { return false }
+    }
+    better
+}
+
+/// The types found so far by type parameter, leaving out those without candidates.
+/// `ret` is the return type of the signature, and `known` holds its other type arguments.
+pub fn Checker.solution(mut c: Checker, n: Inferences, ret: u64, known: Map<u64, u64>) -> Map<u64, u64> {
+    let found = known.clone()
+    let other: Map<u64, u64> = Map.new()
+    for slot in n.slots {
+        if !slot.found() { continue }
+        if slot.fixed != 0 { found.insert(slot.parameter, slot.fixed); continue }
+        let up = if slot.candidates.is_empty() { 0 } else { c.covariant_inference(slot, ret) }
+        let down = if slot.contra.is_empty() { 0 } else if (slot.priority & COMBINED) != 0 { c.meet(slot.contra) } else { c.common_subtype(slot.contra) }
+        // Prefer what values have over what callbacks accept, if it is usable there.
+        let prefer = up != 0 && (down == 0 || up != NEVER && up != ANY && slot.contra.any({ t => c.ok(up, t) }) &&
+            n.slots.all({ peer => peer.parameter != slot.parameter && (c.bounds.lookup(c.ty[peer.parameter].sym) ?? 0) != slot.parameter || peer.candidates.all({ t => c.ok(t, up) }) }))
+        if prefer && slot.priority == FROM_RETURN && down != 0 && c.more_specific_input(down, up) { prefer = false }
+        found.insert(slot.parameter, if prefer { up } else { down })
+        let second = if prefer { down } else { up }
+        if second != 0 { other.insert(slot.parameter, second) }
+    }
+    for slot in n.slots {
+        if !slot.found() || slot.fixed != 0 || !c.is_k(slot.parameter, .TypeParameter) { continue }
+        let .Some(bound) = c.bounds.lookup(c.ty[slot.parameter].sym) else { continue }
+        let limit = c.constraint_with(bound, n, found)
+        let current = found.lookup(slot.parameter) ?? UNKNOWN
+        if c.ok(current, limit) { continue }
+        if slot.priority == FROM_RETURN {
+            let kept: Vec<u64> = []
+            for part in c.parts(current) { if c.ok(part, limit) { kept.push(part) } }
+            if !kept.is_empty() { found.insert(slot.parameter, c.union(kept)); continue }
+        }
+        let fallback = other.lookup(slot.parameter) ?? 0
+        if fallback != 0 && c.ok(fallback, limit) { found.insert(slot.parameter, fallback) }
+        // A guess from the context that does not fit is no inference at all.
+        else if slot.priority == FROM_RETURN { let _ = found.remove(slot.parameter) }
+        else { found.insert(slot.parameter, limit) }
+    }
+    found
+}
+
+/// A constraint in terms of what the other type parameters became.
+pub fn Checker.constraint_with(mut c: Checker, bound: u64, n: Inferences, found: Map<u64, u64>) -> u64 {
+    if c.fixed[bound] { return bound }
+    let bindings = found.clone()
+    for slot in n.slots {
+        if bindings.contains(slot.parameter) || !c.is_k(slot.parameter, .TypeParameter) { continue }
+        let sym = c.ty[slot.parameter].sym
+        let open: Map<u64, u64> = Map.new()
+        bindings.insert(slot.parameter, c.subst(c.defaults.lookup(sym) ?? c.bounds.lookup(sym) ?? UNKNOWN, open, true))
+    }
+    c.subst(bound, bindings, false)
+}
+
+pub fn Checker.covariant_inference(mut c: Checker, slot: Inference, ret: u64) -> u64 {
+    let types: Vec<u64> = []
+    let literals: Vec<u64> = []
+    if slot.candidates.len() > 1 {
+        for t in slot.candidates { if slot.literals.contains(t) && (c.ty[t].kind is .Object | .Array | .Tuple) { literals.push(t) } else { types.push(t) } }
+        if !literals.is_empty() { types.push(c.inferred_union(literals)) }
+    } else { types = slot.candidates.clone() }
+    let keeps = c.primitive_constraint(slot.parameter)
+    if !keeps && slot.top_level && (slot.closing || !c.top_level(ret, slot.parameter, 0)) {
+        for i in 0..types.len() { if !slot.settled.contains(types[i]) { types[i] = c.widen(types[i]) } }
+    }
+    // Combining a single candidate must preserve its existing union.
+    // Subtype reduction only relates separate inference candidates.
+    let found = if types.len() == 1 { types[0] } else if (slot.priority & COMBINED) != 0 { c.reduced_union(types) } else { c.common_supertype(types) }
+    if !c.options.strict_nulls && (found == NULL || found == UNDEF) { ANY } else { found }
+}
+
+/// Whether the constraint of a type parameter asks for primitive or literal types.
+pub fn Checker.primitive_constraint(mut c: Checker, parameter: u64) -> bool {
+    if !c.is_k(parameter, .TypeParameter) { return false }
+    if c.const_parameter(parameter) { return true }
+    let bound = c.constraint_of(parameter)
+    bound != 0 && c.may_be_primitive(bound, 0)
+}
+pub fn Checker.may_be_primitive(mut c: Checker, t: u64, depth: u64) -> bool {
+    if t == ANY || t == UNKNOWN || t == OBJECT || t == NEVER || t == VOID { return false }
+    let x = c.t(t)
+    if x.kind is .Primitive | .StringLiteral | .NumberLiteral | .BigIntLiteral | .Enum | .EnumLiteral | .UniqueSymbol | .Keys | .TemplateLiteral | .StringMapping { return true }
+    if x.kind == .Union || x.kind == .Object { return x.xs.any({ part => c.may_be_primitive(part, depth) }) }
+    if (x.kind is .Conditional | .ConditionalAlias) && depth < 3 { return c.conditional_branches(x).any({ part => c.may_be_primitive(part, depth + 1) }) }
+    false
+}
+
+/// Removes constituents that another one covers.
+pub fn Checker.reduced_union(mut c: Checker, types: Vec<u64>) -> u64 {
+    let parts = c.parts(c.union(types))
+    if parts.len() < 2 || parts.len() > 32 { return c.union(types) }
+    let kept: Vec<u64> = []
+    for i in 0..parts.len() {
+        let covered = for j in 0..parts.len() {
+            if i == j || !c.subtype(parts[i], parts[j]) { continue }
+            if j < i && !kept.contains(parts[j]) { continue }
+            if c.subtype(parts[j], parts[i]) && i < j { continue }
+            break true
+        } else { false }
+        if !covered { kept.push(parts[i]) }
+    }
+    c.union(kept)
+}
+
+/// Assignability without its exceptions for `any` and missing optional properties.
+pub fn Checker.subtype(mut c: Checker, s: u64, t: u64) -> bool {
+    if s == t || t == ANY || t == UNKNOWN { return true }
+    if s == ANY || !c.ok(s, t) { return false }
+    // Numbers are assignable to numeric enums without being one of their values.
+    if (c.ty[t].kind is .Enum | .EnumLiteral) && !(c.ty[s].kind is .Enum | .EnumLiteral) { return false }
+    c.subtype_members(s, t, 0)
+}
+
+/// Subtyping for a common supertype requires even optional properties
+/// to exist, including properties of a nested object.
+priv fn Checker.subtype_members(mut c: Checker, s: u64, t: u64, depth: u64) -> bool {
+    if depth >= 6 || s == t || !(c.ty[s].kind is .Object | .Reference) || !(c.ty[t].kind is .Object | .Reference) { return true }
+    let have = c.members_of(s)
+    for p in c.members_of(t) {
+        if p.name == "[]" && !have.any({ q => q.name == "[]" }) { return false }
+        let .Some(field) = c.prop(s, p.name) else {
+            if has(p.fl, OPT) { return false }
+            continue
+        }
+        let target = if has(p.fl, OPT) { c.without(p.ty, [UNDEF]) } else { p.ty }
+        if c.is_k(target, .Object) && !c.subtype_members(field.ty, target, depth + 1) { return false }
+    }
+    true
+}
+
+/// The leftmost candidate that no later one is a supertype of. Literals of
+/// one primitive type form a union instead.
+pub fn Checker.common_supertype(mut c: Checker, types: Vec<u64>) -> u64 {
+    if types.len() == 1 { return types[0] }
+    let present: Vec<u64> = []
+    let empty: Vec<u64> = []
+    for t in types {
+        let some = if c.options.strict_nulls { c.without(t, [NULL, UNDEF]) } else { t }
+        if some != NEVER { present.push(some) }
+        if c.options.strict_nulls { for part in c.parts(t) { if (part == NULL || part == UNDEF) && !empty.contains(part) { empty.push(part) } } }
+    }
+    if present.is_empty() { return c.union(types) }
+    let base: u64 = 0
+    let literal = for t in present {
+        // Templates and string mappings are literals of `string`.
+        let wide = if c.ty[t].kind is .TemplateLiteral | .StringMapping { STR } else { c.widen(t) }
+        if wide == t || base != 0 && wide != base { break false }
+        base = wide
+    } else { true }
+    let best = present[0]
+    if literal { best = c.union(present) } else {
+        for t in present { if c.subtype(best, t) { best = t } }
+    }
+    if empty.is_empty() { return best }
+    empty.push(best)
+    c.union(empty)
+}
+pub fn Checker.common_subtype(mut c: Checker, types: Vec<u64>) -> u64 {
+    let best = types[0]
+    for t in types { if t != best && c.subtype(t, best) { best = t } }
+    best
+}
+/// The intersection of types that all have to hold.
+pub fn Checker.meet(mut c: Checker, types: Vec<u64>) -> u64 {
+    if !types.is_empty() && types.all({ t => t == types[0] }) { return types[0] }
+    if c.reduce_scalars(types) is .Some(reduced) { return reduced }
+    c.mk(Ty { kind: .Object, xs: types.clone() })
+}
+
+/// Whether function `x` can take its parameter types from a signature. One
+/// that requires more parameters has no context.
+pub fn Checker.takes_context(c: Checker, x: u64, signature: Ty) -> bool {
+    if signature.ps.any({ p => has(p.fl, REST) }) { return true }
+    let required = c.n[x].xs.filter { p => c.n[p].s != "this" && c.n[p].b == 0 && !has(c.n[p].fl, OPT | REST) }
+    required.len() <= signature.ps.len()
+}
+
+/// Marks the type parameters that the parameters of a callback use. Its body is
+/// checked with their present types, so later arguments cannot change them.
+pub fn Checker.close_parameters(mut c: Checker, mut n: Inferences, x: u64, expected: u64) {
+    for part in c.parts(expected) {
+        let signature = c.context_signature(part)
+        if !c.is_k(signature, .Function) || !c.takes_context(x, c.t(signature)) { continue }
+        // An open rest parameter takes its types from the callback instead.
+        if c.ty[signature].ps.any({ p => has(p.fl, REST) && n.slot(p.ty).is_some() }) { continue }
+        for i in 0..n.slots.len() {
+            let parameter = n.slots[i].parameter
+            if c.n[x].xs.any({ p => c.n[p].a == 0 }) && c.ty[signature].ps.any({ p => c.mentions(p.ty, parameter, 0) }) { n.slots[i].closing = true }
+        }
+        // A returned function takes its parameters from the return type.
+        let body = c.n[x].b
+        while c.n[body].kind == .Parenthesized { body = c.n[body].a }
+        if c.n[body].kind == .Function { c.close_parameters(mut n, body, c.ty[signature].ret) }
+    }
+}
+
+/// Whether `t` refers to a type parameter, looking a few levels deep.
+pub fn Checker.mentions(c: Checker, t: u64, parameter: u64, depth: u64) -> bool {
+    if t == parameter { return true }
+    if t == 0 || c.fixed[t] || depth > 6 { return false }
+    let x = c.ty[t]
+    // Function xs holds generic declaration nodes, not type arena indices.
+    (x.kind != .Function && x.xs.any({ part => c.mentions(part, parameter, depth + 1) })) ||
+        x.this_ty != 0 && c.mentions(x.this_ty, parameter, depth + 1) ||
+        x.ps.any({ p => c.mentions(p.ty, parameter, depth + 1) }) ||
+        x.ret != 0 && c.mentions(x.ret, parameter, depth + 1) || x.tuple_rest != 0 && c.mentions(x.tuple_rest, parameter, depth + 1)
+}

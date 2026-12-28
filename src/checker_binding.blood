@@ -1,0 +1,948 @@
+namespace tsbl.checker
+
+// ---------------------------------------------------------------- binding
+
+pub fn Checker.push_scope(mut c: Checker, func: u64) -> u64 {
+    c.pinned += 1
+    c.add_scope(func)
+}
+pub fn Checker.add_scope(mut c: Checker, func: u64) -> u64 {
+    let old = c.cur
+    let f = if func == 0 { c.sc[old].func } else { func }
+    c.sc.push(Scope { parent: old, func: f, vals: Map.new(), types: Map.new() })
+    c.cur = c.sc.len() - 1
+    old
+}
+/// Opens a scope for type parameters and signature parameters. Types refer to
+/// those by node, so `leave_types` can drop the scope and its symbols.
+pub fn Checker.enter_types(mut c: Checker, func: u64) -> TypeScope {
+    let mark = TypeScope {
+        parent: c.cur, scopes: c.sc.len(), symbols: c.syms.len(), pinned: c.pinned,
+        narrowings: c.nar.len(), assignments: c.asg.len(), temporary: c.temporary,
+    }
+    c.temporary = std.num.min(c.temporary, c.sc.len())
+    c.add_scope(func)
+    mark
+}
+/// Resolving a type can infer a function body, whose declarations and scopes
+/// remain reachable. Keep everything in that case.
+pub fn Checker.leave_types(mut c: Checker, mark: TypeScope) {
+    c.cur = mark.parent
+    c.temporary = mark.temporary
+    if c.pinned != mark.pinned || c.nar.len() != mark.narrowings || c.asg.len() != mark.assignments { return }
+    c.sc.truncate(mark.scopes)
+    c.syms.truncate(mark.symbols)
+}
+/// Drops resolved types after a declaration or an import link changes what names mean.
+pub fn Checker.forget_types(mut c: Checker) {
+    if !c.applications.is_empty() { c.applications.clear() }
+    if !c.members.is_empty() { c.members.clear() }
+    if !c.fields.is_empty() { c.fields.clear() }
+    if !c.compared.is_empty() { c.compared.clear() }
+    if !c.variances.is_empty() { c.variances.clear() }
+}
+/// Records that names which stood for unlinked imports can now mean something else.
+pub fn Checker.relink(mut c: Checker) { c.links += 1 }
+pub fn Checker.begin(mut c: Checker) -> Resolution {
+    if c.open == 0 { c.entered.clear(); c.stops.clear() }
+    c.open += 1
+    let outer = Resolution {
+        entered: c.entered.len(), stops: c.stops.len(), level: c.open, lowest: c.lowest, deepest: c.deepest,
+        provisional: c.provisional, limited: c.limited, unlinked: c.unlinked, links: c.links,
+    }
+    c.lowest = std.u64.MAX
+    c.deepest = c.depth
+    outer
+}
+/// Returns the reach of the result if it is valid in any context.
+pub fn Checker.finish(mut c: Checker, outer: Resolution) -> Option<Reach> {
+    let closed = c.lowest >= outer.level
+    let reach = c.close(outer)
+    if closed { reach } else { .None }
+}
+/// Returns the reach of the result, which can be limited to contexts with the
+/// same unfinished resolutions. The caller has already closed its own.
+pub fn Checker.conclude(mut c: Checker, outer: Resolution) -> Option<Reach> {
+    let entries = c.entries_since(outer.entered)
+    let closed = c.lowest >= outer.level
+    let stops = if closed { 0 } else { c.stops_since(outer.stops) }
+    let .Some(reach) = c.close(outer) else { return .None }
+    .Some(Reach { entries, stops, ..reach })
+}
+priv fn Checker.close(mut c: Checker, outer: Resolution) -> Option<Reach> {
+    c.open -= 1
+    let closed = c.lowest >= outer.level
+    let links: u64 = if c.unlinked != outer.unlinked { c.links } else { 0 }
+    let reach = Reach { depth: c.depth, levels: std.num.max(c.deepest, c.depth) - c.depth, limited: c.limited != outer.limited, links }
+    if closed { c.stops.truncate(outer.stops) }
+    c.lowest = if closed { outer.lowest } else { std.num.min(c.lowest, outer.lowest) }
+    c.deepest = std.num.max(c.deepest, outer.deepest)
+    if c.provisional == outer.provisional && (links == 0 || c.links == outer.links) { .Some(reach) } else { .None }
+}
+/// Records that an answer stopped at an unfinished resolution.
+pub fn Checker.depend_on(mut c: Checker, level: u64, entry: u64) {
+    c.lowest = std.num.min(c.lowest, level)
+    c.stops.push(entry)
+}
+/// The level of the unfinished resolution of `entry`, or 0.
+pub fn Checker.level_of(c: Checker, entry: u64) -> u64 {
+    if entry >= MEMBERS { return c.resolving_members.lookup(entry - MEMBERS) ?? 0 }
+    if entry >= ASSUMED { return if c.relations.lookup(c.assumptions[entry - ASSUMED]) is .Some(answer) { answer.open } else { 0 } }
+    c.syms[entry].open
+}
+/// The entry for an unfinished comparison.
+pub fn Checker.assumption(mut c: Checker, key: Relation) -> u64 {
+    if c.assumption_ids.lookup(key) is .Some(id) { return id }
+    let id = ASSUMED + c.assumptions.len()
+    c.assumptions.push(key)
+    c.assumption_ids.insert(key, id)
+    id
+}
+pub fn Checker.deepen(mut c: Checker) {
+    c.depth += 1
+    c.deepest = std.num.max(c.deepest, c.depth)
+}
+/// A complete resolution is reusable if its deepest step still fits.
+pub fn Checker.reaches(c: Checker, known: Reach) -> bool {
+    (known.limited && c.depth == known.depth || !known.limited && (c.depth <= known.depth || c.depth + known.levels <= 12)) && c.finished(known)
+}
+/// Whether the resolutions that are unfinished now are those that the result
+/// stopped at, as far as it entered any.
+pub fn Checker.finished(c: Checker, known: Reach) -> bool {
+    if known.links != 0 && known.links != c.links { return false }
+    if c.open == 0 { return known.stops == 0 }
+    for stop in c.entries[known.stops] { if c.level_of(stop) == 0 { return false } }
+    for entry in c.entries[known.entries] {
+        if c.level_of(entry) != 0 && (known.stops == 0 || !c.entries[known.stops].contains(entry)) { return false }
+    }
+    true
+}
+/// Stores what was entered since `start` once and returns its index in `entries`.
+pub fn Checker.entries_since(mut c: Checker, start: u64) -> u64 {
+    if c.entered.len() == start { return 0 }
+    let ordered = for i in start+1..c.entered.len() {
+        if c.entered[i] <= c.entered[i-1] { break false }
+    } else { true }
+    let list = c.entered[start..].to_vec()
+    if !ordered {
+        list.sort()
+        list.dedup()
+        c.entered.truncate(start)
+        for entry in list { c.entered.push(entry) }
+    }
+    c.entry_list(move list)
+}
+/// The same for the resolutions further out that answers stopped at.
+priv fn Checker.stops_since(mut c: Checker, start: u64) -> u64 {
+    let list: Vec<u64> = []
+    for i in start..c.stops.len() {
+        let stop = c.stops[i]
+        if c.level_of(stop) != 0 { list.push(stop) }
+    }
+    list.sort()
+    list.dedup()
+    c.stops.truncate(start)
+    for stop in list { c.stops.push(stop) }
+    if list.is_empty() { 0 } else { c.entry_list(move list) }
+}
+priv fn Checker.entry_list(mut c: Checker, move list: Vec<u64>) -> u64 {
+    if c.entry_ids.lookup(list) is .Some(id) { return id }
+    let id = c.entries.len()
+    c.entry_ids.insert(list.clone(), id)
+    c.entries.push(move list)
+    id
+}
+/// Records that the current resolution now depends on a reused result.
+pub fn Checker.reuse(mut c: Checker, known: Reach) {
+    if known.limited { c.limited += 1 }
+    if known.links != 0 { c.unlinked += 1 }
+    for i in 0..c.entries[known.entries].len() { c.entered.push(c.entries[known.entries][i]) }
+    for i in 0..c.entries[known.stops].len() {
+        let stop = c.entries[known.stops][i]
+        c.depend_on(c.level_of(stop), stop)
+    }
+    c.deepest = std.num.max(c.deepest, c.depth + known.levels)
+}
+pub fn Checker.find_val(c: Checker, s: str) -> u64 {
+    let i = c.cur
+    loop {
+        if c.sc[i].vals.lookup(s) is .Some(x) { return x }
+        // An ordinary function introduces its own arguments object before
+        // lookup can reach an outer binding. Arrows inherit the outer one.
+        if s == "arguments" && c.owns_arguments(i) { return 0 }
+        if i == 0 { return 0 }
+        i = c.sc[i].parent
+    }
+}
+pub fn Checker.find_type(c: Checker, s: str) -> u64 {
+    let i = c.cur
+    loop {
+        if c.sc[i].types.lookup(s) is .Some(x) { return x }
+        if i == 0 { return 0 }
+        i = c.sc[i].parent
+    }
+}
+pub fn Checker.strict_name(mut c: Checker, name: str, pos: u64) {
+    c.strict_binding(name, pos, c.cls != 0)
+}
+priv fn Checker.strict_binding(mut c: Checker, name: str, pos: u64, in_class: bool) {
+    if name == "await" && has(c.n[c.sc[c.cur].func].fl, ASYNC) {
+        c.err(pos, 1359, "Identifier expected. 'await' is a reserved word that cannot be used here.")
+        return
+    }
+    if c.ambient_scope || !c.strict_mode && !c.external && !in_class { return }
+    if name == "await" && c.external && c.sc[c.cur].func == 0 {
+        c.err(pos, 1262, "Identifier expected. 'await' is a reserved word at the top-level of a module.")
+    } else if one_of(name, "eval arguments") {
+        if in_class {
+            c.err(pos, 1210, "Code contained in a class is evaluated in JavaScript's strict mode which does not allow this use of '$name'. For more information, see https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Strict_mode.")
+        } else if c.external { c.err(pos, 1215, "Invalid use of '$name'. Modules are automatically in strict mode.") }
+        else { c.err(pos, 1100, "Invalid use of '$name' in strict mode.") }
+    } else if one_of(name, "implements interface let package private protected public static yield") {
+        let msg = "Identifier expected. '$name' is a reserved word in strict mode."
+        if in_class { c.err(pos, 1213, "$msg Class definitions are automatically in strict mode.") }
+        else if c.external { c.err(pos, 1214, "$msg Modules are automatically in strict mode.") }
+        else { c.err(pos, 1212, msg) }
+    }
+}
+pub fn Checker.declare(mut c: Checker, name: str, kind: SymbolKind, ty: u64, node: u64, tok: u64) -> u64 {
+    if name.is_empty() { return 0 }
+    if (kind is .Parameter | .Let | .Var | .Const | .Function | .FunctionName | .Class | .Import) ||
+        kind == .SignatureParameter && !c.declaration_file {
+        let ambient = has(c.n[node].fl, AMBIENT) || c.cls != 0 && has(c.n[c.syms[c.cls].node].fl, AMBIENT)
+        if !ambient { c.strict_binding(name, tok, kind == .Class || c.cls != 0) }
+    }
+    if name == "let" && (kind is .Let | .Const) {
+        c.grammar_error(tok, 2480, "'let' is not allowed to be used as a name in 'let' or 'const' declarations.")
+    }
+    if c.sc[c.cur].vals.lookup(name) is .Some(o) {
+        let previous = c.syms[o].kind
+        if kind == .Enum && previous == .Namespace || kind == .Namespace && previous == .Enum {
+            let position = if kind == .Enum { tok } else { c.syms[o].pos }
+            let namespace_node = if kind == .Namespace { node } else { c.syms[o].node }
+            if position >= 2 && c.at(position-2) == "const" && c.namespace_has_value(namespace_node, true) {
+                let message = "Enum declarations can only merge with namespace or other enum declarations."
+                c.err(c.syms[o].pos, 2567, message)
+                c.err(tok, 2567, message)
+            }
+        }
+        if kind == .Import && previous == .Import {
+            c.err(c.syms[o].pos, 2300, "Duplicate identifier '$name'.")
+            c.err(tok, 2300, "Duplicate identifier '$name'.")
+            return o
+        }
+        // Keep the local value until linking tells us which symbol spaces the alias occupies.
+        if kind == .Import { return o }
+        if previous == .Import {
+            c.relink()
+            c.syms[o].kind = kind
+            c.syms[o].node = node
+            c.syms[o].ty = ty
+            c.syms[o].pos = tok
+            return o
+        }
+        if previous == .Class && kind == .Function {
+            // Class and function declarations contribute independent
+            // construct and call signatures to the same value.
+            let ctor = c.syms[o].ty
+            if c.is_k(ctor, .Constructor) {
+                let owner = c.ty[ctor].sym
+                let calls = c.class_calls.lookup(owner) ?? []
+                if !calls.contains(node) { calls.push(node) }
+                c.class_calls.insert(owner, move calls)
+            }
+            if c.ambient_scope { return o }
+        }
+        let ambient_class = previous == .Function && kind == .Class && (c.ambient_scope || has(c.n[node].fl, AMBIENT))
+        if ambient_class && c.is_k(ty, .Constructor) {
+            let declarations: Vec<u64> = if c.syms[o].decls.is_empty() { [c.syms[o].node] } else { c.syms[o].decls.clone() }
+            c.class_calls.insert(c.ty[ty].sym, move declarations)
+        }
+        if ambient_class || previous == .Namespace && (kind is .Class | .Function | .Enum | .Const | .Let | .Var) {
+            c.syms[o].kind = kind
+            c.syms[o].node = node
+            c.syms[o].pos = tok
+            c.syms[o].ty = ty
+            return o
+        }
+        if kind == .Enum && previous == .Enum { return o }
+        if (kind == .Var || kind == .Parameter) && (previous == .Var || previous == .Parameter) || kind == .Function && previous == .Function || kind == .Namespace || previous == .Namespace {
+            if kind == .Function && previous == .Function {
+                let first = c.syms[o].node
+                if c.syms[o].decls.is_empty() { c.syms[o].decls.push(first) }
+                c.syms[o].decls.push(node)
+                c.syms[o].ty = 0
+            }
+            return o
+        }
+        let block = (kind is .Let | .Const | .Class | .Enum) || (previous is .Let | .Const | .Class | .Enum)
+        // Within a file, the declaration bound first decides the message. That
+        // is the first one in the source, except that functions precede others.
+        let before = previous == .Function || kind != .Function && c.syms[o].pos <= tok
+        let first = if before { previous } else { kind }
+        let variable = if c.syms[o].pos >= c.file_start { first is .Let | .Const } else { (kind is .Let | .Const) || (previous is .Let | .Const) }
+        let code: u64 = if kind == .Parameter || !block { 2300 } else if kind == .Enum || previous == .Enum { 2567 } else if variable { 2451 } else { 2300 }
+        let m = if code == 2451 { "Cannot redeclare block-scoped variable '$name'." } else if code == 2300 { "Duplicate identifier '$name'." } else { "Enum declarations can only merge with namespace or other enum declarations." }
+        if c.both_default(c.syms[o].node, node) || c.separate_exports(c.syms[o].node, node) { return o }
+        if kind == .Class && previous == .Function || kind == .Function && previous == .Class {
+            let class = if kind == .Class { node } else { c.syms[o].node }
+            if has(c.n[class].fl, AMBIENT) { return o }
+            c.class_overload(c.n[class].t, name)
+            let functions: Vec<u64> = if c.syms[o].decls.is_empty() { [c.syms[o].node] } else { c.syms[o].decls.clone() }
+            if kind == .Function { functions = [node] }
+            for f in functions { c.function_overload(c.n[f].t) }
+            return o
+        }
+        c.err(c.syms[o].pos, code, m)
+        c.err(tok, code, m)
+        return o
+    }
+    c.syms.push(Sym { name: name.clone(), kind, ty, node, scope: c.cur, func: c.sc[c.cur].func, pos: tok })
+    let id = c.syms.len() - 1
+    c.sc[c.cur].vals.insert(name.clone(), id)
+    id
+}
+pub fn Checker.declare_type(mut c: Checker, name: str, kind: SymbolKind, node: u64, ty: u64) -> u64 {
+    if !(kind is .TypeParameter | .Infer) { c.forget_types() }
+    if c.sc[c.cur].types.lookup(name) is .Some(o) {
+        // An import occupies only the spaces declared by its target.
+        // Keep a local declaration until the remote symbol is linked.
+        if kind == .TypeParameter && c.n[node].kind == .BindingIdentifier { return o }
+        if c.syms[o].kind == .TypeParameter && c.n[c.syms[o].node].kind == .BindingIdentifier ||
+            c.syms[o].kind == .Namespace && kind != .Namespace {
+            c.syms[o].kind = kind
+            c.syms[o].node = node
+            c.syms[o].pos = c.n[node].t
+            c.syms[o].ty = ty
+            c.syms[o].decls = [node]
+            return o
+        }
+        if kind == .Namespace { return o }
+        let parameter = c.syms[o].kind == .TypeParameter && c.n[c.syms[o].node].kind == .TypeParameter
+        if (kind is .Interface | .TypeAlias) && c.syms[o].kind == .Enum || kind == .Enum && ((c.syms[o].kind is .Interface | .TypeAlias) || parameter) {
+            let message = "Enum declarations can only merge with namespace or other enum declarations."
+            c.err(c.syms[o].pos, 2567, message)
+            c.err(c.n[node].t, 2567, message)
+            return o
+        }
+        if kind == .Class && c.syms[o].kind == .Interface {
+            c.syms[o].kind = .Class
+            c.syms[o].node = node
+            c.syms[o].pos = c.n[node].t
+            c.syms[o].decls.push(node)
+            return o
+        }
+        if kind == .Interface && c.syms[o].kind != .TypeAlias && !parameter || kind == .Enum && c.syms[o].kind == .Enum {
+            c.syms[o].decls.push(node)
+            return o
+        }
+        // A conflict belongs to the whole symbol as bound so far,
+        // including interfaces merged into an earlier class declaration.
+        if kind == .TypeAlias || c.syms[o].kind == .TypeAlias || kind == .Class && c.syms[o].kind == .Class ||
+            parameter && (kind is .Class | .Interface) {
+            if node == c.syms[o].node || c.both_default(c.syms[o].node, node) || c.separate_exports(c.syms[o].node, node) { return o }
+            for prior in c.syms[o].decls.clone() {
+                c.err(c.n[prior].t, 2300, "Duplicate identifier '$name'.")
+            }
+            c.err(c.n[node].t, 2300, "Duplicate identifier '$name'.")
+        }
+        return o
+    }
+    if kind == .Infer && c.options.no_unused_parameters && !c.infer_names.contains(c.n[node].t) {
+        c.infer_names.insert(c.n[node].t, name.clone())
+    }
+    c.syms.push(Sym { name: name.clone(), kind, ty, node, scope: c.cur, pos: c.n[node].t, decls: [node] })
+    let id = c.syms.len() - 1
+    c.sc[c.cur].types.insert(name.clone(), id)
+    id
+}
+pub fn Checker.bind_names(mut c: Checker, pat: u64, kind: SymbolKind, ty: u64, node: u64) {
+    let p = c.node(pat)
+    if p.kind == .BindingIdentifier { c.declare(p.s, kind, ty, node, p.t) }
+    for x in p.xs { if x != 0 { c.bind_names(c.n[x].a, kind, ANY, if kind == .Parameter { x } else { 0 }) } }
+}
+pub fn Checker.hoist(mut c: Checker, xs: Vec<u64>) {
+    for x in xs {
+        let n = c.node(x)
+        // An unbraced branch or label has no lexical scope. Even a
+        // misplaced declaration binds in the containing block.
+        if n.kind is .If | .While | .DoWhile {
+            c.hoist([n.b])
+            if n.kind == .If && n.c != 0 { c.hoist([n.c]) }
+            continue
+        }
+        if n.kind == .Label {
+            let item = n.a
+            while c.n[item].kind == .Label { item = c.n[item].a }
+            if c.n[item].kind is .VariableStatement | .Class | .TypeAlias | .Interface { c.hoist([item]) }
+            continue
+        }
+        if n.kind == .VariableStatement && n.s != "var" { for d in n.xs { c.bind_names(c.n[d].c, if n.s == "let" { .Let } else { .Const }, 0, d) } }
+        if (n.kind is .Interface | .TypeAlias | .Enum | .Namespace) && !has(n.fl, AMBIENT) &&
+            one_of(n.s, "implements interface let package private protected public static yield") {
+            c.strict_name(n.s, n.t)
+        }
+        // Preserve the anonymous syntax for collision diagnostics. The
+        // internal binding is inaccessible to source identifiers.
+        if (n.kind is .FunctionDeclaration | .Class) && n.s.is_empty() { n.s = "@default:$x" }
+        if n.kind == .FunctionDeclaration { c.declare(n.s, .Function, 0, x, n.t) }
+        if n.kind == .Import {
+            for i in n.xs {
+                let s = c.n[i].s.clone()
+                c.declare(s, .Import, ANY, i, c.n[i].t)
+                c.declare_type(s, .TypeParameter, i, ANY)
+            }
+        }
+        if n.kind == .Class {
+            let s = c.declare_type(n.s, .Class, x, 0)
+            let t = c.mk(Ty { kind: .Constructor, name: if c.n[x].s.is_empty() { "default" } else { n.s.clone() }, sym: s })
+            c.declare(n.s, .Class, t, x, n.t)
+        }
+        if n.kind == .Enum {
+            let s = c.declare_type(n.s, .Enum, x, 0)
+            c.syms[s].ty = c.mk(Ty { kind: .Enum, name: n.s.clone(), sym: s })
+            let t = c.mk(Ty { kind: .EnumObject, name: n.s.clone(), sym: s })
+            c.declare(n.s, .Enum, t, x, n.t)
+        }
+        if n.kind == .Interface || n.kind == .TypeAlias { c.declare_type(n.s, if n.kind == .Interface { .Interface } else { .TypeAlias }, x, 0) }
+        if n.kind == .Namespace {
+            let owner = c.declare(n.s, .Namespace, ANY, x, n.t)
+            c.namespace_declarations.insert(owner)
+            let bodies = c.function_namespaces.lookup(owner) ?? []
+            if !bodies.contains(x) { bodies.push(x) }
+            c.function_namespaces.insert(owner, move bodies)
+            if c.namespace_has_value(x, true) { c.value_namespaces.insert(owner) }
+            c.relink()
+            c.declare_type(n.s, .Namespace, x, ANY)
+        }
+    }
+    c.check_implementations(xs, false)
+}
+/// Hoists `var` declarations out of nested statements into the current function scope.
+pub fn Checker.hoist_vars(mut c: Checker, x: u64) {
+    if x == 0 { return }
+    let n = c.node(x)
+    if n.kind == .VariableStatement && n.s == "var" {
+        for d in n.xs {
+            let first = c.syms.len()
+            c.bind_names(c.n[d].c, .Var, 0, d)
+            if c.options.strict_nulls && c.n[d].b != 0 && !has(c.n[d].fl, AMBIENT) {
+                for id in first..c.syms.len() { c.unassigned.insert(id) }
+            }
+        }
+    }
+    if n.kind == .Label { c.hoist_vars(n.a) }
+    if (n.kind is .Block | .Case | .Switch) { for y in n.xs { c.hoist_vars(y) } }
+    if (n.kind is .If | .While | .With | .DoWhile | .For | .ForOf | .Try) {
+        if n.kind == .For || n.kind == .ForOf {
+            let first = c.syms.len()
+            c.hoist_vars(n.a)
+            if n.kind == .ForOf && c.options.strict_nulls {
+                for id in first..c.syms.len() { c.unassigned.insert(id) }
+            }
+        }
+        if n.kind == .Try { c.hoist_vars(n.a) }
+        c.hoist_vars(n.b)
+        c.hoist_vars(n.c)
+    }
+}
+
+pub fn Checker.sym_type(mut c: Checker, id: u64) -> u64 {
+    // Destructured and imported names are `any` until their source is checked.
+    if c.syms[id].ty == ANY { c.provisional += 1 }
+    if c.syms[id].ty != 0 { return c.syms[id].ty }
+    let s = c.syms[id].clone()
+    if s.node == 0 { c.provisional += 1; return ANY }
+    c.entered.push(id)
+    if s.open != 0 { c.depend_on(s.open, id); return ANY }
+    let d = c.node(s.node)
+    // The declaration supplies its type later unless it has an annotation.
+    if s.kind != .Function && d.a == 0 { c.provisional += 1 }
+    let outer = c.begin()
+    c.syms[id].open = c.open
+    let old = c.cur
+    c.cur = s.scope
+    c.quiet += 1
+    let r = ANY
+    if s.kind == .Function {
+        if c.n[d.a].a == 0 && c.n[d.a].b != 0 && !c.rcache.contains(d.a) { c.func_body(d.a, 0) }
+        r = if s.decls.is_empty() { c.fn_type(d.a) } else { c.overload_type(s.decls) }
+        r = c.expando_function(d.a, r, id)
+        if c.unlinked == outer.unlinked { c.syms[id].ty = r }
+    } else if d.a != 0 { r = c.resolve(d.a) }
+    else if s.kind == .Const && d.kind == .Variable && c.n[d.c].kind == .BindingIdentifier && c.initializing_variable != id {
+        // A closure can refer to a function defined later in this scope.
+        // Infer its signature here, leaving its diagnostics to the declaration.
+        if c.n[d.b].kind == .Function { r = c.func_body(d.b, 0) }
+        else if c.n[d.b].kind == .Call && old != s.scope && c.sc[old].func != s.func && c.open < 16 {
+            r = c.peek(d.b, 0)
+        }
+    }
+    c.quiet -= 1
+    c.cur = old
+    c.syms[id].open = 0
+    let reach = c.finish(outer)
+    if d.kind == .Variable && has(d.fl, AMBIENT) && d.a != 0 && d.b == 0 && reach is .Some(known) && !known.limited && known.links == 0 {
+        c.syms[id].ty = r
+    }
+    r
+}
+// TypeScript's spelling metric uses 1 for insertions, 2 for substitutions,
+// and 0.1 for case changes. Work in tenths to avoid rounding on ties.
+priv fn folded(ch: u32) -> u32 {
+    if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+fn spelling(name: str, candidates: Vec<str>) -> str { closest(name, candidates, true) }
+
+/// Of equally similar candidates, the result is the first one or the alphabetically smallest one.
+fn closest(name: str, candidates: Vec<str>, alphabetical: bool) -> str {
+    let a = tsbl.scan.code_points(name)
+    let diff = std.num.max(2, a.len()*34/100)
+    let limit = a.len()*4/10*10 + 9
+    let best = ""
+    if a.len() > 512 { return best }
+    for candidate in candidates {
+        if candidate == name || candidate.is_empty() || candidate.len() > a.len()+diff || a.len() > candidate.len()+diff { continue }
+        let b = tsbl.scan.code_points(candidate)
+        let prev: Vec<u64> = []
+        let row: Vec<u64> = []
+        for j in 0..=b.len() { prev.push(j*10); row.push(0) }
+        let viable = for i in 1..=a.len() {
+            row[0] = i*10
+            let low = row[0]
+            for j in 1..=b.len() {
+                let x = a[i-1]
+                let y = b[j-1]
+                let cost: u64 = if x == y { 0 } else if folded(x) == folded(y) { 1 } else { 20 }
+                row[j] = std.num.min(prev[j-1]+cost, std.num.min(prev[j], row[j-1])+10)
+                low = std.num.min(low, row[j])
+            }
+            if low > limit { break false }
+            row = std.mem.replace(mut prev, move row)
+        } else { true }
+        let distance = prev[b.len()]
+        if !viable || candidate.len() < 3 && distance >= 10 { continue }
+        if distance < limit || distance == limit && (best.is_empty() || alphabetical && candidate < best) {
+            limit = distance
+            best = candidate.clone()
+        }
+    }
+    best
+}
+/// Which meanings of a name count. An export list can name either kind.
+@derive(Copy, Eq)
+pub enum Sought { Type, Value, Any, Namespace }
+
+/// The declaration in scope that is most like `name`. An inner scope wins over an outer one, and an
+/// earlier declaration over a later one. The library comes before the other files.
+pub fn Checker.similar_name(c: Checker, name: str, sought: Sought) -> str {
+    if c.quiet > 0 { return "" }
+    let scope = c.cur
+    loop {
+        let names: Vec<str> = []
+        if scope == 0 && sought != .Namespace {
+            if sought != .Value { names = c.library.ordered(true) }
+            if sought != .Type { names.append_move(c.library.ordered(false)) }
+        }
+        let own: Vec<(u64, str)> = []
+        if sought != .Value && sought != .Namespace { for k in c.sc[scope].types.keys_view() { own.push((c.syms[c.sc[scope].types.lookup(k) ?? 0].pos, k.clone())) } }
+        if sought != .Type {
+            for k in c.sc[scope].vals.keys_view() {
+                let id = c.sc[scope].vals.lookup(k) ?? 0
+                if sought == .Namespace && !c.namespace_declarations.contains(id) && !c.namespace_scopes.contains(id) && c.syms[id].kind != .Enum { continue }
+                own.push((c.syms[id].pos, k.clone()))
+            }
+        }
+        own.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+        for (_, k) in own { names.push(k.clone()) }
+        if scope == 0 && sought != .Namespace {
+            // These have no declaration, so any other name is preferred to them.
+            if sought != .Type { names.push("globalThis"); names.push("undefined") }
+            if sought != .Value {
+                for k in ["String", "Number", "Boolean", "Object", "BigInt", "Symbol"] {
+                    if c.global_type(k) || c.sc[0].types.contains(k) { names.push(k.lower()) }
+                }
+            }
+        }
+        let similar = closest(name, names, false)
+        if !similar.is_empty() || scope == 0 { return similar }
+        scope = c.sc[scope].parent
+    }
+}
+
+pub fn Checker.suggest_member(mut c: Checker, t: u64, name: str) -> str {
+    if c.quiet > 0 || c.is_k(t, .Union) { return "" }
+    let y = c.widen(t)
+    let lib = if y == STR { STR_MEMBERS } else if y == NUM { NUM_MEMBERS }
+        else if c.is_k(y, .Array) || c.is_k(y, .Tuple) { ARR_MEMBERS } else if c.is_k(y, .Library) { tsbl.libindex.built_in_members(c.ty[y].name) } else { "" }
+    let candidates: Vec<str> = []
+    for key in lib.split(" ") { candidates.push(key.clone()) }
+    for p in c.members_of(t) { if !has(p.fl, PRIV) { candidates.push(p.name.clone()) } }
+    spelling(name, candidates)
+}
+
+/// An unqualified instance member is only visible through the enclosing
+/// class's this binding. An ordinary nested function has its own receiver.
+priv fn Checker.missing_receiver(mut c: Checker, n: Node) -> bool {
+    if c.cls == 0 || c.quiet != 0 || c.type_context != 0 || c.computed_depth != 0 { return false }
+    let name = c.syms[c.cls].name.clone()
+    let constructor = c.mk(Ty { kind: .Constructor, name: name.clone(), sym: c.cls })
+    if c.members_of(constructor).any({ field => field.name == n.s }) {
+        c.err(n.t, 2662, "Cannot find name '${n.s}'. Did you mean the static member '$name.${n.s}'?")
+        return true
+    }
+    if c.static_context || c.this_function != 0 && !has(c.n[c.this_function].fl, CLASS_METHOD) { return false }
+    let instance = c.mk(Ty { kind: .Reference, name, sym: c.cls })
+    if c.members_of(instance).any({ field => field.name == n.s }) {
+        c.err(n.t, 2663, "Cannot find name '${n.s}'. Did you mean the instance member 'this.${n.s}'?")
+        return true
+    }
+    false
+}
+
+// Follow immediately invoked functions only while their bodies run
+// inside the declaration's scope. Async and generator bodies can defer
+// reads of their own initializer until after the binding is available.
+priv fn Checker.immediate_scope(c: Checker, owner: u64, initializer: bool) -> bool {
+    let current = c.sc[c.cur].func
+    let i = c.invocation_scopes.len()
+    while current != owner && i > 0 {
+        i -= 1
+        let call = c.invocation_scopes[i]
+        if current != call.0 || initializer && has(c.n[current].fl, ASYNC | GEN) { return false }
+        current = call.1
+    }
+    current == owner
+}
+
+pub fn Checker.ident(mut c: Checker, n: Node) -> u64 {
+    if n.s == "#" { return ANY }
+    if n.s.starts_with("#") {
+        if c.cls == 0 { c.err(n.t, 18016, "Private identifiers are not allowed outside class bodies.") }
+        else { c.grammar_error(n.t, 1451, "Private identifiers are only allowed in class bodies and may only be used as part of a class member declaration, property access, or on the left-hand-side of an 'in' expression") }
+        return ANY
+    }
+    if one_of(n.s, "implements interface let package private protected public static yield") { c.strict_name(n.s, n.t) }
+    let id = c.find_val(n.s)
+    c.note_name(n.t, id)
+    if c.initializing != 0 && !c.static_context && c.constructor_locals.contains(n.s) {
+        let field = c.node(c.initializing)
+        let declaration = c.syms[id].pos
+        // A binding inside a nested function in the initializer still wins
+        // after that initializer is moved into the constructor.
+        if id == 0 || declaration < field.t || declaration >= field.e {
+            if id == 0 && c.missing_receiver(n) { return ANY }
+            c.err(n.t, 2301, "Initializer of instance member variable '${field.s}' cannot reference identifier '${n.s}' declared in the constructor.")
+            return ANY
+        }
+    }
+    if id != 0 && c.options.capture_suggestions && c.deprecated.contains(c.syms[id].node) {
+        let before = c.out.len()
+        c.err(n.t, 6385, "'${n.s}' is deprecated.")
+        if c.out.len() > before { c.out[before].suggestion = true }
+    }
+    if c.js && c.commonjs_files.contains(c.file_start) && !c.local_value(n.s) {
+        if n.s == "exports" { return c.module_exports() }
+        if n.s == "module" { return ANY }
+    }
+    if id == 0 {
+        if c.global_value(n.s) { return c.global_value_type(n.s) }
+        if c.missing_receiver(n) { return ANY }
+        if n.s == "await" && c.sc[c.cur].func != 0 && c.at(n.t+1) == "(" {
+            c.err(n.t, 2311, "Cannot find name 'await'. Did you mean to write this in an async function?")
+            return ANY
+        }
+        c.missing_value(n.t, n.s, has(n.fl, SHORTHAND))
+        return ANY
+    }
+    let s = c.syms[id].clone()
+    // A type declaration imported under a global constructor's name
+    // shadows only the type space. The expression still uses the global.
+    if s.kind == .Import && has(c.n[s.node].fl, PURE_TYPE) && c.global_value(n.s) {
+        if c.options.isolated && !has(c.n[s.node].fl, TYPE_IMPORT) && c.type_context == 0 {
+            c.err(s.pos, 2866, "Import '${n.s}' conflicts with global value used in this file, so must be declared with a type-only import when 'isolatedModules' is enabled.")
+        }
+        return c.global_value_type(n.s)
+    }
+    if c.type_only_namespace(id, n.s, n.t) { return ANY }
+    if c.external && !c.options.allow_umd && c.type_context == 0 && c.umd_globals.contains(id) && !c.declaration_file {
+        c.err(n.t, 2686, "'${n.s}' refers to a UMD global, but the current file is a module. Consider adding an import instead.")
+    }
+    c.mark_reference(id, n.t)
+    // Instance initializers run on construction, after the surrounding
+    // declarations may have been evaluated. Static fields run immediately.
+    let deferred = c.initializing != 0 && c.n[c.initializing].kind == .Property && !has(c.n[c.initializing].fl, STATIC) && c.init_scope == c.sc[c.cur].func
+    if !deferred && c.default_parameter != 0 && s.func == c.default_function && s.kind != .Parameter && c.type_context == 0 && s.pos > n.t && s.pos >= c.n[c.n[c.default_function].b].t {
+        let parameter = c.parameter_label(c.default_parameter)
+        c.err(n.t, 2373, "Parameter '$parameter' cannot reference identifier '${s.name}' declared after it.")
+    }
+    if c.default_parameter != 0 && s.kind == .Parameter && s.func == c.default_function && c.type_context == 0 {
+        let parameter = c.node(c.default_parameter)
+        if !deferred && c.quiet == 0 && c.options.implicit_any && parameter.a == 0 && s.node != 0 && c.n[s.node].a == 0 && c.n[s.node].b != 0 {
+            c.default_edges.push((c.default_parameter, s.node))
+        }
+        if !deferred && s.node == c.default_parameter {
+            c.err(n.t, 2372, "Parameter '${s.name}' cannot reference itself.")
+        } else if !deferred && s.pos > n.t {
+            let label = c.parameter_label(c.default_parameter)
+            c.err(n.t, 2373, "Parameter '$label' cannot reference identifier '${s.name}' declared after it.")
+        }
+    }
+    if s.kind == .Import && c.type_context == 0 {
+        if has(c.n[s.node].fl, TYPE_IMPORT) { c.err(n.t, 1361, "'${n.s}' cannot be used as a value because it was imported using 'import type'.") }
+        else if has(c.n[s.node].fl, TYPE_EXPORT) { c.err(n.t, 1362, "'${n.s}' cannot be used as a value because it was exported using 'export type'.") }
+        else if has(c.n[s.node].fl, PURE_TYPE) { c.err(n.t, 2693, "'${n.s}' only refers to a type, but is being used as a value here."); return ANY }
+    }
+    if (c.initializing_variable == id || c.initializing_bindings.contains(id)) && c.immediate_scope(s.func, true) && c.type_context == 0 {
+        let annotated = c.n[s.node].a != 0
+        if s.kind is .Let | .Const {
+            c.err(n.t, 2448, "Block-scoped variable '${n.s}' used before its declaration.")
+        }
+        if !annotated {
+            // A direct self-read fixes the inferred binding to any, even
+            // when the surrounding expression itself has a known result.
+            if c.initializing_variable == id && c.quiet == 0 { c.syms[id].ty = ANY }
+            return ANY
+        }
+        let ty = c.sym_type(id)
+        if c.options.strict_nulls && !has(n.fl, DEFINITE) && !c.ok(UNDEF, ty) { c.err(n.t, 2454, "Variable '${n.s}' is used before being assigned.") }
+        return ty
+    }
+    // Computed names are evaluated before the class binding is initialized.
+    if s.kind == .Class && c.cls != 0 && c.computed_key != 0 && s.node == c.syms[c.cls].node &&
+        n.t >= c.n[c.computed_key].t && n.t < c.n[c.computed_key].e && c.type_context == 0 {
+        c.err(n.t, 2449, "Class '${n.s}' used before its declaration.")
+    }
+    // Older decorators run after their class is declared.
+    let declared = s.kind == .Class && s.node == c.decorated_class && c.options.legacy_decorators
+    let constant_enum = s.kind == .Enum && s.pos >= 2 && c.at(s.pos-2) == "const"
+    let inlined = constant_enum && !c.options.isolated && !c.options.verbatim
+    if c.type_context == 0 && !declared && !deferred && !inlined && (s.kind is .Let | .Const | .Class | .Enum) && n.t < s.pos && n.t >= c.file_start && (c.file_end == 0 || s.pos < c.file_end) && !has(c.n[s.node].fl, AMBIENT) && c.immediate_scope(s.func, false) {
+        if s.kind == .Class { c.err(n.t, 2449, "Class '${n.s}' used before its declaration.") } else if s.kind == .Enum { c.err(n.t, 2450, "Enum '${n.s}' used before its declaration.") } else {
+            c.err(n.t, 2448, "Block-scoped variable '${n.s}' used before its declaration.")
+            let declaration = c.node(s.node)
+            if c.quiet == 0 && c.options.strict_nulls && !has(n.fl | declaration.fl, DEFINITE) &&
+                (c.decorator_site is .None | .Class) && c.n[c.initializing].kind != .Property {
+                if s.node == 0 { c.early_binding_reads.push((id, n.t)) }
+                else if declaration.kind == .Variable && c.needs_value(declaration) {
+                    c.err(n.t, 2454, "Variable '${n.s}' is used before being assigned.")
+                }
+            }
+        }
+        return ANY
+    }
+    let local = c.file_end == 0 || s.pos >= c.file_start && s.pos < c.file_end
+    if local && c.quiet == 0 && c.options.strict_nulls && s.kind == .Let && s.scope != 0 &&
+        !c.immediate_scope(s.func, false) && c.type_context == 0 && !has(n.fl, DEFINITE) && c.computed_depth == 0 {
+        let d = c.n[s.node]
+        if d.kind == .Variable && d.b == 0 && d.a != 0 && !has(d.fl, AMBIENT | EXPORTED | DEFINITE) &&
+            c.n[d.c].kind == .BindingIdentifier && !c.initialized_locals.contains(s.node) &&
+            c.narrowed("defined:$id") is .None && !c.ok(UNDEF, c.sym_type(id)) {
+            c.captured_reads.push((s.node, n.t))
+        }
+    }
+    if local && !deferred && !has(n.fl, DEFINITE) && c.computed_depth == 0 && c.unassigned.contains(id) && c.narrowed("defined:$id") is .None && c.immediate_scope(s.func, false) && c.type_context == 0 && (s.ty == 0 || !c.ok(UNDEF, s.ty)) {
+        c.err(n.t, 2454, "Variable '${n.s}' is used before being assigned.")
+        // If a path still allows an uninitialized read, the diagnostic
+        // recovers with the declared type. Guards can inspect the flow
+        // type in a quiet query to rule out undefined on a later path.
+        if c.quiet == 0 { return c.sym_type(id) }
+    }
+    if c.options.implicit_any && c.type_context == 0 && c.quiet == 0 {
+        let element = c.evolving_element(id)
+        if element == NEVER || element != 0 && s.func != c.sc[c.cur].func {
+            c.err(s.pos, 7034, "Variable '${s.name}' implicitly has type 'any[]' in some locations where its type cannot be determined.")
+            c.err(n.t, 7005, "Variable '${s.name}' implicitly has an 'any[]' type.")
+            return c.arr(ANY)
+        }
+    }
+    if local && c.captured_auto(id, s, n) {
+        c.err(s.pos, 7034, "Variable '${s.name}' implicitly has type 'any' in some locations where its type cannot be determined.")
+        c.err(n.t, 7005, "Variable '${s.name}' implicitly has an 'any' type.")
+        return ANY
+    }
+    if local && c.never_assigned(s, n) {
+        let owner = c.sc[c.cur].func
+        if s.func == owner { return if c.options.strict_nulls { UNDEF } else { ANY } }
+        // A block-scoped variable keeps its flow in a function expression.
+        if s.kind == .Let && (s.scope != 0 || c.external) && has(c.n[owner].fl, ARROW | FUNCTION_EXPRESSION) { return ANY }
+        if c.quiet == 0 {
+            c.err(s.pos, 7034, "Variable '${s.name}' implicitly has type 'any' in some locations where its type cannot be determined.")
+            c.err(n.t, 7005, "Variable '${s.name}' implicitly has an 'any' type.")
+        }
+        return ANY
+    }
+    c.narrowed("#$id") ?? c.sym_type(id)
+}
+
+/// An unannotated local that evolves by assignment needs a definite
+/// flow type at the closure boundary. A write inside the closure can
+/// establish a new type even when the outer flow was discarded.
+priv fn Checker.captured_auto(mut c: Checker, id: u64, s: Sym, n: Node) -> bool {
+    if !c.options.implicit_any || c.js || c.type_context != 0 || c.quiet != 0 || s.func == 0 ||
+        !(s.kind is .Let | .Var) || has(n.fl, DEFINITE) || c.immediate_scope(s.func, false) { return false }
+    let d = c.n[s.node]
+    if d.kind != .Variable || d.a != 0 || d.b != 0 || has(d.fl, AMBIENT | EXPORTED) || c.n[d.c].kind != .BindingIdentifier { return false }
+    if c.stable_local(id) { return false }
+    let position = c.last_narrow.lookup("#$id") ?? 0
+    if position == 0 { return true }
+    let flow = c.nar[position-1]
+    flow.symbol != id && (flow.ty == ANY || c.parts(flow.ty).contains(UNDEF))
+}
+
+/// Whether the read `n` is of a variable without a type that nothing in the
+/// program gives a value. Assignments count by name, whatever they refer to.
+priv fn Checker.never_assigned(mut c: Checker, s: Sym, n: Node) -> bool {
+    if !c.options.implicit_any || c.js || c.type_context != 0 || !(s.kind is .Let | .Var) || has(n.fl, DEFINITE) { return false }
+    let d = c.n[s.node]
+    if d.kind != .Variable || d.a != 0 || d.b != 0 || has(d.fl, AMBIENT | EXPORTED) || c.n[d.c].kind != .BindingIdentifier { return false }
+    if c.valued_nodes != c.n.len() { c.collect_values() }
+    !c.valued_names.contains(s.name)
+}
+
+priv fn Checker.collect_values(mut c: Checker) {
+    for x in c.valued_nodes..c.n.len() {
+        let n = c.n[x]
+        let end = match n.kind {
+            .Assignment => n.c,
+            .ForOf => c.n[n.b].t,
+            .Unary => if n.s == "++" || n.s == "--" { n.t + 2 } else { n.t },
+            .Variable => if n.a != 0 || n.b != 0 { n.t + 1 } else { n.t },
+            .Function | .Class | .Enum | .Namespace | .FunctionDeclaration => if n.s.is_empty() { n.t } else { n.t + 1 },
+            _ => n.t,
+        }
+        if end == n.t { continue }
+        if n.kind is .Function | .Class | .Enum | .Namespace | .FunctionDeclaration { c.valued_names.insert(n.s.clone()); continue }
+        for t in n.t..end { if c.wordy(t) { c.valued_names.insert(c.at(t)) } }
+    }
+    c.valued_nodes = c.n.len()
+}
+
+pub fn Checker.report_unused(mut c: Checker) {
+    if !c.options.no_unused_locals && !c.options.no_unused_parameters { return }
+    if c.options.no_unused_parameters { c.unused_type_parameters() }
+    let pending: Set<u64> = Set.new()
+    for i in 1..c.syms.len() {
+        let s = c.syms[i].clone()
+        if c.used.contains(s.pos) || c.exported.contains(s.pos) || s.name.is_empty() || s.kind == .Class && c.n[s.node].s.is_empty() { continue }
+        if s.kind == .Parameter {
+            if !c.options.no_unused_parameters || s.name.starts_with("_") && c.n[s.node].kind != .BindingElement || s.func == 0 || c.n[s.func].b == 0 { continue }
+        } else {
+            if !c.options.no_unused_locals || s.scope == 0 || has(c.n[s.node].fl, AMBIENT) { continue }
+        }
+        if (s.kind is .Class | .Interface | .TypeAlias | .Enum) {
+            c.err(s.pos, 6196, "'${s.name}' is declared but never used.")
+        } else if (s.kind is .Let | .Const | .Var | .Function | .Parameter | .Import | .Namespace) {
+            if s.kind != .Import || !s.name.starts_with("_") { pending.insert(s.pos) }
+        }
+    }
+    c.unused_groups(mut pending)
+    for s in c.syms {
+        if pending.remove(s.pos) { c.err(s.pos, 6133, "'${s.name}' is declared but its value is never read.") }
+    }
+}
+
+/// Check type parameters after all bodies have contributed references. A merged
+/// interface and class can share a parameter used in just one declaration.
+priv fn Checker.unused_type_parameters(mut c: Checker) {
+    let inferred = std.mem.replace(mut c.infer_names, Map.new())
+    for pos in inferred.keys_view() {
+        let name = inferred.lookup(pos) ?? ""
+        if !name.starts_with("_") && !c.used.contains(pos) {
+            c.err(pos + 1, 6196, "'$name' is declared but never used.")
+        }
+    }
+    for s in c.syms {
+        if s.decls.len() < 2 || !(s.kind is .Class | .Interface) { continue }
+        let referenced: Set<str> = Set.new()
+        let first = c.n[s.decls[0]].t
+        let last = first
+        for d in s.decls {
+            last = std.num.max(last, c.n[d].t)
+            for x in c.n[d].ys {
+                if c.used.contains(c.n[x].t) { referenced.insert(c.n[x].s.clone()) }
+            }
+        }
+        let multiple_files = c.crosses_file(first, last)
+        for d in s.decls {
+            for x in c.n[d].ys {
+                if multiple_files || referenced.contains(c.n[x].s) { c.used.insert(c.n[x].t) }
+            }
+        }
+    }
+    let groups = std.mem.replace(mut c.parameter_groups, Map.new())
+    for key in groups.keys_view() {
+        if groups.lookup(key) is .Some(group) {
+            let unused: Vec<u64> = []
+            for x in group {
+                if !c.used.contains(c.n[x].t) && !c.n[x].s.starts_with("_") { unused.push(x) }
+            }
+            if group.len() > 1 && unused.len() == group.len() {
+                let t = c.n[key].t
+                let first = if t > 0 && c.at(t - 1) == "<" { t - 1 } else { t }
+                let start = c.template_starts.lookup(key) ?? c.tok[first].start
+                c.err_at(start, 6205, "All type parameters are unused.")
+            } else {
+                for x in unused { c.err(c.n[x].t, 6196, "'${c.n[x].s}' is declared but never used.") }
+            }
+        }
+    }
+}
+
+/// Merged declarations may add trailing parameters with defaults, or
+/// supply a constraint or default omitted by another declaration.
+pub fn Checker.check_merged_parameters(mut c: Checker, x: u64) {
+    let owner = c.find_type(c.n[x].s)
+    if owner == 0 || c.syms[owner].decls.len() < 2 { return }
+    let declarations = c.syms[owner].decls.clone()
+    if declarations[declarations.len()-1] != x { return }
+    if c.match_parameters(declarations) { return }
+    for d in declarations {
+        c.err(c.n[d].t, 2428, "All declarations of '${c.n[x].s}' must have identical type parameters.")
+    }
+}
+
+priv fn Checker.match_parameters(mut c: Checker, declarations: Vec<u64>) -> bool {
+    let longest = declarations[0]
+    let shortest = c.n[longest].ys.len()
+    for d in declarations {
+        if c.n[d].ys.len() > c.n[longest].ys.len() { longest = d }
+        shortest = std.num.min(shortest, c.n[d].ys.len())
+    }
+    let params = c.n[longest].ys.clone()
+    if params.is_empty() { return true }
+    let scope = c.enter_types(0)
+    c.quiet += 1
+    defer { c.quiet -= 1; c.leave_types(scope) }
+    for y in params { c.declare_type(c.n[y].s, .TypeParameter, y, c.type_key(y)) }
+    for i in 0..params.len() {
+        let bound: u64 = 0
+        let fallback: u64 = 0
+        for d in declarations {
+            if i >= c.n[d].ys.len() { continue }
+            let y = c.node(c.n[d].ys[i])
+            if y.s != c.n[params[i]].s { return false }
+            if y.a != 0 {
+                let current = c.resolve(y.a)
+                if bound != 0 && !c.identical(bound, current) { return false }
+                bound = current
+            }
+            if y.b != 0 {
+                let current = c.resolve(y.b)
+                if fallback != 0 && !c.identical(fallback, current) { return false }
+                fallback = current
+            }
+        }
+        if i >= shortest && fallback == 0 { return false }
+    }
+    true
+}
+
+pub fn Checker.dotted_name(c: Checker, x: u64) -> bool {
+    c.n[x].kind == .Identifier || c.n[x].kind == .PropertyAccess && c.dotted_name(c.n[x].a)
+}
+
+pub fn Checker.entity_text(c: Checker, x: u64) -> str {
+    let n = c.n[x]
+    if n.kind == .PropertyAccess { "${c.entity_text(n.a)}.${n.s}" } else { n.s.clone() }
+}

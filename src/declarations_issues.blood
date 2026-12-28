@@ -1,0 +1,249 @@
+/// Why a file can't have declarations: they would need a name that can't be reached from outside,
+/// or a type that no annotation can say. The compiler then writes none for the file.
+namespace tsbl.declarations
+
+/// `noTruncation` text beyond this is an error.
+const MAX_TYPE_LENGTH: u64 = 1000000
+
+/// Reports a problem at the node `at` of the current file, once.
+fn Checker.report(mut c: Checker, at: u64, code: u64, message: str) {
+    if at == 0 || c.foreign_node(at) { return }
+    let from = c.tokens[c.nodes[at].first_token].start
+    if from < c.file.text_start || from >= c.file.text_end { return }
+    let start = from - c.file.text_start
+    if c.printer.issues.any({ issue => issue.start == start && issue.message == message }) { return }
+    c.printer.issues.push(tsbl.modules.Issue { start, code, message: message.clone() })
+}
+
+/// What messages call the declaration whose type is being written.
+fn Checker.subject_name(c: Checker) -> str {
+    let at = c.printer.subject
+    match c.kind(at) {
+        .ExportAssign => if has(c.nodes[at].flags, DEFAULT) { "default" } else { "export=" },
+        // A default export without a name.
+        .Class | .FunctionDeclaration => "(Missing)",
+        _ => c.source_text[c.tokens[c.nodes[at].first_token].start..c.tokens[c.nodes[at].end_token - 1].end].clone(),
+    }
+}
+
+/// `this` in an object type, or a unique symbol without a name, means nothing outside.
+fn Checker.report_inaccessible(mut c: Checker, what: str) {
+    if c.printer.subject == 0 { return }
+    c.report(c.printer.subject, 2527, "The inferred type of '${c.subject_name()}' references an inaccessible '$what' type. A type annotation is necessary.")
+}
+
+/// A class without a name is written as an object type, which can't have hidden members.
+fn Checker.report_hidden_member(mut c: Checker, name: str) {
+    c.report(c.printer.subject, 4094, "Property '$name' of exported anonymous class type may not be private or protected.")
+}
+
+fn Checker.report_length(mut c: Checker) {
+    c.report(c.printer.subject, 7056, "The inferred type of this node exceeds the maximum length the compiler will serialize. An explicit type annotation is needed.")
+}
+
+/// Whether `text` is longer than the compiler lets a type be, which doesn't count indentation.
+fn too_long(text: str) -> bool {
+    if text.len() <= MAX_TYPE_LENGTH { return false }
+    let count: u64 = 0
+    for b in std.bytes.of_str(text) { if b > ' ' { count += 1 } }
+    count > MAX_TYPE_LENGTH
+}
+
+/// `typeof a.#b` names a member that declarations leave out.
+fn Checker.check_private_path(mut c: Checker, x: u64) {
+    let y = x
+    while c.kind(y) == .Member {
+        let name = c.nodes[y].name
+        if c.kind(name) == .Private { c.report(y, 7080, "Declaration emit elides private members, but '${c.text_of(name)}' refers to a private member. Write an explicit type here.") }
+        y = c.nodes[y].first
+    }
+}
+
+/// Whether a declaration of `sym` is part of a statement, such as a function's body, a block or
+/// what follows a label. No other declaration can refer to it.
+fn Checker.is_enclosed(c: Checker, sym: u64) -> bool {
+    for d in c.symbols[sym].declarations {
+        let i = d
+        while c.kind(i) is .BindingElement | .ObjectPattern | .ArrayPattern | .Declarator { i = c.nodes[i].parent }
+        if c.kind(i) is .Var | .FunctionDeclaration | .Class | .Interface | .Alias | .Enum &&
+            c.kind(c.nodes[i].parent) is .Block | .Case | .Switch | .Label | .If | .For | .ForIn | .While | .Try { return true }
+    }
+    false
+}
+
+/// The symbol behind the first identifier `x` of a written name. The compiler looks it up from the
+/// function around it, whose body comes first.
+fn Checker.symbol_from_declaration(mut c: Checker, x: u64, want: u64) -> u64 {
+    let up = c.nodes[x].parent
+    while up != 0 && !(is_function(c.kind(up)) || c.kind(up) is .Class | .Interface | .Alias | .Module | .File | .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature | .IndexSignature | .MappedType) { up = c.nodes[up].parent }
+    let body = if is_function(c.kind(up)) { c.nodes[up].first } else { 0 }
+    let name = c.name_of(x)
+    if c.kind(body) == .Block && !c.nodes[body].items.is_empty() {
+        let inner = c.scopes[c.nodes[c.nodes[body].items[0]].scope].names.lookup(name) ?? 0
+        if inner != 0 && c.symbols[inner].meaning & want != 0 { return inner }
+    }
+    c.find(name, c.nodes[x].scope, want)
+}
+
+/// Reports the first identifier `x` of a written name if it stands for something enclosed.
+fn Checker.check_written_name(mut c: Checker, x: u64, want: u64) {
+    if c.foreign_node(x) { return }
+    let sym = c.symbol_from_declaration(x, want)
+    if sym == 0 || !c.is_enclosed(sym) { return }
+    let name = c.text_of(x)
+    if c.printer.inferring { c.report_private_name(name); return }
+    let (declaration, naming) = c.written_for(x)
+    if c.private_use(declaration, naming) is .Some(use) { c.report(x, use.code, use.message(name)) }
+}
+
+/// Reports that the type being inferred needs the name of something enclosed.
+fn Checker.report_private_name(mut c: Checker, name: str) {
+    let declaration = c.subject_declaration()
+    if c.private_use(declaration, false) is .Some(use) { c.report(if c.kind(declaration) == .Param { declaration } else { use.at }, use.code, use.message(name)) }
+}
+
+/// The declaration that the subject names.
+fn Checker.subject_declaration(c: Checker) -> u64 {
+    let at = c.printer.subject
+    if at == 0 || c.kind(at) is .ExportAssign | .Binary | .Class | .FunctionDeclaration { at } else { c.nodes[at].parent }
+}
+
+/// The declaration that a written name belongs to, and whether it is part of that one's own name.
+/// Object types leave this to what is around them, except as the whole of an alias.
+fn Checker.written_for(c: Checker, x: u64) -> (u64, bool) {
+    let found: u64 = 0
+    let naming = false
+    let below = x
+    let i = c.nodes[x].parent
+    while i != 0 {
+        let k = c.kind(i)
+        if k is .ObjectType | .MappedType && c.kind(c.nodes[i].parent) != .Alias { found = 0 }
+        else if found == 0 {
+            let clause = k is .Extends | .Implements && c.kind(c.nodes[i].parent) != .ClassExpression
+            if clause || k is .Declarator | .PropertyDeclaration | .Get | .Set | .Method | .Constructor | .CallSignature | .ConstructSignature | .IndexSignature | .FunctionDeclaration | .Param | .TypeParameter | .Alias | .ImportEq | .ExportAssign {
+                found = i
+                naming = c.kind(below) == .Computed && c.nodes[i].name == below
+            }
+        }
+        if k is .Var | .FunctionDeclaration | .Class | .Interface | .Alias | .Enum | .Module | .ExportAssign | .File { break }
+        below = i
+        i = c.nodes[i].parent
+    }
+    (found, naming)
+}
+
+/// How to report a name that the type of a declaration uses but can't refer to.
+struct PrivateUse {
+    /// Where the declaration is reported.
+    at: u64
+    /// The code for a private name.
+    code: u64
+    /// What uses the name.
+    subject: str
+    verb: str = "has or is using"
+    /// Whether the message has a variant for something that no import can name.
+    external: bool = false
+}
+fn PrivateUse.message(use: PrivateUse, name: str) -> str { "${use.subject} ${use.verb} private name '$name'." }
+
+fn Checker.private_use(mut c: Checker, d: u64, naming: bool) -> Option<PrivateUse> {
+    let n = c.nodes[d].clone()
+    let at = if n.name != 0 { n.name } else { d }
+    let name = if n.name == 0 { "" } else { c.source_text[c.tokens[c.nodes[n.name].first_token].start..c.tokens[c.nodes[n.name].end_token - 1].end].clone() }
+    let up = c.kind(n.parent)
+    let static_ = has(n.flags, STATIC)
+    let property = if static_ { PrivateUse { at, code: 4028, subject: "Public static property '$name' of exported class", external: true } }
+        else if up == .Class { PrivateUse { at, code: 4031, subject: "Public property '$name' of exported class", external: true } }
+        else { PrivateUse { at, code: 4033, subject: "Property '$name' of exported interface" } }
+    match c.kind(d) {
+        .ExportAssign => .Some(PrivateUse { at: d, code: 4082, subject: "Default export of the module" }),
+        .Declarator | .BindingElement => .Some(PrivateUse { at, code: 4025, subject: "Exported variable '$name'", external: true }),
+        .PropertyDeclaration => .Some(property),
+        .Binary => .Some(PrivateUse { at: d, code: 4033, subject: "Property '${c.expando_name(d)}' of exported interface" }),
+        .Get | .Set if naming => .Some(property),
+        .Get => .Some(PrivateUse { at, code: if static_ { 4040 } else { 4043 }, subject: "Return type of public ${if static_ { "static " } else { "" }}getter '$name' from exported class", external: true }),
+        .Set => .Some(PrivateUse { at, code: if static_ { 4035 } else { 4037 }, subject: "Parameter type of public ${if static_ { "static " } else { "" }}setter '$name' from exported class" }),
+        .Method if naming => .Some(
+            if static_ { PrivateUse { at, code: 4097, subject: "Public static method '$name' of exported class", external: true } }
+            else if up == .Class { PrivateUse { at, code: 4100, subject: "Public method '$name' of exported class", external: true } }
+            else { PrivateUse { at, code: 4102, subject: "Method '$name' of exported interface" } }),
+        .Method => .Some(
+            if static_ { PrivateUse { at, code: 4052, subject: "Return type of public static method from exported class", external: true } }
+            else if up == .Class { PrivateUse { at, code: 4055, subject: "Return type of public method from exported class", external: true } }
+            else { PrivateUse { at, code: 4057, subject: "Return type of method from exported interface" } }),
+        .FunctionDeclaration => .Some(PrivateUse { at, code: 4060, subject: "Return type of exported function", external: true }),
+        .ConstructSignature => .Some(PrivateUse { at, code: 4045, subject: "Return type of constructor signature from exported interface" }),
+        .CallSignature => .Some(PrivateUse { at, code: 4047, subject: "Return type of call signature from exported interface" }),
+        .IndexSignature => .Some(PrivateUse { at, code: 4049, subject: "Return type of index signature from exported interface" }),
+        .Param => c.private_parameter_use(d, name),
+        .TypeParameter => c.private_type_parameter_use(d, name),
+        .Alias => .Some(PrivateUse { at, code: 4081, subject: "Exported type alias '$name'" }),
+        .ImportEq => .Some(PrivateUse { at, code: 4000, subject: "Import declaration '$name'", verb: "is using" }),
+        // The type of what a class extends is written under the name of the class.
+        .Class => {
+            for h in n.params { if c.kind(h) == .Extends { return c.private_use(h, false) } }
+            .None
+        }
+        .Extends | .Implements => {
+            let owner = c.nodes[n.parent].name
+            let called = if owner == 0 { "" } else { c.text_of(owner) }
+            .Some(if up == .Interface { PrivateUse { at: d, code: 4022, subject: "'extends' clause of exported interface '$called'" } }
+                else if c.kind(d) == .Extends { if owner == 0 { PrivateUse { at: d, code: 4021, subject: "'extends' clause of exported class" } } else { PrivateUse { at: d, code: 4020, subject: "'extends' clause of exported class '$called'" } } }
+                else if owner == 0 { PrivateUse { at: d, code: 4082, subject: "Default export of the module" } }
+                else { PrivateUse { at: d, code: 4019, subject: "Implements clause of exported class '$called'" } })
+        }
+        _ => .None,
+    }
+}
+fn Checker.private_parameter_use(c: Checker, d: u64, name: str) -> Option<PrivateUse> {
+    let up = c.nodes[d].parent
+    let found = match c.kind(up) {
+        .Constructor => PrivateUse { at: d, code: 4063, subject: "constructor from exported class", external: true },
+        .ConstructSignature | .ConstructorType => PrivateUse { at: d, code: 4065, subject: "constructor signature from exported interface" },
+        .CallSignature => PrivateUse { at: d, code: 4067, subject: "call signature from exported interface" },
+        .IndexSignature => PrivateUse { at: d, code: 4092, subject: "index signature from exported interface" },
+        .Method => if has(c.nodes[up].flags, STATIC) { PrivateUse { at: d, code: 4070, subject: "public static method from exported class", external: true } }
+            else if c.kind(c.nodes[up].parent) == .Class { PrivateUse { at: d, code: 4073, subject: "public method from exported class", external: true } }
+            else { PrivateUse { at: d, code: 4075, subject: "method from exported interface" } },
+        .Get | .Set => PrivateUse { at: d, code: 4106, subject: "accessor" },
+        .FunctionDeclaration | .FunctionType | .Arrow | .FunctionExpression => PrivateUse { at: d, code: 4078, subject: "exported function", external: true },
+        _ => return .None,
+    }
+    found.subject = "Parameter '$name' of ${found.subject}"
+    .Some(found)
+}
+fn Checker.private_type_parameter_use(c: Checker, d: u64, name: str) -> Option<PrivateUse> {
+    let up = c.nodes[d].parent
+    let found = match c.kind(up) {
+        .Class => PrivateUse { at: d, code: 4002, subject: "exported class" },
+        .Interface => PrivateUse { at: d, code: 4004, subject: "exported interface" },
+        .MappedType => PrivateUse { at: d, code: 4103, subject: "exported mapped object type", verb: "is using" },
+        .ConstructorType | .ConstructSignature => PrivateUse { at: d, code: 4006, subject: "constructor signature from exported interface" },
+        .CallSignature => PrivateUse { at: d, code: 4008, subject: "call signature from exported interface" },
+        .Method => if has(c.nodes[up].flags, STATIC) { PrivateUse { at: d, code: 4010, subject: "public static method from exported class" } }
+            else if c.kind(c.nodes[up].parent) == .Class { PrivateUse { at: d, code: 4012, subject: "public method from exported class" } }
+            else { PrivateUse { at: d, code: 4014, subject: "method from exported interface" } },
+        .FunctionType | .FunctionDeclaration => PrivateUse { at: d, code: 4016, subject: "exported function" },
+        .Alias => PrivateUse { at: d, code: 4083, subject: "exported type alias" },
+        _ => return .None,
+    }
+    found.subject = "Type parameter '$name' of ${found.subject}"
+    .Some(found)
+}
+
+/// Reports that the type being inferred needs `name` from the module `path`, which can't be imported.
+fn Checker.report_external_name(mut c: Checker, name: str, path: str) {
+    let declaration = c.subject_declaration()
+    let .Some(use) = c.private_use(declaration, false) else { return }
+    // Interfaces and expandos have only a message for private modules.
+    if use.external { c.report(use.at, use.code - 2, "${use.subject} ${use.verb} name '$name' from external module \"$path\" but cannot be named.") }
+    else if c.kind(declaration) is .PropertyDeclaration | .Binary { c.report(use.at, use.code - 1, "${use.subject} ${use.verb} name '$name' from private module '\"$path\"'.") }
+    else if use.code == 4082 { c.report(use.at, use.code, use.message(name)) }
+}
+
+/// Only one value can be the whole module.
+fn Checker.check_whole_exports(mut c: Checker) {
+    let list = c.file.whole_exports.clone()
+    if list.len() < 2 { return }
+    for x in list { c.report(x, 6424, "Multiple 'module.exports' assignments cannot be serialized for declaration emit.") }
+}

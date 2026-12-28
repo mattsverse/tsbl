@@ -1,0 +1,506 @@
+/// Source positions for declaration maps. Declarations are put together from strings, so a position
+/// travels inside the text as a mark: the offset in the file between two `Checker.mark_sign`s. Once a
+/// file is printed, `split_marks` takes the marks out again. Without `Options.maps` there are none.
+///
+/// A mark stands where TypeScript 7.1.2 prints the start or end of a node that it kept from the source.
+/// Nodes that it makes up have no position, even if their text can be found in the source.
+namespace tsbl.declarations
+
+/// A character for `Checker.mark_sign` that the program doesn't contain, not even as an escape.
+fn unused_sign(text: str) -> str {
+    let lower = text.lower()
+    let hex = "0123456789abcdef"
+    // Code points that will never be characters.
+    let code: u32 = 0xFDD0
+    while code < 0xFDF0 {
+        let sign = ""
+        sign.push_scalar(code)
+        let low = (code % 16).to_u64()
+        let escape = "fd${if code < 0xFDE0 { "d" } else { "e" }}${hex[low..low + 1]}"
+        if !text.contains(sign) && !lower.contains(escape) { return sign }
+        code += 1
+    }
+    ""
+}
+
+/// The text without its marks, and what they say.
+fn split_marks(text: str, sign: str) -> (str, Vec<tsbl.emit.Mark>) {
+    let marks: Vec<tsbl.emit.Mark> = []
+    if sign.is_empty() { return (text.clone(), marks) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let inside = false
+    for part in text.split(sign) {
+        if inside {
+            let at: u64 = 0
+            for b in std.bytes.of_str(part) { at = at * 10 + (b - '0').to_u64() }
+            marks.push(tsbl.emit.Mark { out: out.len(), indent: 0, at })
+        } else { out.push_str(part) }
+        inside = !inside
+    }
+    (out.to_str() ?? "", marks)
+}
+fn Checker.unmarked(c: Checker, text: str) -> str {
+    if c.mark_sign.is_empty() || !text.contains(c.mark_sign) { return text.clone() }
+    split_marks(text, c.mark_sign).0
+}
+
+/// A part of the source, for something that is not made of its tokens.
+@derive(Copy)
+struct Place { start: u64, end: u64 }
+
+/// JavaScript: positions of what JSDoc and CommonJS turn into.
+struct Places {
+    /// Whether there will be a declaration map.
+    wanted: bool = false
+    /// Tokens read from JSDoc.
+    tokens: Map<u64, Place> = Map.new()
+    /// Ranges of such tokens, by `span_key`, whose node starts or ends elsewhere.
+    spans: Map<u64, Place> = Map.new()
+    nodes: Map<u64, Place> = Map.new()
+    /// The question marks behind names that a tag makes optional.
+    questions: Map<u64, Place> = Map.new()
+    /// Where such ranges start and end, by their first and last token. The nodes around them count these
+    /// as their own. Each entry has the token behind the range and the start, or its first token and the end.
+    heads: Map<u64, Vec<Place>> = Map.new()
+    tails: Map<u64, Vec<Place>> = Map.new()
+    /// Tokens of a type that JSDoc gives another meaning, up to the end of it. Only what is around
+    /// such a type has a position.
+    remapped: Map<u64, u64> = Map.new()
+    /// Exports that are assigned after another one in the same expression.
+    derived: Set<u64> = Set.new()
+    /// Members that a tag gives a modifier.
+    modified: Set<u64> = Set.new()
+}
+
+fn span_key(first: u64, end: u64) -> u64 { first * 4294967296 + end }
+
+/// `text` that comes from the part `from..to` of the source, for `Checker.feed_context`.
+fn from_source(sign: str, text: str, from: u64, to: u64) -> str { if sign.is_empty() { text.clone() } else { "$sign<$from$sign$text$sign>$to$sign" } }
+/// `text` for the token of `s` that ends at `to`, behind the blanks `gap`. Names start at the token
+/// itself, and other nodes at a star before it.
+fn placed_word(sign: str, s: str, text: str, gap: Place, at: u64, to: u64) -> str {
+    let one = from_source(sign, text, at + gap.end, at + to)
+    let from = star_before(s, gap.start, gap.end)
+    if from == gap.end { one } else { from_source(sign, one, at + from, at + to) }
+}
+/// The same for a type that has no position, while what is around it does.
+fn from_unplaced(sign: str, text: str, from: u64, to: u64) -> str { if sign.is_empty() { text.clone() } else { "$sign($from$sign$text$sign)$to$sign" } }
+/// The same for a type that JSDoc gives another meaning.
+fn from_remapped(sign: str, text: str, from: u64, to: u64) -> str { if sign.is_empty() { text.clone() } else { "$sign[$from$sign$text$sign]$to$sign" } }
+
+/// The text of `s`, which stands at `at` in the source, with the position of each token.
+fn placed_tokens(s: str, at: u64, sign: str) -> str {
+    if sign.is_empty() { return s.clone() }
+    let out = ""
+    let last: u64 = 0
+    for t in tsbl.scan.scan(s) {
+        out.push(s[last..t.start])
+        out.push(placed_word(sign, s, s[t.start..t.end].clone(), Place { start: last, end: t.start }, at, t.end))
+        last = t.end
+    }
+    out.push(s[last..s.len()])
+    out
+}
+
+/// Adds the tokens of a text made with `from_source`, and notes their positions.
+fn Checker.load_placed(mut c: Checker, text: str, sign: str) {
+    let from = c.tokens.len()
+    if sign.is_empty() || !text.contains(sign) { c.load_tokens(text, tsbl.scan.scan(text), 0); return }
+    // Pairs of where a part starts and ends in the text, inner ones first.
+    let parts: Vec<(Place, Place, str)> = []
+    let open: Vec<Place> = []
+    let plain = ""
+    let inside = false
+    for part in text.split(sign) {
+        if inside {
+            let at: u64 = 0
+            for b in std.bytes.of_str(part[1..part.len()]) { at = at * 10 + (b - '0').to_u64() }
+            if part.starts_with("<") || part.starts_with("[") || part.starts_with("(") { open.push(Place { start: plain.len(), end: at }) }
+            else if !open.is_empty() {
+                let o = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+                parts.push((Place { start: o.start, end: plain.len() }, Place { start: o.end, end: at }, part[0..1].clone()))
+            }
+        } else { plain.push(part) }
+        inside = !inside
+    }
+    c.load_tokens(plain, tsbl.scan.scan(plain), 0)
+    let starts: Map<u64, u64> = Map.new()
+    let ends: Map<u64, u64> = Map.new()
+    let i = from
+    while i < c.tokens.len() { starts.insert(c.tokens[i].start, i); ends.insert(c.tokens[i].end, i); i += 1 }
+    for (at, place, kind) in parts {
+        let a = starts.lookup(at.start) ?? 0
+        let b = ends.lookup(at.end) ?? 0
+        if a == 0 || b < a { continue }
+        let head = c.places.heads.lookup(a) ?? []
+        head.push(Place { start: b + 1, end: place.start })
+        c.places.heads.insert(a, head)
+        let tail = c.places.tails.lookup(b) ?? []
+        tail.push(Place { start: a, end: place.end })
+        c.places.tails.insert(b, tail)
+        if kind == ")" { continue }
+        if kind == "]" {
+            c.places.tokens.insert(a, place)
+            if b > a { c.places.tokens.insert(b, place) }
+            let i = a
+            while i <= b { c.places.remapped.insert(i, b + 1); i += 1 }
+            continue
+        }
+        // `!T` has a position even if `T` has none.
+        let whole = if c.places.remapped.lookup(a) is .Some(end) { end == b + 1 } else { false }
+        if whole { let i = a; while i <= b { let _ = c.places.remapped.remove(i); i += 1 } }
+        if a == b && (whole || !c.places.tokens.contains(a)) { c.places.tokens.insert(a, place) } else { c.places.spans.insert(span_key(a, b + 1), place) }
+    }
+}
+
+/// Where token `i` stands in the file that is printed, if a map wants to know. What JSDoc says is
+/// read as tokens behind those of the file.
+fn Checker.token_place(c: Checker, i: u64) -> Option<Place> {
+    if c.mark_sign.is_empty() || c.printer.unmapped || i < c.file.first_token || i >= c.file.end_token { return .None }
+    if i < c.file.source_end { .Some(Place { start: c.tokens[i].start, end: c.tokens[i].end }) } else if c.printer.untagged { .None } else { c.places.tokens.lookup(i) }
+}
+/// Where the node `i` stands, if that isn't where its tokens do.
+fn Checker.node_place(c: Checker, i: u64) -> Option<Place> {
+    let a = c.nodes[i].first_token
+    if c.printer.unmapped || a < c.file.first_token || a >= c.file.end_token || c.printer.untagged && a >= c.file.source_end { return .None }
+    if c.places.nodes.lookup(i) is .Some(p) { return .Some(p) }
+    if a < c.file.source_end || c.kind(i) is .Identifier | .Member { return .None }
+    c.places.spans.lookup(span_key(a, c.nodes[i].end_token))
+}
+fn Checker.mark_at(c: Checker, at: u64) -> str { "${c.mark_sign}${at - c.file.text_start}${c.mark_sign}" }
+fn Checker.mark_before(c: Checker, i: u64) -> str { if c.token_place(i) is .Some(p) { c.mark_at(p.start) } else { "" } }
+fn Checker.mark_after(c: Checker, i: u64) -> str { if c.token_place(i) is .Some(p) && p.end >= p.start { c.mark_at(p.end) } else { "" } }
+
+/// Whether the node `i` has no position, although its tokens might.
+fn Checker.made_anew(c: Checker, i: u64) -> bool {
+    // `this.x = value`
+    if c.kind(i) == .PropertyDeclaration && c.nodes[i].operator.starts_with("this") { return true }
+    // `T?`, `?T` and `*` stand for other types.
+    if c.nodes[i].first_token < c.file.source_end { return c.kind(i) == .NullableType || c.kind(i) == .KeywordType && c.is_at(c.nodes[i].first_token, "*") }
+    if c.places.remapped.lookup(c.nodes[i].first_token) is .Some(end) { c.nodes[i].end_token <= end } else { false }
+}
+/// Whether the node `i` comes from JSDoc and gets marks. The parts of names count alone.
+fn Checker.shows_places(c: Checker, i: u64) -> bool {
+    let a = c.nodes[i].first_token
+    a >= c.file.source_end && a < c.file.end_token && !c.printer.unmapped && !c.printer.untagged && !(c.kind(i) is .Identifier | .Member)
+}
+/// Where token `i` starts, or the file ends if that is its last.
+fn Checker.gap_end(c: Checker, i: u64) -> str {
+    if i == c.file.source_end && i > c.file.first_token && !c.printer.unmapped { c.mark_at(c.file.text_end) } else { c.mark_before(i) }
+}
+/// The position of a name that is missing in front of token `i`.
+fn Checker.missing_before(c: Checker, i: u64) -> str { if c.mark_sign.is_empty() { "" } else { "${c.gap_end(i)}${c.mark_after(tokens_back(i, 1))}" } }
+fn Checker.node_start(c: Checker, i: u64) -> str {
+    if c.mark_sign.is_empty() || i == 0 || c.made_anew(i) { return "" }
+    if c.node_place(i) is .Some(p) { return c.mark_at(p.start) }
+    if c.nodes[i].end_token <= c.nodes[i].first_token { return c.gap_end(c.nodes[i].first_token) }
+    let a = c.nodes[i].first_token
+    // What it starts with can have a node of its own that starts earlier.
+    if c.shows_places(i) && c.places.heads.lookup(a) is .Some(list) {
+        let at: Option<u64> = .None
+        for p in list { if p.start < c.nodes[i].end_token { at = .Some(p.end) } }
+        if at is .Some(start) { return c.mark_at(start) }
+    }
+    c.mark_before(a)
+}
+fn Checker.node_end(c: Checker, i: u64) -> str {
+    if c.mark_sign.is_empty() || i == 0 || c.made_anew(i) { return "" }
+    if c.node_place(i) is .Some(p) { return c.mark_at(p.end) }
+    // What is missing ends behind the last token, in front of the blanks.
+    if c.nodes[i].end_token <= c.nodes[i].first_token { return c.mark_after(tokens_back(c.nodes[i].first_token, 1)) }
+    let b = c.nodes[i].end_token - 1
+    if c.shows_places(i) && c.places.tails.lookup(b) is .Some(list) {
+        let at: Option<u64> = .None
+        for p in list { if p.start > c.nodes[i].first_token { at = .Some(p.end) } }
+        if at is .Some(end) { return c.mark_at(end) }
+    }
+    c.mark_after(b)
+}
+/// The token `n` before token `i`, or 0. A name that is missing sits at token 0.
+fn tokens_back(i: u64, n: u64) -> u64 { if i > n { i - n } else { 0 } }
+/// The end of a member. The separator behind it belongs to it.
+fn Checker.member_end(c: Checker, i: u64) -> str {
+    if c.made_anew(i) { return "" }
+    let end = c.nodes[i].end_token
+    // Behind a body, it is an empty member of its own.
+    if has(c.nodes[i].flags, HAS_BODY) || c.node_place(i).is_some() { return c.node_end(i) }
+    if c.is_at(end, ";") || c.is_at(end, ",") && !(c.kind(c.nodes[i].parent) is .Class | .ClassExpression) { c.mark_after(end) } else { c.node_end(i) }
+}
+/// `text` printed for the node `i`.
+fn Checker.placed(c: Checker, i: u64, move text: str) -> str { if c.mark_sign.is_empty() { text } else { "${c.node_start(i)}$text${c.node_end(i)}" } }
+/// `text` printed for the token `i`.
+fn Checker.placed_token(c: Checker, i: u64, move text: str) -> str { if c.mark_sign.is_empty() { text } else { "${c.mark_before(i)}$text${c.mark_after(i)}" } }
+/// A name or literal as written, with its position.
+fn Checker.leaf_text(c: Checker, i: u64) -> str { c.placed(i, c.text_of(i)) }
+
+/// The token `word` right behind a name, or `word` alone if the source has none.
+fn Checker.token_behind(c: Checker, name: u64, word: str) -> str {
+    if word == "?" && !c.mark_sign.is_empty() && !c.printer.unmapped && !c.foreign_node(name) && c.places.questions.lookup(name) is .Some(p) { return "${c.mark_at(p.start)}?${c.mark_at(p.end)}" }
+    let i = c.nodes[name].end_token
+    if c.is_at(i, word) { c.placed_token(i, word.clone()) } else { word.clone() }
+}
+/// The `...` in front of a name.
+fn Checker.dots_before(c: Checker, name: u64) -> str {
+    let i = c.token_before(name)
+    if c.is_at(i, "...") { c.placed_token(i, "...") } else { "..." }
+}
+/// Nothing, for an element left out of an array pattern. It is as long as the space before its comma.
+fn Checker.omitted_place(c: Checker, i: u64) -> str {
+    let comma = c.nodes[i].first_token
+    "${c.mark_before(comma)}${c.mark_after(comma - 1)}"
+}
+/// The expression `x` as written, with the positions of all its parts.
+fn Checker.expression_place(c: Checker, x: u64) -> str {
+    let text = c.written_text(x)
+    let from = c.nodes[x].first_token
+    let to = c.nodes[x].end_token
+    if c.mark_sign.is_empty() || from >= to || to > c.tokens.len() || text != c.source_text[c.tokens[from].start..c.tokens[to - 1].end] { return c.placed(x, text) }
+    let starts: Set<u64> = Set.new()
+    let ends: Set<u64> = Set.new()
+    c.node_bounds(x, mut starts, mut ends)
+    let out = ""
+    let i = from
+    while i < to {
+        if i > from { out.push(c.source_text[c.tokens[i - 1].end..c.tokens[i].start]) }
+        if starts.contains(i) { out.push(c.mark_before(i)) }
+        out.push(c.tokens[i].text)
+        if ends.contains(i + 1) { out.push(c.mark_after(i)) }
+        i += 1
+    }
+    out
+}
+/// The tokens that the node `x` and those below it start at, and those they end before.
+fn Checker.node_bounds(c: Checker, x: u64, mut starts: Set<u64>, mut ends: Set<u64>) {
+    if x == 0 { return }
+    let _ = starts.insert(c.nodes[x].first_token)
+    let _ = ends.insert(c.nodes[x].end_token)
+    for y in [c.nodes[x].name, c.nodes[x].type_node, c.nodes[x].first, c.nodes[x].second, c.nodes[x].third] { c.node_bounds(y, mut starts, mut ends) }
+    for list in [c.nodes[x].items.view_of(), c.nodes[x].params.view_of(), c.nodes[x].type_params.view_of()] { for y in list { c.node_bounds(y, mut starts, mut ends) } }
+}
+/// The end of the list whose last element is `last`. Commas and what recovery skips behind it belong to it.
+fn Checker.list_end(c: Checker, last: u64, end: u64) -> str {
+    if c.nodes[last].first_token >= c.file.source_end || end <= c.nodes[last].end_token { "" } else { c.mark_after(end - 1) }
+}
+/// The modifiers at token `first`, if a declaration can keep all of them as they are.
+fn Checker.modifier_mark(c: Checker, first: u64, word: str) -> str {
+    if c.mark_sign.is_empty() { return word.clone() }
+    if c.modifier_tokens.get_view(first) is .Some(list) { for i in list { if c.tokens[i].text == word { return c.placed_token(i, word.clone()) } } }
+    word.clone()
+}
+
+// ---- Expressions whose type is read off their syntax ----
+
+/// The expression in parentheses or under `as const`.
+fn Checker.unwrapped(c: Checker, x: u64) -> u64 {
+    let y = c.skip_parens(x)
+    while c.kind(y) == .As && has(c.nodes[y].flags, CONST) { y = c.skip_parens(c.nodes[y].first) }
+    y
+}
+fn Checker.is_number(c: Checker, x: u64) -> bool { c.kind(x) is .Number | .BigInt || c.kind(x) == .Prefix && c.nodes[x].operator is "-" | "+" && c.kind(c.nodes[x].first) is .Number | .BigInt }
+
+/// The type of `x` as text, where the compiler builds it from the expression if it can. Then the
+/// property names of an object literal and constant values keep their positions.
+fn Checker.expression_text(mut c: Checker, x: u64, t: u64) -> str {
+    if x == 0 || c.printer.unnamed { return c.type_text(t) }
+    let y = c.unwrapped(x)
+    let made = c.kind(y) is .Object | .Arrow | .FunctionExpression
+    let outer = c.printer.literal
+    // Members of a class expression are not written as they would be for an object literal.
+    c.printer.literal = if c.kind(y) != .ClassExpression && c.follows_syntax(x, t) { y } else { 0 }
+    c.printer.unvisited = if made { c.printer.literal } else { 0 }
+    let s = c.type_text(t)
+    if c.printer.literal != 0 && c.type_kind(t) is .StringLiteral | .NumberLiteral | .BigIntLiteral && c.under_as_const(y) { s = c.literal_value(y, s) }
+    c.printer.literal = outer
+    s
+}
+/// The type of the property `nd`, which was widened to `t`. In an object literal that is read off its
+/// syntax, a value whose type had to be inferred shows it as it was before widening.
+fn Checker.before_widening(mut c: Checker, nd: u64, t: u64) -> u64 {
+    if c.printer.literal == 0 || nd == 0 || c.kind(nd) != .PropertyAssignment || c.nodes[nd].parent != c.printer.literal || c.nodes[nd].type_node != 0 { return t }
+    let x = c.unwrapped(c.nodes[nd].first)
+    if c.kind(x) is .Object | .Arrow | .FunctionExpression | .Null || is_literal(c.kind(x)) || c.is_number(x) || c.kind(x) == .Identifier && c.text_of(x) == "undefined" || c.under_as_const(x) { return t }
+    let own = c.type_of_expression(c.printer.literal, 0)
+    for p in c.types[own].properties { if p.declarations.contains(nd) && p.value_type != 0 { return p.value_type } }
+    t
+}
+/// `text` for the literal `x`.
+fn Checker.literal_value(c: Checker, x: u64, move text: str) -> str {
+    if !c.is_number(x) { return if c.kind(x) is .String | .PlainTemplate { c.placed(x, text) } else { text } }
+    if c.kind(x) != .Prefix { return c.placed(x, text) }
+    let number = c.nodes[x].first
+    if c.nodes[x].operator == "+" { return c.placed(number, text) }
+    if !text.starts_with("-") { return text }
+    c.placed(x, "-${c.placed(number, text[1..].clone())}")
+}
+
+/// Whether the variable `nd` has other declarations, or is a property of `exports`. Then its type isn't
+/// read off the syntax.
+fn Checker.redeclared(c: Checker, nd: u64) -> bool {
+    if c.nodes[nd].operator == "exports" { return true }
+    c.kind(nd) == .Declarator && c.nodes[nd].symbol != 0 && c.symbols[c.nodes[nd].symbol].declarations.count({ d => c.kind(d) == .Declarator }) > 1
+}
+/// Whether the compiler takes the type of `x` from its syntax. It doesn't if that differs anywhere
+/// from `t`, the type it infers.
+fn Checker.follows_syntax(mut c: Checker, x: u64, t: u64) -> bool {
+    let y = c.unwrapped(x)
+    match c.kind(y) {
+        .Object => c.object_follows_syntax(y, t),
+        .Arrow | .FunctionExpression => c.signature_follows_syntax(y),
+        .Array => if c.under_as_const(y) { c.tuple_follows_syntax(y, t) } else { c.gives_type(y, t) },
+        .Null => c.strict_nulls && t == NULL,
+        .Identifier if c.text_of(y) == "undefined" => c.strict_nulls && t == UNDEFINED,
+        _ => c.gives_type(y, t),
+    }
+}
+/// The same for an object literal, whose members must be those of `t`.
+fn Checker.object_follows_syntax(mut c: Checker, x: u64, t: u64) -> bool {
+    let items = c.nodes[x].items.clone()
+    // Normalization can add the properties of other object literals.
+    for p in c.props(t) { if !p.declarations.is_empty() && !items.any({ e => p.declarations.contains(e) || c.key(c.nodes[e].name) == p.name }) { return false } }
+    for e in items {
+        let n = c.nodes[e].name
+        // Something unexpected in front of a member is an error at the member.
+        if !c.places_member(x, e) { return false }
+        // An optional method is still a full signature during recovery.
+        if c.kind(e) != .Method && (has(c.nodes[e].flags, OPTIONAL) || c.is_at(c.nodes[n].end_token, "?")) { return false }
+        // A reserved word can't be short for a variable. It lacks a value instead.
+        if c.kind(e) == .ShorthandProperty && is_reserved(c.text_of(n)) { if c.prop(t, c.key(n)) is .None { return false }; continue }
+        if !(c.kind(e) is .PropertyAssignment | .Method | .Get | .Set) || c.kind(n) is .Private | .Nil { return false }
+        if c.kind(n) == .Computed { let inner = c.nodes[n].first; if !(is_literal(c.kind(inner)) || c.is_number(inner)) { return false } }
+        let .Some(p) = c.prop(t, c.key(n)) else { return false }
+        if has(p.flags, OPTIONAL) && c.kind(e) != .Method { return false }
+        match c.kind(e) {
+            .PropertyAssignment => { let own = c.prop_raw(p); if !c.follows_syntax(c.nodes[e].first, own) { return false } }
+            // A method written twice has one type with both signatures.
+            .Method => if items.any({ o => o != e && c.kind(o) == .Method && c.key(c.nodes[o].name) == c.key(n) }) || !c.signature_follows_syntax(e) { return false },
+            _ => {
+                if c.nodes[e].params.any({ p => c.text_of(c.nodes[p].name) == "this" }) { return false }
+                // Both halves of an accessor count, unless each has its own type.
+                let list = c.siblings(items, e)
+                if list.len() > 1 && !c.halves_typed(list) || c.kind(list[0]) == .Set && !c.halves_typed(list) { return false }
+                if c.kind(e) == .Get && c.nodes[e].type_node == 0 && !c.signature_follows_syntax(e) { return false }
+            }
+        }
+    }
+    true
+}
+/// Whether the member `e` of the object literal `x` starts where the parser wants one: first, or behind
+/// a comma. Modifiers don't belong in front of it, but they don't harm either.
+fn Checker.places_member(c: Checker, x: u64, e: u64) -> bool {
+    let open = c.nodes[x].first_token
+    let before = c.token_before(e)
+    while before > open && c.tokens[before].kind == .Word && modifier_flag(c.tokens[before].text) != 0 { before -= 1 }
+    before == open || c.is_at(before, ",")
+}
+/// The same for an array literal under `as const`.
+fn Checker.tuple_follows_syntax(mut c: Checker, x: u64, t: u64) -> bool {
+    // What surrounds it can decide whether it stays constant.
+    if c.has_context(x) { return c.gives_type(x, t) }
+    let items = c.nodes[x].items.clone()
+    if c.type_kind(t) != .Tuple || c.types[t].members.len() != items.len() { return false }
+    let i: u64 = 0
+    for e in items {
+        if c.kind(e) == .Spread || c.types[t].member_flags[i] & (REST | OPTIONAL) != 0 || !c.follows_syntax(e, c.types[t].members[i]) { return false }
+        i += 1
+    }
+    true
+}
+/// Whether checking the expression `x` again gives the type `t`. A new object type is another one, but
+/// unions are compared by what they are made of.
+fn Checker.gives_type(mut c: Checker, x: u64, t: u64) -> bool {
+    if !c.strict_nulls && (t == UNDEFINED || t == NULL) { return c.is_declared(t, x) }
+    let own = c.type_of_expression(x, 0)
+    // The syntax alone tells the types of plain literals.
+    let own = if (is_literal(c.kind(x)) || c.is_number(x) || c.kind(x) == .Template) && !c.under_as_const(x) { c.base_of(own) } else { c.regular(own) }
+    let own = c.widen(own)
+    let known = c.regular(t)
+    // Each widening of an object literal is another type.
+    let same = own == known || c.type_kind(own) == .Literal && c.type_kind(known) == .Literal && c.types[own].node != 0 && c.types[own].node == c.types[known].node
+    if !same && !c.is_only_member(own, known) {
+        // Widening a conditional can rebuild its object branches. The
+        // containing property still has a source name when the union
+        // preserves the same alternatives in both contexts.
+        if c.kind(x) != .Conditional || c.type_kind(own) != .Union || c.type_kind(known) != .Union { return false }
+        if !c.assignable(own, known) || !c.assignable(known, own) { return false }
+    }
+    c.keeps_identity(x) || c.type_kind(known) == .Union && known != BOOLEAN
+}
+/// Whether the enum `t` has no other value than `member`, so that both are one type.
+fn Checker.is_only_member(c: Checker, member: u64, t: u64) -> bool {
+    c.type_kind(member) == .EnumLiteral && c.type_kind(t) == .Enum && c.types[member].symbol == c.types[t].symbol && c.symbols[c.types[t].symbol].exports.len() == 1
+}
+/// Whether an annotation or a call around the expression `x` can give it another type.
+fn Checker.has_context(c: Checker, x: u64) -> bool {
+    let up = c.nodes[x].parent
+    while up != 0 {
+        if c.kind(up) is .Call | .Satisfies | .Jsx || c.kind(up) is .Declarator | .Param | .PropertyDeclaration && c.nodes[up].type_node != 0 || c.kind(up) == .As && !has(c.nodes[up].flags, CONST) { return true }
+        up = c.nodes[up].parent
+    }
+    false
+}
+fn Checker.halves_typed(c: Checker, list: Vec<u64>) -> bool {
+    list.all({ m => if c.kind(m) == .Get { c.nodes[m].type_node != 0 } else { !c.nodes[m].params.is_empty() && c.nodes[c.nodes[m].params[0]].type_node != 0 } })
+}
+fn Checker.signature_follows_syntax(mut c: Checker, f: u64) -> bool {
+    // Type parameters declared twice are one.
+    let names: Set<str> = Set.new()
+    for p in c.nodes[f].type_params { if !names.insert(c.text_of(c.nodes[p].name)) { return false } }
+    for p in c.nodes[f].params.clone() {
+        if c.nodes[p].type_node != 0 { continue }
+        if c.nodes[p].first == 0 || c.kind(c.nodes[p].name) != .Identifier { return false }
+        let t = c.declared_type(p)
+        let t = if c.is_optional_param(p) { t } else { c.without(t, [UNDEFINED]) }
+        if !c.follows_syntax(c.nodes[p].first, t) { return false }
+    }
+    if c.nodes[f].type_node != 0 { return true }
+    if c.predicate_of(f) != 0 { return false }
+    let x = c.returned_expression(f)
+    x == 0 || { let t = c.return_type(f); c.follows_syntax(x, t) }
+}
+/// Whether the type `i` names a type parameter of a function in `printer.fresh`.
+fn Checker.names_fresh(mut c: Checker, i: u64) -> bool {
+    if i == 0 || c.kind(i) == .Block { return false }
+    if c.kind(i) == .TypeReference && c.kind(c.nodes[i].name) == .Identifier {
+        let sym = c.resolve(c.nodes[i].name, TYPE)
+        if sym != 0 && c.symbols[sym].declarations.any({ d => c.kind(d) == .TypeParameter && c.printer.fresh.contains(c.nodes[d].parent) }) { return true }
+    }
+    for x in [c.nodes[i].type_node, c.nodes[i].first, c.nodes[i].second, c.nodes[i].third] { if c.names_fresh(x) { return true } }
+    for x in c.nodes[i].items.clone() { if c.names_fresh(x) { return true } }
+    for x in c.nodes[i].params.clone() { if c.names_fresh(x) { return true } }
+    for x in c.nodes[i].type_params.clone() { if c.names_fresh(x) { return true } }
+    false
+}
+/// Whether an expression gives the same type each time it is checked. An object literal inside of it
+/// makes a new one.
+fn Checker.keeps_identity(c: Checker, x: u64) -> bool {
+    let y = c.unwrapped(x)
+    let n = c.nodes[y].operator.clone()
+    match c.kind(y) {
+        .Object => false,
+        .Array => { for e in c.nodes[y].items { if c.kind(e) != .Omitted && !c.keeps_identity(e) { return false } }; true }
+        .Spread | .Satisfies | .NonNull | .Await => c.keeps_identity(c.nodes[y].first),
+        .Conditional => c.keeps_identity(c.nodes[y].second) && c.keeps_identity(c.nodes[y].third),
+        .Binary => if n is "||" | "&&" | "??" { c.keeps_identity(c.nodes[y].first) && c.keeps_identity(c.nodes[y].second) } else if n is "," | "=" { c.keeps_identity(c.nodes[y].second) } else { true },
+        _ => true,
+    }
+}
+/// The expression that a function returns, if its syntax shows that there is only one, or 0.
+fn Checker.only_return(c: Checker, f: u64) -> u64 {
+    if has(c.nodes[f].flags, ASYNC | STAR) || !has(c.nodes[f].flags, HAS_BODY) && c.kind(f) != .Arrow { return 0 }
+    let body = c.nodes[f].first
+    let x = body
+    if c.kind(body) == .Block {
+        let list: Vec<u64> = []
+        let empty = false
+        c.returns(body, mut list, mut empty)
+        if list.len() != 1 || empty || !c.nodes[body].items.any({ s => c.kind(s) == .Return && c.nodes[s].first == list[0] }) { return 0 }
+        x = list[0]
+    }
+    x
+}
+/// `only_return`, unless what surrounds the function can give the expression another type.
+fn Checker.returned_expression(mut c: Checker, f: u64) -> u64 {
+    let x = c.only_return(f)
+    if x != 0 && c.has_context(x) { 0 } else { x }
+}

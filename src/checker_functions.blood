@@ -1,0 +1,897 @@
+namespace tsbl.checker
+
+priv fn Checker.check_params(mut c: Checker, n: Node) {
+    if c.quiet > 0 { return }
+    if has(n.fl, METHOD) && has(n.fl, GET | REST) { c.accessor_params(n) }
+    let optional = false
+    let names: Map<str, u64> = Map.new()
+    for i in 0..n.xs.len() {
+        let q = c.node(n.xs[i])
+        if q.kind != .Parameter { continue }
+        let start = if q.xs.is_empty() { q.t } else { q.xs[0] }
+        if c.options.erasable && has(q.fl, ACC) { c.non_erasable(start) }
+        if has(q.fl, ACC) {
+            if c.n[q.c].kind is .ObjectBinding | .ArrayBinding {
+                c.grammar_error(start, 1187, "A parameter property may not be declared using a binding pattern.")
+            } else if has(q.fl, REST) {
+                c.grammar_error(start, 1317, "A parameter property cannot be declared using a rest parameter.")
+            }
+        }
+        if has(q.fl, ACC) && (n.s != "constructor" || n.b == 0) {
+            c.err(start, 2369, "A parameter property is only allowed in a constructor implementation.")
+        } else if has(q.fl, ACC) && q.s == "constructor" {
+            c.err(q.t, 2398, "'constructor' cannot be used as a parameter property name.")
+        }
+        if q.s == "this" && i != 0 { c.err(start, 2680, "A 'this' parameter must be the first parameter.") }
+        let bindings: Vec<u64> = if c.n[q.c].kind is .ArrayBinding | .ObjectBinding { c.bound_names([q.c]) } else { [n.xs[i]] }
+        for binding in bindings {
+            let item = c.node(binding)
+            if item.s.is_empty() { continue }
+            if names.lookup(item.s) is .Some(prev) {
+                c.err(prev, 2300, "Duplicate identifier '${item.s}'.")
+                c.err(item.t, 2300, "Duplicate identifier '${item.s}'.")
+            } else { names.insert(item.s.clone(), item.t) }
+        }
+        if has(q.fl, REST) {
+            if i + 1 != n.xs.len() { c.grammar_error(start, 1014, "A rest parameter must be last in a parameter list.") }
+            else if has(q.fl, OPT) { c.grammar_error(c.question_token(q), 1047, "A rest parameter cannot be optional.") }
+            else if q.b != 0 { c.grammar_error(q.t, 1048, "A rest parameter cannot have an initializer.") }
+            let t = if q.a != 0 { c.resolve(q.a) } else if q.b != 0 { c.peek(q.b, 0) } else { c.arr(ANY) }
+            let optional_rest = has(q.fl, OPT) && c.options.strict_nulls && (q.a != 0 || has(n.fl, ARROW | FUNCTION_EXPRESSION))
+            if t != ANY && t != NEVER && (optional_rest || !c.rest_sequence(t)) {
+                c.err(start, 2370, "A rest parameter must be of an array type.")
+            }
+        } else if has(q.fl, OPT) {
+            optional = true
+            if q.b != 0 { c.grammar_error(q.t, 1015, "Parameter cannot have question mark and initializer.") }
+        } else if optional && q.b == 0 {
+            c.grammar_error(q.t, 1016, "A required parameter cannot follow an optional parameter.")
+        }
+        if q.b != 0 && n.b == 0 {
+            c.err(start, 2371, "A parameter initializer is only allowed in a function or constructor implementation.")
+        }
+    }
+}
+/// Every possible rest argument list must be assignable to a readonly
+/// array. A numeric index or an iterator alone does not provide that API.
+priv fn Checker.rest_sequence(mut c: Checker, t: u64) -> bool {
+    let base = c.apparent(t)
+    if base == 0 { return false }
+    if base == ANY || base == NEVER || (c.ty[base].kind is .Array | .Tuple) { return true }
+    let array = c.mk(Ty { kind: .Array, xs: [ANY], readonly: true })
+    c.ok(base, array) || c.is_conditional(t) && c.ok(t, array)
+}
+
+/// The token that makes a parameter optional: a question mark or a tag.
+priv fn Checker.question_token(c: Checker, parameter: Node) -> u64 {
+    c.doc_optional.lookup(parameter.t) ?? parameter.t+1
+}
+
+// A single boolean return can imply a predicate if its false branch
+// excludes every type admitted by the true branch.
+priv fn Checker.infer_predicate(mut c: Checker, x: u64, n: Node, signature: u64) -> u64 {
+    let fn_ty = c.t(signature)
+    if n.a != 0 || n.b == 0 || fn_ty.ret != BOOL || fn_ty.ps.is_empty() || has(n.fl, ASYNC | GEN) { return signature }
+    let body = c.node(n.b)
+    let expr = n.b
+    if body.kind == .Block {
+        if body.xs.len() != 1 || c.n[body.xs[0]].kind != .Return { return signature }
+        expr = c.n[body.xs[0]].a
+    }
+    let condition = c.node(expr)
+    if condition.kind != .Binary || !one_of(condition.s, "== === != !== instanceof in") { return signature }
+    let mark = c.nar.len()
+    let am = c.asg.len()
+    c.narrow(expr, true)
+    for i in 0..fn_ty.ps.len() {
+        let p = fn_ty.ps[i]
+        let key = "#${c.find_val(p.name)}"
+        let .Some(narrowed) = c.narrowed(key) else { continue }
+        if narrowed == ANY || narrowed == NEVER || narrowed == p.ty || p.ty == BOOL { continue }
+        c.merge(mark, am)
+        c.set_nar(key, narrowed)
+        c.narrow(expr, false)
+        let other = c.narrowed(key) ?? p.ty
+        if other == NEVER {
+            fn_ty.guarded = i + 1
+            fn_ty.guard = narrowed
+            c.inferred_guards.insert(x, narrowed)
+            c.guard_positions.insert(x, i+1)
+        }
+        break
+    }
+    c.merge(mark, am)
+    c.mk(move fn_ty)
+}
+
+pub fn Checker.pattern_binds(c: Checker, x: u64, name: str) -> bool {
+    let n = c.n[x]
+    if n.kind == .BindingIdentifier { return n.s == name }
+    if n.kind == .BindingElement { return c.pattern_binds(n.a, name) }
+    if n.kind is .ObjectBinding | .ArrayBinding {
+        return n.xs.any({ item => item != 0 && c.pattern_binds(item, name) })
+    }
+    false
+}
+
+priv fn Checker.signature(mut c: Checker, n: Node, move params: Vec<Prop>, ret: u64) -> u64 {
+    // A fixed rest tuple contributes individual parameters to the callable
+    // signature. Its binding in the function body still has the tuple type.
+    if !params.is_empty() && !n.xs.is_empty() {
+        let last = params[params.len()-1].clone()
+        if has(last.fl, REST) && c.n[n.xs[n.xs.len()-1]].a != 0 && c.is_k(last.ty, .Tuple) && c.ty[last.ty].tuple_rest == 0 && !c.ty[last.ty].xs.any({ x => c.ty[x].spread_element }) {
+            let tuple = c.t(last.ty)
+            let syntax = c.node(c.n[n.xs[n.xs.len()-1]].a)
+            let rest = params.pop() ?? last
+            for i in 0..tuple.xs.len() {
+                let name = "${rest.name}_$i"
+                if syntax.kind == .TupleType && i < syntax.xs.len() {
+                    let pos = c.n[syntax.xs[i]].t
+                    if pos >= 2 && c.at(pos-1) == ":" {
+                        let label = if pos >= 3 && c.at(pos-2) == "?" { pos-3 } else { pos-2 }
+                        if c.wordy(label) { name = c.at(label) }
+                    }
+                }
+                let fl = if i >= tuple.xs.len()-tuple.tuple_optional { OPT } else { 0 }
+                params.push(Prop { name, ty: tuple.xs[i], fl })
+            }
+        }
+    }
+    // strictFunctionTypes exempts method and constructor declarations.
+    let method = has(n.fl, METHOD) && n.s != "()" && n.s != "new"
+    let signature = Ty { kind: .Function, ps: move params, xs: n.ys.clone(), ret, bivariant: method }
+    // A contextually typed function takes its `this` type from the signature.
+    if !n.xs.is_empty() && c.n[n.xs[0]].s == "this" && c.n[n.xs[0]].a != 0 { signature.this_ty = c.resolve(c.n[n.xs[0]].a) }
+    let guard = c.node(n.a)
+    if guard.kind == .TypePredicate && guard.s == "this" && guard.c != 0 {
+        signature.guarded = RECEIVER_GUARD
+        if guard.a != 0 { signature.guard = c.resolve(guard.a) }
+        return c.mk(move signature)
+    }
+    if guard.kind != .TypePredicate || guard.c == 0 { return c.mk(move signature) }
+    for parameter in n.xs {
+        if has(c.n[parameter].fl, REST) && c.n[parameter].s == guard.s {
+            c.err(guard.b, 1229, "A type predicate cannot reference a rest parameter.")
+            return c.mk(move signature)
+        }
+    }
+    for i in 0..signature.ps.len() {
+        let p = signature.ps[i]
+        if p.name != guard.s { continue }
+        let narrowed = if guard.a == 0 { 0 } else { c.resolve(guard.a) }
+        if narrowed != 0 && !c.is_k(p.ty, .TypeParameter) && !c.ok(narrowed, p.ty) {
+            let from = c.show(narrowed)
+            let to = c.show(p.ty)
+            c.err(c.n[guard.a].t, 2677, "A type predicate's type must be assignable to its parameter's type.\n  Type '$from' is not assignable to type '$to'.${c.relation_detail(narrowed, p.ty, "    ")}")
+        }
+        signature.guard = narrowed
+        signature.guarded = i+1
+        return c.mk(move signature)
+    }
+    for parameter in n.xs {
+        let binding = c.n[parameter].c
+        if (c.n[binding].kind is .ObjectBinding | .ArrayBinding) && c.pattern_binds(binding, guard.s) {
+            c.err(guard.b, 1230, "A type predicate cannot reference element '${guard.s}' in a binding pattern.")
+            return c.mk(move signature)
+        }
+    }
+    c.err(guard.b, 1225, "Cannot find parameter '${guard.s}'.")
+    c.mk(move signature)
+}
+
+pub fn Checker.refine(mut c: Checker, x: u64, guard: u64, yes: bool) {
+    if guard == 0 { c.narrow(x, yes); return }
+    if (yes || c.options.strict_nulls) && c.ok(UNDEF, guard) != yes { c.defined_on_path(x) }
+    let source = c.peek(x, 0)
+    if source == ANY || source == UNKNOWN {
+        // The global Object and Function interfaces do not restrict any.
+        if source == ANY && c.is_k(guard, .Library) && one_of(c.ty[guard].name, "Object Function") { return }
+        if yes { c.set_nar(c.key(x), guard) }
+        return
+    }
+    let result: Vec<u64> = []
+    for t in c.parts(source) {
+        if c.ok(t, guard) {
+            if yes { result.push(t) }
+        } else if !yes { result.push(t) }
+    }
+    // Prefer constituents already known to satisfy the predicate. A
+    // broader alternative must not reintroduce the whole guard union.
+    if yes && result.is_empty() && c.ok(guard, source) { result.push(guard) }
+    // A positive predicate can refine a generic or an open object even
+    // when neither side is assignable to the other.
+    if yes && result.is_empty() && (c.ty[source].kind is .TypeParameter | .Object | .Reference) {
+        let bound = c.constraint_of(source)
+        if c.is_k(source, .TypeParameter) && bound != 0 && c.ok(guard, bound) { result.push(guard) }
+        else { result.push(c.meet([source, guard])) }
+    }
+    let narrowed = c.union(result)
+    if c.n[x].kind == .PropertyAccess { c.refine_owner(c.node(x), narrowed) }
+    c.set_nar(c.key(x), narrowed)
+}
+
+/// A predicate on a discriminant also filters the variants of its owner.
+/// For optional access, undefined can originate from the receiver itself.
+pub fn Checker.refine_owner(mut c: Checker, access: Node, narrowed: u64) {
+    let owner = c.key(access.a)
+    if owner.is_empty() { return }
+    let ty = c.apparent_receiver(c.peek(access.a, 0))
+    if !c.is_k(ty, .Union) { return }
+    let keep: Vec<u64> = []
+    let discriminant = false
+    for part in c.parts(ty) {
+        if part == UNDEF || part == NULL {
+            if !has(access.fl, OPT) || c.ok(UNDEF, narrowed) { keep.push(part) }
+            continue
+        }
+        let .Some(field) = c.prop(part, access.s) else { keep.push(part); continue }
+        let values = c.parts(field.ty)
+        if values.any({ t => c.case_literal(t) || c.is_k(t, .EnumLiteral) }) { discriminant = true }
+        if has(field.fl, OPT) && c.ok(UNDEF, narrowed) || values.any({ t => c.ok(t, narrowed) || c.ok(narrowed, t) }) { keep.push(part) }
+    }
+    if discriminant { c.set_nar(owner, c.union(keep)) }
+    else if has(access.fl, OPT) && !c.ok(UNDEF, narrowed) { c.set_nar(owner, c.without(ty, [NULL, UNDEF])) }
+}
+
+// Unannotated JavaScript functions accept omitted arguments. A single
+// typed JSDoc parameter makes the signature use normal required arity.
+priv fn Checker.loose_arity(c: Checker, n: Node) -> bool {
+    if n.xs.is_empty() || !has(c.n[n.xs[0]].fl, JS_PARAM) { return false }
+    for p in n.xs { if c.n[p].a != 0 { return false } }
+    true
+}
+
+/// In a signature without a body, a renamed binding is useful only when
+/// another part of the signature references it, for example via typeof.
+priv fn Checker.signature_bindings(mut c: Checker, pattern: u64, implicit: bool, bodyless: bool) {
+    let n = c.node(pattern)
+    for x in n.xs {
+        if x == 0 { continue }
+        let item = c.node(x)
+        let binding = c.node(item.a)
+        if binding.kind != .BindingIdentifier {
+            c.signature_bindings(item.a, implicit && item.b == 0, bodyless)
+            continue
+        }
+        if bodyless && !c.declaration_file && n.kind == .ObjectBinding && item.t != binding.t && !c.used.contains(binding.t) {
+            let name = c.member_label(item)
+            let key = if c.at(item.t) == "[" { name } else { c.at(item.t) }
+            c.err(binding.t, 2842, "'${binding.s}' is an unused renaming of '$key'. Did you intend to use it as a type annotation?")
+        }
+        if implicit && item.b == 0 && !(n.kind == .ObjectBinding && (has(item.fl, REST) || item.s == "[]" && c.computed_name(item.c) == "[]")) {
+            c.err(binding.t, 7031, "Binding element '${binding.s}' implicitly has an 'any' type.")
+        }
+    }
+}
+
+priv fn Checker.check_signature_bindings(mut c: Checker, n: Node) {
+    if n.b != 0 || c.quiet != 0 { return }
+    for p in n.xs {
+        let q = c.node(p)
+        if c.n[q.c].kind is .ArrayBinding | .ObjectBinding {
+            c.signature_bindings(q.c, c.options.implicit_any && !has(n.fl, PRIV) && q.a == 0 && q.b == 0, true)
+        }
+    }
+}
+
+/// Render only binding names, without initializer expressions.
+priv fn Checker.parameter_name(c: Checker, x: u64) -> str {
+    let n = c.n[x]
+    if n.kind == .BindingIdentifier { return n.s.clone() }
+    if !(n.kind is .ArrayBinding | .ObjectBinding) { return "__0" }
+    let parts: Vec<str> = []
+    for id in n.xs {
+        if id == 0 { parts.push(""); continue }
+        let item = c.n[id]
+        let name = c.parameter_name(item.a)
+        if has(item.fl, REST) { name = "...$name" }
+        else if n.kind == .ObjectBinding && item.t != c.n[item.a].t {
+            let key = if item.c != 0 { c.member_label(item) } else { c.at(item.t) }
+            name = "$key: $name"
+        }
+        parts.push(move name)
+    }
+    let contents = std.text.join(parts, ", ")
+    if n.kind == .ArrayBinding { "[$contents]" } else if contents.is_empty() { "{}" } else { "{ $contents }" }
+}
+
+/// A default on a binding makes the corresponding property optional.
+/// Only add it from the pattern when the initializer has no such field.
+priv fn Checker.object_parameter(mut c: Checker, q: Node) -> u64 {
+    let source = c.peek(q.b, 0)
+    if !c.is_k(source, .Object) { return source }
+    let result = c.t(source)
+    for id in c.n[q.c].xs.clone() {
+        let item = c.node(id)
+        if item.b == 0 || item.c != 0 || has(item.fl, REST) { continue }
+        let present = for i in 0..result.ps.len() {
+            if result.ps[i].name != item.s { continue }
+            result.ps[i].fl = result.ps[i].fl | OPT
+            break true
+        } else { false }
+        if !present {
+            let ty = c.widen(c.peek(item.b, 0))
+            if c.options.strict_nulls { ty = c.union([ty, UNDEF]) }
+            result.ps.push(Prop { name: item.s.clone(), ty, fl: OPT })
+        }
+    }
+    c.mk(move result)
+}
+
+/// The initializer supplies positional types. Trailing bindings without
+/// a corresponding element get optional slots from their own defaults.
+priv fn Checker.array_parameter(mut c: Checker, q: Node, report: bool) -> u64 {
+    let source = c.node(q.b)
+    let pattern = c.node(q.c)
+    if source.xs.any({ x => c.n[x].kind == .Spread }) || pattern.xs.any({ x => has(c.n[x].fl, REST) }) {
+        return c.widen(c.peek(q.b, 0))
+    }
+    let hint = c.pattern_type(q.c)
+    let tuple = c.t(c.peek(q.b, hint))
+    if tuple.kind != .Tuple { return c.mk(move tuple) }
+    for i in tuple.xs.len()..pattern.xs.len() {
+        let item = c.node(pattern.xs[i])
+        if report && c.options.implicit_any && item.b == 0 && c.n[item.a].kind == .BindingIdentifier {
+            let name = c.node(item.a)
+            c.know_any(item.a)
+            c.err(name.t, 7031, "Binding element '${name.s}' implicitly has an 'any' type.")
+        }
+        tuple.xs.push(c.ty[hint].xs[i])
+        tuple.tuple_optional += 1
+    }
+    c.mk(move tuple)
+}
+
+/// The type that a parameter without an annotation takes from its pattern.
+priv fn Checker.pattern_type(mut c: Checker, pattern: u64) -> u64 {
+    let p = c.node(pattern)
+    if p.kind == .ArrayBinding {
+        let types: Vec<u64> = []
+        let optional: u64 = 0
+        let tail: u64 = 0
+        for id in p.xs {
+            let item = c.node(id)
+            if has(item.fl, REST) { tail = ANY; break }
+            let ty = if item.b == 0 { c.pattern_type(item.a) } else { c.widen(c.peek(item.b, 0)) }
+            if item.b != 0 && c.options.strict_nulls { ty = c.union([ty, UNDEF]) }
+            optional = if item.b == 0 { 0 } else { optional + 1 }
+            types.push(ty)
+        }
+        return c.mk(Ty { kind: .Tuple, xs: move types, tuple_rest: tail, tuple_optional: optional })
+    }
+    if p.kind != .ObjectBinding { return ANY }
+    let fields: Vec<Prop> = []
+    for x in p.xs {
+        let e = c.node(x)
+        if has(e.fl, REST) {
+            fields.push(Prop { name: "[]", index_key: STR, index_name: "x", ty: ANY })
+            continue
+        }
+        // Dynamic keys do not declare a named field. Check the key against
+        // the other inferred fields when binding the parameter.
+        let name = if e.s == "[]" { c.computed_name(e.c) } else { e.s.clone() }
+        if name == "[]" {
+            if e.b != 0 { return ANY }
+            continue
+        }
+        let ty = if e.b != 0 { c.widen(c.peek(e.b, 0)) } else { c.pattern_type(e.a) }
+        if e.b != 0 && c.options.strict_nulls { ty = c.union([ty, UNDEF]) }
+        fields.push(Prop { name, ty, fl: if e.b != 0 { OPT } else { 0 } })
+    }
+    c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+priv fn Checker.parameter_names_type(c: Checker, name: str) -> bool {
+    one_of(name, "any unknown never object string number boolean bigint symbol undefined") ||
+        c.find_type(name) != 0 || c.global_type(name)
+}
+
+/// Whether an expected type is of a kind that no function can have.
+priv fn Checker.never_callable(c: Checker, t: u64) -> bool {
+    t == NEVER || t == STR || t == NUM || t == BOOL || t == BIG || t == SYMB || (c.ty[t].kind is .Array | .Tuple | .StringLiteral | .NumberLiteral | .BigIntLiteral)
+}
+
+/// The function type of an "fn" node. An unannotated body yields an inferred return type.
+pub fn Checker.fn_type(mut c: Checker, x: u64) -> u64 {
+    let n = c.node(x)
+    if c.js && c.written_signature(n) is .Some(signature) { return signature }
+    let loose = c.loose_arity(n)
+    // Bounds and defaults on a method may close over its receiver's type
+    // arguments. Keep their parameter identities stable per instantiation.
+    let receiver = c.sc[c.cur].member_owner
+    if receiver != 0 && !c.ty[receiver].xs.is_empty() && !c.ty[receiver].xs.any({ arg => c.is_marker(arg) }) && n.ys.any({ y => c.n[y].a != 0 || c.n[y].b != 0 }) {
+        for i in 0..n.ys.len() {
+            let key = MemberParameter { receiver, declaration: n.ys[i] }
+            if c.member_parameters.lookup(key) is .Some(id) { n.ys[i] = id }
+            else {
+                let fresh = c.add(c.node(n.ys[i]))
+                c.member_parameters.insert(key, fresh)
+                n.ys[i] = fresh
+            }
+        }
+    }
+    let mark = c.enter_types(0)
+    c.bind_tparams(n.ys, [])
+    c.check_params(n)
+    let ps: Vec<Prop> = []
+    for p in n.xs {
+        let q = c.node(p)
+        if n.b == 0 && !has(n.fl, PRIV) && c.options.implicit_any && q.a == 0 && q.b == 0 && (c.n[q.c].kind == .BindingIdentifier || q.s == "this") {
+            if has(n.fl, TYPE_SIGNATURE) && c.parameter_names_type(q.s) {
+                let suffix = if has(q.fl, REST) { "[]" } else { "" }
+                c.err(if has(q.fl, REST) { q.t - 1 } else { q.t }, 7051, "Parameter has a name but no type. Did you mean 'arg${ps.len()}: ${q.s}$suffix'?")
+            } else if has(q.fl, REST) { c.err(if q.xs.is_empty() { q.t - 1 } else { q.xs[0] }, 7019, "Rest parameter '${q.s}' implicitly has an 'any[]' type.") }
+            else { c.err(if q.xs.is_empty() { q.t } else { q.xs[0] }, 7006, "Parameter '${q.s}' implicitly has an 'any' type.") }
+        }
+        let ty = if q.a != 0 { c.resolve(q.a) } else if q.b == 0 && !c.js { c.pattern_type(q.c) }
+            else if !c.js && c.n[q.c].kind == .ArrayBinding && c.n[q.b].kind == .ArrayLiteral { c.array_parameter(q, false) }
+            else if !c.js && c.n[q.c].kind == .ObjectBinding && c.n[q.b].kind == .ObjectLiteral { c.object_parameter(q) }
+            else if !c.js && c.n[q.b].kind == .Function { c.fn_type(q.b) }
+            else if !c.js && (c.n[q.b].kind is .ArrayLiteral | .ObjectLiteral | .NumberLiteral | .StringLiteral | .True | .False | .Null | .Undefined) { c.widen(c.peek(q.b, 0)) }
+            else { ANY }
+        let fl = q.fl & (REST | OPT)
+        if q.b != 0 { fl = fl | PARAM_DEFAULT }
+        if loose && q.b == 0 && !has(q.fl, OPT | REST) { fl = fl | JS_PARAM }
+        if q.b != 0 || (loose || q.a == 0 && ty == UNDEF) && !has(q.fl, REST) { fl = fl | OPT }
+        if q.s == "this" { continue }
+        // A type query in a signature can refer to an earlier parameter.
+        c.bind_names(q.c, .SignatureParameter, if has(q.fl, OPT) { c.union([ty, UNDEF]) } else { ty }, 0)
+        ps.push(Prop { name: if q.s.is_empty() { c.parameter_name(q.c) } else { q.s.clone() }, ty, fl })
+    }
+    let ret = ANY
+    let written = if n.a != 0 { c.resolve(n.a) } else { 0 }
+    if written != 0 { ret = written } else {
+        if n.b != 0 { c.provisional += 1 }
+        if c.rcache.lookup(x) is .Some(r) {
+            ret = c.instantiate_return(r, mark.parent)
+            // Inferred bodies refer to the original method parameters,
+            // including constraints on functions returned by the method.
+            if n.ys != c.n[x].ys {
+                let replacements: Map<u64,u64> = Map.new()
+                for i in 0..n.ys.len() { replacements.insert(c.type_key(c.n[x].ys[i]), c.type_key(n.ys[i])) }
+                ret = c.returned_callable(ret, mut replacements)
+                ret = c.subst(ret, replacements, false)
+            }
+        }
+    }
+    c.check_signature_bindings(n)
+    let result = c.signature(n, move ps, ret)
+    if c.inferred_guards.lookup(x) is .Some(guard) {
+        let fn_ty = c.t(result)
+        fn_ty.guard = guard
+        fn_ty.guarded = c.guard_positions.lookup(x) ?? 0
+        result = c.mk(move fn_ty)
+    }
+    c.leave_types(mark)
+    result
+}
+
+pub fn Checker.func_body(mut c: Checker, x: u64, want: u64) -> u64 {
+    c.jump_stack.push(x)
+    defer { let _ = c.jump_stack.pop() ?? 0 }
+    let outer = std.mem.replace(mut c.unassigned, Set.new())
+    let immediate = !outer.is_empty() && c.invocation_scopes.any({ call => call.0 == x })
+    if immediate { c.unassigned = outer.clone() }
+    // Only a synchronous call guarantees that a write has run by the
+    // next statement. Join its explicit returns with the fallthrough path.
+    let sync = immediate && !has(c.n[x].fl, ASYNC | GEN) && c.quiet == 0
+    let previous_returns = std.mem.replace(mut c.invocation_returns, if sync { .Some(Set.new()) } else { .None })
+    defer {
+        if std.mem.replace(mut c.invocation_returns, move previous_returns) is .Some(exits) {
+            for id in outer.items() {
+                if !c.unassigned.contains(id) && !exits.contains(id) { outer.remove(id) }
+            }
+        }
+        c.unassigned = move outer
+    }
+    c.enter_member_slots(x)
+    let n = c.node(x)
+    let loose = want == 0 && c.loose_arity(n)
+    let enclosing_parameter = c.default_parameter
+    let enclosing_function = c.default_function
+    if c.immediate_function != x { c.default_parameter = 0 }
+    defer { c.default_parameter = enclosing_parameter; c.default_function = enclosing_function }
+    let old_this = c.this_ty
+    let old_owner = c.this_function
+    let receiver = if c.receivers.len() == 0 { 0 } else { c.receiver_type(x) }
+    if !has(n.fl, ARROW) {
+        c.this_function = x
+        if !has(n.fl, METHOD) || c.receivers.contains(x) { c.this_ty = receiver }
+    }
+    defer { c.this_ty = old_this; c.this_function = old_owner }
+    let was_strict = c.strict_mode
+    if n.b != 0 && c.n[n.b].kind == .Block && unquote(c.at(c.n[n.b].t + 1)) == "use strict" { c.strict_mode = true }
+    defer { c.strict_mode = was_strict }
+    let mark = c.nar.len()
+    let am = c.asg.len()
+    if !has(n.fl, ARROW) || c.sc[c.cur].func != 0 {
+        for i in 0..mark {
+            let k = c.nar[i].key.clone()
+            // One reset per name. Repeating older entries would double the
+            // list with every function that is inferred inside another.
+            if (c.last_narrow.lookup(k) ?? 0) != i + 1 { continue }
+            let id = if k.starts_with("#") && !k.contains(".") { std.num.parse_u64(k[1..k.len()]) ?? 0 } else { 0 }
+            if id != 0 && has(n.fl, ARROW | FUNCTION_EXPRESSION) && c.stable_capture(id, n.t) { continue }
+            if id != 0 && c.syms[id].kind != .Const && c.nar[i].evolving == 0 { c.set_nar(k, if c.syms[id].ty == 0 { ANY } else { c.syms[id].ty }) }
+        }
+    }
+    if c.js { c.forget_exports() }
+    let old = c.cur
+    if has(n.fl, FUNCTION_EXPRESSION) && !n.s.is_empty() {
+        // A named function expression has a private name outside its parameter scope.
+        c.push_scope(0)
+        let pos = n.t + 1 + (if has(n.fl, ASYNC) { 1 } else { 0 }) + (if has(n.fl, GEN) { 1 } else { 0 })
+        if n.s == "await" && has(n.fl, ASYNC) {
+            c.err(pos, 1359, "Identifier expected. 'await' is a reserved word that cannot be used here.")
+        }
+        c.declare(n.s, .FunctionName, c.fn_type(x), x, pos)
+    }
+    // Nothing refers to the parameters of a signature after its check.
+    let scope = c.enter_types(x)
+    if n.b != 0 { c.pinned += 1 }
+    c.bind_tparams(n.ys, [])
+    c.check_params(n)
+    let w = c.t(c.context_signature(if want == 0 { c.written_context(n) } else { want }))
+    if w.this_ty != 0 && !has(n.fl, ARROW) { c.this_ty = w.this_ty }
+    if want != 0 { c.note_callback(x, w) }
+    // Defaults close over the whole parameter environment. Bind every
+    // name before evaluating the first default, then initialize in order.
+    let edge_start = c.default_edges.len()
+    let defaults = n.xs.any({ id => c.n[id].b != 0 || (c.n[c.n[id].c].kind is .ArrayBinding | .ObjectBinding) })
+    if defaults {
+        for id in n.xs {
+            if c.n[id].s != "this" { c.bind_names(c.n[id].c, .Parameter, ANY, id) }
+        }
+    }
+    let moved = c.n[n.b].kind == .Block && c.parameters_in_body(n)
+    if moved {
+        c.hoist_vars(n.b)
+        c.hoist(c.n[n.b].xs.clone())
+    }
+    let ps: Vec<Prop> = []
+    for i in 0..n.xs.len() {
+        let q = c.node(n.xs[i])
+        let ty = ANY
+        let hint = if q.s == "this" && q.a == 0 && has(n.fl, GET | REST) { ANY }
+            else if q.a == 0 && w.kind == .Function { c.parameter_context(w, ps.len(), has(q.fl, REST)) } else { 0 }
+        let no_context = want == 0 || want == UNKNOWN || c.never_callable(want) || c.js && w.kind == .Library && w.name == "Function" || w.kind == .Overloads ||
+            w.kind == .Function && !has(q.fl, REST) || c.is_k(want, .Union) && w.kind != .Function && c.parts(want).any({ t => !c.call_signatures(t, "()").is_empty() })
+        let untyped = q.a == 0 && q.b == 0 && hint == 0 && no_context && c.options.implicit_any && !has(n.fl, PRIV)
+        if q.a != 0 { ty = c.resolve(q.a) } else if hint != 0 { ty = hint } else if q.b != 0 { ty = c.widen(c.peek(q.b, 0)) } else if untyped && (c.n[q.c].kind == .BindingIdentifier || q.s == "this") {
+            if has(q.fl, REST) { c.err(if q.xs.is_empty() { q.t - 1 } else { q.xs[0] }, 7019, "Rest parameter '${q.s}' implicitly has an 'any[]' type.") } else { c.err(if q.xs.is_empty() { q.t } else { q.xs[0] }, 7006, "Parameter '${q.s}' implicitly has an 'any' type.") }
+        }
+        if q.a == 0 && hint == 0 && !c.js && (c.n[q.c].kind is .ArrayBinding | .ObjectBinding) {
+            if q.b == 0 { ty = c.pattern_type(q.c) }
+            else if c.n[q.c].kind == .ObjectBinding && c.n[q.b].kind == .ObjectLiteral { ty = c.object_parameter(q) }
+            else if c.n[q.c].kind == .ArrayBinding && c.n[q.b].kind == .ArrayLiteral { ty = c.array_parameter(q, n.b != 0) }
+            if n.b != 0 && untyped { c.signature_bindings(q.c, true, false) }
+        }
+        let initialized = false
+        if q.b != 0 {
+            let saved = c.default_parameter
+            let owner = c.default_function
+            c.default_parameter = n.xs[i]
+            c.default_function = x
+            // Peeking at a function intentionally avoids checking its body.
+            // That placeholder is not a contextual any for its parameters.
+            let infer = q.a == 0 && hint == 0 && c.n[c.unparenthesized(q.b)].kind == .Function
+            let v = c.ex(q.b, if infer { 0 } else { ty })
+            if infer { ty = v }
+            c.default_parameter = saved
+            c.default_function = owner
+            initialized = v != ANY && v != UNKNOWN && !c.parts(v).contains(UNDEF)
+            // Keep a compatible contextual type. Otherwise the default
+            // may broaden it, provided every contextual input still fits.
+            if hint != 0 && !c.ok(v, hint) {
+                let wider = if c.widening(q.b) { c.widen(v) } else { v }
+                if c.ok(hint, wider) { ty = wider }
+            }
+            if q.a != 0 || hint != 0 { c.assignable(q.b, v, ty, if q.xs.is_empty() { q.t } else { q.xs[0] }, false) }
+        }
+        if q.s == "this" {
+            if has(n.fl, ARROW) { c.err(q.t, 2730, "An arrow function cannot have a 'this' parameter.") }
+            else if ty != 0 { c.this_ty = ty }
+            continue
+        }
+        let fl = q.fl & (REST | OPT)
+        if q.b != 0 { fl = fl | PARAM_DEFAULT }
+        if loose && q.b == 0 && !has(q.fl, OPT | REST) { fl = fl | JS_PARAM }
+        if q.b != 0 || (loose || q.a == 0 && ty == UNDEF) && !has(q.fl, REST) { fl = fl | OPT }
+        ps.push(Prop { name: if q.s.is_empty() { c.parameter_name(q.c) } else { q.s.clone() }, ty, fl })
+        let bound = if initialized { c.without(ty, [UNDEF]) }
+            else if has(q.fl, OPT) { c.union([ty, UNDEF]) } else { ty }
+        if !defaults { c.bind_names(q.c, .Parameter, bound, n.xs[i]) }
+        else if c.n[q.c].kind == .BindingIdentifier {
+            // A default narrows the initial read, but later assignments
+            // still use the full type written on the parameter.
+            if initialized && q.a != 0 && bound != ty {
+                c.pattern_from(q.c, ty, .Inferred, 0)
+                let id = c.find_val(q.s)
+                if id != 0 { c.set_nar("#$id", bound) }
+            } else { c.pattern_from(q.c, bound, .Inferred, 0) }
+        }
+        if n.b != 0 && (c.n[q.c].kind is .ArrayBinding | .ObjectBinding) {
+            let saved = c.default_parameter
+            let owner = c.default_function
+            c.default_parameter = n.xs[i]
+            c.default_function = x
+            if has(q.fl, OPT) && q.b == 0 {
+                c.grammar_error(q.t, 2463, "A binding pattern parameter cannot be optional in an implementation signature.")
+            }
+            c.pattern_from(q.c, if has(q.fl, OPT) { ty } else { bound }, if q.a != 0 { .Annotated } else { .Inferred }, if q.a == 0 && hint == 0 { q.b } else { 0 })
+            c.default_parameter = saved
+            c.default_function = owner
+        }
+        if bound == ANY && (untyped || c.any_keyword(q.a)) { c.know_any(q.c) }
+    }
+    if c.default_edges.len() != edge_start { c.check_default_cycles(edge_start) }
+    let ann = if n.a != 0 { c.resolve(n.a) } else if has(n.fl, GET) && w.kind == .Function { w.ret } else { 0 }
+    c.check_signature_bindings(n)
+    let ret = ann
+    if n.b != 0 {
+        let inner = if has(n.fl, ASYNC) && !has(n.fl, GEN | GET | REST) { c.async_annotation(n.a, ann) } else if has(n.fl, GEN) { if ann == 0 || ann == NEVER { ann } else { ANY } } else { ann }
+        let rets = std.mem.take(mut c.rets)
+        let outer_widen = std.mem.replace(mut c.widen_return, false)
+        let outer_implicit = std.mem.replace(mut c.implicit_return, false)
+        defer { c.widen_return = outer_widen; c.implicit_return = outer_implicit }
+        let empty = std.mem.take(mut c.empty_returns)
+        defer { c.empty_returns = move empty }
+        let yields = std.mem.take(mut c.yields)
+        defer { c.yields = move yields }
+        let was_constructor = c.constructor_body
+        let outer_context = c.return_context
+        let outer_generator = c.generator_context
+        c.generator_context = 0
+        if has(n.fl, GEN) {
+            let result = if ann != 0 { ann } else { c.context_return(w, n.fl) }
+            c.generator_context = c.generator_signature(result, has(n.fl, ASYNC))
+            if ann == VOID {
+                c.err(c.n[n.a].t, 2505, "A generator cannot have a 'void' type annotation.")
+            } else if ann != 0 && ann != ANY && ann != UNKNOWN && c.is_k(ann, .Primitive) {
+                let name = if has(n.fl, ASYNC) { "AsyncGenerator" } else { "Generator" }
+                let actual = c.mk(Ty { kind: .Library, name, xs: [ANY, ANY, UNKNOWN] })
+                c.assignable(n.a, actual, ann, c.n[n.a].t, false)
+            }
+            inner = if ann == 0 { 0 } else { c.generator_part(c.generator_context, 1, ANY) }
+        }
+        c.constructor_body = n.s == "constructor"
+        c.return_context = if inner != 0 { inner } else if has(n.fl, GEN) { c.generator_part(c.generator_context, 1, 0) } else { c.context_return(w, n.fl) }
+        let got = VOID
+        if c.n[n.b].kind == .Block {
+            let bx = c.n[n.b].xs.clone()
+            if !moved { c.hoist_vars(n.b); c.hoist(bx) }
+            c.rets.push(inner)
+            c.query_types(bx)
+            c.check_reachability(bx)
+            for y in bx { c.st(y) }
+            let done = c.exits(n.b)
+            let has_ret = c.rets.len() > 1
+            if has(n.fl, GET) && !has_ret && !done && !c.stops_flow(n.b) {
+                c.err(n.t, 2378, "A 'get' accessor must return a value.")
+            }
+            let r = c.rets.slice(1, c.rets.len())
+            // Bare returns alone infer void. Alongside a returned value they
+            // contribute undefined, as does falling off the end.
+            if has_ret && r.len() == c.empty_returns.len() {
+                r = [if c.return_context == UNDEF { UNDEF } else { VOID }]
+            } else if !done { r.push(if has_ret { UNDEF } else { VOID }) }
+            got = c.inferred_union(r)
+            let needs = inner != 0 && inner != ANY && inner != VOID && inner != UNDEF && !c.parts(inner).contains(UNDEF) && !c.parts(inner).contains(VOID)
+            if !c.options.strict_nulls && c.options.no_implicit_returns && (needs || inner == 0 && r.any({ t => t != VOID && t != UNDEF && t != NULL && t != ANY && t != NEVER })) {
+                for tok in c.empty_returns { c.err(tok, 7030, "Not all code paths return a value.") }
+            }
+            let sw = bx.any({ y => c.n[y].kind == .Switch && !c.partial_switches.contains(y) })
+            if c.options.no_implicit_returns && !done && has_ret && !sw && inner != NEVER && inner != VOID && (!needs || !c.options.strict_nulls) && r.any({ t => t != VOID && t != UNDEF }) {
+                c.err(if n.a != 0 { c.n[n.a].t } else { n.t }, 7030, "Not all code paths return a value.")
+            }
+            if ann == NEVER && !done && !c.stops_flow(n.b) { c.err(c.n[n.a].t, 2534, "A function returning 'never' cannot have a reachable end point.") }
+            if needs && !done && !c.constructor_body && inner != NEVER && (n.a != 0 || has(n.fl, GET)) && !has(n.fl, REST) {
+                let site = if n.a == 0 { n.t } else { c.n[n.a].t }
+                if !has_ret { c.err(site, 2355, "A function whose declared type is neither 'undefined', 'void', nor 'any' must return a value.") } else if inner != UNKNOWN && !sw && c.options.strict_nulls { c.err(site, 2366, "Function lacks ending return statement and return type does not include 'undefined'.") }
+            }
+        } else {
+            let target = if inner == VOID { 0 } else { inner }
+            got = c.return_operand(n.b, c.return_context, target, x, .Some(c.n[n.b].t))
+            if target == 0 && has(n.fl, ASYNC) { got = c.checked_await(got, c.async_return_site(x, c.n[n.b].t), true) }
+        }
+        let contextual = c.return_context
+        c.constructor_body = was_constructor
+        c.return_context = outer_context
+        c.generator_context = outer_generator
+        c.rets = move rets
+        if ann == 0 {
+            // Only a single unit type is widened. Distinct literal returns
+            // form a union before contextual widening is considered.
+            let fresh = if c.n[n.b].kind == .Block { c.widen_return } else { c.widening(n.b) }
+            ret = if fresh && !c.is_k(got, .Union) { c.contextual_widen(got, contextual) } else { got }
+            if !c.options.strict_nulls && c.options.implicit_any && !c.js && contextual == 0 && !has(n.fl, GEN) &&
+                (if c.n[n.b].kind == .Block { c.implicit_return } else { c.implicit_widening(n.b, got) }) &&
+                (ret == ANY || c.is_k(ret, .Array) || c.is_k(ret, .Tuple)) {
+                let reason = "which lacks return-type annotation, implicitly has an '${c.show(ret)}' return type."
+                let pos = n.t
+                if has(n.fl, FUNCTION_EXPRESSION) {
+                    if !n.s.is_empty() { pos += if has(n.fl, ASYNC) { 2 } else { 1 } }
+                    else if pos >= 2 && c.at(pos-1) == "=" && c.wordy(pos-2) { pos -= 2 }
+                }
+                if n.s.is_empty() { c.err(pos, 7011, "Function expression, $reason") }
+                else { c.err(pos, 7010, "'${n.s}', $reason") }
+            }
+            if has(n.fl, GEN) {
+                let name = if has(n.fl, ASYNC) { "AsyncGenerator" } else { "Generator" }
+                // An older library can describe a generator as an IterableIterator.
+                if !c.global_type(name) && !c.sc[0].types.contains(name) {
+                    let _ = c.require_global(if has(n.fl, ASYNC) { "AsyncIterableIterator" } else { "IterableIterator" })
+                }
+                let element = if c.yields.is_empty() { NEVER } else { c.union(c.yields.clone()) }
+                let next = c.generator_part(c.generator_signature(contextual, has(n.fl, ASYNC)), 2, UNKNOWN)
+                ret = c.mk(Ty { kind: .Library, name, xs: [element, ret, next] })
+            } else if has(n.fl, ASYNC) && ret != ANY { ret = c.mk(Ty { kind: .Library, name: "Promise", xs: [ret] }) }
+            c.rcache.insert(x, ret)
+        }
+    }
+    let result = if c.js && c.written_signature(n) is .Some(signature) { signature }
+        else { c.infer_predicate(x, n, c.signature(n, move ps, if ret == 0 { ANY } else { ret })) }
+    // A callback's writes do not occur when the callback is created.
+    // Only an immediate invocation can change the enclosing flow here.
+    if !c.invocation_scopes.any({ call => call.0 == x }) { c.asg.truncate(am) }
+    c.merge(mark, am)
+    c.leave_types(scope)
+    c.cur = old
+    if c.quiet == 0 && c.pending_overloads.lookup(x) is .Some(declarations) {
+        c.check_overload_body(declarations, x)
+    }
+    result
+}
+
+priv fn Checker.accessor_params(mut c: Checker, n: Node) {
+    if !n.ys.is_empty() { c.grammar_error(n.t, 1094, "An accessor cannot have type parameters."); return }
+    let start: u64 = if !n.xs.is_empty() && c.n[n.xs[0]].s == "this" { 1 } else { 0 }
+    if start != 0 {
+        c.grammar_error(c.n[n.xs[0]].t, 2784, "'get' and 'set' accessors cannot declare 'this' parameters.")
+    }
+    if has(n.fl, GET) {
+        if n.xs.len() != start { c.grammar_error(n.t, 1054, "A 'get' accessor cannot have parameters.") }
+        return
+    }
+    if n.a != 0 { c.grammar_error(n.t, 1095, "A 'set' accessor cannot have a return type annotation."); return }
+    if n.xs.len() != start+1 { c.err(n.t, 1049, "A 'set' accessor must have exactly one parameter."); return }
+    let p = c.node(n.xs[start])
+    if has(p.fl, REST) { c.grammar_error(p.t-1, 1053, "A 'set' accessor cannot have rest parameter.") }
+    else if has(p.fl, OPT) { c.grammar_error(c.question_token(p), 1051, "A 'set' accessor cannot have an optional parameter.") }
+    else if p.b != 0 { c.grammar_error(n.t, 1052, "A 'set' accessor parameter cannot have an initializer.") }
+}
+
+/// A cached return is inferred in the declaring scope. Explicit annotations
+/// are already resolved with the receiver's type arguments.
+pub fn Checker.instantiate_return(mut c: Checker, result: u64, scope: u64) -> u64 {
+    if result <= FALSE || c.sc[scope].types.is_empty() { return result }
+    let bindings: Map<u64,u64> = Map.new()
+    for id in c.sc[scope].types.values_view() {
+        let param = c.syms[id]
+        if param.kind == .TypeParameter && c.n[param.node].kind == .TypeParameter {
+            let key = c.type_key(param.node)
+            if key != param.ty { bindings.insert(key, param.ty) }
+        }
+    }
+    if bindings.is_empty() { result } else { c.subst(result, bindings, false) }
+}
+
+/// Match callback parameters by position, expanding the contextual rest tuple.
+pub fn Checker.parameter_context(mut c: Checker, signature: Ty, i: u64, rest: bool) -> u64 {
+    let params = signature.ps
+    if params.is_empty() { return 0 }
+    let slot = std.num.min(i, params.len() - 1)
+    let p = params[slot]
+    if rest {
+        if i == slot && has(p.fl, REST) { return p.ty }
+        if i >= params.len() && !has(p.fl, REST) { return 0 }
+        let items: Vec<u64> = []
+        let optional: u64 = 0
+        let tail: u64 = 0
+        for j in slot..params.len() {
+            let item = params[j]
+            if has(item.fl, REST) {
+                if c.is_k(item.ty, .Tuple) {
+                    let tuple = c.t(item.ty)
+                    let start = if i > j { std.num.min(i - j, tuple.xs.len()) } else { 0 }
+                    for k in start..tuple.xs.len() { items.push(tuple.xs[k]) }
+                    optional += std.num.min(tuple.tuple_optional, tuple.xs.len() - start)
+                    tail = tuple.tuple_rest
+                } else { tail = c.element_type(item.ty) ?? ANY }
+            } else {
+                items.push(item.ty)
+                optional = if c.omittable(item) { optional + 1 } else { 0 }
+            }
+        }
+        if items.is_empty() && tail != 0 { return c.arr(tail) }
+        return c.mk(Ty { kind: .Tuple, xs: move items, tuple_optional: optional, tuple_rest: tail })
+    }
+    if !has(p.fl, REST) {
+        if slot != i { return 0 }
+        return if has(p.fl, OPT) { c.union([p.ty, UNDEF]) } else { p.ty }
+    }
+    if c.is_k(p.ty, .Tuple) {
+        if i - slot < c.ty[p.ty].xs.len() { return c.tuple_item(p.ty, i - slot) }
+        return c.ty[p.ty].tuple_rest
+    }
+    if c.tuple_alternatives(p.ty) { return c.tuple_binding(p.ty, i-slot, 0, true) }
+    c.element_type(p.ty) ?? ANY
+}
+
+/// Keep parameter names on tuples used in call diagnostics.
+pub fn Checker.argument_tuple(mut c: Checker, signature: Ty, start: u64) -> u64 {
+    if start >= signature.ps.len() { return c.mk(Ty { kind: .Tuple }) }
+    let args = c.parameter_context(signature, start, true)
+    if !c.is_k(args, .Tuple) || has(signature.ps[start].fl, REST) { return args }
+    let named = c.t(args)
+    if named.xs.len() + (if named.tuple_rest != 0 { 1 } else { 0 }) != signature.ps.len()-start { return args }
+    named.ps = signature.ps.slice(start, signature.ps.len())
+    if named.ps.any({ p => p.name.is_empty() || has(p.fl, REST) && c.is_k(p.ty, .Tuple) }) { return args }
+    for i in named.xs.len()-named.tuple_optional..named.xs.len() { named.ps[i].fl = named.ps[i].fl | OPT }
+    c.mk(move named)
+}
+
+/// A default that depends on a cycle is legal. Only names that participate
+/// in the cycle itself receive the implicit-any diagnostic.
+priv fn Checker.check_default_cycles(mut c: Checker, start: u64) {
+    let edges = c.default_edges.slice(start, c.default_edges.len())
+    c.default_edges.truncate(start)
+    let roots: Set<u64> = Set.new()
+    for (root, first) in edges {
+        if !roots.insert(root) { continue }
+        let todo: Vec<u64> = [first]
+        for (from, to) in edges { if from == root && to != first { todo.push(to) } }
+        let seen: Set<u64> = Set.new()
+        while !todo.is_empty() {
+            let item = todo.pop() ?? 0
+            if item == root {
+                let param = c.node(root)
+                c.err(param.t, 7022, "'${param.s}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+                break
+            }
+            if !seen.insert(item) { continue }
+            for (from, to) in edges { if from == item { todo.push(to) } }
+        }
+    }
+}
+
+/// Some downlevel transforms need temporaries in parameter initializers.
+/// Once any parameter moves, the whole list shares the body's environment.
+priv fn Checker.parameters_in_body(c: Checker, function: Node) -> bool {
+    if c.options.target >= 2022 && c.options.define_fields { return false }
+    for p in function.xs {
+        if c.n[p].b == 0 && c.n[c.n[p].c].kind == .BindingIdentifier { continue }
+        let todo: Vec<u64> = [p]
+        while !todo.is_empty() {
+            let x = todo.pop() ?? 0
+            let n = c.n[x]
+            if n.kind is .Function | .FunctionDeclaration { continue }
+            if n.kind == .Property && has(n.fl, STATIC) { return true }
+            if n.kind is .Property | .Method | .PropertyAssignment {
+                if n.c != 0 { todo.push(n.c) }
+                continue
+            }
+            if c.options.target < 2020 && (n.kind == .Binary && n.s == "??" || (n.kind is .PropertyAccess | .Call | .ElementAccess) && has(n.fl, OPT)) { return true }
+            if c.options.target < 2017 && n.kind == .ObjectBinding && n.xs.any({ id => has(c.n[id].fl, REST) }) { return true }
+            for child in c.children(x) { todo.push(child) }
+        }
+    }
+    false
+}
+
+pub fn Checker.parameter_label(c: Checker, id: u64) -> str {
+    let n = c.n[id]
+    let name = c.n[if n.kind == .BindingElement { n.a } else { n.c }]
+    if name.kind == .BindingIdentifier { return name.s.clone() }
+    let label = ""
+    for i in name.t..std.num.min(name.e, c.tok.len()) {
+        if i > name.t && c.tok[i-1].end < c.tok[i].start { label.push(" ") }
+        label.push(c.at(i))
+    }
+    label
+}
+
+/// Trailing parameters whose types include void can be omitted at a call.
+pub fn Checker.omittable(c: Checker, p: Prop) -> bool {
+    has(p.fl, OPT) || p.ty == VOID || c.is_k(p.ty, .Union) && c.ty[p.ty].xs.contains(VOID)
+}

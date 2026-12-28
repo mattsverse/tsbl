@@ -1,0 +1,736 @@
+namespace tsbl.checker
+
+// Conditional types, which stay deferred while their condition depends on a
+// type parameter, and the relations between them.
+
+/// Where a conditional type is written, and the type parameters around it that
+/// it mentions. Instantiating the type resolves it there again.
+priv struct ConditionalSite {
+    scope: u64
+    names: Vec<str>
+    nodes: Vec<u64>
+}
+
+pub fn Checker.is_conditional(c: Checker, t: u64) -> bool { c.ty[t].kind is .Conditional | .ConditionalAlias }
+
+/// The `infer` declarations that belong to a conditional type. Nodes are added
+/// from the inside out, so those of the `extends` clause are next to each other.
+pub fn Checker.infer_nodes(c: Checker, n: Node) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for x in n.a+1..n.b+1 {
+        if c.n[x].kind != .InferType { continue }
+        let nested = for y in x+1..n.b+1 {
+            if c.n[y].kind == .ConditionalType && x > c.n[y].a && x <= c.n[y].b { break true }
+        } else { false }
+        if !nested { found.push(x) }
+    }
+    found
+}
+
+/// Whether a type counts as generic, so that a condition on it has to wait.
+pub fn Checker.generic(c: Checker, t: u64) -> bool {
+    if c.ty[t].kind is .TemplateLiteral | .StringMapping { return !c.pattern(t) }
+    if c.scalar_intersection(t) { return c.ty[t].xs.any({ part => c.generic(part) }) }
+    c.deferred(t) || (c.is_k(t, .Union) || c.is_k(t, .Object)) && c.ty[t].xs.any({ x => c.generic(x) })
+}
+
+/// `t` with `any` for its type parameters, which fits whatever some argument fits.
+priv fn Checker.permissive(mut c: Checker, t: u64) -> u64 {
+    let free: Map<u64, u64> = Map.new()
+    for p in c.free_parameters(t) { free.insert(p, ANY) }
+    if free.is_empty() { t } else { c.subst(t, free, false) }
+}
+
+/// `t` with type parameters that have no constraint.
+priv fn Checker.restrictive(mut c: Checker, t: u64) -> u64 {
+    let free: Map<u64, u64> = Map.new()
+    for p in c.free_parameters(t) { free.insert(p, c.mk(Ty { kind: .TypeParameter, name: c.ty[p].name.clone(), captures: p })) }
+    if free.is_empty() { t } else { c.subst(t, free, false) }
+}
+
+/// The type parameters that `t` mentions, except those it declares itself.
+priv fn Checker.free_parameters(c: Checker, t: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let own: Vec<u64> = []
+    c.collect_parameters(t, mut found, mut own, 0)
+    found.filter { p => !own.contains(c.ty[p].sym) || c.ty[p].sym == 0 }
+}
+priv fn Checker.collect_parameters(c: Checker, t: u64, mut found: Vec<u64>, mut own: Vec<u64>, depth: u64) {
+    if t == 0 || c.fixed[t] || depth > 6 { return }
+    let x = c.ty[t]
+    if x.kind == .TypeParameter { if !found.contains(t) { found.push(t) }; return }
+    if x.kind == .Function { for y in x.xs { own.push(y) } }
+    else { for part in x.xs { c.collect_parameters(part, mut found, mut own, depth + 1) } }
+    if x.kind == .Mapped { own.push(c.ty[x.xs[1]].sym) }
+    if x.kind == .Conditional {
+        for y in c.infer_nodes(c.n[x.sym].clone()) { own.push(y) }
+        c.collect_parameters(x.captures, mut found, mut own, depth + 1)
+    }
+    for p in x.ps { c.collect_parameters(p.ty, mut found, mut own, depth + 1) }
+    c.collect_parameters(x.ret, mut found, mut own, depth + 1)
+    c.collect_parameters(x.tuple_rest, mut found, mut own, depth + 1)
+}
+
+/// Whether neither branch can be chosen yet.
+priv fn Checker.undecided(mut c: Checker, n: Node, checked: u64, against: u64) -> bool {
+    if c.generic(checked) || c.generic(against) { return true }
+    // `[T] extends [U]` waits like `T extends U` does, but does not distribute.
+    let left = c.n[n.a]
+    let right = c.n[n.b]
+    if left.kind == .TupleType && right.kind == .TupleType && left.xs.len() == right.xs.len() && left.a == 0 && right.a == 0 && left.b == 0 && right.b == 0 {
+        if c.is_k(checked, .Tuple) && c.ty[checked].xs.any({ x => c.generic(x) }) { return true }
+        if c.is_k(against, .Tuple) && c.ty[against].xs.any({ x => c.generic(x) }) { return true }
+    }
+    if checked == ANY || against == ANY || against == UNKNOWN || c.free_parameters(checked).is_empty() && c.free_parameters(against).is_empty() { return false }
+    if !c.ok(c.permissive(checked), c.permissive(against)) { return false }
+    !c.ok(c.restrictive(checked), c.restrictive(against))
+}
+
+/// The intersection of a constraint and a type parameter that it applies to.
+pub fn Checker.constrained(mut c: Checker, t: u64, limit: u64) -> u64 {
+    if limit == ANY || limit == UNKNOWN || limit == t { return t }
+    if c.is_k(limit, .Union) {
+        let results: Vec<u64> = []
+        for part in c.parts(limit) { results.push(c.constrained(t, part)) }
+        return c.union(results)
+    }
+    let items: Vec<u64> = []
+    for x in [limit, t] {
+        if c.is_k(x, .Object) && !c.ty[x].xs.is_empty() { for part in c.ty[x].xs.clone() { if !items.contains(part) { items.push(part) } } }
+        else if !items.contains(x) { items.push(x) }
+    }
+    if c.reduce_scalars(items) is .Some(reduced) { return reduced }
+    if items.len() == 1 { items[0] } else { c.mk(Ty { kind: .Object, xs: move items }) }
+}
+
+/// Resolves the type written at `x`, a conditional type.
+pub fn Checker.conditional_type(mut c: Checker, x: u64, n: Node) -> u64 {
+    let mode = std.mem.replace(mut c.infer_mode, 0)
+    let widened = std.mem.replace(mut c.widened_check, false)
+    defer { c.infer_mode = mode }
+    let outer = c.begin()
+    let checked = c.resolve(n.a)
+    // A recursive reference to a type being resolved is not known yet, so it
+    // cannot decide between the branches.
+    let recursive = c.lowest < outer.level
+    c.finish(outer)
+    if recursive { return ANY }
+    c.infer_clause += 1
+    let against = c.resolve(n.b)
+    c.infer_clause -= 1
+    if c.quiet == 0 && !c.concrete_key { c.check_branches(n, checked, against) }
+    let input = c.node(n.a)
+    // Environment declarations commonly select a fallback interface by
+    // probing typeof globalThis. Resolve just the queried names, avoiding
+    // recursive expansion of every global in the program.
+    if input.kind == .TypeQuery && input.e == input.t + 2 && input.s == "globalThis" && c.find_val(input.s) == 0 &&
+        c.is_k(against, .Object) && c.ty[against].xs.is_empty() {
+        let fields: Vec<Prop> = []
+        for field in c.ty[against].ps.clone() {
+            let name = field.name.clone()
+            let symbol = c.sc[0].vals.lookup(name) ?? 0
+            let ty: u64 = 0
+            if symbol != 0 && (c.syms[symbol].kind is .Var | .Function | .Namespace | .Enum) {
+                ty = if symbol == c.annotated_variable { ANY } else { c.sym_type(symbol) }
+            } else if c.global_value(name) { ty = ANY }
+            if ty != 0 { fields.push(Prop { name, ty }) }
+        }
+        checked = c.mk(Ty { kind: .Object, name: "typeof globalThis", ps: move fields })
+    }
+    let id = c.find_type(input.s)
+    let distribute = input.kind == .TypeName && input.xs.is_empty() && id != 0 && (c.syms[id].kind is .TypeParameter | .Infer)
+    if distribute && checked == NEVER { return NEVER }
+    // A structural comparison already checked the pattern. Only an infer
+    // binder needs a second traversal to collect candidates for the true arm.
+    let infer = !c.infer_nodes(n).is_empty()
+    let parts: Vec<u64> = if distribute { c.distributive_parts(checked) } else { [checked] }
+    let results: Vec<u64> = []
+    c.quiet += 1
+    for part in parts {
+        let mark = c.enter_types(0)
+        if distribute { c.declare_type(input.s, .TypeParameter, n.a, part) }
+        if c.undecided(n, part, against) {
+            results.push(c.defer_conditional(x, n, part, distribute))
+            c.leave_types(mark)
+            continue
+        }
+        let both = part == ANY && against != ANY && against != UNKNOWN
+        if both { results.push(c.resolve(n.xs[0])) }
+        let branch = c.add_scope(0)
+        // The type arguments of an identical generic declaration supply
+        // all the candidates directly. A structural comparison against
+        // placeholder any arguments can fail for invariant parameters.
+        let direct = infer && c.is_k(part, .Reference) && c.is_k(against, .Reference) &&
+            c.ty[part].sym == c.ty[against].sym && (c.n[n.b].kind is .TypeName | .OtherType) &&
+            c.n[n.b].xs.len() == c.ty[part].xs.len() && c.n[n.b].xs.all({ arg => c.n[arg].kind == .InferType })
+        if (direct || c.ok(part, against)) && (!infer || c.infer_branch(n, part, against)) { results.push(c.resolve(n.c)) }
+        else if !both {
+            c.cur = branch
+            if widened && against != NEVER && c.some_fit(against, part) { results.push(c.resolve(n.c)) }
+            // The constraint also stands for the type in the conditions that follow.
+            c.widened_check = widened && c.n[n.xs[0]].kind == .ConditionalType
+            results.push(c.resolve(n.xs[0]))
+        }
+        c.leave_types(mark)
+    }
+    c.quiet -= 1
+    c.union(results)
+}
+
+/// A named union can wrap a parameter in different positions in each
+/// alternative. Infer from its expanded structure before binding the true arm.
+priv fn Checker.infer_branch(mut c: Checker, n: Node, part: u64, against: u64) -> bool {
+    if c.n[n.b].kind != .TypeName || !(c.is_k(against, .Union) || part == ANY && c.is_k(against, .Reference)) {
+        return c.match_against(n.b, part, against)
+    }
+    let infers = c.infer_nodes(n)
+    let scope = c.enter_types(0)
+    c.declare_infers(n, infers)
+    c.infer_mode = 1
+    let pattern = c.resolve(n.b)
+    c.infer_mode = 0
+    c.leave_types(scope)
+    let params: Vec<u64> = []
+    for x in infers { params.push(c.type_key(x)) }
+    let candidates = Inferences.start(params)
+    if part != ANY { c.collect(mut candidates, part, pattern, DIRECT) }
+    let found = c.solution(candidates, 0, Map.new())
+    for i in 0..infers.len() {
+        let x = infers[i]
+        let value = found.lookup(params[i]) ?? c.bounds.lookup(x) ?? UNKNOWN
+        if !c.match_pattern(x, value) { return false }
+    }
+    true
+}
+
+/// A derived type may reorder, wrap or fix the parameters of its base.
+/// Match the pattern against the actual instantiation of that base.
+priv fn Checker.match_against(mut c: Checker, pattern: u64, value: u64, against: u64) -> bool {
+    if c.is_k(against, .Reference) && (c.n[pattern].kind is .TypeName | .OtherType) {
+        if c.is_k(value, .Union) {
+            for part in c.parts(value) { if !c.match_against(pattern, part, against) { return false } }
+            return true
+        }
+        if c.is_k(value, .Reference) && c.ty[value].sym != c.ty[against].sym {
+            let seen: Set<u64> = Set.new()
+            let base = c.inherited_instance(value, c.ty[against].sym, mut seen)
+            if base != 0 { return c.match_pattern(pattern, base) }
+        }
+    }
+    c.match_pattern(pattern, value)
+}
+
+priv fn Checker.inherited_instance(mut c: Checker, t: u64, target: u64, mut seen: Set<u64>) -> u64 {
+    if !c.is_k(t, .Reference) || c.depth > 20 { return 0 }
+    let ty = c.t(t)
+    if ty.sym == target { return t }
+    if !seen.insert(ty.sym) { return 0 }
+    let symbol = c.syms[ty.sym].clone()
+    if !(symbol.kind is .Class | .Interface) { return 0 }
+    let saved = c.cur
+    c.cur = symbol.scope
+    c.deepen()
+    defer { c.depth -= 1; c.cur = saved }
+    for id in symbol.decls {
+        let n = c.node(id)
+        let mark = c.enter_types(0)
+        c.bind_tparams(n.ys, ty.xs)
+        let bases: Vec<u64> = []
+        if n.kind == .Interface { for h in c.n[n.b].xs.clone() { bases.push(c.resolve(h)) } }
+        if n.kind == .Class && n.a != 0 { bases.push(c.base_of(n, false)) }
+        c.leave_types(mark)
+        for base in bases {
+            let found = c.inherited_instance(base, target, mut seen)
+            if found != 0 { return found }
+        }
+    }
+    0
+}
+
+/// Whether values of a constraint can also be of a type that it does not fit.
+priv fn Checker.some_fit(mut c: Checker, against: u64, limit: u64) -> bool {
+    let target = c.permissive(limit)
+    c.parts(c.permissive(against)).any({ part => c.ok(part, target) })
+}
+
+/// Declares the `infer` names of a conditional type as type parameters.
+priv fn Checker.declare_infers(mut c: Checker, n: Node, infers: Vec<u64>) {
+    if infers.is_empty() { return }
+    for x in infers {
+        let ty = c.type_key(x)
+        c.declare_type(c.n[x].s.clone(), .Infer, x, ty)
+    }
+    let limits: Map<u64, u64> = Map.new()
+    c.quiet += 1
+    c.infer_mode = 1
+    for x in infers {
+        if c.n[x].a != 0 { c.limit_infer(mut limits, x, c.resolve(c.n[x].a)) }
+    }
+    // `Foo<infer T>` limits `T` like `Foo` limits its own type parameter.
+    for x in n.a+1..n.b+1 {
+        let reference = c.node(x)
+        if reference.kind == .TupleType || reference.kind == .OtherType {
+            for y in reference.ys { if c.infers_alone(infers, y) { c.limit_infer(mut limits, y, c.arr(UNKNOWN)) } }
+        }
+        if reference.kind == .Function {
+            for p in reference.xs { if has(c.n[p].fl, REST) && c.infers_alone(infers, c.n[p].a) { c.limit_infer(mut limits, c.n[p].a, c.arr(UNKNOWN)) } }
+        }
+        if reference.kind == .Template {
+            for y in reference.xs { if c.infers_alone(infers, y) { c.limit_infer(mut limits, y, STR) } }
+        }
+        if reference.kind == .MappedType {
+            if c.infers_alone(infers, reference.a) { c.limit_infer(mut limits, reference.a, c.union([STR, NUM, SYMB])) }
+            let source = c.node(n.a)
+            if x == n.b && c.infers_alone(infers, reference.b) && source.kind == .MappedType && source.b != 0 {
+                let mark = c.enter_types(0)
+                let keys = c.resolve(source.a)
+                c.declare_type(source.s, .TypeParameter, n.a, keys)
+                let value = c.resolve(source.b)
+                c.leave_types(mark)
+                c.limit_infer(mut limits, reference.b, value)
+            }
+        }
+        let qualified = reference.kind == .OtherType && c.at(reference.t+1) == "."
+        if reference.kind != .TypeName && !qualified { continue }
+        for i in 0..reference.xs.len() {
+            let argument = reference.xs[i]
+            if !infers.contains(argument) || c.n[argument].a != 0 { continue }
+            let id = if qualified {
+                let owner = c.resolve(x)
+                if c.is_k(owner, .Reference) { c.ty[owner].sym } else { 0 }
+            } else { c.find_type(reference.s) }
+            if id == 0 || c.syms[id].open != 0 || !(c.syms[id].kind is .TypeAlias | .Interface | .Class) { continue }
+            let annotation = c.parameter_annotation(c.syms[id].clone(), i, false)
+            if annotation == 0 { continue }
+            let args: Vec<u64> = []
+            for y in reference.xs { args.push(c.resolve(y)) }
+            let ys = c.n[c.syms[id].node].ys.clone()
+            if args.len() > ys.len() { continue }
+            c.limit_infer(mut limits, argument, c.with_args(c.syms[id].scope, ys, args, annotation))
+        }
+    }
+    c.infer_mode = 0
+    c.quiet -= 1
+    limits.for_each({ x, limit => c.set_bound(x, limit) })
+}
+/// Whether `x` is an `infer` of its own whose constraint is not written.
+priv fn Checker.infers_alone(c: Checker, infers: Vec<u64>, x: u64) -> bool { infers.contains(x) && c.n[x].a == 0 }
+priv fn Checker.limit_infer(mut c: Checker, mut limits: Map<u64, u64>, x: u64, limit: u64) {
+    let id = c.find_type(c.n[x].s)
+    if id == 0 || limit == c.syms[id].ty { return }
+    let first = c.syms[id].node
+    let known = limits.lookup(first) ?? 0
+    limits.insert(first, if known == 0 || known == limit { limit } else { c.constrained(known, limit) })
+}
+
+/// Reports the errors in both branches. In the first, the checked type is known
+/// to satisfy the condition.
+priv fn Checker.check_branches(mut c: Checker, n: Node, checked: u64, against: u64) {
+    let mark = c.enter_types(0)
+    let source = c.distribute_parameter(n, checked)
+    let infers = c.infer_nodes(n)
+    c.check_infers(infers)
+    c.declare_infers(n, infers)
+    let limit = against
+    if !infers.is_empty() || source != checked {
+        c.quiet += 1
+        c.infer_mode = 1
+        limit = c.resolve(n.b)
+        c.infer_mode = 0
+        c.quiet -= 1
+    }
+    let facts = c.implied.len()
+    c.implied.push(Relation { source, target: limit })
+    if c.unary_tuple(n.a) && c.unary_tuple(n.b) && c.is_k(checked, .Tuple) && c.is_k(limit, .Tuple) {
+        c.implied.push(Relation { source: c.ty[checked].xs[0], target: c.ty[limit].xs[0] })
+    }
+    c.resolve(n.c)
+    c.implied.truncate(facts)
+    c.leave_types(mark)
+    let other = c.enter_types(0)
+    c.distribute_parameter(n, checked)
+    c.resolve(n.xs[0])
+    c.leave_types(other)
+}
+
+/// Within `T extends U ? X : Y`, `T` is one member of the union that it can
+/// be. Gives a type parameter for that member, whose constraint is `T`.
+priv fn Checker.distribute_parameter(mut c: Checker, n: Node, checked: u64) -> u64 {
+    let input = c.node(n.a)
+    if input.kind != .TypeName || !input.xs.is_empty() || !c.is_k(checked, .TypeParameter) || c.whole_parameter(checked) != checked { return checked }
+    let member = c.mk(Ty { kind: .TypeParameter, name: c.ty[checked].name.clone(), sym: n.a, captures: checked })
+    c.set_bound(n.a, checked)
+    c.declare_type(input.s, .TypeParameter, n.a, member)
+    member
+}
+
+/// The type parameter whose members `t` stands for, or `t` itself.
+pub fn Checker.whole_parameter(c: Checker, t: u64) -> u64 {
+    let x = c.ty[t]
+    if x.kind == .TypeParameter && x.sym != 0 && x.captures != 0 { x.captures } else { t }
+}
+
+/// Reports an `infer` name that is declared twice with different constraints.
+priv fn Checker.check_infers(mut c: Checker, infers: Vec<u64>) {
+    for x in infers {
+        let limited = infers.filter { y => c.n[y].s == c.n[x].s && c.n[y].a != 0 }
+        if limited.len() < 2 { continue }
+        c.quiet += 1
+        let first = c.resolve(c.n[limited[0]].a)
+        let same = limited.all({ y => c.identical(first, c.resolve(c.n[y].a)) })
+        c.quiet -= 1
+        if !same { c.err(c.n[x].t + 1, 2838, "All declarations of '${c.n[x].s}' must have identical constraints.") }
+    }
+}
+
+priv fn Checker.unary_tuple(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    n.kind == .TupleType && n.xs.len() == 1 && n.a == 0 && n.b == 0
+}
+
+/// Whether two operands are the same type. Each `T[K]` that is written has its own id.
+priv fn Checker.same_operand(mut c: Checker, a: u64, b: u64) -> bool { a == b || c.is_k(a, .Indexed) && c.is_k(b, .Indexed) && c.identical(a, b) }
+
+/// Whether the conditions around `t` give it a property that it does not declare.
+pub fn Checker.implied_member(mut c: Checker, t: u64, name: str) -> bool {
+    if c.quiet > 0 || c.implied.is_empty() { return false }
+    for owner in [c.implied_operand(t), c.implied_type(t)] {
+        if c.index_member(owner, name).is_some() { return true }
+    }
+    false
+}
+
+/// Whether `t` fits `bound` given the conditions around it.
+pub fn Checker.implied_fits(mut c: Checker, t: u64, bound: u64) -> bool {
+    if c.implied.is_empty() { return false }
+    let direct = c.implied_operand(t)
+    direct != t && c.ok(direct, bound) || c.ok(c.implied_type(t), bound)
+}
+
+/// `t` with what the conditions around it say about `t` itself.
+pub fn Checker.implied_operand(mut c: Checker, t: u64) -> u64 {
+    let result = t
+    for i in 0..c.implied.len() {
+        let fact = c.implied[i]
+        if c.same_operand(fact.source, t) { result = c.constrained(result, fact.target) }
+    }
+    result
+}
+
+/// `t` with what the conditions around it say about the types that they check.
+pub fn Checker.implied_type(mut c: Checker, t: u64) -> u64 {
+    let result = t
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..c.implied.len() {
+        let fact = c.implied[i]
+        if c.same_operand(fact.source, t) { result = c.constrained(result, fact.target) }
+        else if c.is_k(fact.source, .TypeParameter) { known.insert(fact.source, c.constrained(known.lookup(fact.source) ?? fact.source, fact.target)) }
+    }
+    if known.is_empty() { result } else { c.subst(result, known, false) }
+}
+
+/// The names of type parameters that a conditional type mentions.
+priv fn Checker.conditional_site(mut c: Checker, x: u64, n: Node) {
+    if c.conditional_sites.contains(x) { return }
+    let scope = c.cur
+    while scope >= c.temporary { scope = c.sc[scope].parent }
+    let names: Vec<str> = []
+    let nodes: Vec<u64> = []
+    for i in c.n[n.a].t..c.n[n.xs[0]].e {
+        let name = c.at(i)
+        if names.contains(name) { continue }
+        let id = c.find_type(name)
+        if id == 0 || !(c.syms[id].kind is .TypeParameter | .Infer) { continue }
+        // An import holds the same kind of symbol until it is linked.
+        if c.syms[id].scope < c.temporary && !c.is_k(c.syms[id].ty, .TypeParameter) { continue }
+        names.push(name.clone())
+        nodes.push(c.syms[id].node)
+    }
+    c.conditional_sites.insert(x, ConditionalSite { scope, names, nodes })
+}
+
+/// The conditional type at `x` for a checked type that is still generic.
+priv fn Checker.defer_conditional(mut c: Checker, x: u64, n: Node, checked: u64, distributes: bool) -> u64 {
+    c.conditional_site(x, n)
+    let site = c.conditional_sites.get(x) ?? return ANY
+    let args: Vec<u64> = []
+    for name in site.names {
+        let id = c.find_type(name)
+        args.push(if id == 0 { ANY } else { c.syms[id].ty })
+    }
+    let captures = c.mk(Ty { kind: .Tuple, xs: move args })
+    let mark = c.enter_types(0)
+    c.declare_infers(n, c.infer_nodes(n))
+    c.infer_mode = 2
+    let against = c.resolve(n.b)
+    c.infer_mode = 0
+    let yes = c.resolve(n.c)
+    c.leave_types(mark)
+    let no = c.resolve(n.xs[0])
+    c.mk(Ty { kind: .Conditional, sym: x, distributes, captures, xs: [checked, against, yes, no] })
+}
+
+/// Resolves a conditional type again with other types for the names around it.
+priv fn Checker.conditional_with(mut c: Checker, x: u64, args: Vec<u64>, widened: bool) -> u64 {
+    if c.depth > 20 { c.limited += 1; return ANY }
+    let site = c.conditional_sites.get(x) ?? return ANY
+    let old = c.cur
+    let mode = std.mem.replace(mut c.infer_mode, 0)
+    c.cur = site.scope
+    c.quiet += 1
+    c.deepen()
+    let mark = c.enter_types(0)
+    for i in 0..site.names.len() { c.declare_type(site.names[i], .TypeParameter, site.nodes[i], args[i]) }
+    c.widened_check = widened
+    let r = c.resolve(x)
+    c.leave_types(mark)
+    c.depth -= 1
+    c.quiet -= 1
+    c.infer_mode = mode
+    c.cur = old
+    r
+}
+
+pub fn Checker.subst_conditional(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool) -> u64 {
+    let x = c.t(t)
+    let args: Vec<u64> = []
+    let changed = false
+    for arg in c.ty[x.captures].xs.clone() {
+        let next = c.subst(arg, m, all)
+        if next != arg { changed = true }
+        args.push(next)
+    }
+    if changed { c.conditional_with(x.sym, args, false) } else { t }
+}
+
+/// The deferred conditional type that an alias stands for, or the type that it
+/// turned out to be. Gives 0 inside the alias itself.
+pub fn Checker.conditional_form(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .ConditionalAlias) { return t }
+    let x = c.t(t)
+    c.entered.push(x.sym)
+    let level = c.syms[x.sym].open
+    if level != 0 { c.depend_on(level, x.sym); return 0 }
+    if c.depth > 20 { c.limited += 1; return 0 }
+    c.alias_part(x.sym, x.xs, c.n[c.syms[x.sym].node].a)
+}
+
+/// Whether an alias of a conditional type has to stay an alias for `args`.
+pub fn Checker.alias_waits(mut c: Checker, id: u64, args: Vec<u64>) -> bool {
+    let n = c.node(c.n[c.syms[id].node].a)
+    let checked = c.alias_part(id, args, n.a)
+    let against = c.alias_part(id, args, n.b)
+    if checked == ANY || c.is_k(checked, .Union) { return checked != ANY && !c.parts(checked).any({ part => !c.undecided(n, part, against) }) }
+    c.undecided(n, checked, against)
+}
+
+/// The names that `infer` gives in a conditional type, as they are written in
+/// its condition and as its first branch uses them.
+priv fn Checker.infer_names_of(mut c: Checker, x: u64) -> (Vec<u64>, Vec<u64>) {
+    let written: Vec<u64> = []
+    let used: Vec<u64> = []
+    for y in c.infer_nodes(c.node(x)) {
+        written.push(c.mk(Ty { kind: .TypeParameter, name: "infer ${c.n[y].s}", sym: y }))
+        used.push(c.type_key(y))
+    }
+    (written, used)
+}
+
+/// The first branch as a source, where the checked type also has the type that
+/// the condition asks for. Without `keep`, inferred names give way to their constraints.
+priv fn Checker.true_source(mut c: Checker, form: Ty, keep: bool) -> u64 {
+    let (written, used) = c.infer_names_of(form.sym)
+    let names: Map<u64, u64> = Map.new()
+    let limits: Map<u64, u64> = Map.new()
+    for i in 0..written.len() {
+        let limit = c.bounds.lookup(c.ty[used[i]].sym) ?? UNKNOWN
+        limits.insert(used[i], limit)
+        names.insert(written[i], if keep { used[i] } else { limit })
+    }
+    let yes = if keep || used.is_empty() { form.xs[2] } else { c.subst(form.xs[2], limits, false) }
+    let checked = form.xs[0]
+    let limit = if names.is_empty() { form.xs[1] } else { c.subst(form.xs[1], names, false) }
+    if c.same_operand(yes, checked) { return c.constrained(checked, limit) }
+    if !c.is_k(checked, .TypeParameter) { return yes }
+    let known: Map<u64, u64> = Map.new()
+    known.insert(checked, c.constrained(checked, limit))
+    let result = c.subst(yes, known, false)
+    // Such an intersection can have a form that is not modelled.
+    if result == ANY { yes } else { result }
+}
+
+/// Either branch of a deferred conditional type.
+priv fn Checker.branch_union(mut c: Checker, form: Ty) -> u64 {
+    let yes = c.true_source(form, false)
+    // A branch of `any` would let the whole type be anything.
+    if yes == ANY { return form.xs[3] }
+    if form.xs[3] == ANY { yes } else { c.union([yes, form.xs[3]]) }
+}
+
+/// The conditional type for the constraint of the type that it distributes
+/// over, or 0 if that says nothing.
+priv fn Checker.distributed_constraint(mut c: Checker, form: Ty, original: u64) -> u64 {
+    if !form.distributes { return 0 }
+    let checked = form.xs[0]
+    let limit = if c.is_k(checked, .TypeParameter) { c.bounds.lookup(c.ty[checked].sym) ?? 0 } else { c.apparent(checked) }
+    // A mapped constraint can refer back to the same conditional alias.
+    // Distributing over it again would only wrap it in another conditional.
+    if limit == 0 || limit == checked || limit == original { return 0 }
+    let site = c.conditional_sites.get(form.sym) ?? return 0
+    let args = c.ty[form.captures].xs.clone()
+    let name = c.n[c.n[form.sym].a].s.clone()
+    for i in 0..args.len() { if site.names[i] == name { args[i] = limit } }
+    let r = c.conditional_with(form.sym, args, true)
+    if r == NEVER { 0 } else { r }
+}
+
+/// What is known about a value of a deferred conditional type.
+pub fn Checker.conditional_constraint(mut c: Checker, t: u64) -> u64 {
+    if c.depth > 20 { c.limited += 1; return ANY }
+    c.deepen()
+    defer { c.depth -= 1 }
+    let form = c.conditional_form(t)
+    if form == 0 { return ANY }
+    if !c.is_k(form, .Conditional) { return form }
+    let x = c.t(form)
+    let limit = c.distributed_constraint(x, t)
+    if limit != 0 { limit } else { c.branch_union(x) }
+}
+
+/// Relates a deferred conditional type to `t` by its branches or its constraint.
+pub fn Checker.conditional_fits(mut c: Checker, s: u64, t: u64) -> bool {
+    c.deepen()
+    defer { c.depth -= 1 }
+    let form = c.conditional_form(s)
+    if form == 0 { return false }
+    if !c.is_k(form, .Conditional) { return c.ok(form, t) }
+    let x = c.t(form)
+    let other = if c.is_conditional(t) { c.conditional_form(t) } else { 0 }
+    if other == form { return true }
+    if c.is_k(other, .Conditional) && c.branches_relate(x, c.t(other)) { return true }
+    if c.ok(x.xs[3], t) && (c.ok(x.xs[2], t) || c.ok(c.branch_union(x), t)) { return true }
+    if c.is_conditional(t) { return false }
+    let limit = c.distributed_constraint(x, s)
+    limit != 0 && c.ok(limit, t)
+}
+
+/// Why a deferred conditional type does not fit `t`: what its constraint, or
+/// else its branches, may be.
+pub fn Checker.conditional_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str {
+    let form = c.conditional_form(s)
+    if form == 0 { return "" }
+    if !c.is_k(form, .Conditional) { return c.relation_detail(form, t, pad) }
+    let x = c.t(form)
+    let limit = if c.is_conditional(t) { 0 } else { c.distributed_constraint(x, s) }
+    let detail = c.nested_detail(if limit == 0 { c.branch_union(x) } else { limit }, t, pad)
+    let other = if c.is_conditional(t) { c.conditional_form(t) } else { 0 }
+    if !c.is_k(other, .Conditional) { return detail }
+    // The branches that were compared first explain it further.
+    let .Some((from, to)) = c.unrelated_branch(x, c.t(other)) else { return detail }
+    c.with_reason(detail, from, to, pad)
+}
+/// `detail`, and below it why `s` does not fit `t` either.
+priv fn Checker.with_reason(mut c: Checker, detail: str, s: u64, t: u64, pad: str) -> str {
+    let deeper = pad.clone()
+    for _ in 1..detail.split("\n").len() { deeper.push("  ") }
+    "$detail${c.nested_detail(s, t, deeper)}"
+}
+
+/// Why `s` does not fit `NonNullable<X>`, which is `X & {}`.
+pub fn Checker.non_nullable_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str {
+    let owner = c.ty[t].xs[0]
+    let empty = c.mk(Ty { kind: .Object })
+    let failed = if c.ok(s, owner) { empty } else { owner }
+    if !(c.ty[s].kind is .TypeParameter | .Indexed) { return c.nested_detail(s, failed, pad) }
+    let limit = c.apparent(s)
+    let detail = if limit == 0 || limit == UNKNOWN || limit == ANY || limit == s { "" } else { c.nested_detail(limit, t, pad) }
+    c.with_reason(detail, s, failed, pad)
+}
+
+/// The first branches that do not fit where two conditional types have the same condition.
+priv fn Checker.unrelated_branch(mut c: Checker, a: Ty, b: Ty) -> Option<(u64, u64)> {
+    let .Some((conditions, branches)) = c.infer_renaming(a.sym, b.sym) else { return .None }
+    if !c.identical(c.subst(a.xs[1], conditions, false), b.xs[1]) || !c.ok(a.xs[0], b.xs[0]) && !c.ok(b.xs[0], a.xs[0]) { return .None }
+    let yes = c.subst(c.true_source(a, true), branches, false)
+    if !c.ok(yes, b.xs[2]) { return .Some((yes, b.xs[2])) }
+    if !c.ok(a.xs[3], b.xs[3]) { .Some((a.xs[3], b.xs[3])) } else { .None }
+}
+
+/// The renaming of the `infer` names of one conditional type to those of
+/// another, for their conditions or for their first branches.
+priv fn Checker.infer_renaming(mut c: Checker, from: u64, to: u64) -> Option<(Map<u64, u64>, Map<u64, u64>)> {
+    let conditions: Map<u64, u64> = Map.new()
+    let branches: Map<u64, u64> = Map.new()
+    if from == to { return .Some((conditions, branches)) }
+    let (written, used) = c.infer_names_of(from)
+    let (other_written, other_used) = c.infer_names_of(to)
+    if written.len() != other_written.len() { return .None }
+    for i in 0..written.len() {
+        conditions.insert(written[i], other_written[i])
+        branches.insert(used[i], other_used[i])
+    }
+    .Some((conditions, branches))
+}
+
+/// `A extends X ? P : Q` fits `B extends X ? R : S` if `A` and `B` are related,
+/// and each branch fits the other one.
+priv fn Checker.branches_relate(mut c: Checker, a: Ty, b: Ty) -> bool {
+    let .Some((conditions, branches)) = c.infer_renaming(a.sym, b.sym) else { return false }
+    if !c.identical(c.subst(a.xs[1], conditions, false), b.xs[1]) { return false }
+    if !c.ok(a.xs[0], b.xs[0]) && !c.ok(b.xs[0], a.xs[0]) { return false }
+    (c.ok(c.subst(a.xs[2], branches, false), b.xs[2]) || c.ok(c.subst(c.true_source(a, true), branches, false), b.xs[2])) && c.ok(a.xs[3], b.xs[3])
+}
+
+/// Relates `s` to a deferred conditional type that takes it in either branch.
+pub fn Checker.fits_conditional(mut c: Checker, s: u64, t: u64) -> bool {
+    c.deepen()
+    defer { c.depth -= 1 }
+    let form = c.conditional_form(t)
+    if form == 0 { return false }
+    if !c.is_k(form, .Conditional) { return c.ok(s, form) }
+    let x = c.t(form)
+    let n = c.node(x.sym)
+    if !c.infer_nodes(n).is_empty() || x.distributes && c.mentions_checked(n) { return false }
+    if c.is_conditional(s) {
+        let other = c.conditional_form(s)
+        if c.is_k(other, .Conditional) && c.ty[other].sym == x.sym { return false }
+    }
+    // The condition can be settled while the type only waits to distribute.
+    let never_true = !c.ok(c.permissive(x.xs[0]), c.permissive(x.xs[1]))
+    if !never_true && !c.ok(s, x.xs[2]) { return false }
+    let never_false = !never_true && c.ok(c.restrictive(x.xs[0]), c.restrictive(x.xs[1]))
+    never_false || c.ok(s, x.xs[3])
+}
+
+/// The type of a reference where a type of `want` is asked for. Its constraints
+/// stand for a generic type that has several, unless the context is generic too.
+pub fn Checker.reference_type(mut c: Checker, x: u64, t: u64, want: u64) -> u64 {
+    if want == 0 || want == ANY || c.inferring || c.fixed[t] || !c.parts(t).any({ part => c.limited_reference(part) }) || c.generic(want) { return t }
+    // What a test already ruled out must not come back with the constraint.
+    let path = c.key(x)
+    if !path.is_empty() && c.narrowed(path).is_some() { return t }
+    let results: Vec<u64> = []
+    let several = false
+    for part in c.parts(t) {
+        let limit = if c.is_conditional(part) { c.conditional_constraint(part) } else if c.limited_reference(part) { c.apparent(part) } else { part }
+        if part != limit && (c.is_k(limit, .Union) || limit == BOOL || limit == NULL || limit == UNDEF) { several = true }
+        results.push(if limit == ANY || limit == 0 { part } else { limit })
+    }
+    if several { c.union(results) } else { t }
+}
+priv fn Checker.limited_reference(c: Checker, t: u64) -> bool { c.ty[t].kind is .Conditional | .ConditionalAlias | .Indexed | .TypeParameter }
+
+/// Whether a branch of a conditional type names the type that it distributes over.
+priv fn Checker.mentions_checked(c: Checker, n: Node) -> bool {
+    let name = c.n[n.a].s.clone()
+    for i in c.n[n.c].t..c.n[n.xs[0]].e { if c.at(i) == name { return true } }
+    false
+}
+
+/// Whether two deferred conditional types are the same type.
+pub fn Checker.same_conditional(mut c: Checker, a: Ty, b: Ty, mut path: Vec<Relation>) -> bool {
+    if a.distributes != b.distributes { return false }
+    let .Some((conditions, branches)) = c.infer_renaming(a.sym, b.sym) else { return false }
+    c.same_type(a.xs[0], b.xs[0], mut path) && c.same_type(c.subst(a.xs[1], conditions, false), b.xs[1], mut path) &&
+        c.same_type(c.subst(a.xs[2], branches, false), b.xs[2], mut path) && c.same_type(a.xs[3], b.xs[3], mut path)
+}

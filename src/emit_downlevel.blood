@@ -1,0 +1,728 @@
+/// Rewrites operators that are newer than the target, ported from upstream's `internal/transformers/estransforms`.
+/// It runs on the erased tree, before the module transform. Upstream runs one transform per syntax over the whole
+/// file, and so does this: the order decides which temporary variables a function declares first.
+namespace tsbl.emit
+
+/// A `var` statement that only declares temporary variables. Later ones go in front of it.
+const HOISTED: u32 = 65536
+/// A literal from the source that prints its `text` instead.
+const RESPELLED: u32 = 131072
+/// A made node for a parsed one of the same kind, whose tokens keep the comments in front of them.
+const STANDS_IN: u32 = 262144
+/// A statement that does the work of a parameter. The variables and work of later passes go in front of it.
+const PROLOGUE: u32 = 1048576
+
+@derive(Copy, Eq)
+enum Stage { Metadata, Legacy, Using, Decorators, Fields, Assign, Nullish, Chain, Catch, Templates, Spread, Generators, Async, Power }
+
+/// The first target that has the syntax.
+fn Stage.since(s: Stage) -> u64 {
+    match s { .Metadata | .Legacy | .Using | .Decorators | .Fields => 9999, .Assign => 2021, .Nullish | .Chain => 2020, .Catch => 2019, .Templates | .Spread | .Generators => 2018, .Async => 2017, .Power => 2016 }
+}
+fn Stage.handles(s: Stage, n: Node) -> bool {
+    match s {
+        .Using => n.kind == .VarDeclList && n.op is .KwUsing | .KwAwait,
+        .Metadata | .Legacy | .Decorators => n.kind == .Decorator,
+        .Fields => n.kind is .Property | .StaticBlock | .PrivateIdentifier,
+        .Assign => n.kind == .Binary && n.op is .BarBarEq | .AmpAmpEq | .QQEq,
+        .Nullish => n.kind == .Binary && n.op == .QQ,
+        .Chain => n.flags & OPTIONAL_CHAIN != 0,
+        .Catch => n.kind == .CatchClause && n.a == 0,
+        .Templates => n.kind == .TaggedTemplate,
+        .Spread => n.kind is .SpreadAssign | .BindingElement,
+        .Generators => (n.kind == .ForOf && n.d != 0) || (n.kind is .FunctionDecl | .FunctionExpr | .Method && n.b != 0 && n.mods != 0),
+        .Async => n.kind is .KwAsync | .Await,
+        .Power => n.kind == .Binary && n.op is .StarStar | .StarStarEq,
+    }
+}
+
+/// One pass over the file. `vars` and `start` belong to the function being visited.
+struct Down {
+    stage: Stage = .Assign
+    /// Temporary variables to declare.
+    vars: Vec<u32> = []
+    templates: Vec<str> = []
+    /// Statements that replace default values and patterns of the parameters.
+    start: Vec<u32> = []
+    /// How many temporary variables the file has. Their text is a placeholder until `Tx.name_temps`, because
+    /// upstream names them in the order it prints them.
+    made: u64 = 0
+    fields: Fields
+    spread: Spread = Spread {}
+    decorators: Decorators
+    legacy: Legacy
+}
+
+/// An expression, and the `this` for calling it if that was asked for and it's a member access.
+@derive(Copy)
+struct Callee { node: u32, this: u32 = 0 }
+
+fn is_placeholder(n: Node) -> bool { n.kind is .Identifier | .PrivateIdentifier && n.text.starts_with("\u{1}") }
+
+/// Rewrites what `x.target` lacks. Says whether `Tx.name_temps` has to follow.
+fn Tx.downlevel(mut x: Tx, l: u32) -> bool {
+    if x.target < 2021 { x.join_digits() }
+    let s = Down { fields: Fields.new(), decorators: Decorators { declared: Set.new() }, legacy: Legacy { aliases: Map.new(), names: Map.new() } }
+    if !x.metadata.is_empty() {
+        s.stage = .Metadata
+        x.rewrite_metadata(mut s, l)
+    }
+    if x.legacy_decorators && x.uses(.Legacy) {
+        s.stage = .Legacy
+        x.rewrite_legacy(mut s, l)
+    }
+    if x.target < Stage.Using.since() && x.uses(.Using) {
+        s.stage = .Using
+        x.rewrite_using(mut s, l)
+    }
+    if x.lowers_fields() && !x.legacy_decorators && x.uses(.Decorators) {
+        s.stage = .Decorators
+        x.rewrite_decorators(mut s, l)
+    }
+    if x.lowers_fields() && x.uses(.Fields) {
+        s.stage = .Fields
+        x.rewrite_fields(mut s, l)
+    }
+    for stage in [Stage.Assign, .Nullish, .Chain, .Catch, .Templates, .Spread, .Generators, .Async, .Power] {
+        if x.target >= stage.since() || !x.uses(stage) { continue }
+        s.stage = stage
+        match stage {
+            .Templates => {
+                x.down_list(mut s, 0, l)
+                if !s.templates.is_empty() {
+                    let statements = x.t.items(l).to_vec()
+                    statements.push(x.temp_vars(s.templates))
+                    x.set_items(l, move statements)
+                }
+            }
+            .Spread => x.rewrite_spread(mut s, l),
+            .Generators => x.rewrite_generators(mut s, l),
+            .Async => x.rewrite_async(mut s, l),
+            _ => { x.down_list(mut s, 0, l); x.declare_temps(mut s, l) }
+        }
+    }
+    s.made > 0
+}
+fn Tx.uses(x: Tx, stage: Stage) -> bool {
+    for n in x.t.nodes { if stage.handles(n) { return true } }
+    false
+}
+/// Numbers with separators print their value. One with a misplaced separator does so for any target.
+fn Tx.join_digits(mut x: Tx) {
+    for i in 1..x.t.nodes.len() {
+        let n = i.to_u32()
+        if x.t.kind(n) != .Number || x.t.at(n).pos < 0 || x.t.has(n, GENERATED | FRESH) { continue }
+        let s = source_of(x.t, n)
+        if !s.contains("_") || has_bad_separator(s) { continue }
+        x.t.nodes[i].text = tsbl.numeric.show_number(tsbl.numeric.read_number(s))
+        x.t.flag(n, RESPELLED)
+    }
+}
+
+// Building nodes
+
+/// A made node in the place of `like`.
+fn Tx.placed(mut x: Tx, move n: Node, like: u32) -> u32 {
+    if x.t.has(like, GENERATED) || x.t.at(like).pos < 0 { return x.make(move n, like) }
+    n.pos = x.t.at(like).pos
+    n.end = x.t.at(like).end
+    n.flags = n.flags | FRESH | UPDATED
+    x.t.add(move n)
+}
+fn Tx.placeholder(mut x: Tx, mut s: Down) -> u32 {
+    s.made += 1
+    x.ident("\u{1}${s.made}")
+}
+fn Tx.new_temp(mut x: Tx, mut s: Down) -> u32 {
+    let id = x.placeholder(mut s)
+    s.vars.push(id)
+    id
+}
+fn Tx.nothing(mut x: Tx) -> u32 {
+    let zero = x.constant(number(0.0))
+    x.make(Node { kind: .Void, a: zero }, 0)
+}
+fn Tx.choose(mut x: Tx, a: u32, c: u32, e: u32) -> Node {
+    let b = x.make(Node { kind: .Question }, 0)
+    let d = x.make(Node { kind: .Colon }, 0)
+    Node { kind: .Conditional, a, b, c, d, e }
+}
+/// `first !== null && again !== void 0`, or `first === null || again === void 0` if `missing`.
+fn Tx.null_check(mut x: Tx, first: u32, again: u32, missing: bool) -> u32 {
+    let op: K = if missing { .EqEqEq } else { .NotEqEq }
+    let null = x.make(Node { kind: .KwNull }, 0)
+    let left = x.binary(first, op, null, 0)
+    let nothing = x.nothing()
+    let right = x.binary(again, op, nothing, 0)
+    x.binary(left, if missing { .BarBar } else { .AmpAmp }, right, 0)
+}
+/// Whether `n` can be written twice. An inlined constant is still a property access to upstream here.
+fn Tx.is_copiable(x: Tx, n: u32) -> bool {
+    let kind = x.t.kind(n)
+    (kind is .String | .NoSubst | .Number | .Identifier || kind.is_keyword()) && x.t.at(n).note.is_empty()
+}
+fn Tx.skip_parens(x: Tx, n: u32) -> u32 {
+    let e = n
+    while x.t.kind(e) == .Paren { e = x.t.at(e).a }
+    e
+}
+/// Skips assertions that were erased.
+fn Tx.skip_erased(x: Tx, n: u32) -> u32 {
+    let e = n
+    while x.t.kind(e) == .PartiallyEmitted { e = x.t.at(e).a }
+    e
+}
+fn Tx.skip_outer(x: Tx, n: u32) -> u32 {
+    let e = n
+    while x.t.kind(e) is .Paren | .PartiallyEmitted { e = x.t.at(e).a }
+    e
+}
+
+// Visiting
+
+fn Tx.down_list(mut x: Tx, mut s: Down, n: u32, l: u32) {
+    if s.stage is .Legacy | .Decorators | .Fields { x.field_list(mut s, n, l); return }
+    for i in 0..x.t.count(l) {
+        let old = x.t.items(l)[i]
+        let new = x.down(mut s, old)
+        if new != old { x.keep_last(l); x.t.lists[l.to_u64()].nodes[i] = new }
+        if n != 0 { x.note(n, old, new) }
+    }
+}
+fn Tx.down_a(mut x: Tx, mut s: Down, n: u32) {
+    let old = x.t.at(n).a
+    let new = x.down(mut s, old)
+    x.t.nodes[n.to_u64()].a = new
+    x.note(n, old, new)
+}
+fn Tx.down_c(mut x: Tx, mut s: Down, n: u32) {
+    let old = x.t.at(n).c
+    let new = x.down(mut s, old)
+    x.t.nodes[n.to_u64()].c = new
+    x.note(n, old, new)
+}
+/// Visits the parts of `n` in the order of the source.
+fn Tx.down_children(mut x: Tx, mut s: Down, n: u32) {
+    let i = n.to_u64()
+    let (b, d, e) = (x.t.at(n).b, x.t.at(n).d, x.t.at(n).e)
+    let (mods, params, list) = (x.t.at(n).mods, x.t.at(n).params, x.t.at(n).list)
+    // The property name in a pattern comes before the variable.
+    let named = x.t.kind(n) == .BindingElement
+    if mods != 0 { x.down_list(mut s, n, mods) }
+    if named { let r = x.down(mut s, d); x.t.nodes[i].d = r; x.note(n, d, r) }
+    x.down_a(mut s, n)
+    if params != 0 { x.down_list(mut s, n, params) }
+    if b != 0 { let r = x.down(mut s, b); x.t.nodes[i].b = r; x.note(n, b, r) }
+    x.down_c(mut s, n)
+    if d != 0 && !named { let r = x.down(mut s, d); x.t.nodes[i].d = r; x.note(n, d, r) }
+    if e != 0 { let r = x.down(mut s, e); x.t.nodes[i].e = r; x.note(n, e, r) }
+    if list != 0 { x.down_list(mut s, n, list) }
+}
+fn Tx.down(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    if s.stage == .Metadata { x.declare_metadata(mut s, n); return n }
+    if s.stage == .Legacy { return x.legacy(mut s, n) }
+    if s.stage == .Decorators { return x.undecorate(mut s, n) }
+    if s.stage == .Fields { return x.field(mut s, n) }
+    if s.stage == .Spread { return x.spread(mut s, n, false) }
+    match x.t.kind(n) {
+        .NotEmitted => return n,
+        .FunctionDecl | .FunctionExpr | .ArrowFn | .Method | .Constructor | .GetAccessor | .SetAccessor | .StaticBlock => { x.down_function(mut s, n); return n }
+        .Property => { x.down_property(mut s, n); return n }
+        _ => {}
+    }
+    if s.stage == .Chain {
+        match x.t.kind(n) {
+            .Call => return x.down_call(mut s, n, .Value).node,
+            .PropAccess | .ElemAccess => if x.t.has(n, OPTIONAL_CHAIN) { return x.down_chain(mut s, n, .Value).node },
+            .Delete => if x.t.has(x.skip_parens(x.t.at(n).a), OPTIONAL_CHAIN) { return x.down_plain(mut s, x.t.at(n).a, .Delete).node },
+            _ => {}
+        }
+    } else if s.stage.handles(x.t.at(n)) {
+        match s.stage {
+            .Assign => return x.down_assign(mut s, n),
+            .Nullish => return x.down_nullish(mut s, n),
+            .Templates => { x.down_children(mut s, n); return x.lower_template(mut s, n) }
+            .Power => return x.down_power(mut s, n),
+            _ => {
+                x.down_children(mut s, n)
+                let id = x.placeholder(mut s)
+                let a = x.make(Node { kind: .VarDecl, a: id }, 0)
+                return x.make(Node { kind: .CatchClause, a, b: x.t.at(n).b }, 0)
+            }
+        }
+    }
+    x.down_children(mut s, n)
+    n
+}
+
+/// Visits a function, whose temporary variables are its own.
+fn Tx.down_function(mut x: Tx, mut s: Down, n: u32) {
+    if x.t.at(n).mods != 0 { x.down_list(mut s, n, x.t.at(n).mods) }
+    // A computed name runs outside of the method.
+    x.down_a(mut s, n)
+    x.down_body(mut s, n)
+}
+/// Visits the parameters and the body of a function.
+fn Tx.down_body(mut x: Tx, mut s: Down, n: u32) {
+    let vars = std.mem.replace(mut s.vars, [])
+    let start = std.mem.replace(mut s.start, [])
+    let params = x.t.at(n).params
+    if params != 0 { x.down_list(mut s, n, params) }
+    // Default values run in a scope of their own, which can't see the variables of the body.
+    if !s.vars.is_empty() {
+        for q in x.t.items(params).to_vec() {
+            if x.t.at(q).b != 0 { continue }
+            let name = if x.t.kind(x.t.at(q).a) is .ObjectPattern | .ArrayPattern { x.placeholder(mut s) } else { 0 }
+            x.move_default(q, name, mut s.start)
+        }
+        x.t.flag(n, UPDATED)
+    }
+    x.down_c(mut s, n)
+    x.flush_lets(mut s)
+    x.finish_body(mut s, n)
+    s.vars = move vars
+    s.start = move start
+}
+/// Adds the declarations that the body of `n` needs, which turns an expression into a block.
+fn Tx.finish_body(mut x: Tx, mut s: Down, n: u32) {
+    let c = x.t.at(n).c
+    if c == 0 || (s.vars.is_empty() && s.start.is_empty()) { return }
+    let block = c
+    if x.t.kind(c) != .Block {
+        x.t.flag(c, NO_LEADING | NO_TRAILING)
+        let back = x.placed(Node { kind: .Return, a: c }, c)
+        let list = x.t.add_list(List { pos: x.t.at(back).pos, end: x.t.at(back).end, nodes: [back] })
+        block = x.placed(Node { kind: .Block, list }, c)
+        x.t.nodes[n.to_u64()].c = block
+    }
+    x.declare_temps(mut s, x.t.at(block).list)
+    x.t.flag(block, UPDATED)
+    x.t.flag(n, UPDATED)
+}
+/// Puts the collected declarations behind the directives of a statement list.
+fn Tx.declare_temps(mut x: Tx, mut s: Down, l: u32) {
+    let vars = std.mem.replace(mut s.vars, [])
+    let start = std.mem.replace(mut s.start, [])
+    if vars.is_empty() && start.is_empty() { return }
+    let old = x.t.items(l).to_vec()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < old.len() && x.is_directive(old[i]) { out.push(old[i]); i += 1 }
+    if !vars.is_empty() { out.push(x.temps_stmt(vars)) }
+    while i < old.len() && x.t.has(old[i], HOISTED) { out.push(old[i]); i += 1 }
+    for n in start { x.t.flag(n, PROLOGUE); out.push(n) }
+    for k in i..old.len() { out.push(old[k]) }
+    x.set_items(l, move out)
+}
+/// `var _a, _b;`
+fn Tx.temps_stmt(mut x: Tx, vars: Vec<u32>) -> u32 {
+    let decls: Vec<u32> = []
+    for a in vars {
+        let v = x.make(Node { kind: .VarDecl, a }, 0)
+        // A variable from the source that moved up keeps its comments only.
+        if x.t.at(a).pos >= 0 { x.out.places.insert(v, Span { pos: -1, end: -1, quiet: true }) }
+        decls.push(v)
+    }
+    let v = x.var_stmt(move decls, .KwVar, 0)
+    x.t.flag(v, HOISTED)
+    v
+}
+/// Visits a class field. Its value runs once per object, so it can't share the variables of the code around the
+/// class: they move into an arrow function. Upstream has no fields left here, because older targets lack them.
+fn Tx.down_property(mut x: Tx, mut s: Down, n: u32) {
+    if x.t.at(n).mods != 0 { x.down_list(mut s, n, x.t.at(n).mods) }
+    x.down_a(mut s, n)
+    let vars = std.mem.replace(mut s.vars, [])
+    x.down_c(mut s, n)
+    if !s.vars.is_empty() {
+        let params = x.make_list([])
+        let b = x.make(Node { kind: .Arrow }, 0)
+        let f = x.make(Node { kind: .ArrowFn, params, b, c: x.t.at(n).c }, 0)
+        x.finish_body(mut s, f)
+        let paren = x.make(Node { kind: .Paren, a: f }, 0)
+        let call = x.call(paren, [])
+        x.t.nodes[n.to_u64()].c = call
+        x.t.flag(n, UPDATED)
+    }
+    s.vars = move vars
+}
+
+// Operators
+
+/// `a ||= b` becomes `a || (a = b)`.
+fn Tx.down_assign(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    let op: K = match x.t.at(n).op { .BarBarEq => .BarBar, .AmpAmpEq => .AmpAmp, _ => .QQ }
+    x.down_a(mut s, n)
+    x.down_c(mut s, n)
+    let left = x.skip_outer(x.t.at(n).a)
+    let right = x.skip_parens(x.t.at(n).c)
+    let target = left
+    let kind = x.t.kind(left)
+    if kind is .PropAccess | .ElemAccess {
+        let (first, again) = x.held(mut s, x.t.at(left).a)
+        // The name of a property is no expression to hold.
+        let (key, same_key) = if kind == .ElemAccess { x.held(mut s, x.t.at(left).c) } else { (x.t.at(left).c, x.t.at(left).c) }
+        target = x.make(Node { kind, a: again, c: same_key }, 0)
+        left = x.make(Node { kind, a: first, c: key }, 0)
+    }
+    let assign = x.binary(target, .Eq, right, 0)
+    let paren = x.make(Node { kind: .Paren, a: assign }, 0)
+    x.binary(left, op, paren, 0)
+}
+/// What to write for `n` the first time, which can assign it to a variable, and after that.
+fn Tx.held(mut x: Tx, mut s: Down, n: u32) -> (u32, u32) {
+    if x.is_copiable(n) { return (n, n) }
+    let id = x.new_temp(mut s)
+    (x.binary(id, .Eq, n, 0), id)
+}
+/// `a ?? b` becomes `a !== null && a !== void 0 ? a : b`.
+fn Tx.down_nullish(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    x.down_a(mut s, n)
+    let (first, again) = x.held(mut s, x.t.at(n).a)
+    let check = x.null_check(first, again, false)
+    x.down_c(mut s, n)
+    let r = x.choose(check, again, x.t.at(n).c)
+    x.make(move r, 0)
+}
+/// `a ** b` becomes `Math.pow(a, b)`, and `a[b] **= c` becomes `(_a = a)[_b = b] = Math.pow(_a[_b], c)`.
+fn Tx.down_power(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    x.down_a(mut s, n)
+    x.down_c(mut s, n)
+    let right = x.t.at(n).c
+    if x.t.at(n).op == .StarStar { return x.power(x.t.at(n).a, right, n) }
+    let left = x.skip_outer(x.t.at(n).a)
+    let target = left
+    let value = left
+    let kind = x.t.kind(left)
+    if kind is .PropAccess | .ElemAccess {
+        let a = x.t.at(left).a
+        let c = x.t.at(left).c
+        let object = a
+        let key = c
+        if x.t.kind(a) != .KwSuper { object = x.new_temp(mut s); a = x.assign_at(object, a) }
+        if kind == .ElemAccess { key = x.new_temp(mut s); c = x.assign_at(key, c) }
+        target = if kind == .PropAccess { x.placed(Node { kind, a, c }, left) } else { x.make(Node { kind, a, c }, 0) }
+        value = x.placed(Node { kind, a: object, c: key }, left)
+    }
+    let result = x.power(value, right, n)
+    let b = x.make(Node { kind: .Eq }, 0)
+    x.placed(Node { kind: .Binary, op: .Eq, a: target, b, c: result }, n)
+}
+/// `id = value` in the place of `value`.
+fn Tx.assign_at(mut x: Tx, id: u32, value: u32) -> u32 {
+    let b = x.make(Node { kind: .Eq }, 0)
+    x.placed(Node { kind: .Binary, op: .Eq, a: id, b, c: value }, value)
+}
+fn Tx.power(mut x: Tx, a: u32, c: u32, like: u32) -> u32 {
+    let math = x.ident("Math")
+    let f = x.access(math, "pow", 0)
+    let list = x.make_list([a, c])
+    x.placed(Node { kind: .Call, a: f, list }, like)
+}
+
+// Optional chains
+
+/// What the code around a chain needs: its value, also the `this` of a member access, or to delete it.
+@derive(Copy, std.Eq)
+enum Want { Value, This, Delete }
+
+/// Visits what a chain, a call or `delete` starts with.
+fn Tx.down_plain(mut x: Tx, mut s: Down, n: u32, want: Want) -> Callee {
+    match x.t.kind(n) {
+        .Paren => {
+            let old = x.t.at(n).a
+            let inner = x.down_plain(mut s, old, want)
+            x.t.nodes[n.to_u64()].a = inner.node
+            x.note(n, old, inner.node)
+            Callee { node: n, this: inner.this }
+        }
+        .PropAccess | .ElemAccess => {
+            if x.t.has(n, OPTIONAL_CHAIN) { return x.down_chain(mut s, n, want) }
+            x.down_a(mut s, n)
+            let this: u32 = 0
+            if want == .This {
+                let (first, again) = x.held(mut s, x.t.at(n).a)
+                x.note(n, x.t.at(n).a, first)
+                x.t.nodes[n.to_u64()].a = first
+                this = again
+            }
+            x.down_c(mut s, n)
+            Callee { node: n, this }
+        }
+        .Call => x.down_call(mut s, n, want),
+        _ => Callee { node: x.down(mut s, n) },
+    }
+}
+fn Tx.down_call(mut x: Tx, mut s: Down, n: u32, want: Want) -> Callee {
+    if x.t.has(n, OPTIONAL_CHAIN) { return x.down_chain(mut s, n, want) }
+    let a = x.t.at(n).a
+    if x.t.kind(a) != .Paren || !x.t.has(x.skip_parens(a), OPTIONAL_CHAIN) {
+        x.down_children(mut s, n)
+        return Callee { node: n }
+    }
+    // `(a?.b)()` calls with `a` as `this`.
+    let callee = x.down_plain(mut s, a, .This)
+    x.down_list(mut s, n, x.t.at(n).list)
+    x.t.nodes[n.to_u64()].a = callee.node
+    x.note(n, a, callee.node)
+    if callee.this == 0 { return Callee { node: n } }
+    let call = x.call_with(callee.node, callee.this, x.t.at(n).list)
+    Callee { node: x.placed(call, n) }
+}
+/// `f.call(this, ...)` with the arguments in `list`.
+fn Tx.call_with(mut x: Tx, f: u32, this: u32, list: u32) -> Node {
+    let args: Vec<u32> = [this]
+    for n in x.t.items(list) { args.push(n) }
+    let a = x.access(f, "call", 0)
+    let all = x.make_list(move args)
+    Node { kind: .Call, a, list: all }
+}
+/// `a?.b.c` becomes `a === null || a === void 0 ? void 0 : a.b.c`. `n` is the end of the chain.
+fn Tx.down_chain(mut x: Tx, mut s: Down, n: u32, want: Want) -> Callee {
+    // From the last link to the one with the `?.`.
+    let links: Vec<u32> = [n]
+    let link = n
+    while x.t.kind(link) != .TaggedTemplate && x.t.at(link).b == 0 {
+        link = x.skip_erased(x.t.at(link).a)
+        links.push(link)
+    }
+    let from = x.t.at(link).a
+    let left = x.down_plain(mut s, x.skip_erased(from), if x.t.kind(link) == .Call { .This } else { .Value })
+    let first = x.restore(from, left.node, false)
+    let value = left.node
+    if !x.is_copiable(value) {
+        value = x.new_temp(mut s)
+        first = x.binary(value, .Eq, first, 0)
+    }
+    let r = value
+    let this: u32 = 0
+    for i in 0..links.len() {
+        let part = links[links.len() - 1 - i]
+        let kind = x.t.kind(part)
+        if kind is .PropAccess | .ElemAccess {
+            if part == n && want == .This {
+                let (held, again) = x.held(mut s, r)
+                r = held
+                this = again
+            }
+            let c = x.down(mut s, x.t.at(part).c)
+            r = x.make(Node { kind, a: r, c }, 0)
+        } else if kind == .Call {
+            let list = x.t.at(part).list
+            let receiver = if i == 0 { x.receiver(left.this) } else { 0 }
+            x.down_list(mut s, part, list)
+            let call = if receiver != 0 { x.call_with(r, receiver, list) } else { Node { kind, a: r, list } }
+            r = x.make(move call, 0)
+        }
+        if !x.t.has(part, GENERATED | FRESH) { x.t.flag(r, STANDS_IN) }
+    }
+    let check = x.null_check(first, value, true)
+    let short = if want == .Delete { x.make(Node { kind: .KwTrue }, 0) } else { x.nothing() }
+    if want == .Delete { r = x.make(Node { kind: .Delete, a: r }, 0) }
+    let whole = x.choose(check, short, r)
+    let made = x.placed(move whole, n)
+    x.t.flag(made, x.t.at(n).flags & (NO_LEADING | NO_TRAILING))
+    Callee { node: made, this }
+}
+/// The `this` argument for a call on `this`, without comments.
+fn Tx.receiver(mut x: Tx, this: u32) -> u32 {
+    if this == 0 || is_placeholder(x.t.at(this)) { return this }
+    if x.t.kind(this) == .KwSuper { return x.make(Node { kind: .KwThis }, 0) }
+    let r = x.t.add(x.t.nodes[this.to_u64()].clone())
+    x.t.flag(r, NO_LEADING | NO_TRAILING)
+    if x.refs.lookup(this) is .Some(symbol) { x.refs.insert(r, symbol) }
+    r
+}
+/// Puts the erased assertions around `from` back around `inner`, and parentheses inside of them.
+fn Tx.restore(mut x: Tx, from: u32, inner: u32, nested: bool) -> u32 {
+    let kind = x.t.kind(from)
+    if kind != .PartiallyEmitted && !(nested && kind == .Paren) { return inner }
+    let r = x.t.nodes[from.to_u64()].clone()
+    r.a = x.restore(r.a, inner, true)
+    x.t.add(move r)
+}
+
+// Names
+
+/// Names the temporary variables like upstream: in the order they are printed, starting over in every function,
+/// class and object literal.
+fn Tx.name_temps(mut x: Tx, l: u32) {
+    x.load_names()
+    // The module transform has already named its own.
+    let mixed = false
+    for n in x.t.nodes { if is_named_temp(n) { mixed = true } }
+    let w = Naming { names: Map.new(), scopes: [NameScope.new()], mixed, global: Set.new() }
+    if mixed { for n in x.t.items(l) { x.collect_temps(n, mut w.scopes[0].taken) } }
+    for n in x.t.items(l).to_vec() { x.name_early(mut w, n) }
+    for n in x.t.items(l).to_vec() { x.name_in(mut w, n) }
+}
+struct Naming {
+    names: Map<str, str>
+    scopes: Vec<NameScope>
+    mixed: bool
+    /// Names that nothing else in the file can have.
+    global: Set<str>
+}
+struct NameScope {
+    count: u64 = 0
+    /// The counts of names with something around them, by that.
+    counts: Map<str, u64>
+    taken: Set<str>
+    /// Names that the scopes inside can't have.
+    reserved: Set<str>
+}
+fn is_named_temp(n: Node) -> bool { n.kind == .Identifier && n.flags & GENERATED != 0 && n.text.len() > 1 && n.text.byte(0) == '_' }
+fn Tx.collect_temps(x: Tx, n: u32, mut out: Set<str>) {
+    if n == 0 { return }
+    let node = x.t.at(n)
+    if is_named_temp(node) { out.insert(node.text.clone()) }
+    for part in [node.a, node.b, node.c, node.d, node.e] { x.collect_temps(part, mut out) }
+    for l in [node.mods, node.params, node.list] { for item in x.t.items(l) { x.collect_temps(item, mut out) } }
+}
+fn Tx.open_names(x: Tx, mut w: Naming, params: u32, rest: u32) {
+    let own = NameScope.new()
+    if w.mixed {
+        for item in x.t.items(params) { x.collect_temps(item, mut own.taken) }
+        x.collect_temps(rest, mut own.taken)
+    }
+    w.scopes.push(move own)
+}
+/// Names what the statement `n` declares, which upstream does before it prints the statements around it.
+fn Tx.name_early(mut x: Tx, mut w: Naming, n: u32) {
+    if n == 0 { return }
+    let (kind, a, b, c, d, list) = (x.t.kind(n), x.t.at(n).a, x.t.at(n).b, x.t.at(n).c, x.t.at(n).d, x.t.at(n).list)
+    match kind {
+        .Block | .CaseBlock | .CaseClause | .DefaultClause | .VarDeclList | .ObjectPattern | .ArrayPattern => for item in x.t.items(list).to_vec() { x.name_early(mut w, item) },
+        .VariableStmt | .Do => x.name_early(mut w, a),
+        .Labeled | .With | .While => x.name_early(mut w, b),
+        .If => { x.name_early(mut w, b); x.name_early(mut w, c) }
+        .For => { x.name_early(mut w, a); x.name_early(mut w, d) }
+        .ForIn | .ForOf => { x.name_early(mut w, a); x.name_early(mut w, c) }
+        .Switch => x.name_early(mut w, b),
+        .Try => { x.name_early(mut w, a); x.name_early(mut w, b); x.name_early(mut w, c) }
+        .CatchClause => { x.name_early(mut w, a); x.name_early(mut w, b) }
+        .VarDecl | .Param | .BindingElement | .ClassDecl | .FunctionDecl =>
+            if x.t.kind(a) is .ObjectPattern | .ArrayPattern { x.name_early(mut w, a) } else { x.name_one(mut w, a) },
+        _ => {}
+    }
+}
+/// Names `n` if it's a placeholder.
+fn Tx.name_one(mut x: Tx, mut w: Naming, n: u32) {
+    if n == 0 || !is_placeholder(x.t.at(n)) { return }
+    let key = x.t.at(n).text.clone()
+    let name = x.name_for(mut w, key)
+    x.t.nodes[n.to_u64()].text = name
+}
+fn Tx.name_for(mut x: Tx, mut w: Naming, key: str) -> str {
+    let known = w.names.lookup(key) ?? ""
+    if !known.is_empty() { return known }
+    let name = x.free_name_for(mut w, key)
+    w.names.insert(key.clone(), name.clone())
+    name
+}
+fn Tx.name_items(mut x: Tx, mut w: Naming, l: u32) { if l != 0 { for item in x.t.items(l).to_vec() { x.name_in(mut w, item) } } }
+fn Tx.name_in(mut x: Tx, mut w: Naming, n: u32) {
+    if n == 0 { return }
+    let kind = x.t.kind(n)
+    if kind == .NotEmitted { return }
+    if is_placeholder(x.t.at(n)) { x.name_one(mut w, n); return }
+    let (a, b, c, d, e) = (x.t.at(n).a, x.t.at(n).b, x.t.at(n).c, x.t.at(n).d, x.t.at(n).e)
+    let (mods, params, list) = (x.t.at(n).mods, x.t.at(n).params, x.t.at(n).list)
+    x.name_items(mut w, mods)
+    let named = kind == .BindingElement
+    if named { x.name_in(mut w, d) }
+    if kind == .Block { x.name_early(mut w, n) }
+    x.name_in(mut w, a)
+    if kind is .FunctionDecl | .FunctionExpr | .ArrowFn | .Method | .Constructor | .GetAccessor | .SetAccessor | .StaticBlock {
+        let opens = !x.t.has(n, REUSES_NAMES)
+        if opens { x.open_names(mut w, params, c) }
+        x.name_items(mut w, params)
+        x.name_in(mut w, c)
+        if opens { w.close() }
+        return
+    }
+    x.name_items(mut w, params)
+    if kind is .ClassDecl | .ClassExpr | .ObjectLit {
+        x.open_names(mut w, list, 0)
+        for m in x.t.items(list).to_vec() {
+            if x.t.kind(m) is .PropAssign | .ShorthandAssign | .Property | .Method | .GetAccessor | .SetAccessor { x.name_one(mut w, x.t.at(m).a) }
+        }
+        x.name_items(mut w, list)
+        w.close()
+        return
+    }
+    x.name_in(mut w, b)
+    x.name_in(mut w, c)
+    if !named { x.name_in(mut w, d) }
+    x.name_in(mut w, e)
+    x.name_items(mut w, list)
+}
+fn Naming.close(mut w: Naming) { let _ = w.scopes.pop() ?? NameScope.new() }
+fn NameScope.new() -> NameScope { NameScope { taken: Set.new(), reserved: Set.new(), counts: Map.new() } }
+fn Naming.is_reserved(w: Naming, name: str) -> bool {
+    if w.global.contains(name) { return true }
+    for s in w.scopes { if s.reserved.contains(name) { return true } }
+    w.scopes[w.scopes.len() - 1].taken.contains(name)
+}
+/// The name for the placeholder `key`: see `mint` and the functions behind it, and `mint_numbered`.
+fn Tx.free_name_for(mut x: Tx, mut w: Naming, key: str) -> str {
+    let parts = key.split("\u{2}")
+    let mode = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let last = w.scopes.len() - 1
+    if mode == "g" { return x.global_name(mut w, parts[2], parts[3]) }
+    if mode is "u" | "d" {
+        let (base, suffix) = (parts[2].clone(), parts[3].clone())
+        if mode == "d" {
+            let start = parts[0].len() + base.len() + 4
+            let of = x.name_for(mut w, key[start..].clone())
+            base = "$base${of[1..]}"
+            suffix = ""
+        }
+        let name = "$base$suffix"
+        let i: u64 = 0
+        while x.names.contains(name) || w.is_reserved(name) {
+            i += 1
+            name = if base.ends_with("_") { "$base$i$suffix" } else { "${base}_$i$suffix" }
+        }
+        w.scopes[last].reserved.insert(name.clone())
+        return name
+    }
+    if mode is "n" | "s" {
+        let base = key[parts[0].len() + 3..].clone()
+        if base.starts_with("\u{1}") { base = x.name_for(mut w, base) }
+        if base.starts_with("#") { base = base[1..].clone() }
+        if !base.ends_with("_") { base = "${base}_" }
+        let i: u64 = 1
+        while x.names.contains("$base$i") || w.is_reserved("$base$i") { i += 1 }
+        if mode == "s" { w.scopes[last].reserved.insert("$base$i") } else { x.names.insert("$base$i") }
+        return "$base$i"
+    }
+    if mode == "t" { return x.around_temp(mut w, parts[2], parts[3]) }
+    let outer = std.mem.replace(mut x.temp_count, w.scopes[last].count)
+    let name = x.next_temp_name()
+    while w.is_reserved(name) || x.names.contains(name) { name = x.next_temp_name() }
+    w.scopes[last].count = std.mem.replace(mut x.temp_count, outer)
+    if !mode.is_empty() { w.scopes[last].reserved.insert(name.clone()) }
+    name
+}
+/// The name for a placeholder from `mint_between`.
+fn Tx.around_temp(x: Tx, mut w: Naming, prefix: str, suffix: str) -> str {
+    let around = "$prefix\u{2}$suffix"
+    let last = w.scopes.len() - 1
+    let count = w.scopes[last].counts.lookup(around) ?? 0
+    let name = "$prefix${temp_name(count)}$suffix"
+    while count is 8 | 13 || w.is_reserved(name) || x.names.contains(name) { count += 1; name = "$prefix${temp_name(count)}$suffix" }
+    w.scopes[last].counts.insert(around, count + 1)
+    w.scopes[last].reserved.insert(name.clone())
+    name
+}
+/// The name for a placeholder from `mint_global`.
+fn Tx.global_name(x: Tx, mut w: Naming, base: str, kind: str) -> str {
+    let i: u64 = if kind == "n" { 1 } else { 0 }
+    let name = if i == 0 { base.clone() } else { "${base}_1" }
+    // A shared name can be one that the code around it already uses.
+    while x.names.contains(name) || (kind != "f" && w.is_reserved(name)) { i += 1; name = "${base}_$i" }
+    let _ = w.global.insert(name.clone())
+    name
+}

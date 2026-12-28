@@ -1,0 +1,1106 @@
+/// Declaration files. `emit` turns one TypeScript source into the text of its `.d.ts`: written
+/// types are kept, missing ones are inferred, and only what the file exports, or what an export
+/// mentions, stays.
+namespace tsbl.declarations
+
+@derive(Copy)
+pub struct Options {
+    /// `strictNullChecks`: inferred types mention `null` and `undefined`.
+    strict_nulls: bool = true
+    strict_functions: bool = true
+    exact_optional: bool = false
+    /// `stripInternal`: leave out declarations documented as `@internal`.
+    strip_internal: bool = false
+    /// `removeComments`: leave out documentation, but for a notice at the top of the file.
+    remove_comments: bool = false
+    /// What an import without a link brings in is `any`. Otherwise it keeps its name, as in
+    /// `typeof imported`.
+    missing_imports: bool = false
+    /// Not `noImplicitAny`: some names in JSDoc mean `any`, and so do variables without a type or a value.
+    implicit_any: bool = false
+    /// `module` is one of Node's: `import` reads a CommonJS file as the default export of a module.
+    /// Programs with an ES module among their `File.esm` always work this way.
+    node_formats: bool = false
+    /// `declarationMap`: also tell where the text comes from.
+    maps: bool = false
+}
+
+fn new_checker(options: Options) -> Checker {
+    Checker { exact_optional: options.exact_optional, strict_nulls: options.strict_nulls, strict_functions: options.strict_functions, strip_internal: options.strip_internal, remove_comments: options.remove_comments, missing_imports: options.missing_imports, implicit_any: options.implicit_any }
+}
+
+/// The text of the current file's declarations.
+fn Checker.print_file(mut c: Checker) -> str {
+    let out = ""
+    let rounds: u64 = 0
+    let names = c.file.used_names.clone()
+    // Printing a type can make more declarations visible, so print until nothing new turns up.
+    loop {
+        let before = c.printer.visible_symbols.len()
+        c.steps = 0
+        // Made-up names count in the order of the final text.
+        if !c.printer.fresh_names.is_empty() { c.printer.fresh_names = Map.new(); c.file.used_names = names.clone() }
+        out = c.file_text()
+        rounds += 1
+        if c.printer.visible_symbols.len() == before || rounds > 40 { break }
+    }
+    out
+}
+
+/// Reserves index 0 everywhere, and scopes 1 for the library and 2 for global declarations.
+fn Checker.start(mut c: Checker) {
+    c.nodes.push(Node {})
+    c.symbols.push(Symbol { name: "", exports: Map.new() })
+    c.scopes.push(Scope { parent: 0, names: Map.new() })
+    c.scopes.push(Scope { parent: 0, names: Map.new() })
+    c.scopes.push(Scope { parent: 1, names: Map.new() })
+    c.setup_types()
+}
+
+/// Parses and binds one source whose text already ends `c.src` and starts there at `base`.
+fn Checker.load_file(mut c: Checker, source: str, tokens: Vec<tsbl.scan.Token>, base: u64) {
+    c.file.first_token = c.tokens.len()
+    c.file.text_start = base
+    c.file.text_end = c.source_text.len()
+    c.file.first_node = c.nodes.len()
+    c.load_tokens(source, tokens, base)
+    c.user_tokens = c.tokens.len()
+    c.file.source_end = c.user_tokens
+    c.parser.cursor = c.file.first_token
+    let i = c.file.first_token
+    while i < c.user_tokens {
+        if c.tokens[i].kind == .Word { let _ = c.file.used_names.insert(c.tokens[i].text.clone()) }
+        if c.is_at(i, "import") && c.is_at(i + 1, ".") && c.is_at(i + 2, "meta") { c.file.is_module = true }
+        i += 1
+    }
+    let xs: Vec<u64> = []
+    while c.parser.cursor < c.user_tokens {
+        let more = c.statements(IN_FILE)
+        for x in more { xs.push(x) }
+        // A stray closing brace.
+        if c.parser.cursor < c.user_tokens { c.parser.cursor += 1 }
+    }
+    if c.file.js {
+        c.tag_imports = Set.new()
+        c.taken_names = c.file.used_names.clone()
+        c.read_definitions()
+        let count = c.nodes.len()
+        let i = c.file.first_node
+        if c.places.wanted { c.file.doc_sign = unused_sign(source) }
+        xs = c.read_jsdoc(xs)
+        while i < count { if c.kind(i) is .Class | .ClassExpression { c.read_assigned(i) }; i += 1 }
+        xs = c.read_commonjs(xs)
+        c.user_tokens = c.tokens.len()
+        c.parser.cursor = c.user_tokens
+    }
+    c.file.end_token = c.user_tokens
+    c.file.file_node = c.add_node(Node { kind: .File, first_token: c.file.first_token, items: xs.clone() })
+    for x in xs {
+        // An import from JSDoc doesn't make a module of its file.
+        if c.nodes[x].first_token >= c.file.source_end && c.kind(x) == .Import { continue }
+        if has(c.nodes[x].flags, EXPORT) || c.kind(x) is .Import | .ExportDecl | .ExportAssign || c.kind(x) == .ImportEq && c.nodes[x].second != 0 { c.file.is_module = true }
+    }
+    if c.forced_module { c.file.is_module = true }
+    if c.file.is_module && c.file.declaration && !c.has_marker(xs) { for x in xs { if !(c.kind(x) is .Import | .ImportEq) { c.nodes[x].flags = c.nodes[x].flags | EXPORT } } }
+    // Modules of a program have a scope each. Scripts share the global one.
+    if c.file.is_module { c.file.top_scope = c.scope(2, c.file.file_node, 0) } else { c.file.top_scope = 2 }
+    let top = c.file.top_scope
+    for x in xs { if c.kind(x) != .Var { c.hoist(x, top) } }
+    c.bind_list(xs, top, top, 0, false, c.file.file_node)
+    c.printer.scope = top
+}
+
+/// One printed statement. `text` lacks a leading `export`.
+/// `start` and `word` are the position of the statement and its `export`, for a declaration map. `mods`
+/// are the modifiers behind `export`.
+struct Statement { lead: str, start: str = "", word: str = "export", mods: str = "", text: str, export: bool = false, keep_export: bool = false, marker: bool = false, import: bool = false, needs_marker: bool = false }
+
+/// Where a statement stands and how it is exported.
+@derive(Copy)
+struct Placement {
+    exported: bool = false
+    /// `export default`.
+    default: bool = false
+    /// Inside a namespace, whose members need no `declare`.
+    nested: bool = false
+}
+
+/// `declare ` for a declaration of its own beside the statement.
+fn Placement.ambient(place: Placement) -> str { if place.nested { "" } else { "declare " } }
+
+/// What the statement itself starts with, after any `export`.
+fn Placement.start(place: Placement) -> str { if place.default { "default " } else { place.ambient() } }
+
+fn Checker.file_text(mut c: Checker) -> str {
+    c.printer.scope = c.file.top_scope
+    c.printer.indent = 0
+    c.printer.printed_until = c.file.text_start
+    let xs = c.nodes[c.file.file_node].items.clone()
+    let out = c.shebang()
+    out.push(c.references())
+    let first: u64 = 0
+    for x in xs { if c.tokens[c.nodes[x].first_token].start < c.file.text_end && (first == 0 || c.nodes[x].first_token < c.nodes[first].first_token) { first = x } }
+    let detached = c.detached(first)
+    out.push(detached)
+    let list: Vec<Statement> = []
+    for x in xs { c.statement_out(x, false, mut list) }
+    let indicator = false
+    let marker = false
+    let fix = false
+    for o in list {
+        if o.export || o.marker || o.import { indicator = true }
+        if o.marker { marker = true }
+        if o.needs_marker { fix = true }
+    }
+    for o in list { out.push(o.lead); out.push(o.start); if o.export { out.push(o.word); out.push(" ") }; out.push(o.mods); out.push(o.text); out.push("\n") }
+    if c.file.is_module && (!indicator || fix && !marker && !c.file.scope_marked) { out.push("export {};\n") }
+    for d in c.docs_after() { out.push(d); out.push(if c.source_text[0..c.file.text_end].ends_with("*/") { " \n" } else { "\n" }) }
+    out
+}
+
+/// The line that names an interpreter.
+fn Checker.shebang(c: Checker) -> str {
+    let text: str = c.source_text[c.file.text_start..c.file.text_end].clone()
+    if !text.starts_with("#!") { return "" }
+    "${text.split("\n")[0].trim_end()}\n"
+}
+/// `/// <reference ... preserve="true" />` lines at the top.
+fn Checker.references(c: Checker) -> str {
+    let out = ""
+    let end = if c.file.source_end > c.file.first_token { c.tokens[c.file.first_token].start } else { c.file.text_end }
+    let head: str = c.source_text[c.file.text_start..end].clone()
+    for line in head.split("\n") {
+        let s = line.trim()
+        if s.starts_with("///") && s.contains("<reference") && (s.contains("preserve=\"true\"") || s.contains("preserve='true'")) {
+            for kind in ["path", "types", "lib"] {
+                let at = s.find("$kind=") catch { std.NotFound => continue }
+                let rest: view str = s[at + kind.len() + 2..s.len()]
+                let q: str = s[at + kind.len() + 1..at + kind.len() + 2].clone()
+                let to = rest.find(q) catch { std.NotFound => continue }
+                let value: str = rest[0..to].clone()
+                if kind == "path" && !c.modules.layout.has_reference(c.files[c.current_file].place, value) { continue }
+                if kind == "path" { value = c.modules.layout.reference(c.files[c.current_file].place, value) }
+                let mode = ""
+                for m in ["import", "require"] { if s.contains("resolution-mode=\"$m\"") || s.contains("resolution-mode='$m'") { mode = " resolution-mode=\"$m\"" } }
+                out.push("/// <reference $kind=\"$value\"$mode preserve=\"true\" />\n")
+            }
+        }
+    }
+    out
+}
+
+/// Comments at the top of the file that a blank line separates from the first statement.
+fn Checker.detached(mut c: Checker, first: u64) -> str {
+    let end = if first != 0 && c.nodes[first].first_token < c.file.end_token { c.tokens[c.nodes[first].first_token].start } else { c.file.text_end }
+    let p = c.file.text_start
+    let last: u64 = 0
+    let spans: Vec<u64> = []
+    let lines: u64 = 0
+    let any = false
+    while p < end {
+        let b = c.source_text.byte(p)
+        if b == '\n' { lines += 1; p += 1; continue }
+        if b == '/' && p + 1 < end && (c.source_text.byte(p + 1) == '/' || c.source_text.byte(p + 1) == '*') {
+            if any && lines >= 2 { break }
+            any = true
+            lines = 0
+            let from = p
+            if c.source_text.byte(p + 1) == '/' { while p < end && c.source_text.byte(p) != '\n' { p += 1 } }
+            else {
+                p += 2
+                while p + 1 < end && !(c.source_text.byte(p) == '*' && c.source_text.byte(p + 1) == '/') { p += 1 }
+                p += 2
+                if p > end { p = end }
+                if p - from > 4 && (c.source_text.byte(from + 2) == '*' && c.source_text.byte(from + 3) != '/' || c.source_text.byte(from + 2) == '!') { spans.push(from); spans.push(p) }
+            }
+            last = p
+            continue
+        }
+        if b > ' ' && b < 128 { break }
+        p += 1
+    }
+    if !any || lines < 2 { return "" }
+    let out = ""
+    let i: u64 = 0
+    while i < spans.len() { out.push(c.comment_place(spans[i], spans[i + 1])); out.push("\n"); i += 2 }
+    c.printer.printed_until = last
+    out
+}
+
+/// Whether the namespace around a statement or variable is ambient.
+fn Checker.in_ambient(c: Checker, i: u64) -> bool {
+    let p = c.nodes[i].parent
+    while p != 0 && c.kind(p) != .Module { p = c.nodes[p].parent }
+    has(c.nodes[p].flags, AMBIENT)
+}
+
+fn Checker.visible(c: Checker, i: u64, nested: bool) -> bool {
+    if has(c.nodes[i].flags, EXPORT) { return true }
+    if c.kind(i) == .Module && (c.kind(c.nodes[i].name) == .String || c.text_of(c.nodes[i].name) == "global") { return true }
+    if !nested && !c.file.is_module { return true }
+    if nested && c.in_ambient(i) && c.kind(i) != .ImportEq { return true }
+    c.printer.visible_symbols.contains(c.nodes[i].symbol) && c.nodes[i].symbol != 0
+}
+
+/// A name no identifier of the file has.
+fn Checker.fresh_name(mut c: Checker, nd: u64, base: str) -> str {
+    if c.printer.fresh_names.lookup(nd) is .Some(s) { return s }
+    let s = base.clone()
+    let i: u64 = 0
+    while c.file.used_names.contains(s) { i += 1; s = "${base}_$i" }
+    let _ = c.file.used_names.insert(s.clone())
+    c.printer.fresh_names.insert(nd, s.clone())
+    s
+}
+
+/// Starts the text of another declaration. Names made for the last one are free again.
+fn Checker.about(mut c: Checker, name: u64) {
+    c.printer.subject = name
+    if !c.printer.made_params.is_empty() { c.printer.made_params = Set.new() }
+}
+
+/// Prints one statement of the file or of a namespace body.
+fn Checker.statement_out(mut c: Checker, i: u64, nested: bool, mut out: Vec<Statement>) {
+    let from = out.len()
+    c.statement_rows(i, nested, mut out)
+    // Of the declarations that one statement turns into, its comments stay with the first.
+    // Classes and variables look after their own.
+    if out.len() == from || c.kind(i) is .Class | .Var { return }
+    out[from].text.push(c.trailing_comments(i))
+}
+fn Checker.statement_rows(mut c: Checker, i: u64, nested: bool, mut out: Vec<Statement>) {
+    let n = c.nodes[i].clone()
+    if !(n.kind is .Var | .FunctionDeclaration | .Class | .Interface | .Alias | .Enum | .Module | .Import | .ImportEq | .ExportDecl | .ExportAssign | .ExportAs) { return }
+    if c.internal(i) { return }
+    let lead = c.leading_comments(i)
+    let dflt = has(n.flags, DEFAULT)
+    let export = has(n.flags, EXPORT) || dflt && n.kind == .Class
+    let place = Placement { exported: export, default: dflt, nested }
+    let declare = place.ambient()
+    let start = c.node_start(i)
+    let stop = c.node_end(i)
+    let word = c.statement_word(i, "export", nested)
+    // One written twice is an error that stays.
+    if n.kind == .Interface { if c.written_modifiers.get_view(n.first_token) is .Some(words) { if words.filter({ w => w == "export" }).len() == 2 { word.push(" ${c.placed_token(n.first_token + 1, "export")}") } } }
+    c.about(if n.kind == .ExportAssign || n.name == 0 && n.kind is .Class | .FunctionDeclaration { i } else { n.name })
+    match n.kind {
+        .Import => { if c.import_text(i) is .Some(text) { out.push(Statement { lead, start, text: "$text$stop", import: true }) } }
+        .ImportEq => {
+            if !c.visible(i, nested) { return }
+            let name = c.leaf_text(n.name)
+            let kind = if has(n.flags, TYPE_ONLY) { "type " } else { "" }
+            let text = if n.first != 0 { c.mark_entity(n.first, VALUE | TYPE | NAMESPACE); "import $kind$name = ${c.entity_place(n.first)};" }
+                else { "import $kind$name = ${c.mark_before(tokens_back(c.nodes[n.second].first_token, 2))}require(${c.placed(n.second, c.published(c.source_of(n.second)))})${c.mark_after(c.nodes[n.second].end_token)};" }
+            // An invalid `declare` stays in front.
+            if has(n.flags, DECLARE) && !c.starts_with_export(n.first_token) { start.push("${c.modifier_mark(n.first_token, "declare")} ") }
+            out.push(Statement { lead, start, word: c.modifier_mark(n.first_token, "export"), text: "${c.stray_modifiers(i, nested, n.flags & (PUBLIC | PRIVATE | PROTECTED | STATIC | ABSTRACT))}$text$stop", export, keep_export: true, import: true })
+        }
+        .ExportDecl => {
+            let text = "export ${if has(n.flags, TYPE_ONLY) { "type " } else { "" }}"
+            if has(n.flags, STAR) { if n.name != 0 { text.push("${c.mark_before(tokens_back(c.nodes[n.name].first_token, 2))}* as ${c.leaf_text(n.name)}${c.node_end(n.name)}") } else { text.push("*") } }
+            else {
+                let list: Vec<str> = []
+                for s in n.items {
+                    let v = c.nodes[s].clone()
+                    if n.first == 0 {
+                        let local = c.key(if v.first != 0 { v.first } else { v.name })
+                        let hit = c.find(local, n.scope, VALUE | TYPE | NAMESPACE)
+                        if hit != 0 { c.mark(hit) }
+                    }
+                    list.push(c.specifier_entry_text(s))
+                }
+                let names = if list.is_empty() { "{}" } else { "{ ${std.text.join(list, ", ")}${if c.is_at(c.nodes[n.items[n.items.len() - 1]].end_token, ",") { "," } else { "" }} }" }
+                let open = n.first_token + if has(n.flags, TYPE_ONLY) { 2 } else { 1 }
+                // Without a closing brace, the names reach up to `from`.
+                let close = if n.first != 0 { c.nodes[n.first].first_token - 2 } else { std.num.min(c.skip(open), n.end_token) - 1 }
+                text.push("${c.mark_before(open)}$names${c.mark_after(close)}")
+            }
+            // A name is no module, but it stays.
+            if n.first != 0 { text.push(" from ${c.module_text(n.first)}") } else if n.third != 0 { text.push(" from ${c.leaf_text(n.third)}") }
+            text.push(c.attributes_text(n.second))
+            text.push(";$stop")
+            out.push(Statement { lead, start, text, marker: true })
+        }
+        .ExportAs => out.push(Statement { lead, start, text: "export as namespace ${c.leaf_text(n.name)};$stop", import: true }),
+        .ExportAssign => c.export_assign(i, lead, place, mut out),
+        .Var => {
+            let rows: Vec<str> = []
+            // A variable whose function gets members becomes that function. Its comments and the other
+            // variables of the statement get lost.
+            for d in n.items {
+                if !(c.file.js || has(n.flags, CONST)) || c.nodes[d].type_node != 0 || !(c.kind(c.skip_parens(c.nodes[d].first)) is .Arrow | .FunctionExpression) || c.kind(c.nodes[d].name) != .Identifier || !c.is_shown(d, place) { continue }
+                let extra: Vec<Statement> = []
+                c.expandos(d, place, mut extra)
+                if extra.is_empty() { continue }
+                let f = c.skip_parens(c.nodes[d].first)
+                out.push(Statement { lead: "", text: "${declare}function${if has(c.nodes[f].flags, STAR) { "*" } else { "" }} ${c.text_of(c.nodes[d].name)}${c.function_text(f)};", export, needs_marker: !export })
+                for o in extra { out.push(o.clone()) }
+                return
+            }
+            for d in n.items { c.var_rows(d, place, mut rows) }
+            if rows.is_empty() { return }
+            let kind = if has(n.flags, CONST | USING) { "const" } else if has(n.flags, LET) { "let" } else { "var" }
+            let last = c.split_list_ends.lookup(i) ?? n.items[n.items.len() - 1]
+            // Decorators can stand between the modifiers and the keyword. The first variables may be gone.
+            let head = tokens_back(c.nodes[n.items[0]].first_token, if has(n.flags, USING) && has(n.flags, ASYNC) { 2 } else { 1 })
+            let keyword = if c.is_at(head, "var") || c.is_at(head, "let") || c.is_at(head, "const") || c.is_at(head, "using") || c.is_at(head, "await") { head }
+                else { c.after_modifiers(n.first_token) }
+            let list = "${c.mark_before(keyword)}$kind ${std.text.join(rows, ", ")}${c.node_end(last)}${c.list_end(last, if c.is_at(n.end_token - 1, ";") { n.end_token - 1 } else { n.end_token })}"
+            out.push(Statement { lead, start, word, mods: c.declare_word(i, declare), text: "$list;$stop${c.trailing_comments(i)}", export, needs_marker: !export })
+        }
+        .FunctionDeclaration => {
+            if !c.visible(i, nested) || c.is_implementation(i) { return }
+            let extra: Vec<Statement> = []
+            c.expandos(i, place, mut extra)
+            let name = if n.name != 0 { " ${c.leaf_text(n.name)}" } else { " ${if dflt && has(n.flags, EXPORT) { "" } else { c.missing_before(c.after_modifiers(n.first_token) + if has(n.flags, STAR) { 2 } else { 1 }) }}" }
+            let sig = c.function_text(i)
+            if dflt && !extra.is_empty() {
+                out.push(Statement { lead, start, text: "${declare}function$name$sig;$stop", needs_marker: true })
+                out.push(Statement { lead: "", text: "export default${c.unmarked(name)};", marker: true })
+            } else { out.push(Statement { lead, start, word, mods: if dflt { "${c.statement_word(i, "default", nested)} " } else { c.declare_word(i, declare) }, text: "function$name$sig;$stop", export, keep_export: dflt, needs_marker: !export }) }
+            for o in extra { out.push(o.clone()) }
+        }
+        .Interface => {
+            if !c.visible(i, nested) { return }
+            let old = c.printer.scope
+            c.printer.scope = c.type_scope(i)
+            let ts = c.type_params_text(n.type_params)
+            let up = c.heritage_text(i, "")
+            c.printer.indent += 1
+            let rows = c.member_rows(n.items)
+            c.printer.indent -= 1
+            c.printer.scope = old
+            out.push(Statement { lead, start, word, mods: "${if dflt { "${c.statement_word(i, "default", nested)} " } else if has(n.flags, DECLARE) && !nested { "${c.statement_word(i, "declare", nested)} " } else { "" }}${c.stray_modifiers(i, nested, n.flags & (STATIC | ABSTRACT))}", text: "interface ${c.leaf_text(n.name)}$ts$up ${c.body(rows)}$stop", export, keep_export: dflt, needs_marker: !export })
+        }
+        .Alias => {
+            if !c.visible(i, nested) { return }
+            let old = c.printer.scope
+            c.printer.scope = c.type_scope(i)
+            let ts = c.type_params_text(n.type_params)
+            let t = c.node_text(n.type_node)
+            c.printer.scope = old
+            out.push(Statement { lead, start, word, mods: if has(n.flags, DECLARE) && !nested { "${c.statement_word(i, "declare", nested)} " } else { "" }, text: "type ${c.leaf_text(n.name)}$ts = $t;$stop", export, needs_marker: !export })
+        }
+        .Enum => {
+            if !c.visible(i, nested) { return }
+            c.printer.indent += 1
+            let rows: Vec<str> = []
+            for m in n.items {
+                if c.internal(m) { continue }
+                if !rows.is_empty() { rows[rows.len() - 1].push(",${c.comma_comments(m)}") }
+                let doc = c.comments(m)
+                let v = escape_wide(c.enum_value(m))
+                // What stands behind the token after the name follows the equals sign, even if the source has none.
+                let sign = c.nodes[c.nodes[m].name].end_token
+                let behind = if v.is_empty() || sign < c.file.first_token || sign >= c.file.source_end { "" } else { c.docs_behind(c.tokens[sign].end) }
+                rows.push("$doc${c.node_start(m)}${c.name_place(c.nodes[m].name)}${if v.is_empty() { "" } else { " =$behind $v" }}${c.node_end(m)}${c.trailing_comments(m)}")
+            }
+            c.printer.indent -= 1
+            let pad = c.pad()
+            let body = if rows.is_empty() { "{\n$pad}" } else { "{\n$pad    ${std.text.join(rows, "\n$pad    ")}\n$pad}" }
+            out.push(Statement { lead, start, word, mods: "${c.declare_word(i, declare)}${if has(n.flags, CONST) { "${c.statement_word(i, "const", nested)} " } else { "" }}", text: "enum ${c.leaf_text(n.name)} $body$stop", export, needs_marker: !export })
+        }
+        .Module => {
+            if !c.visible(i, nested) && !c.file.export_namespaces.contains(i) { return }
+            let global = c.kind(n.name) == .Identifier && c.text_of(n.name) == "global" && c.tokens[c.token_before(n.name)].text != "namespace" && c.tokens[c.token_before(n.name)].text != "module"
+            let quoted = c.kind(n.name) == .String
+            // Only a file or an ambient module can hold these.
+            if nested && !export && (global || quoted) && c.kind(c.nodes[c.nodes[i].parent].name) != .String { return }
+            let mods = c.declare_word(i, declare)
+            let text = if global { c.leaf_text(n.name) } else if quoted { "module ${c.leaf_text(n.name)}" } else { mods.push(c.stray_modifiers(i, nested, n.flags & (PRIVATE | PROTECTED))); "namespace ${if c.file.export_namespaces.lookup(i) is .Some(whole) { c.whole_name(whole) } else { c.leaf_text(n.name) }}" }
+            let inner = i
+            while c.nodes[inner].first != 0 { inner = c.nodes[inner].first; text.push(".${c.leaf_text(c.nodes[inner].name)}") }
+            if n.second != 0 { text.push(" with ${c.node_text(n.second)}") }
+            if !has(c.nodes[inner].flags, HAS_BODY) { text.push(";") } else { text.push(" "); text.push(c.mark_before(c.body_brace(inner))); let body = c.namespace_body(inner, global); let behind = c.docs_behind(c.tokens[c.body_brace(inner)].end); text.push(if behind.is_empty() { body } else { "{$behind${body[1..body.len()]}" }); text.push(c.node_end(inner)) }
+            text.push(stop)
+            out.push(Statement { lead, start, word, mods, text, export, needs_marker: !export && !quoted && !global })
+        }
+        .Class => {
+            if !c.visible(i, nested) { return }
+            c.class_out(i, c.leaf_text(n.name), lead, place, mut out)
+            if c.file.js { c.expandos(i, place, mut out) }
+        }
+        _ => {}
+    }
+}
+
+/// Members between braces, which class and interface bodies always break over lines.
+fn Checker.body(c: Checker, rows: Vec<str>) -> str { if rows.is_empty() { "{\n${c.pad()}}" } else { c.braces(rows) } }
+
+fn Checker.type_scope(c: Checker, i: u64) -> u64 {
+    if !c.nodes[i].type_params.is_empty() { return c.nodes[c.nodes[i].type_params[0]].scope }
+    if c.nodes[i].name != 0 && c.kind(i) is .Interface | .Alias | .Class | .ClassExpression { return c.nodes[c.nodes[i].name].scope }
+    if !c.nodes[i].items.is_empty() { return c.nodes[c.nodes[i].items[0]].scope }
+    c.printer.scope
+}
+
+fn Checker.attributes_text(mut c: Checker, y: u64) -> str { if y == 0 { "" } else { " ${c.placed(y, "with ${c.plain_value(y)}")}" } }
+
+fn Checker.specifier_entry_text(c: Checker, s: u64) -> str {
+    let v = c.nodes[s].clone()
+    let doc = c.separator_comments(s)
+    let name = if v.name == 0 { c.mark_before(v.end_token) } else { c.leaf_text(v.name) }
+    "$doc${c.placed(s, "${if has(v.flags, TYPE_ONLY) { "type " } else { "" }}${if v.first != 0 { "${c.leaf_text(v.first)} as " } else { "" }}$name")}${c.trailing_comments(s)}"
+}
+
+/// A modifier of the statement `i`. It has a position if the declaration keeps all modifiers.
+fn Checker.statement_word(c: Checker, i: u64, word: str, nested: bool) -> str {
+    let fl = c.nodes[i].flags
+    let kept = !has(fl, PUBLIC | ASYNC | OVERRIDE) && !(c.kind(i) == .Class && has(fl, DEFAULT) && !has(fl, EXPORT)) && if nested { !has(fl, DECLARE) } else { has(fl, DECLARE | DEFAULT) || c.kind(i) is .Interface | .Alias }
+    if kept { c.modifier_mark(c.nodes[i].first_token, word) } else { word.clone() }
+}
+/// `declare `, or nothing as `text` says.
+fn Checker.declare_word(c: Checker, i: u64, text: str) -> str { if text.is_empty() { "" } else { "${c.statement_word(i, "declare", false)} " } }
+/// The token behind the modifiers and decorators that start at token `first`.
+fn Checker.after_modifiers(c: Checker, first: u64) -> u64 {
+    if c.modifier_tokens.get_view(first) is .Some(list) { return list[list.len() - 1] + 1 }
+    first
+}
+/// The opening brace of a namespace.
+fn Checker.body_brace(c: Checker, i: u64) -> u64 {
+    let n = c.nodes[i].second
+    c.nodes[if n != 0 { n } else { c.nodes[i].name }].end_token
+}
+
+fn Checker.import_text(mut c: Checker, i: u64) -> Option<str> {
+    let n = c.nodes[i].clone()
+    let from = "${c.module_text(n.first)}${c.attributes_text(n.second)};"
+    if n.name == 0 && n.third == 0 && !has(n.flags, HAS_BODY) { return .Some("${if has(n.flags, EXPORT) { "${c.modifier_mark(n.first_token, "export")} " } else { "" }}import $from") }
+    let parts: Vec<str> = []
+    if n.name != 0 && c.printer.visible_symbols.contains(c.nodes[n.name].symbol) { parts.push(c.leaf_text(c.nodes[n.name].name)) }
+    if n.third != 0 && c.printer.visible_symbols.contains(c.nodes[n.third].symbol) { parts.push(c.placed(n.third, "* as ${c.leaf_text(c.nodes[n.third].name)}")) }
+    let list: Vec<str> = []
+    for s in n.items { if c.printer.visible_symbols.contains(c.nodes[s].symbol) { list.push(c.specifier_entry_text(s)) } }
+    if !list.is_empty() {
+        let open = c.token_before(n.items[0])
+        parts.push("${c.mark_before(open)}{ ${std.text.join(list, ", ")} }${c.mark_after(c.skip(open) - 1)}")
+    }
+    // An import that changes this module stays for that alone.
+    if parts.is_empty() { return if c.changes_module(i) { .Some("import $from") } else { .None } }
+    // The clause is everything between `import` and `from`.
+    let names = "${if has(n.flags, TYPE_ONLY) { "type " } else if has(n.flags, SOURCE) { "source " } else { "" }}${std.text.join(parts, ", ")}"
+    .Some("import ${c.mark_before(c.after_modifiers(n.first_token) + 1)}$names${c.mark_after(tokens_back(c.nodes[n.first].first_token, 2))} from $from")
+}
+
+/// Whether the file that an import names adds to what the current one exports.
+fn Checker.changes_module(c: Checker, i: u64) -> bool {
+    let own = c.files[c.current_file].symbol
+    let m = c.module_at(i, c.nodes[i].first)
+    if own == 0 || m == 0 || m == own || c.kind(c.symbols[m].declarations[0]) != .File { return false }
+    let f = c.unit_of(c.symbols[m].declarations[0])
+    for e in c.symbols[own].exports.values_view() {
+        if c.symbols[e].declarations.any({ d => c.unit_of(d) == f && c.kind(d) != .File }) { return true }
+    }
+    false
+}
+
+fn Checker.export_assign(mut c: Checker, i: u64, lead: str, place: Placement, mut out: Vec<Statement>) {
+    let declare = place.ambient()
+    let n = c.nodes[i].clone()
+    let word = if has(n.flags, DEFAULT) { "export default" } else { "export =" }
+    let start = c.node_start(i)
+    let stop = c.node_end(i)
+    if c.kind(n.first) == .Nil && (c.file.js || !has(n.flags, DEFAULT)) { out.push(Statement { lead: lead.clone(), start, text: "$word ${c.placed(n.first, "")};$stop", marker: true }); return }
+    if c.kind(n.first) == .Identifier && n.operator != "named" {
+        let name = c.text_of(n.first)
+        let hit = c.find(c.name_of(n.first), c.nodes[n.first].scope, VALUE | TYPE | NAMESPACE)
+        if hit != 0 { c.mark(hit) }
+        out.push(Statement { lead: lead.clone(), start, text: "$word ${c.placed(n.first, name)};$stop", marker: true })
+        return
+    }
+    let written = if n.type_node != 0 { n.type_node } else { c.full_signatures.lookup(c.skip_parens(n.first)) ?? 0 }
+    let bare = c.skip_parens(n.first)
+    if c.kind(bare) is .FunctionExpression | .Arrow | .ClassExpression && !(c.kind(bare) == .ClassExpression && written != 0) {
+        // Functions and classes become declarations after the export.
+        let name = c.whole_name(i)
+        let (above, below) = if c.file.js { ("", lead.clone()) } else { (lead.clone(), "") }
+        out.push(Statement { lead: above, start, text: "$word $name;$stop", marker: true })
+        if c.kind(bare) == .ClassExpression { c.class_out(bare, name, below, Placement { nested: place.nested }, mut out) }
+        else if written != 0 { let t = c.node_text(written); out.push(Statement { lead: below, text: "${declare}const $name: $t;", needs_marker: true }) }
+        else { let sig = c.function_text(bare); out.push(Statement { lead: below, text: "${declare}function $name$sig;", needs_marker: true }) }
+        return
+    }
+    let name = c.whole_name(i)
+    let text = if n.type_node == 0 && c.leads_to_itself(i) { ": any" } else if n.type_node != 0 { ": ${if has(n.flags, DEFAULT) { c.checked_type_text(n.type_node, n.first) } else { c.node_text(n.type_node) }}" } else { c.initializer_text(n.first, if c.file.commonjs { .ModuleExports } else { .Export }) }
+    out.push(Statement { lead: lead.clone(), text: "${declare}const $name$text;", needs_marker: true })
+    out.push(Statement { lead: "", start, text: "$word $name;$stop", marker: true })
+}
+
+/// Whether the value that a module exports needs its own type, which leaves it none.
+fn Checker.leads_to_itself(mut c: Checker, i: u64) -> bool {
+    let m = c.files[c.current_file].symbol
+    let hit = (if has(c.nodes[i].flags, DEFAULT) { c.symbols[m].exports.lookup("default") } else { c.modules.export_equals.lookup(m) }) ?? 0
+    hit != 0 && c.symbols[hit].declarations.contains(i) && c.value_of(hit) == ANY && c.circular_values.contains(hit)
+}
+
+/// The type `i` that a tag gives the value `x`. The compiler prefers what the value looks like if that
+/// says the same.
+fn Checker.checked_type_text(mut c: Checker, i: u64, x: u64) -> str {
+    let t = c.type_of_node(i, 0)
+    let v = c.type_of_expression(x, 0)
+    let v = c.widen(v)
+    let found = c.expression_text(x, v)
+    let bare = c.plain(t)
+    let spelled = c.type_text(bare)
+    if c.unmarked(spelled) == c.unmarked(found) { found } else { c.type_text(t) }
+}
+
+@derive(Copy, Eq)
+enum InitializerSite { Export, ModuleExports, Base }
+
+/// An exported constant keeps its literal value. A class base always needs a type. The type of
+/// `module.exports` is made anew, so that nothing in it has a position.
+priv fn Checker.initializer_text(mut c: Checker, x: u64, site: InitializerSite) -> str {
+    let t = c.type_of_expression(x, 0)
+    if site != .Base && has(c.types[t].flags, FRESH) && c.type_kind(t) is .StringLiteral | .NumberLiteral | .BigIntLiteral | .True | .False | .EnumLiteral { return " = ${c.literal_text(t)}" }
+    let y = c.skip_parens(x)
+    if site != .Base && c.kind(y) == .As && !has(c.nodes[y].flags, CONST) && c.reusable(c.nodes[y].type_node, c.nodes[y].type_node) { return ": ${match site { .Export => c.node_text(c.nodes[y].type_node), _ => c.unplaced_text(c.nodes[y].type_node) }}" }
+    if site == .Export && c.kind(y) == .As && has(c.nodes[y].flags, CONST) && c.kind(c.skip_parens(c.nodes[y].first)) == .Array { return ": ${c.const_text(c.skip_parens(c.nodes[y].first))}" }
+    let t = c.widen(t)
+    ": ${if site == .Export { c.expression_text(x, t) } else { c.type_text(t) }}"
+}
+fn Checker.literal_text(mut c: Checker, t: u64) -> str {
+    if c.type_kind(t) == .EnumLiteral {
+        let name = c.symbol_text(c.types[t].symbol, VALUE)
+        let s = c.types[t].text.clone()
+        // A member goes by the spelling of its declaration, which is no name when it starts with an escape.
+        let written = c.spelled_name(c.symbols[c.types[t].symbol].exports.lookup(s) ?? 0)
+        if written.starts_with("\\") { return "$name[$written]" }
+        return if is_identifier(s) { "$name.$s" } else { "$name[${quote(s)}]" }
+    }
+    if c.type_kind(t) == .StringLiteral { ascii(c.type_text(t)) } else { c.type_text(t) }
+}
+/// Text with everything beyond ASCII escaped, as the compiler prints new literals.
+fn ascii(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch < 128 { push_code(mut out, ch); continue }
+        if ch < 0x10000 { push_unit(mut out, ch) } else { push_unit(mut out, 0xD800 + (ch - 0x10000) / 1024); push_unit(mut out, 0xDC00 + (ch - 0x10000) % 1024) }
+    }
+    out
+}
+fn push_unit(mut out: str, v: u32) {
+    out.push("\\u")
+    for k in [4096u32, 256u32, 16u32, 1u32] { let d = v / k % 16; push_code(mut out, if d < 10 { 48 + d } else { 55 + d }) }
+}
+fn Checker.token_before(c: Checker, i: u64) -> u64 { let a = c.nodes[i].first_token; if a > 0 { a - 1 } else { 0 } }
+
+/// Whether a variable is exported, or belongs to what is visible without that.
+fn Checker.is_shown(c: Checker, d: u64, place: Placement) -> bool {
+    if place.exported || c.printer.visible_symbols.contains(c.nodes[d].symbol) { return true }
+    if place.nested { c.in_ambient(d) } else { !c.file.is_module }
+}
+
+/// `name: T` for each name a variable declares that stays visible.
+fn Checker.var_rows(mut c: Checker, d: u64, place: Placement, mut rows: Vec<str>) {
+    let name = c.nodes[d].name
+    if c.kind(name) is .ObjectPattern | .ArrayPattern {
+        if c.kind(d) == .Declarator && !c.has_initializer(name) && !c.split_patterns.contains(name) {
+            if !c.any_shown(name, place) { return }
+            c.about(name)
+            let left = "${c.node_start(d)}${c.name_place(name)}"
+            if c.nodes[d].type_node != 0 { rows.push("$left: ${c.node_text(c.nodes[d].type_node)}${c.node_end(d)}"); return }
+            let t = c.source_type(d)
+            let t = if has(c.nodes[d].flags, CONST) { t } else { c.widen_literals(t) }
+            // An array pattern shows `null` and `undefined` as they are.
+            let t = if c.kind(name) == .ArrayPattern && !c.strict_nulls { t } else { c.widen(t) }
+            let unnamed = c.printer.unnamed
+            // The pattern shapes what a literal is taken for.
+            c.printer.unnamed = c.kind(c.skip_parens(c.nodes[d].first)) is .Object | .Array
+            rows.push("$left: ${c.type_text(t)}${c.node_end(d)}")
+            c.printer.unnamed = unnamed
+            return
+        }
+        for e in c.nodes[name].items.clone() { if c.kind(e) == .BindingElement { c.var_rows(e, place, mut rows) } }
+        return
+    }
+    if c.kind(name) != .Identifier { return }
+    if !c.is_shown(d, place) { return }
+    c.about(name)
+    // An element of a pattern with defaults becomes a variable of its own.
+    let text = if c.kind(d) == .Declarator { "${c.node_start(d)}${c.leaf_text(name)}" } else { c.leaf_text(name) }
+    let stop = if c.kind(d) == .Declarator { c.node_end(d) } else { "" }
+    let doc = c.list_comments(d, c.kind(d) == .Declarator)
+    // Merged `var`s take the first declaration's type.
+    let own = c.nodes[d].symbol
+    let from = d
+    if own != 0 && c.kind(d) == .Declarator && c.nodes[d].type_node == 0 { let first = c.symbols[own].declarations[0]; if c.kind(first) is .Declarator | .Param && !has(c.nodes[d].flags | c.nodes[first].flags, LET | CONST) { from = first } }
+    if from != d && c.nodes[from].type_node != 0 { let t = c.declared_type(from); rows.push("$doc$text: ${c.type_text(t)}$stop"); return }
+    if c.nodes[from].type_node != 0 { rows.push("$doc$text: ${c.node_text(c.nodes[from].type_node)}$stop"); return }
+    if c.kind(d) == .Declarator && has(c.nodes[d].flags, CONST) && c.nodes[d].first != 0 {
+        let t = c.declared_type(d)
+        if c.type_kind(t) == .Union { let w = c.widen_literals(t); if w != t { rows.push("$doc$text: ${c.type_text(w)}$stop"); return } }
+        if has(c.types[t].flags, FRESH) && c.type_kind(t) is .StringLiteral | .NumberLiteral | .BigIntLiteral | .True | .False | .EnumLiteral { rows.push("$doc$text = ${c.literal_text(t)}$stop"); return }
+    }
+    // The first declaration spells out a function; the ones after it can refer to it.
+    if from != d && c.kind(c.skip_parens(c.nodes[from].first)) is .FunctionExpression | .Arrow { let t = c.declared_type(from); rows.push("$doc$text: ${c.type_text(t)}$stop"); return }
+    let outer = c.printer.untagged
+    if c.places.derived.contains(from) { c.printer.untagged = true }
+    let t = c.value_text(from)
+    c.printer.untagged = outer
+    rows.push("$doc$text: $t$stop")
+}
+
+fn Checker.has_initializer(c: Checker, name: u64) -> bool {
+    for e in c.nodes[name].items { if c.kind(e) == .BindingElement && (c.nodes[e].first != 0 || c.kind(c.nodes[e].name) is .ObjectPattern | .ArrayPattern && c.has_initializer(c.nodes[e].name)) { return true } }
+    false
+}
+fn Checker.any_shown(c: Checker, name: u64, place: Placement) -> bool {
+    for e in c.nodes[name].items {
+        if c.kind(e) != .BindingElement { continue }
+        if c.kind(c.nodes[e].name) is .ObjectPattern | .ArrayPattern { if c.any_shown(c.nodes[e].name, place) { return true } }
+        else if c.is_shown(e, place) { return true }
+    }
+    false
+}
+
+/// Whether a function or method body belongs to overloads that are printed instead.
+fn Checker.is_implementation(c: Checker, i: u64) -> bool {
+    if !has(c.nodes[i].flags, HAS_BODY) { return false }
+    let own = c.nodes[i].symbol
+    if own != 0 && c.after_others(i, c.symbols[own].declarations) { return true }
+    // Default exports are one function, whatever they are called.
+    if c.kind(i) == .FunctionDeclaration && has(c.nodes[i].flags, EXPORT) && has(c.nodes[i].flags, DEFAULT) &&
+        c.after_others(i, c.nodes[c.nodes[i].parent].items.filter { x => c.kind(x) == .FunctionDeclaration && has(c.nodes[x].flags, EXPORT) && has(c.nodes[x].flags, DEFAULT) }) { return true }
+    // A default export without a name follows its overloads.
+    if own == 0 || c.kind(i) == .FunctionDeclaration && c.nodes[i].name == 0 {
+        if !has(c.nodes[i].flags, DEFAULT) || c.nodes[i].name != 0 { return false }
+        for x in c.nodes[c.nodes[i].parent].items { if x != i && c.kind(x) == .FunctionDeclaration && c.nodes[x].name == 0 && has(c.nodes[x].flags, DEFAULT) && !has(c.nodes[x].flags, HAS_BODY) { return true } }
+        return false
+    }
+    // The function has overloads as soon as it has a second signature, even if that is from another
+    // file or has a body. A body right after another declaration adds none.
+    if c.kind(i) != .FunctionDeclaration { return false }
+    let ds = c.symbols[own].declarations.clone()
+    ds.any({ d => d != i && c.kind(d) == .FunctionDeclaration && !c.after_others(d, ds) })
+}
+/// Whether the body `i` comes right after another declaration of the same function, among the
+/// declarations `ds`. A second body is an error, but it is taken for the implementation of the first.
+fn Checker.after_others(c: Checker, i: u64, ds: Vec<u64>) -> bool {
+    has(c.nodes[i].flags, HAS_BODY) && ds.any({ d => d != i && c.kind(d) == c.kind(i) && c.nodes[d].parent == c.nodes[i].parent && c.nodes[d].end_token == c.nodes[i].first_token })
+}
+
+fn Checker.function_text(mut c: Checker, f: u64) -> str {
+    let n = c.nodes[f].clone()
+    let old = c.printer.scope
+    c.printer.scope = c.function_scope(f)
+    let generics = n.type_params.clone()
+    if generics.is_empty() && c.full_signature(f) is .Some(sig) && sig.node != 0 { generics = c.nodes[sig.node].type_params.clone() }
+    let ts = c.type_params_text(generics)
+    let ps = c.params_text(n.params, false)
+    let r = c.return_text(f)
+    c.printer.scope = old
+    "$ts$ps: $r"
+}
+
+/// Words that strict code reserves, and `undefined`, which always means something.
+const STRICT_WORDS: str = " implements interface let package private protected public static yield undefined "
+const RESERVED: str = " break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with "
+
+/// `f.x = value` after a function declares members of a namespace `f`.
+fn Checker.expandos(mut c: Checker, f: u64, place: Placement, mut out: Vec<Statement>) {
+    let own = c.nodes[f].symbol
+    if own == 0 || c.nodes[f].name == 0 { return }
+    if c.kind(f) == .FunctionDeclaration {
+        // Overloads get them after the first signature.
+        let body = false
+        for d in c.symbols[own].declarations { if c.kind(d) == .FunctionDeclaration && has(c.nodes[d].flags, HAS_BODY) { body = true } }
+        if !body || c.symbols[own].declarations[0] != f && !c.is_first(own, f) { return }
+    }
+    let names: Vec<str> = []
+    let vals: Vec<u64> = []
+    let writes: Vec<u64> = []
+    let host = if c.kind(f) == .Declarator { c.skip_parens(c.nodes[f].first) } else { f }
+    if c.kind(f) == .FunctionDeclaration && c.full_signatures.contains(f) { return }
+    // The compiler also lists what goes to a member of the function as its own.
+    let all_writes = c.expando_writes(host)
+    let inner = c.memo.inner_expandos.lookup(host) ?? []
+    if !inner.is_empty() { for b in inner { all_writes.push(b) }; all_writes.sort_by { a, b => std.Ord.cmp(c.nodes[a].first_token, c.nodes[b].first_token) } }
+    for b in all_writes {
+        let name = c.expando_name(b)
+        if !is_identifier(name) || c.in_default(b) { continue }
+        // One that a namespace here declares shows there already.
+        if c.symbols[own].exports.lookup(name) is .Some(e) && c.unit_of(c.symbols[e].declarations[0]) == c.unit_of(f) { continue }
+        names.push(name)
+        vals.push(c.nodes[b].second)
+        writes.push(b)
+    }
+    if names.is_empty() { return }
+    // Once one member needs an `export { }`, the others need the keyword, but for the variable that
+    // the first one stands for.
+    let first: u64 = 0
+    while first < names.len() && c.kind(vals[first]) != .Identifier && !c.clashes(names[first], f) { first += 1 }
+    let rows: Vec<str> = []
+    let name = c.text_of(c.nodes[f].name)
+    c.printer.indent += 1
+    let j: u64 = 0
+    while j < names.len() {
+        if c.kind(vals[j]) == .Identifier {
+            c.mark_entity(vals[j], VALUE | TYPE | NAMESPACE)
+            let v = c.text_of(vals[j])
+            rows.push(if v == names[j] { "export { $v };" } else { "export { ${c.placed(vals[j], v)} as ${names[j]} };" })
+            j += 1
+            continue
+        }
+        let all: Vec<u64> = []
+        let k: u64 = 0
+        while k < names.len() { if names[k] == names[j] { all.push(writes[k]) }; k += 1 }
+        let known = c.symbols[own].exports.lookup(names[j]) ?? 0
+        let t = if known != 0 { c.value_of(known) } else { c.member_type(writes[j], all) }
+        if c.type_kind(t) == .UniqueSymbol { t = SYMBOL }
+        let subject = std.mem.replace(mut c.printer.subject, writes[j])
+        let s = c.type_text(t)
+        c.printer.subject = subject
+        // The first annotation counts.
+        for w in all { if c.nodes[w].type_node != 0 { s = c.same_as_written(s, t, c.nodes[w].type_node, 0); break } }
+        if c.clashes(names[j], f) {
+            let short = c.temp_name(vals[j])
+            rows.push("${if j != first { "export " } else { "" }}var $short: $s;")
+            rows.push("export { $short as ${names[j]} };")
+        } else { rows.push("${if first < names.len() { "export " } else { "" }}var ${names[j]}: $s;") }
+        j += 1
+    }
+    c.printer.indent -= 1
+    out.push(Statement { lead: "", text: "${place.ambient()}namespace ${if c.kind(f) is .FunctionDeclaration | .Class { c.placed(c.nodes[f].name, name) } else { name }} ${c.braces(rows)}", export: place.exported && !place.default, needs_marker: !place.exported })
+}
+/// A name `_a`, `_b`, ... `_z`, `_0`, `_1`, ... in the order names are first needed. The compiler
+/// keeps `_i` and `_n` for loops.
+fn Checker.temp_name(mut c: Checker, nd: u64) -> str {
+    if c.printer.fresh_names.lookup(nd) is .Some(s) { return s }
+    let count: u32 = 0
+    loop {
+        let letter: u32 = 'a'
+        letter += count
+        let name = "_"
+        if count < 26 { name.push_scalar(letter) } else { name.push("${count - 26}") }
+        count += 1
+        if name == "_i" || name == "_n" || !c.file.used_names.insert(name.clone()) { continue }
+        c.printer.fresh_names.insert(nd, name.clone())
+        return name
+    }
+}
+/// Whether a namespace member can't be declared under its own name: keywords, and names that
+/// already mean something outside.
+fn Checker.clashes(mut c: Checker, name: str, f: u64) -> bool { among(name, RESERVED) || among(name, STRICT_WORDS) || among(name, " top name length self parent status event origin close open print stop focus blur find history location screen ") || c.hides(name, c.nodes[f].scope) }
+/// Whether `name` means something around `scope`. A property of `exports` can't be named like that.
+fn Checker.hides(mut c: Checker, name: str, scope: u64) -> bool {
+    let hit = c.find(name, scope, VALUE | NAMESPACE)
+    hit != 0 && c.nodes[c.symbols[hit].declarations[0]].operator != "exports"
+}
+/// Whether an expression is the default of a parameter.
+fn Checker.in_default(c: Checker, x: u64) -> bool {
+    let i = x
+    while i != 0 { if c.kind(i) == .Param { return true }; if c.kind(i) == .Block { return false }; i = c.nodes[i].parent }
+    false
+}
+fn Checker.is_first(c: Checker, own: u64, f: u64) -> bool { for d in c.symbols[own].declarations { if c.kind(d) == .FunctionDeclaration { return d == f } }; false }
+
+fn Checker.namespace_body(mut c: Checker, i: u64, global: bool) -> str {
+    let old = c.printer.scope
+    let xs = c.nodes[i].items.clone()
+    if !xs.is_empty() { c.printer.scope = c.nodes[xs[0]].scope }
+    c.printer.indent += 1
+    let list: Vec<Statement> = []
+    // Where the namespaces that comments nest are in `list`. Their `export` stays unwritten.
+    let nested: Set<u64> = Set.new()
+    for x in xs {
+        if c.kind(x) == .Module && c.file.js && c.nodes[x].first_token >= c.file.source_end { let _ = nested.insert(list.len()) }
+        c.statement_out(x, true, mut list)
+    }
+    let marker = false
+    let fix = false
+    for o in list { if o.marker { marker = true }; if o.needs_marker { fix = true } }
+    let ambient = has(c.nodes[i].flags, AMBIENT)
+    let strip = !global && !marker && (ambient || !fix) && !c.file.export_namespaces.contains(i) && !(c.file.js && c.nodes[i].first_token >= c.file.source_end)
+    let rows: Vec<str> = []
+    let k: u64 = 0
+    for o in list {
+        let shown = o.export && (!strip || o.keep_export) && !nested.contains(k)
+        k += 1
+        rows.push("${o.lead}${o.start}${if shown { "${o.word} " } else { "" }}${if o.export && !shown { c.unmarked(o.mods) } else { o.mods }}${o.text}")
+    }
+    if !global && !marker && fix && !ambient { rows.push("export {};") }
+    c.printer.indent -= 1
+    c.printer.scope = old
+    if rows.is_empty() && !c.on_new_line(c.nodes[i].end_token - 1) { "{ }" } else { c.body(rows) }
+}
+
+// ---- Classes ----
+
+/// The `extends` and `implements` clauses as written, but for what isn't a name. A class can put
+/// `base`, a clause with a variable and its type arguments, in place of the first class it extends.
+fn Checker.heritage_text(mut c: Checker, i: u64, base: str) -> str {
+    let out = base.clone()
+    // JSDoc makes one clause of all its `@implements`, which stands where the first one does.
+    let clause: u64 = 0
+    let count: u64 = 0
+    for h in c.nodes[i].params.clone() {
+        let x = c.nodes[h].first
+        let extends = c.kind(h) == .Extends
+        if !c.is_entity(x) && !(extends && c.kind(x) == .Null) { continue }
+        c.mark_entity(x, if extends && c.kind(i) != .Interface { VALUE } else { TYPE })
+        let ts = if c.kind(x) == .Null { "" } else { c.type_args_text(c.nodes[h].type_params.clone()) }
+        let name = if c.in_chain(x) { "(${c.entity_place(x)})" } else { c.entity_place(x) }
+        // The next name of a clause follows a comma.
+        let made = c.nodes[h].first_token >= c.file.source_end
+        let tag = made && out.contains(" implements ")
+        if made && !extends { if count == 0 { clause = h }; count += 1 }
+        // The second `extends` of an interface is an error. Its clause starts with a space of its own.
+        let again = extends && c.kind(i) == .Interface && !out.is_empty()
+        out.push(if tag || c.is_at(c.token_before(h), ",") { ", " } else { "${if again { " " } else { "" }}${c.mark_before(c.token_before(h))}${if extends { " extends " } else { " implements " }}" })
+        out.push(c.placed(h, "$name$ts"))
+        out.push(c.list_end(h, c.clause_end(h)))
+    }
+    if count > 1 { out.push(c.node_end(clause)) }
+    out
+}
+/// The token behind the clause that `h` belongs to, or behind `h` if another name follows.
+fn Checker.clause_end(c: Checker, h: u64) -> u64 {
+    let end = c.nodes[h].end_token
+    if c.nodes[c.nodes[h].parent].params.any({ o => c.nodes[o].first_token >= end && c.is_at(c.token_before(o), ",") }) { return end }
+    let i = end
+    while i < c.file.source_end && !(c.is_at(i, "{") || c.is_at(i, "extends") || c.is_at(i, "implements")) { i += 1 }
+    if i < c.file.source_end { i } else { end }
+}
+fn Checker.is_entity(c: Checker, x: u64) -> bool {
+    let y = x
+    while c.kind(y) == .Member { y = c.nodes[y].first }
+    c.kind(y) == .Identifier
+}
+
+/// Whether the class `i` keeps an `abstract` that is written before its `declare`.
+fn Checker.abstract_first(c: Checker, i: u64) -> bool {
+    if !has(c.nodes[i].flags, EXPORT) { return false }
+    let .Some(words) = c.written_modifiers.get_view(c.nodes[i].first_token) else { return false }
+    let seen = false
+    for w in words { if w == "abstract" { seen = true } else if w == "declare" { return seen } }
+    false
+}
+
+/// Prints a class under the name `called`, after a variable for what it extends if that needs one.
+fn Checker.class_out(mut c: Checker, i: u64, called: str, lead: str, place: Placement, mut out: Vec<Statement>) {
+    let n = c.nodes[i].clone()
+    let old = c.printer.scope
+    let name = if called.is_empty() { "" } else { " $called" }
+    // An expression turns into a new declaration.
+    // A class assigned to a property of `exports` is made anew.
+    let own = c.kind(i) == .Class && c.nodes[i].operator != "exports"
+    let up = ""
+    for h in n.params {
+        if c.kind(h) != .Extends { continue }
+        let x = c.nodes[h].first
+        if !c.is_entity(x) && c.kind(x) != .Null {
+            let base = c.fresh_name(h, "${if n.name != 0 { c.text_of(n.name) } else { "default" }}_base")
+            c.printer.scope = c.type_scope(i)
+            c.printer.base_scope = c.printer.scope
+            let text = c.initializer_text(x, .Base)
+            for p in c.printer.foreign_params { let _ = c.printer.renamed_params.remove(p) }
+            c.printer.foreign_params = []
+            c.printer.base_scope = 0
+            out.push(Statement { lead: "", text: "${place.ambient()}const $base$text;", needs_marker: true })
+            up = "${c.mark_before(c.token_before(h))} extends ${c.placed(h, "$base${c.type_args_text(c.nodes[h].type_params.clone())}")}${c.list_end(h, c.clause_end(h))}"
+            c.printer.scope = old
+        }
+        break
+    }
+    c.printer.scope = c.type_scope(i)
+    let ts = c.type_params_text(n.type_params)
+    let heritage = c.heritage_text(i, up)
+    c.printer.indent += 1
+    let rows = c.class_rows(n.items)
+    c.printer.indent -= 1
+    c.printer.scope = old
+    let mods = if place.default { "${c.statement_word(i, "default", place.nested)} " } else { c.declare_word(i, place.ambient()) }
+    if has(n.flags, PRIVATE | PROTECTED) { mods.push(c.stray_modifiers(i, place.nested, n.flags & (PRIVATE | PROTECTED | ABSTRACT))) } else if has(n.flags, ABSTRACT) {
+        let word = "${c.statement_word(i, "abstract", place.nested)} "
+        mods = if c.abstract_first(i) { "$word$mods" } else { "$mods$word" }
+    }
+    out.push(Statement { lead: lead.clone(), start: if own { c.node_start(i) } else { "" }, word: c.statement_word(i, "export", place.nested), mods, text: "class$name$ts$heritage ${c.body(rows)}${if own { "${c.node_end(i)}${c.trailing_comments(i)}" } else { "" }}", export: place.exported, keep_export: place.default, needs_marker: !place.exported })
+}
+
+/// The elements of a binding pattern that bind a name.
+fn Checker.leaves(c: Checker, pat: u64, mut out: Vec<u64>) {
+    for e in c.nodes[pat].items { if c.kind(e) == .BindingElement { if c.kind(c.nodes[e].name) == .Identifier { out.push(e) } else { c.leaves(c.nodes[e].name, mut out) } } }
+}
+/// The modifiers of a member that a declaration keeps, with their positions if it keeps them all.
+fn Checker.modifiers_text(c: Checker, i: u64) -> str {
+    let text = c.kept_modifiers(i)
+    if c.mark_sign.is_empty() || has(c.nodes[i].flags, PUBLIC | ASYNC | OVERRIDE | DECLARE) || c.places.modified.contains(i) || c.made_anew(i) { return text }
+    let out = ""
+    if c.modifier_tokens.get_view(c.nodes[i].first_token) is .Some(list) { for j in list { out.push("${c.placed_token(j, c.tokens[j].text.clone())} ") } }
+    if c.unmarked(out) == text { out } else { text }
+}
+/// Their written order changes only when one goes away.
+fn Checker.kept_modifiers(c: Checker, i: u64) -> str {
+    let fl = c.nodes[i].flags
+    if !has(fl, PUBLIC | ASYNC | OVERRIDE | DECLARE) {
+        if c.written_modifiers.get_view(c.nodes[i].first_token) is .Some(words) { return "${std.text.join(words, " ")} " }
+    }
+    let out = ""
+    for word in ["export", "const", "private", "protected", "abstract", "static", "readonly", "accessor", "in", "out"] {
+        if has(fl, modifier_flag(word)) { out.push("$word ") }
+    }
+    out
+}
+
+/// Those modifiers `fl` of the statement `i` in the order they are printed that are errors there.
+fn Checker.stray_modifiers(c: Checker, i: u64, nested: bool, fl: u64) -> str {
+    let out = ""
+    for word in ["public", "private", "protected", "abstract", "static"] { if has(fl, modifier_flag(word)) { out.push("${if c.kind(i) == .ImportEq { c.modifier_mark(c.nodes[i].first_token, word) } else { c.statement_word(i, word, nested) }} ") } }
+    out
+}
+fn Checker.starts_with_export(c: Checker, first_token: u64) -> bool { c.is_at(first_token, "export") }
+
+fn Checker.class_rows(mut c: Checker, xs: Vec<u64>) -> Vec<str> {
+    let rows: Vec<str> = []
+    for m in xs { if c.nodes[m].name != 0 && c.kind(c.nodes[m].name) == .Private { rows.push("#private;"); break } }
+    // A computed name of a wide type stands for an index signature, which comes first.
+    // Static ones lead.
+    for stat in [true, false] {
+        let made: Vec<IndexInfo> = []
+        c.index_members(xs, 0, stat, mut made)
+        let lead = if stat { "static " } else { "" }
+        for i in made {
+            if i.node != 0 { continue }
+            let own: Vec<str> = []
+            if !c.component_rows(i, false, mut own) {
+                // A type that can't be found is kept as written.
+                let list = c.components[i.parts].clone()
+                let written = if i.value_type == ANY && !list.is_empty() { c.nodes[list[0]].type_node } else { 0 }
+                let t = if written != 0 { c.unplaced_text(written) } else { c.type_text(i.value_type) }
+                own = ["${if has(i.flags, READONLY) { "readonly " } else { "" }}[x: ${c.type_text(i.key)}]: $t;"]
+            }
+            for row in own { let line = "$lead$row"; if !rows.contains(line) || !c.unmarked(row).starts_with("[x: ") { rows.push(line) } }
+        }
+    }
+    for m in xs {
+        if c.kind(m) != .Constructor || !has(c.nodes[m].flags, HAS_BODY) { continue }
+        for p in c.nodes[m].params.clone() {
+            let fl = c.nodes[p].flags
+            if !has(fl, PUBLIC | PRIVATE | PROTECTED | READONLY | OVERRIDE) || c.internal(p) { continue }
+            if c.kind(c.nodes[p].name) != .Identifier {
+                let list: Vec<u64> = []
+                c.leaves(c.nodes[p].name, mut list)
+                for e in list { c.about(c.nodes[e].name); let t = c.value_text(e); rows.push("${c.modifiers_text(p)}${c.leaf_text(c.nodes[e].name)}${if has(fl, PRIVATE) { "" } else { ": $t" }};") }
+                continue
+            }
+            // Here nothing is in front of the first line, and a comment on the line of the token before stays there.
+            let doc = c.inline_comments(p)
+            let gap = "\n${c.pad()}"
+            doc = if doc.starts_with(gap) { doc[gap.len()..].clone() } else { "" }
+            let name = c.leaf_text(c.nodes[p].name)
+            let head = "$doc${c.modifiers_text(p)}$name${if has(fl, OPTIONAL) { c.token_behind(c.nodes[p].name, "?") } else { "" }}"
+            let behind = c.trailing_comments(p)
+            if has(fl, PRIVATE) { rows.push("$head;$behind"); continue }
+            c.about(c.nodes[p].name)
+            let t = if c.nodes[p].type_node != 0 { c.optional_text(p) } else { c.value_text(p) }
+            rows.push("$head: $t;$behind")
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for m in xs {
+        let n = c.nodes[m].clone()
+        if n.kind is .StaticBlock | .Nil || n.name != 0 && c.kind(n.name) == .Private && !(n.kind == .Method && has(n.flags, PRIVATE)) || c.internal(m) { continue }
+        if c.kind(n.name) == .Computed && !c.computed_ok(n.name) { continue }
+        let key = "${if has(n.flags, STATIC) { "static " } else { "" }}${c.key(n.name)}"
+        // Only the first declaration stands for a private method, even if it is left out.
+        let first = seen.insert(key)
+        if n.kind is .Method | .Constructor && has(n.flags, HAS_BODY) {
+            let overloaded = false
+            for o in xs { if o != m && c.kind(o) == n.kind && !has(c.nodes[o].flags, HAS_BODY) && c.key(c.nodes[o].name) == c.key(n.name) && has(c.nodes[o].flags, STATIC) == has(n.flags, STATIC) { overloaded = true } }
+            if overloaded || c.after_others(m, xs.filter { o => c.key(c.nodes[o].name) == c.key(n.name) && has(c.nodes[o].flags, STATIC) == has(n.flags, STATIC) }) { continue }
+        }
+        let doc = c.leading_comments(m)
+        // A private method turns into a property.
+        let start = if n.kind == .Method && has(n.flags, PRIVATE) { "" } else { c.node_start(m) }
+        let stop = "${if start.is_empty() { "" } else { c.member_end(m) }}${c.member_comments(m)}"
+        let mods = "$start${c.modifiers_text(m)}"
+        let old = c.printer.scope
+        c.about(n.name)
+        let opt = if has(n.flags, OPTIONAL) { c.token_behind(n.name, "?") } else { "" }
+        let hidden = has(n.flags, PRIVATE)
+        match n.kind {
+            .PropertyDeclaration => {
+                let name = c.name_place(n.name)
+                if hidden { rows.push("$doc$mods$name$opt;$stop"); continue }
+                if n.type_node != 0 { let t = c.node_text(n.type_node); rows.push("$doc$mods$name$opt: $t;$stop"); continue }
+                if has(n.flags, READONLY) && n.first != 0 {
+                    let t = c.declared_type(m)
+                    if has(c.types[t].flags, FRESH) && c.type_kind(t) is .StringLiteral | .NumberLiteral | .BigIntLiteral | .True | .False | .EnumLiteral { rows.push("$doc$mods$name$opt = ${c.literal_text(t)};$stop"); continue }
+                }
+                let halves = c.siblings(xs, m)
+                let t = if halves.is_empty() { c.value_text(m) } else { let v = c.accessor_type(halves); c.type_text(v) }
+                if c.strict_nulls && !opt.is_empty() && n.first != 0 {
+                    // An assertion is kept as written. Other values show that the property can be missing.
+                    let bare = c.skip_parens(n.first)
+                    let own = c.declared_type(m)
+                    if !(c.kind(bare) == .As && !has(c.nodes[bare].flags, CONST)) && own != ANY && own != UNKNOWN && !c.parts(own).contains(UNDEFINED) { let l = c.level_of(own); t = "${wrap(t, l, 4)} | undefined" }
+                }
+                rows.push("$doc$mods$name$opt: $t;$stop")
+            }
+            .Method => {
+                let name = c.name_place(n.name)
+                if hidden { if first { rows.push("$doc$mods$name$opt;$stop") }; continue }
+                let sig = c.function_text(m)
+                rows.push("$doc$mods$name$opt$sig;$stop")
+            }
+            .Constructor => {
+                if hidden { rows.push("$doc${mods}constructor();$stop"); continue }
+                c.printer.scope = c.function_scope(m)
+                let ps = c.params_text(n.params, false)
+                c.printer.scope = old
+                rows.push("$doc${mods}constructor$ps;$stop")
+            }
+            .Get => {
+                let name = c.name_place(n.name)
+                if hidden { rows.push("$doc${mods}get $name();$stop"); continue }
+                let s = c.accessor_text(xs, m)
+                // Only the type of `this` can stand here.
+                let ps = if !n.params.is_empty() && c.value_param(m) != n.params[0] { "(${c.param_text(n.params[0], .Declaration)})" } else { "()" }
+                rows.push("$doc${mods}get $name$ps: $s;$stop")
+            }
+            .Set => {
+                let name = c.name_place(n.name)
+                if hidden { rows.push("$doc${mods}set $name(value);$stop"); continue }
+                let p = c.value_param(m)
+                if p == 0 { rows.push("$doc${mods}set $name(value: any);$stop"); continue }
+                // One for the receiver comes first.
+                let own = if n.params[0] == p { "" } else { "${c.param_text(n.params[0], .Declaration)}, " }
+                if c.nodes[p].first != 0 || has(c.nodes[p].flags, REST | OPTIONAL) { rows.push("$doc${mods}set $name($own${c.param_text(p, .Declaration)});$stop"); continue }
+                let s = c.accessor_text(xs, m)
+                rows.push("$doc${mods}set $name($own${c.inline_comments(p)}${c.placed(p, "${c.name_place(c.nodes[p].name)}: $s")});$stop")
+            }
+            .IndexSignature => {
+                c.printer.scope = c.function_scope(m)
+                let ps = c.params_text(n.params, true)
+                let t = c.node_text(n.type_node)
+                c.printer.scope = old
+                rows.push("$doc$mods[${if hidden { "" } else { ps[1..ps.len() - 1].clone() }}]: $t;$stop")
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+/// The type of an accessor: its own annotation, else the other half's, else what the getter returns.
+fn Checker.accessor_text(mut c: Checker, xs: Vec<u64>, m: u64) -> str {
+    let pair = c.siblings(xs, m)
+    let own = if c.kind(m) == .Get { c.nodes[m].type_node } else { c.nodes[c.value_param(m)].type_node }
+    if own != 0 { return c.node_text(own) }
+    // An earlier method with this name owns the symbol. A duplicate
+    // getter then infers its return from the body, not the later setter.
+    if c.kind(m) == .Get {
+        for other in xs {
+            if other == m { break }
+            if c.kind(other) == .Method && has(c.nodes[other].flags, STATIC) == has(c.nodes[m].flags, STATIC) &&
+                c.key(c.nodes[other].name) == c.key(c.nodes[m].name) { return c.return_text(m) }
+        }
+    }
+    for d in pair {
+        let t = if c.kind(d) == .Get { c.nodes[d].type_node } else { c.nodes[c.value_param(d)].type_node }
+        if t != 0 { return if c.kind(c.nodes[m].name) == .Computed && !is_literal(c.kind(c.nodes[c.nodes[m].name].first)) { c.unplaced_text(t) } else { c.node_text(t) } }
+    }
+    for d in pair { if c.kind(d) == .Get { return c.return_text(d) } }
+    "any"
+}

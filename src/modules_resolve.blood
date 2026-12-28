@@ -1,0 +1,877 @@
+/// Module name resolution for the `node16`, `nodenext` and `bundler` algorithms. Ported from
+/// `internal/module/resolver.go`.
+///
+/// Paths stay in the form the caller used, relative or absolute, because diagnostics print them.
+/// A directory is never empty: the working directory is `.` and its parent is `..`.
+namespace tsbl.modules
+
+// The kinds of file a lookup accepts.
+const TS: u64 = 1
+const JS: u64 = 2
+const DTS: u64 = 4
+const JSON: u64 = 8
+
+/// The outcome of one step. An empty path without `stop` means that the search goes on. With
+/// `stop`, a `null` target in package.json has ended it.
+/// `ts_ending` is set if the specifier itself spells the TypeScript extension of the file.
+/// `mapped` is set if the specifier spells an extension of a content mapper, and `unclaimed` is a file
+/// with such an extension that no mapper takes.
+struct Found { path: str = "", stop: bool = false, ts_ending: bool = false, mapped: bool = false, unclaimed: str = "" }
+
+/// `esm` disables directory and extension lookup. `import` selects the package condition. They
+/// differ under bundler resolution, which looks up directories for `import` as well.
+struct Query { name: str, dir: str, esm: bool, import: bool, kinds: u64 }
+
+/// A path from `paths` or `typesVersions`. `extension` tells whether the configured path names one.
+struct Substitution { path: str, extension: bool }
+
+struct Resolver {
+    cwd: str
+    dirs: Map<str, bool>
+    /// The text of package.json by directory. Empty if there is none, `{}` if it is malformed.
+    packages: Map<str, str>
+    real_dirs: Map<str, str>
+    resolved: Map<str, Found>
+    issues: Vec<Issue> = []
+    depth: u64 = 0
+    /// Whether the end of the path being looked up comes from a configuration, not from the specifier.
+    fixed_ending: bool = false
+    /// The links that led somewhere else, as the path of a file through the link and its real path.
+    linked: Vec<(str, str)> = []
+    /// The first file of the current lookup that only fails because no content mapper takes it.
+    unclaimed: str = ""
+    /// The number of the referenced project whose options apply to imports, after 1. `resolved` depends on it.
+    project: u64 = 0
+}
+
+fn new_resolver() -> Resolver needs { std.sys.Fs } fails { std.sys.IoError } {
+    Resolver { cwd: std.path.resolve(".")?, dirs: Map.new(), packages: Map.new(), real_dirs: Map.new(), resolved: Map.new() }
+}
+
+/// Whether the extension of `path`, or else its package, makes a file there an ES module.
+pub fn module_file(o: Resolution, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.ends_with(".mts") || path.ends_with(".mjs") { return true }
+    if path.ends_with(".cts") || path.ends_with(".cjs") { return false }
+    let r = new_resolver()?
+    let scope = r.scope(o, directory(path))?
+    !scope.is_empty() && string_field(r.package(scope)?, "type") == "module"
+}
+
+fn miss() -> Found { Found { path: "" } }
+fn hit(path: str) -> Found { Found { path: path.clone() } }
+fn Found.done(f: Found) -> bool { f.stop || !f.path.is_empty() }
+
+fn child(dir: str, name: str) -> str { std.path.normalize(std.path.join(dir, name)) }
+
+fn directory(path: str) -> str {
+    let dir = std.path.parent(path) ?? ""
+    if dir.is_empty() { "." } else { dir }
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len()-1].clone()
+}
+
+fn in_node_modules(path: str) -> bool {
+    path.starts_with("node_modules/") || path.contains("/node_modules/")
+}
+
+fn relative_name(name: str) -> bool {
+    name == "." || name == ".." || name.starts_with("./") || name.starts_with("../")
+}
+
+/// The directory above `dir`, or none above the root of the file system.
+fn Resolver.up(r: Resolver, o: Resolution, dir: str) -> Option<str> {
+    if dir == "/" || dir == o.root { return .None }
+    if dir == "." { return .Some("..") }
+    if dir == ".." || dir.ends_with("/..") {
+        // `cwd` has one component more than it has parents, counting the empty one.
+        if dir.split("/").len() + 1 >= r.cwd.split("/").len() { return .None }
+        return .Some("../$dir")
+    }
+    .Some(directory(dir))
+}
+
+fn Resolver.absolute(r: Resolver, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.normalize(std.path.join(r.cwd, path)) }
+}
+
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(stat.kind is .Symlink) { return .Some(stat.kind) }
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    let followed = std.sys.Fs.stat(target) catch { std.sys.IoError { .. } => return .None }
+    .Some(followed.kind)
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) == .Some(std.sys.FileKind.File) }
+
+fn Resolver.is_dir(mut r: Resolver, path: str) -> bool needs { std.sys.Fs } {
+    if r.dirs.lookup(path) is .Some(known) { return known }
+    let found = kind_of(path) == .Some(std.sys.FileKind.Dir)
+    r.dirs.insert(path.clone(), found)
+    found
+}
+
+fn linked_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Symlink
+}
+
+/// Files in node_modules load under their real path, so that every link to one package shares it.
+/// The path is kept if no link is involved.
+fn Resolver.real_path(mut r: Resolver, o: Resolution, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.preserve_symlinks || !in_node_modules(path) { return path.clone() }
+    let dir = directory(path)
+    if !r.real_dirs.contains(dir) { r.real_dirs.insert(dir.clone(), std.path.resolve(dir)?) }
+    let real_dir = r.real_dirs.lookup(dir) ?? dir.clone()
+    let real = if linked_file(path) { std.path.resolve(path)? } else { child(real_dir, base_name(path)) }
+    // A real path that only differs in case keeps the specifier's spelling, which the diagnostics compare.
+    if path_key(real, o.case_sensitive) == path_key(r.absolute(path), o.case_sensitive) { return path.clone() }
+    if o.names { r.linked.push((r.absolute(path), real.clone())) }
+    if path.starts_with("/") { real } else { std.path.relative(r.cwd, real) }
+}
+
+/// Replaces what was found with its real path.
+fn Resolver.real(mut r: Resolver, o: Resolution, found: Found) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    if found.path.is_empty() { return found.clone() }
+    Found { path: r.real_path(o, found.path)?, ..found.clone() }
+}
+
+/// Whether `dir` has a package.json. Copies no text, unlike `package`.
+fn Resolver.has_package(mut r: Resolver, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.packages.get_view(dir) is .Some(text) { return !text.is_empty() }
+    !r.package(dir)?.is_empty()
+}
+
+fn Resolver.package(mut r: Resolver, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.packages.lookup(dir) is .Some(text) { return text }
+    let path = child(dir, "package.json")
+    let text = ""
+    if r.is_dir(dir) && is_file(path) {
+        text = read_source(path)?
+        let cursor = std.json.Cursor.new(text)
+        let valid = try { cursor.skip_value()?; true } catch { std.json.Bad { .. } => false }
+        if !valid || !text.trim().starts_with("{") { text = "{}" }
+    }
+    r.packages.insert(dir.clone(), text.clone())
+    text
+}
+
+/// The nearest directory with a package.json, or an empty path.
+fn Resolver.scope(mut r: Resolver, o: Resolution, from: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = from.clone()
+    loop {
+        if r.has_package(dir)? { return dir }
+        let .Some(parent) = r.up(o, dir) else { return "" }
+        dir = parent.clone()
+    }
+}
+
+fn string_field(json: str, key: str) -> str {
+    if json.is_empty() { return "" }
+    (std.json.Cursor.new(json).opt_str(key) ?? .None) ?? ""
+}
+
+/// JavaScript truthiness, which decides whether `exports` takes effect.
+fn truthy(json: str, key: str) -> bool {
+    if json.is_empty() { return false }
+    let .Some(value) = std.json.Cursor.new(json).get_field(key) ?? .None else { return false }
+    match value.kind() ?? std.json.Kind.Null {
+        .Null => false,
+        .Bool => value.as_bool() ?? false,
+        .Number => (value.as_f64() ?? 0.0) != 0.0,
+        .Str => !(value.as_str() ?? "").is_empty(),
+        .Array => true,
+        .Object => true,
+    }
+}
+
+pub fn declaration(path: str) -> bool {
+    if path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") { return true }
+    path.ends_with(".ts") && base_name(path).contains(".d.")
+}
+
+/// The extension of a path that TypeScript knows, or an empty string.
+fn known_extension(path: str) -> str {
+    for ext in [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"] {
+        if path.ends_with(ext) { return ext.clone() }
+    }
+    ""
+}
+
+/// Whether an import can lead to the file at `path`. A file with an extension of a content mapper only
+/// counts if a mapper takes it.
+fn Resolver.importable(mut r: Resolver, o: Resolution, path: str) -> bool needs { std.sys.Fs } {
+    if !is_file(path) { return false }
+    if o.mappers.longest(path).is_empty() { return true }
+    let loaded = r.loaded_path(o, path)
+    if o.mappers.claim(loaded).is_some() || o.mappers.sources.contains(path_key(loaded, o.case_sensitive)) { return true }
+    if r.unclaimed.is_empty() && o.mappers.unclaimed(loaded) { r.unclaimed = loaded }
+    false
+}
+
+/// The absolute path that the program would use for `path`.
+fn Resolver.loaded_path(mut r: Resolver, o: Resolution, path: str) -> str needs { std.sys.Fs } {
+    r.absolute(r.real_path(o, path) catch { std.sys.IoError { .. } => path.clone() })
+}
+
+/// Whether `path` is a file, after trying `moduleSuffixes`. Returns the path that exists.
+fn Resolver.try_file(mut r: Resolver, o: Resolution, path: str) -> Found needs { std.sys.Fs } {
+    let ext = o.mappers.longest(path)
+    r.try_extension(o, path, if ext.is_empty() { known_extension(path) } else { ext })
+}
+
+/// The same for a path that is known to end in `ext`, which goes behind the suffix.
+fn Resolver.try_extension(mut r: Resolver, o: Resolution, path: str, ext: str) -> Found needs { std.sys.Fs } {
+    if o.suffixes.is_empty() { return if r.importable(o, path) { hit(path) } else { miss() } }
+    let stem = path[0..path.len()-ext.len()]
+    for suffix in o.suffixes {
+        let candidate = "$stem$suffix$ext"
+        if r.importable(o, candidate) { return hit(candidate) }
+    }
+    miss()
+}
+
+/// Finds a source that a referenced project maps, for an extension that this project does not register.
+fn Resolver.foreign_source(mut r: Resolver, o: Resolution, stem: str, ext: str) -> Found needs { std.sys.Fs } {
+    let suffixes = o.suffixes.clone()
+    if suffixes.is_empty() { suffixes.push("") }
+    for suffix in suffixes {
+        let path = "$stem$suffix$ext"
+        if is_file(path) && o.mappers.sources.contains(path_key(r.loaded_path(o, path), o.case_sensitive)) { return Found { path, mapped: true } }
+    }
+    miss()
+}
+
+/// Looks for a file with a content mapper's extension, and for its declarations: `a.vue` finds
+/// `a.vue` and `a.d.vue.ts`. Any other extension only finds declarations.
+fn Resolver.with_mapped(mut r: Resolver, o: Resolution, kinds: u64, path: str, ext: str) -> Found needs { std.sys.Fs } {
+    if kinds & TS != 0 && o.mappers.own.contains(ext) {
+        let file = r.try_extension(o, path, ext)
+        if file.done() { return Found { mapped: true, ..file } }
+    }
+    if kinds & DTS == 0 || declaration(path) { return miss() }
+    let part = ext.clone()
+    while !part.is_empty() {
+        let types = r.try_file(o, "${path[0..path.len()-part.len()]}.d$part.ts")
+        if types.done() { return types }
+        part = tsbl.mappers.longest_extension(part[1..part.len()], o.mappers.own, true)
+    }
+    miss()
+}
+
+/// Looks for the inputs that `ext` can stand for: `./a.js` finds `a.ts`.
+fn Resolver.with_extensions(mut r: Resolver, o: Resolution, kinds: u64, stem: str, ext: str) -> Found needs { std.sys.Fs } {
+    if !r.is_dir(directory(stem)) { return miss() }
+    let source: Vec<str> = []
+    let types: Vec<str> = []
+    let script: Vec<str> = []
+    if ext == ".mjs" || ext == ".mts" || ext == ".d.mts" { source = [".mts"]; types = [".d.mts"]; script = [".mjs"] }
+    else if ext == ".cjs" || ext == ".cts" || ext == ".d.cts" { source = [".cts"]; types = [".d.cts"]; script = [".cjs"] }
+    else if ext == ".json" { types = [".d.json.ts"] }
+    else if ext == ".tsx" || ext == ".jsx" { source = [".tsx", ".ts"]; types = [".d.ts"]; script = [".jsx", ".js"] }
+    else if ext.is_empty() || ext == ".ts" || ext == ".js" || ext == ".d.ts" { source = [".ts", ".tsx"]; types = [".d.ts"]; script = [".js", ".jsx"] }
+    else { return r.with_mapped(o, kinds, "$stem$ext", ext) }
+    let ts_ending = !r.fixed_ending && !extension(ext).is_empty()
+    if kinds & TS != 0 { for e in source { let f = r.try_file(o, "$stem$e"); if f.done() { return Found { ts_ending, ..f } } } }
+    if kinds & DTS != 0 { for e in types { let f = r.try_file(o, "$stem$e"); if f.done() { return Found { ts_ending, ..f } } } }
+    if kinds & JS != 0 { for e in script { let f = r.try_file(o, "$stem$e"); if f.done() { return f } } }
+    if kinds & JSON != 0 && ext == ".json" { return r.try_file(o, "$stem.json") }
+    miss()
+}
+
+fn Resolver.written_file(mut r: Resolver, o: Resolution, kinds: u64, path: str) -> Found needs { std.sys.Fs } {
+    let name = base_name(path)
+    if !name.contains(".") { return miss() }
+    let ext = known_extension(path)
+    if ext.is_empty() {
+        let registered = o.mappers.longest(path)
+        if kinds & TS != 0 && !registered.is_empty() && !o.mappers.own.contains(registered) {
+            let source = r.foreign_source(o, path[0..path.len()-registered.len()], registered)
+            if source.done() { return source }
+        }
+        ext = tsbl.mappers.longest_extension(path, o.mappers.own, true)
+    }
+    if ext.is_empty() {
+        let parts = name.split(".")
+        ext = ".${parts[parts.len()-1]}"
+    }
+    r.with_extensions(o, kinds, path[0..path.len()-ext.len()], ext)
+}
+
+fn Resolver.load_file(mut r: Resolver, o: Resolution, esm: bool, kinds: u64, path: str) -> Found needs { std.sys.Fs } {
+    let written = r.written_file(o, kinds, path)
+    if written.done() || esm { return written }
+    r.with_extensions(o, kinds, path, "")
+}
+
+/// A path that package.json writes as `written` may name a TypeScript file. The specifier spells the
+/// extension of that file only if a final `*` stands for it.
+fn Resolver.package_file(mut r: Resolver, o: Resolution, kinds: u64, path: str, written: str) -> Found needs { std.sys.Fs } {
+    let types = declaration(path)
+    if types && kinds & DTS != 0 || !types && !extension(path).is_empty() && kinds & TS != 0 { return Found { ts_ending: written.ends_with("*"), ..r.try_file(o, path) } }
+    r.written_file(o, kinds, path)
+}
+
+priv fn Resolver.relative(mut r: Resolver, o: Resolution, esm: bool, kinds: u64, path: str, dir_only: bool, manifest: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !dir_only {
+        if !r.is_dir(directory(path)) { return miss() }
+        let file = r.load_file(o, esm, kinds, path)
+        if file.done() { return file }
+    }
+    if esm || !r.is_dir(path) { return miss() }
+    let json = if manifest { r.package(path)? } else { "" }
+    r.load_directory(o, esm, kinds, path, json)?
+}
+
+/// The entry point that package.json names, as a path relative to the package.
+fn main_field(kinds: u64, json: str) -> str {
+    if kinds & DTS != 0 {
+        for key in ["typings", "types"] {
+            let value = string_field(json, key)
+            if !value.is_empty() { return value }
+        }
+    }
+    if kinds & (TS | JS | DTS) != 0 { string_field(json, "main") } else { "" }
+}
+
+/// The path mappings of the first `typesVersions` range that contains the compiler version.
+fn version_paths(json: str) -> Map<str, Vec<str>> {
+    let none: Map<str, Vec<str>> = Map.new()
+    if json.is_empty() { return none }
+    let .Some(versions) = std.json.Cursor.new(json).get_field("typesVersions") ?? .None else { return none }
+    if !((versions.kind() ?? std.json.Kind.Null) is .Object) { return none }
+    while (versions.next_field() ?? .None) is .Some(field) {
+        if in_range(std.text.from_utf8_lossy(field.key_raw)) { return field.value.decode() ?? none }
+    }
+    none
+}
+
+/// The substitutions of the most specific pattern that matches `name`.
+fn substitutions(table: Map<str, Vec<str>>, name: str) -> Vec<Substitution> {
+    let best = ""
+    let capture = ""
+    let longest: u64 = 0
+    let found = false
+    if table.contains(name) && !name.contains("*") { best = name.clone(); found = true }
+    else {
+        for key in table.keys_view() {
+            let pattern = key.split("*")
+            if pattern.len() != 2 || name.len() < pattern[0].len() + pattern[1].len() { continue }
+            if found && pattern[0].len() <= longest || !name.starts_with(pattern[0]) || !name.ends_with(pattern[1]) { continue }
+            found = true
+            best = key.clone()
+            longest = pattern[0].len()
+            capture = name[longest..name.len()-pattern[1].len()].clone()
+        }
+    }
+    let out: Vec<Substitution> = []
+    if !found { return out }
+    for target in table.lookup(best) ?? [] {
+        let star = target.find("*") ?? target.len()
+        let path = if star < target.len() { "${target[0..star]}$capture${target[star+1..target.len()]}" } else { target.clone() }
+        out.push(Substitution { path, extension: !known_extension(target).is_empty() })
+    }
+    out
+}
+
+/// Loads a path that package.json names: as written, then with extensions, then as a directory.
+fn Resolver.main_file(mut r: Resolver, o: Resolution, esm: bool, kinds: u64, dir: str, written: str, json: str) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = child(dir, written)
+    let dir_only = written.ends_with("/") || written == "." || written.is_empty()
+    if !dir_only {
+        let file = r.package_file(o, kinds, path, "")
+        if file.done() { return file }
+    }
+    // `types` may name an implementation file. Only ES module packages need full paths in `main`.
+    let expanded = if kinds == DTS { TS | DTS } else { kinds }
+    let strict = esm && (json.is_empty() || string_field(json, "type") == "module")
+    let fixed = r.fixed_ending
+    r.fixed_ending = true
+    let found = r.relative(o, strict, expanded, path, dir_only, false)?
+    r.fixed_ending = fixed
+    found
+}
+
+fn Resolver.load_directory(mut r: Resolver, o: Resolution, esm: bool, kinds: u64, dir: str, json: str) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let main = main_field(kinds, json)
+    let entry = if main.is_empty() { "index" } else { std.path.normalize(main) }
+    let versions = version_paths(json)
+    if !versions.is_empty() && !entry.starts_with("../") && !entry.starts_with("/") {
+        for s in substitutions(versions, entry) {
+            if s.extension {
+                let file = r.try_file(o, child(dir, s.path))
+                if file.done() { return file }
+            }
+            let fixed = r.fixed_ending
+            if s.extension { r.fixed_ending = true }
+            let found = r.main_file(o, esm, kinds, dir, s.path, json)?
+            r.fixed_ending = fixed
+            if found.done() { return found }
+        }
+    }
+    if !main.is_empty() {
+        let found = r.main_file(o, esm, kinds, dir, main, json)?
+        if found.done() { return found }
+    }
+    if esm || !r.is_dir(dir) { return miss() }
+    r.load_file(o, false, kinds, child(dir, "index"))
+}
+
+fn condition(o: Resolution, q: Query, key: str) -> bool {
+    if key == "default" || key == "types" || key == (if q.import { "import" } else { "require" }) { return true }
+    if key == "node" && o.node || o.conditions.contains(key) { return true }
+    key.starts_with("types@") && in_range(key[6..key.len()])
+}
+
+/// Whether pattern `a` of an `exports` or `imports` table takes precedence over `b`.
+fn more_specific(a: str, b: str) -> bool {
+    let star_a = a.find("*") ?? std.u64.MAX
+    let star_b = b.find("*") ?? std.u64.MAX
+    let base_a = if star_a == std.u64.MAX { a.len() } else { star_a + 1 }
+    let base_b = if star_b == std.u64.MAX { b.len() } else { star_b + 1 }
+    if base_a != base_b { return base_a > base_b }
+    if star_a == std.u64.MAX { return false }
+    star_b == std.u64.MAX || a.len() > b.len()
+}
+
+fn Resolver.from_table(mut r: Resolver, o: Resolution, q: Query, table: std.json.Cursor, name: str, scope: str, imports: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !name.ends_with("/") && !name.contains("*") {
+        if (table.get_field(name) ?? .None) is .Some(target) { return r.target(o, q, target, scope, "", false, imports)? }
+    }
+    let best = ""
+    let sub = ""
+    let fields = table
+    while (fields.next_field() ?? .None) is .Some(field) {
+        let key = std.text.from_utf8_lossy(field.key_raw)
+        let parts = key.split("*")
+        if parts.len() > 2 || parts.len() == 1 && !key.ends_with("/") { continue }
+        if !name.starts_with(parts[0]) || !best.is_empty() && !more_specific(key, best) { continue }
+        let tail: u64 = if parts.len() == 2 { parts[1].len() } else { 0 }
+        if name.len() < parts[0].len() + tail || tail > 0 && !name.ends_with(parts[1]) { continue }
+        sub = name[parts[0].len()..name.len()-tail].clone()
+        best = move key
+    }
+    if best.is_empty() { return miss() }
+    let .Some(target) = table.get_field(best) ?? .None else { return miss() }
+    r.target(o, q, target, scope, sub, best.contains("*"), imports)?
+}
+
+fn escapes(parts: Vec<str>, from: u64) -> bool {
+    for i in from..parts.len() { if parts[i] == "." || parts[i] == ".." || parts[i] == "node_modules" { return true } }
+    false
+}
+
+priv fn Resolver.target(mut r: Resolver, o: Resolution, q: Query, value: std.json.Cursor, scope: str, sub: str, pattern: bool, imports: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    match value.kind() ?? std.json.Kind.Number {
+        .Null => { return Found { path: "", stop: true } }
+        .Object => {
+            let fields = value
+            while (fields.next_field() ?? .None) is .Some(field) {
+                if !condition(o, q, std.text.from_utf8_lossy(field.key_raw)) { continue }
+                let found = r.target(o, q, field.value, scope, sub, pattern, imports)?
+                if found.done() { return found }
+            }
+            return miss()
+        }
+        .Array => {
+            let items = value
+            while (items.next_elem() ?? .None) is .Some(item) {
+                let found = r.target(o, q, item, scope, sub, pattern, imports)?
+                if found.done() { return found }
+            }
+            return miss()
+        }
+        .Str => {}
+        .Bool => { return miss() }
+        .Number => { return miss() }
+    }
+    let written = value.as_str() ?? ""
+    if !pattern && !sub.is_empty() && !written.ends_with("/") { return miss() }
+    let path = if pattern { written.replace("*", sub) } else { "$written$sub" }
+    if !written.starts_with("./") {
+        if !imports || written.is_empty() || written.starts_with("../") || written.starts_with("/") || r.depth > 16 { return miss() }
+        let inner = Query { name: path, dir: scope.clone(), esm: q.esm, import: q.import, kinds: q.kinds }
+        r.depth += 1
+        let found = r.resolve_name(o, inner)?
+        r.depth -= 1
+        return found
+    }
+    if escapes(written.split("/"), 1) || escapes(sub.split("/"), 0) || path.ends_with("/") { return miss() }
+    let file = child(scope, path)
+    let input = r.input_file(o, q, file, sub, scope, imports)
+    if input.done() { return input }
+    r.package_file(o, q.kinds, file, written)
+}
+
+/// Maps an output that package.json names back to the source it is built from, so that a package
+/// can import itself before it has been built.
+fn Resolver.input_file(mut r: Resolver, o: Resolution, q: Query, path: str, sub: str, scope: str, imports: bool) -> Found
+    needs { std.sys.Fs } {
+    if o.out_dir.is_empty() && o.declaration_dir.is_empty() || in_node_modules(path) { return miss() }
+    let package_dir = r.absolute(scope)
+    if !o.config_dir.is_empty() {
+        let config = r.absolute(o.config_dir)
+        if config != package_dir && package_dir != "/" && !config.starts_with("$package_dir/") { return miss() }
+    }
+    let source = if o.source_dir.is_empty() { o.config_dir.clone() } else { o.source_dir.clone() }
+    if source.is_empty() {
+        let table = if imports { "import" } else { "export" }
+        let entry = if sub.is_empty() { "." } else { sub.clone() }
+        let message = "The project root is ambiguous, but is required to resolve $table map entry '$entry' in file '${child(scope, "package.json")}'. Supply the `rootDir` compiler option to disambiguate."
+        let code: u64 = if imports { 2210 } else { 2209 }
+        if !r.issues.any({ i => i.message == message }) { r.issues.push(Issue { start: 0, code, message, global: true }) }
+        return Found { path: "", stop: true }
+    }
+    let output = r.absolute(path)
+    let ext = known_extension(path)
+    let inputs: Vec<str> = if ext == ".js" || ext == ".d.ts" { [".ts", ".tsx", ".js", ".jsx"] }
+        else if ext == ".mjs" || ext == ".d.mts" { [".mts", ".mjs"] }
+        else if ext == ".cjs" || ext == ".d.cts" { [".cts", ".cjs"] }
+        else if ext == ".json" { [".json"] }
+        else { [] }
+    for dir in [o.declaration_dir.clone(), o.out_dir.clone()] {
+        if dir.is_empty() { continue }
+        let prefix = "${r.absolute(dir)}/"
+        if !output.starts_with(prefix) { continue }
+        let stem = child(source, output[prefix.len()..output.len()-ext.len()].clone())
+        for input in inputs {
+            let kind = if input == ".json" { JSON } else if input.contains("j") { JS } else { TS }
+            if q.kinds & kind != 0 && is_file("$stem$input") { return hit("$stem$input") }
+        }
+    }
+    miss()
+}
+
+fn Resolver.from_exports(mut r: Resolver, o: Resolution, q: Query, kinds: u64, json: str, scope: str, subpath: str) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(exports) = std.json.Cursor.new(json).get_field("exports") ?? .None else { return miss() }
+    let inner = Query { name: q.name.clone(), dir: q.dir.clone(), esm: q.esm, import: q.import, kinds }
+    let object = (exports.kind() ?? std.json.Kind.Null) is .Object
+    // Subpaths start with a dot and conditions do not. A table that mixes them is invalid.
+    let dots = false
+    let others = false
+    if object {
+        let fields = exports
+        while (fields.next_field() ?? .None) is .Some(field) {
+            if std.text.from_utf8_lossy(field.key_raw).starts_with(".") { dots = true } else { others = true }
+        }
+    }
+    if subpath == "." {
+        if !object || !dots { return r.target(o, inner, exports, scope, "", false, false)? }
+        if (exports.get_field(".") ?? .None) is .Some(target) { return r.target(o, inner, target, scope, "", false, false)? }
+        return miss()
+    }
+    if !dots || others { return miss() }
+    r.from_table(o, inner, exports, subpath, scope, false)?
+}
+
+fn Resolver.from_modules(mut r: Resolver, o: Resolution, q: Query, kinds: u64, name: str, modules: str) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = name.split("/")
+    let own: u64 = if name.starts_with("@") && parts.len() > 1 { 2 } else { 1 }
+    let package_name = std.text.join(parts.slice(0, own), "/")
+    let rest = if name.len() > package_name.len() { name[package_name.len()+1..name.len()].clone() } else { "" }
+    let root = child(modules, package_name)
+    let path = child(modules, name)
+    if !r.is_dir(root) && rest.is_empty() {
+        // A single file can stand in for a package.
+        return if q.esm { miss() } else { r.load_file(o, false, kinds, path) }
+    }
+    let json = r.package(root)?
+    let exports = o.exports && truthy(json, "exports")
+    if !rest.is_empty() && !exports {
+        // A nested package.json can redirect a subpath.
+        let nested = r.package(path)?
+        if !nested.is_empty() {
+            let file = r.load_file(o, q.esm, kinds, path)
+            if file.done() { return file }
+            let found = r.load_directory(o, q.esm, kinds, path, nested)?
+            if found.done() { return found }
+        }
+    }
+    if exports { return r.from_exports(o, q, kinds, json, root, if rest.is_empty() { "." } else { "./$rest" })? }
+    if !rest.is_empty() {
+        for s in substitutions(version_paths(json), rest) {
+            let target = child(root, s.path)
+            if s.extension {
+                let file = r.try_file(o, target)
+                if file.done() { return file }
+            }
+            let fixed = r.fixed_ending
+            if s.extension { r.fixed_ending = true }
+            let found = r.package_entry(o, q, kinds, target, json, true)?
+            r.fixed_ending = fixed
+            if found.done() { return found }
+        }
+    }
+    r.package_entry(o, q, kinds, path, json, !rest.is_empty())?
+}
+
+fn Resolver.package_entry(mut r: Resolver, o: Resolution, q: Query, kinds: u64, path: str, json: str, subpath: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if subpath || !q.esm {
+        let file = r.load_file(o, q.esm, kinds, path)
+        if file.done() { return file }
+    }
+    // The entry point fields of the package do not apply to directories inside it.
+    let found = r.load_directory(o, q.esm, kinds, path, if subpath { "" } else { json })?
+    if found.done() { return found }
+    if !subpath && q.esm && !json.is_empty() { return r.load_file(o, true, kinds, child(path, "index.js")) }
+    miss()
+}
+
+/// The name of the package in `@types` that describes `name`.
+fn mangle(name: str) -> str {
+    let slash = name.find("/") ?? 0
+    if !name.starts_with("@") || slash == 0 { return name.clone() }
+    "${name[1..slash]}__${name[slash+1..name.len()]}"
+}
+
+fn Resolver.nearest(mut r: Resolver, o: Resolution, q: Query) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Declarations anywhere above are better than JavaScript nearby.
+    for kinds in [q.kinds & (TS | DTS), q.kinds & (JS | JSON)] {
+        if kinds == 0 { continue }
+        let dir = q.dir.clone()
+        loop {
+            let modules = child(dir, "node_modules")
+            if base_name(dir) != "node_modules" && r.is_dir(modules) {
+                let found = r.from_modules(o, q, kinds, q.name, modules)?
+                if found.done() { return found }
+                let types = child(modules, "@types")
+                if kinds & DTS != 0 && r.is_dir(types) {
+                    let described = r.from_modules(o, q, DTS, mangle(q.name), types)?
+                    if described.done() { return described }
+                }
+            }
+            let .Some(parent) = r.up(o, dir) else { break }
+            dir = parent.clone()
+        }
+    }
+    miss()
+}
+
+/// Resolves the name of the package that contains the importing file.
+fn Resolver.self_name(mut r: Resolver, o: Resolution, q: Query) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scope = r.scope(o, q.dir)?
+    if scope.is_empty() { return miss() }
+    let json = r.package(scope)?
+    let name = string_field(json, "name")
+    if name.is_empty() || !truthy(json, "exports") || q.name != name && !q.name.starts_with("$name/") { return miss() }
+    let subpath = ".${q.name[name.len()..q.name.len()]}"
+    if o.allow_js && !in_node_modules("${q.dir}/") { return r.from_exports(o, q, q.kinds, json, scope, subpath)? }
+    let types = r.from_exports(o, q, q.kinds & (TS | DTS), json, scope, subpath)?
+    if types.done() { return types }
+    r.from_exports(o, q, q.kinds & (JS | JSON), json, scope, subpath)?
+}
+
+fn Resolver.from_imports(mut r: Resolver, o: Resolution, q: Query) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.name == "#" || q.name.starts_with("#/") && o.node16 { return miss() }
+    let scope = r.scope(o, q.dir)?
+    if scope.is_empty() { return miss() }
+    let json = r.package(scope)?
+    let .Some(table) = std.json.Cursor.new(json).get_field("imports") ?? .None else { return miss() }
+    if !((table.kind() ?? std.json.Kind.Null) is .Object) { return miss() }
+    r.from_table(o, q, table, q.name, scope, true)?
+}
+
+/// Looks up a relative import in every directory that `rootDirs` merges.
+fn Resolver.from_root_dirs(mut r: Resolver, o: Resolution, q: Query, path: str, dir_only: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = r.absolute(path)
+    let matched = ""
+    for dir in o.root_dirs {
+        let root = r.absolute(dir)
+        if root.len() > matched.len() && (target.starts_with("$root/") || target == root && dir_only) { matched = root }
+    }
+    if matched.is_empty() { return miss() }
+    let first = r.relative(o, q.esm, q.kinds, path, dir_only, true)?
+    if first.done() { return first }
+    let suffix = if target == matched { "." } else { target[matched.len()+1..target.len()].clone() }
+    for dir in o.root_dirs {
+        if r.absolute(dir) == matched { continue }
+        let found = r.relative(o, q.esm, q.kinds, child(dir, suffix), dir_only, true)?
+        if found.done() { return found }
+    }
+    miss()
+}
+
+fn Resolver.from_type_roots(mut r: Resolver, o: Resolution, roots: Vec<str>, q: Query, files: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mangled = mangle(q.name)
+    for root in roots {
+        if !r.is_dir(root) { continue }
+        let types = root == "node_modules/@types" || root.ends_with("/node_modules/@types")
+        let path = if types { child(root, mangled) } else { child(root, q.name) }
+        if files && !q.name.ends_with("/") {
+            let file = r.load_file(o, q.esm, DTS, path)
+            if file.done() { return file }
+        }
+        let json = r.package(path)?
+        let found = r.load_directory(o, q.esm, DTS, path, json)?
+        if found.done() { return found }
+    }
+    miss()
+}
+
+fn Resolver.resolve_name(mut r: Resolver, o: Resolution, q: Query) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    let near = relative_name(q.name)
+    if !near {
+        for s in substitutions(o.aliases, q.name) {
+            let path = if s.path.starts_with("/") { absolute_path(o.root, s.path) } else { child(o.paths_dir, s.path) }
+            if s.extension {
+                let file = r.try_file(o, path)
+                if file.done() { return r.real(o, file)? }
+            }
+            let fixed = r.fixed_ending
+            if s.extension { r.fixed_ending = true }
+            let found = r.relative(o, q.esm, q.kinds, path, s.path.ends_with("/"), true)?
+            r.fixed_ending = fixed
+            if found.done() { return r.real(o, found)? }
+        }
+    }
+    if near || q.name.starts_with("/") {
+        let path = if near { child(q.dir, q.name) } else { absolute_path(o.root, q.name) }
+        let last = base_name(q.name)
+        let dir_only = last.is_empty() || last == "." || last == ".."
+        if !o.root_dirs.is_empty() {
+            let merged = r.from_root_dirs(o, q, path, dir_only)?
+            if merged.done() { return merged }
+        }
+        return r.relative(o, q.esm, q.kinds, path, dir_only, true)?
+    }
+    if q.name.starts_with("#") && o.imports {
+        let found = r.from_imports(o, q)?
+        if found.done() { return r.real(o, found)? }
+    }
+    let itself = r.self_name(o, q)?
+    if itself.done() { return r.real(o, itself)? }
+    if q.name.contains(":") { return miss() }
+    let found = r.nearest(o, q)?
+    if found.stop { return found }
+    if !found.path.is_empty() { return r.real(o, found)? }
+    if q.kinds & DTS == 0 { return miss() }
+    let typed = r.from_type_roots(o, o.type_roots, q, true)?
+    r.real(o, typed)?
+}
+
+/// Resolves an import. The path is empty if nothing was found.
+fn Resolver.module(mut r: Resolver, o: Resolution, name: str, dir: str, import: bool) -> Found
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = "${if import { "i" } else { "r" }}${r.project}$dir\n$name"
+    if r.resolved.lookup(key) is .Some(found) { return found }
+    let kinds = TS | JS | DTS | (if o.json { JSON } else { 0 })
+    r.unclaimed = ""
+    let found = r.resolve_name(o, Query { name: name.clone(), dir: dir.clone(), esm: o.node && import, import, kinds })?
+    found.unclaimed = r.unclaimed.clone()
+    r.resolved.insert(move key, found.clone())
+    found
+}
+
+/// The declarations an `import` would find in a package if it had no `exports`.
+fn Resolver.hidden_types(mut r: Resolver, o: Resolution, name: str, dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let legacy = o.clone()
+    legacy.exports = false
+    r.resolve_name(legacy, Query { name: name.clone(), dir: dir.clone(), esm: o.node, import: true, kinds: TS | DTS })?.path
+}
+
+/// Resolves a `types` reference. `inferred` marks one from the `types` option.
+fn Resolver.type_reference(mut r: Resolver, o: Resolution, name: str, dir: str, mode: Mode, inferred: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let q = Query { name: name.clone(), dir: dir.clone(), esm: o.node && mode == .Import, import: mode == .Import, kinds: DTS }
+    let configured = !o.type_roots.is_empty()
+    let roots = if configured { o.type_roots.clone() } else { r.default_type_roots(o) }
+    let primary = r.from_type_roots(o, roots, q, configured)?
+    if !primary.path.is_empty() { return r.real_path(o, primary.path)? }
+    if configured && inferred { return "" }
+    let found = if relative_name(name) { r.relative(o, q.esm, DTS, child(dir, name), name.ends_with("/"), true)? } else { r.nearest(o, q)? }
+    if found.path.is_empty() { "" } else { r.real_path(o, found.path)? }
+}
+
+fn Resolver.default_type_roots(r: Resolver, o: Resolution) -> Vec<str> {
+    let out: Vec<str> = []
+    let dir = if o.config_dir.is_empty() { "." } else { std.path.normalize(o.config_dir) }
+    loop {
+        out.push(child(dir, "node_modules/@types"))
+        let .Some(parent) = r.up(o, dir) else { return out }
+        dir = parent.clone()
+    }
+}
+
+/// The names that the `types` option stands for. `*` is every package in the type roots.
+fn Resolver.automatic_types(mut r: Resolver, o: Resolution) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let roots = if o.type_roots.is_empty() { r.default_type_roots(o) } else { o.type_roots.clone() }
+    for name in o.types {
+        if name != "*" {
+            if !out.contains(name) { out.push(name.clone()) }
+            continue
+        }
+        for root in roots {
+            if !r.is_dir(root) { continue }
+            for entry in std.sys.Fs.list(root)? {
+                let dir = child(root, entry.name)
+                if entry.name.starts_with(".") || out.contains(entry.name) || !r.is_dir(dir) { continue }
+                // `"typings": null` marks a stub for a package that has its own declarations.
+                let json = r.package(dir)?
+                if !json.is_empty() {
+                    if (std.json.Cursor.new(json).get_field("typings") ?? .None) is .Some(typings) {
+                        if (typings.kind() ?? std.json.Kind.Str) is .Null { continue }
+                    }
+                }
+                out.push(entry.name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The directory of the package that contains a file in node_modules, or an empty path.
+fn package_root(path: str) -> str {
+    let parts = path.split("/")
+    let at = parts.len()
+    for i in 0..parts.len() { if parts[i] == "node_modules" { at = i } }
+    if at + 2 >= parts.len() { return "" }
+    let end = if parts[at+1].starts_with("@") { at + 3 } else { at + 2 }
+    if end >= parts.len() { return "" }
+    std.text.join(parts.slice(0, end), "/")
+}
+
+/// The name of the package that contains `path`, if its package.json gives a name and a version.
+fn Resolver.package_name(mut r: Resolver, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = package_root(path)
+    if root.is_empty() { return "" }
+    let json = r.package(root)?
+    if string_field(json, "version").is_empty() { "" } else { string_field(json, "name") }
+}
+
+/// Identifies a file of a published package. Copies of one version are the same module. Installed
+/// peer dependencies are part of the identity, because they can change the types.
+fn Resolver.package_id(mut r: Resolver, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = r.package_name(path)?
+    if name.is_empty() { return "" }
+    let root = package_root(path)
+    let json = r.package(root)?
+    let id = "$name${path[root.len()..path.len()]}@${string_field(json, "version")}"
+    let .Some(peers) = std.json.Cursor.new(json).get_field("peerDependencies") ?? .None else { return id }
+    if !((peers.kind() ?? std.json.Kind.Null) is .Object) { return id }
+    let names: Vec<str> = []
+    while (peers.next_field() ?? .None) is .Some(field) { names.push(std.text.from_utf8_lossy(field.key_raw)) }
+    names.sort()
+    let package = json
+    let modules = directory(root)
+    if string_field(package, "name").starts_with("@") && base_name(modules) != "node_modules" { modules = directory(modules) }
+    for peer in names {
+        let peer_json = r.package(child(modules, peer))?
+        if !peer_json.is_empty() { id.push("+$peer@${string_field(peer_json, "version")}") }
+    }
+    id
+}

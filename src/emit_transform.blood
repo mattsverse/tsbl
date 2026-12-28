@@ -1,0 +1,1368 @@
+/// Turns the TypeScript tree into a JavaScript one, in place: erases types, drops unused imports, and writes
+/// enums, namespaces and parameter properties as code. Ported from upstream's `internal/transformers`.
+namespace tsbl.emit
+
+/// Reads the names and scopes of a parsed file.
+priv fn bind_file(move t: Tree, root: u32, module: bool, js: bool, links: Map<str, u64>) -> Tx {
+    let n = t.nodes.len()
+    let x = Tx {
+        t: move t, syms: [], scopes: [], module, js,
+        scope_of: Vec.filled(n, 0u32), sym_of: Vec.filled(n, 0u32), up: Vec.filled(n, 0u32),
+        values: Map.new(), names: Set.new(), first: Map.new(),
+        facts: Facts.new(0), fact_of: Map.new(), links: links.clone(), refs: Map.new(), out: Exports.new(), param_of: Map.new(), ambient_parts: Set.new(), metadata: Map.new(), references: Map.new(), helper_names: Map.new(),
+    }
+    let plan = jsx_plan("", x.t.src, Options {})
+    x.jsx_name = plan.name
+    x.jsx_fragment = plan.fragment_name
+    x.syms.push(Symbol { name: "", flags: 0, decl: 0, members: Map.new() })
+    x.scopes.push(Scope { parent: 0, kind: .File, names: Map.new() })
+    let list = x.t.at(root).list
+    x.bind_list(list)
+    let last = (x.scopes.len() - 1).to_u32()
+    x.scopes[0].last = last
+    x
+}
+/// Rewrites the file. Its constants must be known already, because this changes their initializers.
+fn Tx.transform(mut x: Tx, root: u32) { x.transform_with(root, Jsx {}) }
+fn Tx.transform_with(mut x: Tx, root: u32, jsx: Jsx) {
+    let list = x.t.at(root).list
+    x.statements(list)
+    x.drop_unused()
+    if jsx.on { x.lower_jsx(list, jsx) }
+    let has_temps = x.downlevel(list)
+    // Upstream only drops `export =` here, after it asked for the helpers of its value.
+    if x.module && !x.cjs { x.interoperate(list) }
+    if x.rewriting is .Some(settings) { x.rewrite_imports(root, settings) }
+    x.load_helpers(list)
+    x.finish(list)
+    if x.cjs { x.commonjs(list) }
+    if has_temps { x.name_temps(list) }
+}
+
+// Building nodes
+
+/// A node with no place in the source, printing the comments around `like` if that's not 0.
+fn Tx.make(mut x: Tx, move n: Node, like: u32) -> u32 {
+    n.flags = n.flags | GENERATED
+    if like != 0 { n.pos = x.t.at(like).pos; n.end = x.t.at(like).end }
+    x.t.add(move n)
+}
+fn Tx.ident(mut x: Tx, name: str) -> u32 { x.make(Node { kind: .Identifier, text: name.clone() }, 0) }
+fn Tx.binary(mut x: Tx, a: u32, op: K, c: u32, like: u32) -> u32 {
+    let b = x.make(Node { kind: op }, 0)
+    x.make(Node { kind: .Binary, op, a, b, c }, like)
+}
+fn Tx.access(mut x: Tx, a: u32, name: str, like: u32) -> u32 {
+    let c = x.ident(name)
+    x.make(Node { kind: .PropAccess, a, c }, like)
+}
+fn Tx.make_list(mut x: Tx, move nodes: Vec<u32>) -> u32 { x.t.add_list(List { nodes: move nodes }) }
+fn Tx.constant(mut x: Tx, v: Const) -> u32 {
+    if v.kind == 2 { return x.make(Node { kind: .String, text: quoted(v.text) }, 0) }
+    if v.num < 0.0 {
+        let a = x.constant(number(-v.num))
+        return x.make(Node { kind: .Prefix, op: .Minus, a }, 0)
+    }
+    let s = tsbl.numeric.show_number(v.num)
+    let word = s == "NaN" || s == "Infinity"
+    x.make(Node { kind: if word { .Identifier } else { .Number }, text: s }, 0)
+}
+
+// Visiting
+
+/// Notes on `n` that `child`, one of its parts, was replaced or changed.
+fn Tx.note(mut x: Tx, n: u32, old: u32, new: u32) { if old != new || x.t.has(new, UPDATED) { x.t.flag(n, UPDATED) } }
+fn Tx.expr_a(mut x: Tx, n: u32) {
+    let old = x.t.at(n).a
+    let new = x.expr(old)
+    x.t.nodes[n.to_u64()].a = new
+    x.note(n, old, new)
+}
+fn Tx.expr_b(mut x: Tx, n: u32) {
+    let old = x.t.at(n).b
+    let new = x.expr(old)
+    x.t.nodes[n.to_u64()].b = new
+    x.note(n, old, new)
+}
+fn Tx.expr_c(mut x: Tx, n: u32) {
+    let old = x.t.at(n).c
+    let new = x.expr(old)
+    x.t.nodes[n.to_u64()].c = new
+    x.note(n, old, new)
+}
+fn Tx.expr_e(mut x: Tx, n: u32) {
+    let old = x.t.at(n).e
+    let new = x.expr(old)
+    x.t.nodes[n.to_u64()].e = new
+    x.note(n, old, new)
+}
+fn Tx.set_items(mut x: Tx, l: u32, move nodes: Vec<u32>) {
+    x.keep_last(l)
+    x.t.lists[l.to_u64()].nodes = move nodes
+}
+/// Notes where the parsed items end, which tells whether a comma follows them.
+fn Tx.keep_last(mut x: Tx, l: u32) {
+    let i = l.to_u64()
+    let n = x.t.lists[i].nodes.len()
+    if x.t.lists[i].last < 0 && n > 0 { x.t.lists[i].last = x.t.at(x.t.lists[i].nodes[n - 1]).end }
+}
+fn Tx.exprs(mut x: Tx, n: u32, l: u32) {
+    x.keep_last(l)
+    for i in 0..x.t.count(l) {
+        let old = x.t.items(l)[i]
+        let new = x.expr(old)
+        x.t.lists[l.to_u64()].nodes[i] = new
+        x.note(n, old, new)
+    }
+}
+/// Drops the `?`, `!` and type after a name.
+fn Tx.untype(mut x: Tx, n: u32) {
+    if x.t.at(n).d == 0 && x.t.at(n).e == 0 { return }
+    x.t.nodes[n.to_u64()].d = 0
+    x.t.nodes[n.to_u64()].e = 0
+    x.t.flag(n, UPDATED)
+}
+priv fn Tx.modifiers(mut x: Tx, n: u32, exports: bool, decorators: bool) {
+    let l = x.t.at(n).mods
+    if l == 0 { return }
+    let out: Vec<u32> = []
+    let count = x.t.count(l)
+    for i in 0..count {
+        let m = x.t.items(l)[i]
+        let k = x.t.kind(m)
+        if k == .Decorator {
+            if !decorators { continue }
+            // Metadata has its own rule for what keeps an import.
+            let was = x.unmarked
+            if x.metadata.contains(m) { x.unmarked = true }
+            x.expr_a(m)
+            x.unmarked = was
+            x.note(n, m, m)
+            out.push(m)
+        } else if k is .KwAsync | .KwStatic | .KwAccessor || (exports && !(x.t.kind(n) is .Constructor) && k is .KwExport | .KwDefault) { out.push(m) }
+    }
+    if out.len() != count { x.t.flag(n, UPDATED); x.set_items(l, move out) }
+}
+
+fn Tx.decorators(mut x: Tx, q: u32) {
+    let l = x.t.at(q).mods
+    let out: Vec<u32> = []
+    for m in x.t.items(l) { if x.t.kind(m) == .Decorator { out.push(m) } }
+    if out.len() != x.t.count(l) { x.t.flag(q, UPDATED); x.set_items(l, move out) }
+    x.modifiers(q, false, true)
+}
+/// Whether function `n` is an overload. A body that error recovery made up only goes if there are types to erase.
+fn Tx.bodyless(x: Tx, n: u32) -> bool {
+    let c = x.t.at(n).c
+    if c == 0 { return true }
+    if x.t.at(c).pos != x.t.at(c).end || x.t.has(c, GENERATED) { return false }
+    if x.t.has(n, UPDATED) || x.t.at(n).d != 0 || x.t.at(n).e != 0 { return true }
+    for m in x.t.items(x.t.at(n).mods) { if !(x.t.kind(m) is .Decorator | .KwAsync | .KwStatic | .KwExport | .KwDefault) { return true } }
+    for q in x.t.items(x.t.at(n).params) {
+        if x.t.has(q, UPDATED) || x.t.at(q).d != 0 || x.t.at(q).e != 0 { return true }
+        for m in x.t.items(x.t.at(q).mods) { if x.t.kind(m) != .Decorator { return true } }
+    }
+    false
+}
+
+fn Tx.erase(mut x: Tx, n: u32, was: K) {
+    let i = n.to_u64()
+    x.t.nodes[i].kind = .PartiallyEmitted
+    x.t.nodes[i].op = was
+    x.t.nodes[i].d = 0
+    x.t.flag(n, UPDATED)
+}
+fn is_cast(k: K) -> bool { k is .As | .Satisfies | .TypeAssertion }
+
+fn Tx.expr(mut x: Tx, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let kind = x.t.kind(n)
+    match kind {
+        .Identifier => return x.reference(n),
+        .As | .Satisfies | .TypeAssertion | .NonNull => { x.expr_a(n); x.erase(n, .Unknown) }
+        .Paren => {
+            let a = x.t.at(n).a
+            let inner = a
+            while x.t.kind(inner) == .Paren { inner = x.t.at(inner).a }
+            let cast = is_cast(x.t.kind(inner))
+            if a != 0 { x.t.flag(a, IN_PAREN) }
+            x.expr_a(n)
+            if cast { x.erase(n, .Paren) }
+        }
+        .PropAccess | .ElemAccess => {
+            let v = x.inlined(n)
+            if v != 0 {
+                let base = x.t.at(n).a
+                while x.exporting && x.t.kind(base) == .PropAccess { base = x.t.at(base).a }
+                if x.t.kind(base) == .Identifier {
+                    let h = x.lookup(name_of(x.t, base), x.cur, false)
+                    if h.local && h.sym & FOREIGN == 0 { x.mark(h.sym) }
+                }
+                return v
+            }
+            let was = x.unmarked
+            if x.is_inlined_away(n) { x.unmarked = true }
+            x.expr_a(n)
+            x.unmarked = was
+            if kind == .ElemAccess { x.expr_c(n) }
+        }
+        .Call | .New => { x.expr_a(n); x.exprs(n, x.t.at(n).list) }
+        .TaggedTemplate => { x.expr_a(n); x.expr_c(n) }
+        .Binary => { x.expr_a(n); x.expr_c(n) }
+        .Conditional => { x.expr_a(n); x.expr_c(n); x.expr_e(n) }
+        .FunctionExpr | .ArrowFn => x.function(n),
+        .ClassExpr => x.class(n),
+        .ObjectLit => x.members(n, x.t.at(n).list),
+        .ArrayLit | .Template => x.exprs(n, x.t.at(n).list),
+        .VarDeclList => {
+            for i in 0..x.t.count(x.t.at(n).list) {
+                let v = x.t.items(x.t.at(n).list)[i]
+                x.variable(v)
+                x.note(n, v, v)
+            }
+        }
+        .MetaProperty | .Omitted => {}
+        .JsxElement | .JsxFragment | .JsxSelfClosing | .JsxOpening | .JsxClosing | .JsxAttributes | .JsxAttribute | .JsxSpreadAttribute | .JsxExpr => x.jsx(n, kind),
+        .Delete | .TypeOf | .Void | .Await | .Prefix | .Postfix | .Yield | .Spread | .ExprWithTypeArgs | .TemplateSpan | .ComputedName | .Decorator => x.expr_a(n),
+        _ => {}
+    }
+    n
+}
+fn Tx.jsx(mut x: Tx, n: u32, kind: K) {
+    let list = x.t.at(n).list
+    if kind is .JsxElement | .JsxSelfClosing | .JsxFragment { x.scope_of[n.to_u64()] = x.cur }
+    if kind is .JsxElement | .JsxSelfClosing { x.mark(x.lookup(x.jsx_name, x.cur, false).sym) }
+    if kind == .JsxFragment { x.mark(x.lookup(x.jsx_fragment, x.cur, false).sym) }
+    match kind {
+        .JsxElement | .JsxFragment => { x.expr_a(n); x.exprs(n, list); x.expr_b(n) }
+        .JsxOpening | .JsxSelfClosing | .JsxClosing => {
+            let a = x.t.at(n).a
+            let plain = false
+            if x.t.kind(a) == .Identifier {
+                let s = source_of(x.t, a)
+                plain = s.is_empty() || (s.byte(0) >= 'a' && s.byte(0) <= 'z') || s.contains("-")
+            }
+            if !plain { x.expr_a(n) } else { x.plain_tag(n) }
+            x.expr_b(n)
+        }
+        .JsxAttributes => x.exprs(n, list),
+        .JsxSpreadAttribute => x.expr_a(n),
+        _ => x.expr_b(n),
+    }
+}
+
+/// Upstream also qualifies a tag like `<a>` if a namespace or enum exports an `a`.
+fn Tx.plain_tag(mut x: Tx, n: u32) {
+    let a = x.t.at(n).a
+    let hit = x.lookup(name_of(x.t, a), x.cur, false)
+    if hit.sym == 0 { return }
+    let r = x.qualify(a, hit)
+    x.refs.remove(a)
+    x.t.nodes[n.to_u64()].a = r
+    x.note(n, a, r)
+}
+
+/// Whether the default library declares a global value with this name.
+fn is_library_value(name: str) -> bool {
+    !name.contains(" ") && ["es5", "dom"].any({ file => " ${tsbl.libindex.library_values(file)} ".contains(" $name ") })
+}
+
+/// Follows a name used as a value: keeps its import, and qualifies it if a namespace or enum exports it.
+fn Tx.reference(mut x: Tx, n: u32) -> u32 {
+    if x.t.has(n, GENERATED) || x.t.at(n).pos == x.t.at(n).end { return n }
+    let hit = x.lookup(name_of(x.t, n), x.cur, false)
+    if hit.sym == 0 {
+        // CommonJS code reads an imported type used as a value, which is an error, from the module too.
+        let any = if x.cjs { x.lookup(name_of(x.t, n), x.cur, true).sym } else { 0 }
+        if any != 0 && any & FOREIGN == 0 && x.flags(any) & (S_ALIAS | S_TYPE_ONLY | S_VALUE) == S_ALIAS && !is_library_value(name_of(x.t, n)) { x.refs.insert(n, any) }
+        return n
+    }
+    x.mark(hit.sym)
+    x.qualify(n, hit)
+}
+fn Tx.qualify(mut x: Tx, n: u32, hit: Hit) -> u32 {
+    if hit.sym & FOREIGN != 0 {
+        if hit.scope == 0 || x.alone { return n }
+        let a = x.param(hit.scope)
+        return x.access(a, source_of(x.t, n), n)
+    }
+    if x.cjs || x.legacy_decorators || x.lowers_fields() { x.refs.insert(n, hit.sym) }
+    let owner = x.syms[hit.sym.to_u64()].owner
+    if owner == 0 || (hit.local && x.flags(hit.sym) & (S_VAR | S_ALIAS | S_MEMBER) == 0) { return n }
+    let s = x.cur
+    while s != 0 && x.scopes[s.to_u64()].owner != owner { s = x.scopes[s.to_u64()].parent }
+    if s == 0 { return n }
+    let a = x.param(s)
+    x.access(a, source_of(x.t, n), n)
+}
+/// The parameter that holds a namespace or enum inside its function.
+fn Tx.param(mut x: Tx, s: u32) -> u32 {
+    let name = x.scopes[s.to_u64()].param.clone()
+    if name.is_empty() {
+        name = x.syms[x.scopes[s.to_u64()].owner.to_u64()].name.clone()
+        let taken = false
+        for i in s..=x.scopes[s.to_u64()].last {
+            let id = x.scopes[i.to_u64()].names.lookup(name) ?? 0
+            if id != 0 && x.flags(id) & (S_VALUE | S_ALIAS) != 0 { taken = true }
+        }
+        if taken { name = x.unique(name) }
+        x.scopes[s.to_u64()].param = name.clone()
+    }
+    x.ident(name)
+}
+fn Tx.load_names(mut x: Tx) {
+    if !x.names.is_empty() { return }
+    x.names.insert("")
+    for i in 1..x.scope_of.len() {
+        if x.t.nodes[i].kind is .Identifier | .PrivateIdentifier { x.names.insert(name_of(x.t, i.to_u32())) }
+    }
+}
+fn Tx.unique(mut x: Tx, base: str) -> str {
+    x.load_names()
+    let i: u64 = 1
+    let start = if base.ends_with("_") { base.clone() } else { "${base}_" }
+    while x.names.contains("$start$i") { i += 1 }
+    x.names.insert("$start$i")
+    "$start$i"
+}
+/// Whether `A` in `A.B` isn't needed at run time, because `B` is a const enum, holds only those,
+/// or is an enum member whose value ends up in another enum.
+fn Tx.is_inlined_away(x: Tx, n: u32) -> bool {
+    if x.isolated || x.t.kind(x.t.at(n).a) != .Identifier { return false }
+    let s = x.entity(n, x.cur, false, 0)
+    if s != 0 { s = x.target(s, 0) }
+    s != 0 && ((x.in_enum && x.flags(s) & S_MEMBER != 0) || (x.is_value(s, 0) && !x.is_needed(s)))
+}
+/// The value of a const enum member, with the source as a comment, or 0.
+fn Tx.inlined(mut x: Tx, n: u32) -> u32 {
+    if x.isolated { return 0 }
+    let k = x.t.kind(x.t.at(n).a)
+    if !(k is .Identifier | .PropAccess | .ElemAccess) { return 0 }
+    let s = x.entity(n, x.cur, false, 0)
+    if s != 0 { s = x.target(s, 0) }
+    if s == 0 || x.flags(s) & S_MEMBER == 0 { return 0 }
+    let v = Const {}
+    if s & FOREIGN != 0 {
+        if x.flags(s) & S_CONST_ENUM == 0 { return 0 }
+        v = x.facts.list[(s ^ FOREIGN).to_u64()].value.clone()
+    } else {
+        let m = x.syms[s.to_u64()].decl
+        if !x.t.modified(x.up[m.to_u64()], .KwConst) { return 0 }
+        v = x.member_value(m)
+    }
+    if v.kind == 0 { return 0 }
+    let r = x.constant(v)
+    let text = source_of(x.t, n).replace("*/", "*_/")
+    x.t.nodes[r.to_u64()].note = " $text "
+    r
+}
+
+/// Visits the names a pattern declares, or a variable's own name.
+fn Tx.pattern(mut x: Tx, n: u32) {
+    if !(x.t.kind(n) is .ObjectPattern | .ArrayPattern) { return }
+    for i in 0..x.t.count(x.t.at(n).list) {
+        let e = x.t.items(x.t.at(n).list)[i]
+        if x.t.kind(e) != .BindingElement { continue }
+        let d = x.t.at(e).d
+        if x.t.kind(d) == .ComputedName { x.expr(d); x.note(e, d, d) }
+        let a = x.t.at(e).a
+        x.pattern(a)
+        x.note(e, a, a)
+        x.expr_c(e)
+        x.note(n, e, e)
+    }
+}
+fn Tx.variable(mut x: Tx, n: u32) {
+    let a = x.t.at(n).a
+    x.pattern(a)
+    x.note(n, a, a)
+    x.expr_c(n)
+    if x.t.at(n).d != 0 || x.t.at(n).e != 0 { x.t.flag(n, UPDATED) }
+    x.t.nodes[n.to_u64()].e = 0
+}
+fn Tx.function(mut x: Tx, n: u32) {
+    x.modifiers(n, true, true)
+    let a = x.t.at(n).a
+    if x.t.kind(a) == .ComputedName { x.expr(a); x.note(n, a, a) }
+    let old = x.cur
+    x.cur = x.scope_of[n.to_u64()]
+    let l = x.t.at(n).params
+    let out: Vec<u32> = []
+    let fields: Vec<u32> = []
+    let ctor = x.t.kind(n) == .Constructor
+    for i in 0..x.t.count(l) {
+        let q = x.t.items(l)[i]
+        let name = x.t.at(q).a
+        if x.t.kind(name) == .Identifier && source_of(x.t, name) == "this" { x.t.flag(n, UPDATED); continue }
+        if ctor && x.is_field(q) { fields.push(q) }
+        out.push(q)
+    }
+    if out.len() != x.t.count(l) { x.set_items(l, out.clone()) }
+    for q in out {
+        // Upstream only looks at decorators here in its legacy mode.
+        let was = x.unmarked
+        x.unmarked = was || !x.legacy_decorators
+        // The names in them are those from outside of the function.
+        let own = x.cur
+        x.cur = old
+        x.decorators(q)
+        x.cur = own
+        x.unmarked = was
+        if x.t.count(x.t.at(q).mods) == 0 { x.t.nodes[q.to_u64()].mods = 0 }
+        let name = x.t.at(q).a
+        x.pattern(name)
+        x.note(q, name, name)
+        x.expr_c(q)
+        x.untype(q)
+        x.note(n, q, q)
+    }
+    let kind = x.t.kind(n)
+    if kind != .ArrowFn && x.t.at(n).e != 0 { x.t.nodes[n.to_u64()].e = 0; x.t.flag(n, UPDATED) }
+    if x.t.at(n).d != 0 { x.t.nodes[n.to_u64()].d = 0; x.t.flag(n, UPDATED) }
+    let c = x.t.at(n).c
+    if x.t.kind(c) == .Block {
+        x.block(c, fields)
+        x.note(n, c, c)
+    } else { x.expr_c(n) }
+    x.cur = old
+}
+fn Tx.is_field(x: Tx, q: u32) -> bool {
+    for m in x.t.items(x.t.at(q).mods) { if x.t.kind(m) is .KwPublic | .KwPrivate | .KwProtected | .KwReadonly | .KwOverride { return true } }
+    false
+}
+fn Tx.enter(mut x: Tx, place: Place) -> Place {
+    let old = x.place
+    x.place = place
+    x.first = Map.new()
+    old
+}
+
+/// Visits a block's statements. A constructor assigns `fields`, its parameter properties, after `super()`.
+fn Tx.block(mut x: Tx, n: u32, fields: Vec<u32>) {
+    let l = x.t.at(n).list
+    let scope = if n.to_u64() < x.scope_of.len() { x.scope_of[n.to_u64()] } else { 0 }
+    let cur = x.cur
+    if scope != 0 { x.cur = scope }
+    let first = std.mem.replace(mut x.first, Map.new())
+    let place = x.enter(.Block)
+    if fields.is_empty() { if x.statements(l) { x.t.flag(n, UPDATED) } }
+    else {
+        x.assign_fields(l, fields, true)
+        x.t.flag(n, UPDATED | MULTILINE)
+    }
+    x.place = place
+    x.first = move first
+    x.cur = cur
+}
+fn Tx.assign_fields(mut x: Tx, l: u32, fields: Vec<u32>, top: bool) {
+    let old = x.t.lists[l.to_u64()].nodes.clone()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let at = x.super_index(l)
+    if top { while i < old.len() && x.is_directive(old[i]) { out.push(old[i]); i += 1 } }
+    let stop = if at < 0 { i } else { std.num.max(i, at.to_u64()) }
+    while i < stop { x.statement(old[i], mut out); i += 1 }
+    if at >= 0 {
+        let s = old[i]
+        if x.t.kind(s) == .Try {
+            let body = x.t.at(s).a
+            let first = std.mem.replace(mut x.first, Map.new())
+            let cur = x.cur
+            x.cur = x.scope_of[body.to_u64()]
+            x.first = Map.new()
+            x.assign_fields(x.t.at(body).list, fields, false)
+            x.cur = cur
+            x.first = move first
+            x.t.flag(body, UPDATED)
+            x.t.flag(s, UPDATED)
+            x.part(s, x.t.at(s).b)
+            x.part(s, x.t.at(s).c)
+            out.push(s)
+        } else { x.statement(s, mut out); x.push_fields(fields, mut out) }
+        i += 1
+    } else { x.push_fields(fields, mut out) }
+    while i < old.len() { x.statement(old[i], mut out); i += 1 }
+    x.set_items(l, move out)
+}
+fn Tx.push_fields(mut x: Tx, fields: Vec<u32>, mut out: Vec<u32>) {
+    for q in fields {
+        let a = x.t.at(q).a
+        if x.t.kind(a) != .Identifier { continue }
+        let name = source_of(x.t, a)
+        let this = x.make(Node { kind: .KwThis }, 0)
+        let left = x.access(this, name, 0)
+        let right = x.ident(name)
+        let e = x.binary(left, .Eq, right, 0)
+        let made = x.make(Node { kind: .ExprStmt, a: e, flags: NEW_LINE }, 0)
+        x.param_of.insert(made, q)
+        out.push(made)
+    }
+}
+fn Tx.is_directive(x: Tx, n: u32) -> bool { x.t.kind(n) == .ExprStmt && x.t.kind(x.t.at(n).a) == .String }
+/// Where the statement is that calls `super(...)`, itself or in a `try`, or -1.
+fn Tx.super_index(x: Tx, l: u32) -> i64 {
+    for i in 0..x.t.count(l) {
+        let s = x.t.items(l)[i]
+        if x.t.kind(s) == .Try && x.super_index(x.t.at(x.t.at(s).a).list) >= 0 { return i.to_i64() }
+        if x.t.kind(s) != .ExprStmt { continue }
+        let e = x.t.at(s).a
+        while x.t.kind(e) is .Paren | .PartiallyEmitted | .As | .Satisfies | .NonNull | .TypeAssertion { e = x.t.at(e).a }
+        if x.t.kind(e) == .Call && x.t.kind(x.t.at(e).a) == .KwSuper { return i.to_i64() }
+    }
+    -1
+}
+
+/// Visits the members of a class or object literal.
+fn Tx.members(mut x: Tx, n: u32, l: u32) {
+    let out: Vec<u32> = []
+    let count = x.t.count(l)
+    for i in 0..count {
+        let m = x.t.items(l)[i]
+        let r = x.member(m)
+        if r != 0 { out.push(r); x.note(n, m, r) }
+    }
+    if out.len() != count { x.t.flag(n, UPDATED) }
+    x.set_items(l, move out)
+}
+fn Tx.member(mut x: Tx, m: u32) -> u32 {
+    let kind = x.t.kind(m)
+    let a = x.t.at(m).a
+    let c = x.t.at(m).c
+    match kind {
+        .IndexSignature => return 0,
+        .Property => {
+            if x.t.modified(m, .KwDeclare) || x.t.modified(m, .KwAbstract) {
+                if !x.legacy_decorators || !x.decorated(m) { return 0 }
+                let _ = x.ambient_parts.insert(m)
+            }
+            x.modifiers(m, true, true)
+            if x.t.kind(a) == .ComputedName { x.expr(a); x.note(m, a, a) }
+            x.untype(m)
+            x.expr_c(m)
+        }
+        .Method | .Constructor | .GetAccessor | .SetAccessor => {
+            if x.bodyless(m) {
+                if kind is .Method | .Constructor || x.t.modified(m, .KwAbstract) { return 0 }
+                let list = x.make_list([])
+                let body = x.make(Node { kind: .Block, list }, 0)
+                x.t.nodes[m.to_u64()].c = body
+                x.t.flag(m, UPDATED)
+            }
+            x.function(m)
+        }
+        .StaticBlock => {
+            let old = x.cur
+            x.cur = x.scope_of[m.to_u64()]
+            x.block(c, [])
+            x.cur = old
+            x.note(m, c, c)
+        }
+        .PropAssign => {
+            if x.t.kind(a) == .ComputedName { x.expr(a); x.note(m, a, a) }
+            x.expr_c(m)
+            if x.t.at(m).e != 0 { x.untype(m) }
+        }
+        .ShorthandAssign => return x.shorthand(m),
+        .SpreadAssign => x.expr_a(m),
+        _ => {}
+    }
+    m
+}
+fn Tx.shorthand(mut x: Tx, m: u32) -> u32 {
+    let a = x.t.at(m).a
+    let value = x.reference(a)
+    x.expr_c(m)
+    x.t.nodes[m.to_u64()].e = 0
+    let c = x.t.at(m).c
+    if value == a { return m }
+    if c != 0 { value = x.binary(value, .Eq, c, 0) }
+    let pos = x.t.at(m).pos
+    let end = x.t.at(m).end
+    x.t.add(Node { kind: .PropAssign, pos, end, a, c: value, flags: UPDATED })
+}
+
+fn Tx.class(mut x: Tx, n: u32) {
+    if x.writes_metadata && x.legacy_decorators && x.t.kind(n) == .ClassDecl { x.add_metadata(n) }
+    x.modifiers(n, true, true)
+    let old = x.cur
+    x.cur = x.scope_of[n.to_u64()]
+    let l = x.t.at(n).params
+    let clauses: Vec<u32> = []
+    for i in 0..x.t.count(l) {
+        let h = x.t.items(l)[i]
+        if x.t.at(h).op == .KwImplements { x.t.flag(n, UPDATED); continue }
+        x.exprs(h, x.t.at(h).list)
+        x.note(n, h, h)
+        clauses.push(h)
+    }
+    if clauses.len() != x.t.count(l) { x.set_items(l, move clauses) }
+    let list = x.t.at(n).list
+    let fields: Vec<u32> = []
+    for m in x.t.items(list) {
+        if x.t.kind(m) != .Constructor || x.bodyless(m) { continue }
+        for q in x.t.items(x.t.at(m).params) { if x.is_field(q) && x.t.kind(x.t.at(q).a) == .Identifier { fields.push(q) } }
+        break
+    }
+    x.members(n, list)
+    if fields.len() > 0 {
+        let out: Vec<u32> = []
+        for q in fields {
+            let a = x.copy_name(x.t.at(q).a)
+            x.t.flag(a, NO_LEADING)
+            let made = x.make(Node { kind: .Property, a }, 0)
+            x.param_of.insert(made, q)
+            out.push(made)
+        }
+        for m in x.t.items(list) { out.push(m) }
+        x.set_items(list, move out)
+        x.t.flag(n, UPDATED)
+    }
+    x.cur = old
+}
+
+// Statements
+
+/// Visits a statement list, and says whether it changed.
+fn Tx.statements(mut x: Tx, l: u32) -> bool {
+    let out: Vec<u32> = []
+    let changed = false
+    let outer = x.list
+    x.list = l
+    for i in 0..x.t.count(l) {
+        let s = x.t.items(l)[i]
+        let n = out.len()
+        x.statement(s, mut out)
+        if out.len() != n + 1 || out[n] != s || x.t.has(s, UPDATED) { changed = true }
+    }
+    x.set_items(l, move out)
+    x.list = outer
+    changed
+}
+/// Visits `s`, the single statement in part of `n`.
+fn Tx.embedded(mut x: Tx, n: u32, s: u32) -> u32 {
+    if s == 0 { return 0 }
+    let out: Vec<u32> = []
+    let place = x.place
+    if x.t.kind(s) is .ImportDecl | .ExportDecl { x.place = .Block }
+    x.statement(s, mut out)
+    x.place = place
+    let r: u32 = 0
+    if out.len() == 1 {
+        r = out[0]
+        if x.t.kind(r) == .NotEmitted { x.t.nodes[r.to_u64()].kind = .EmptyStmt }
+    }
+    else if out.is_empty() { r = x.make(Node { kind: .EmptyStmt }, 0) }
+    else {
+        let list = x.make_list(move out)
+        r = x.make(Node { kind: .Block, list, flags: MULTILINE }, 0)
+    }
+    x.note(n, s, r)
+    r
+}
+/// Visits a block or clause that belongs to `n`.
+fn Tx.part(mut x: Tx, n: u32, s: u32) {
+    if s == 0 { return }
+    let kind = x.t.kind(s)
+    let list = x.t.at(s).list
+    if kind == .Block { x.block(s, []) }
+    else if kind == .CatchClause {
+        let old = x.cur
+        x.cur = x.scope_of[s.to_u64()]
+        let a = x.t.at(s).a
+        if a != 0 { x.variable(a); x.note(s, a, a) }
+        x.part(s, x.t.at(s).b)
+        x.cur = old
+    } else if kind == .CaseBlock {
+        let old = x.cur
+        x.cur = x.scope_of[s.to_u64()]
+        let first = std.mem.replace(mut x.first, Map.new())
+        let place = x.enter(.Cases)
+        for i in 0..x.t.count(list) {
+            let c = x.t.items(list)[i]
+            x.expr_a(c)
+            if x.statements(x.t.at(c).list) { x.t.flag(c, UPDATED) }
+            x.note(s, c, c)
+        }
+        x.place = place
+        x.first = move first
+        x.cur = old
+    }
+    x.note(n, s, s)
+}
+fn Tx.record(mut x: Tx, name: u32, n: u32) {
+    let k = x.t.kind(name)
+    if k == .Identifier {
+        let s = name_of(x.t, name)
+        if !x.first.contains(s) { x.first.insert(move s, n) }
+    } else if k is .ObjectPattern | .ArrayPattern {
+        for i in 0..x.t.count(x.t.at(name).list) { x.record(x.t.at(x.t.items(x.t.at(name).list)[i]).a, n) }
+    }
+}
+/// Whether the enclosing namespace exports the statement.
+fn Tx.is_export(x: Tx, n: u32) -> bool { x.space != 0 && x.place != .Block && x.t.modified(n, .KwExport) }
+fn Tx.elide(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    let i = n.to_u64()
+    // The children stay for constants that other code still reads.
+    x.t.nodes[i].op = x.t.nodes[i].kind
+    x.t.nodes[i].kind = .NotEmitted
+    x.t.nodes[i].flags = UPDATED | x.t.nodes[i].flags & EXPORT_EQUALS
+    out.push(n)
+}
+
+/// Whether an expression is a name, or names with dots between them.
+fn is_entity(t: Tree, n: u32) -> bool {
+    let e = n
+    while t.kind(e) == .PropAccess { e = t.at(e).a }
+    t.kind(e) == .Identifier
+}
+fn Tx.statement(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    let kind = x.t.kind(n)
+    let node = x.t.at(n)
+    let a = node.a
+    let b = node.b
+    let c = node.c
+    let d = node.d
+    if kind != .MissingDecl && x.t.modified(n, .KwDeclare) { x.elide(n, mut out); return }
+    match kind {
+        .InterfaceDecl | .TypeAliasDecl => { x.elide(n, mut out); return }
+        .NamespaceExportDecl => return,
+        .FunctionDecl => {
+            if x.bodyless(n) { x.elide(n, mut out); return }
+            x.record(a, n)
+            x.declaration(n, mut out)
+            return
+        }
+        .ClassDecl => { x.record(a, n); x.declaration(n, mut out); return }
+        .VariableStmt => {
+            for i in 0..x.t.count(x.t.at(a).list) { x.record(x.t.at(x.t.items(x.t.at(a).list)[i]).a, n) }
+            if x.is_export(n) { x.export_variables(n, mut out); return }
+            x.modifiers(n, true, false)
+            x.expr(a)
+            x.note(n, a, a)
+        }
+        .EnumDecl => { x.enumeration(n, mut out); return }
+        .ModuleDecl => {
+            let inner = n
+            while x.t.kind(x.t.at(inner).b) == .ModuleDecl { inner = x.t.at(inner).b }
+            if x.t.kind(a) != .Identifier || x.t.at(n).op == .KwGlobal || module_state(x.t, n) < (if x.preserves { 1 } else { 2 }) || x.t.at(inner).b == 0 { x.elide(n, mut out); return }
+            x.namespace_(n, mut out)
+            return
+        }
+        .ImportEquals => { x.import_equals(n, mut out); return }
+        .ImportDecl | .ExportDecl => { x.linkage(n, kind, mut out); return }
+        .ExportAssign => {
+            let equals = x.t.has(n, EXPORT_EQUALS)
+            if x.t.kind(a) == .Identifier && !x.verbatim && !(x.place is .Block | .Cases) {
+                let h = x.lookup(name_of(x.t, a), x.cur, true)
+                // `export default T` for a type goes, unless something in scope has the name as a value.
+                if h.sym != 0 && !x.is_kept(h.sym) && !x.js {
+                    let v = x.lookup(name_of(x.t, a), x.cur, false)
+                    if v.sym == 0 || !x.is_kept(v.sym) {
+                        // An unresolved default import has no symbol from
+                        // which to infer that its export is type-only.
+                        let alias = x.syms[h.sym.to_u64()].alias
+                        if x.t.kind(alias) != .ImportClause || x.linked(x.t.at(x.up[alias.to_u64()]).b) >= 0 { return }
+                    }
+                }
+            }
+            let was = x.exporting
+            x.exporting = is_entity(x.t, a)
+            x.expr_a(n)
+            x.exporting = was
+            if equals && x.place != .File && x.is_es() {
+                if x.interop == .Keep { x.export_module(n, mut out) }
+                return
+            }
+            if equals && x.module && !(x.place is .Block | .Cases) && x.place != .File { return }
+        }
+        .Block | .CaseBlock => x.part(n, n),
+        .If | .While | .With | .Do => {
+            if kind == .Do {
+                let r = x.embedded(n, a)
+                x.t.nodes[n.to_u64()].a = r
+                x.expr_b(n)
+            } else {
+                x.expr_a(n)
+                let r = x.embedded(n, b)
+                x.t.nodes[n.to_u64()].b = r
+                if c != 0 { let e = x.embedded(n, c); x.t.nodes[n.to_u64()].c = e }
+            }
+        }
+        .For | .ForIn | .ForOf => {
+            let old = x.cur
+            x.cur = x.scope_of[n.to_u64()]
+            x.expr_a(n)
+            x.expr_b(n)
+            if kind == .For {
+                x.expr_c(n)
+                let r = x.embedded(n, d)
+                x.t.nodes[n.to_u64()].d = r
+            } else {
+                let r = x.embedded(n, c)
+                x.t.nodes[n.to_u64()].c = r
+            }
+            x.cur = old
+        }
+        .Return | .Throw | .ExprStmt => x.expr_a(n),
+        .Switch => { x.expr_a(n); x.part(n, b) }
+        .Labeled => { let r = x.embedded(n, b); x.t.nodes[n.to_u64()].b = r }
+        .Try => { x.part(n, a); x.part(n, b); x.part(n, c) }
+        _ => {}
+    }
+    out.push(n)
+}
+
+/// A function or class. One that the namespace exports gets an assignment after it.
+fn Tx.declaration(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    let exported = x.is_export(n)
+    let is_class = x.t.kind(n) == .ClassDecl
+    let default = x.t.modified(n, .KwDefault)
+    let unnamed = ""
+    if x.t.at(n).a == 0 && exported && !is_class { unnamed = x.unique("default") }
+    if x.t.at(n).a == 0 && is_class && (exported || x.parts_decorated(n) || (x.decorated(n) && !(default && x.t.modified(n, .KwExport)))) {
+        let id = x.ident(x.unique("default"))
+        x.t.nodes[n.to_u64()].a = id
+        x.t.flag(n, UPDATED)
+    }
+    if exported { x.unexport(n, is_class) }
+    if is_class { x.class(n) } else { x.function(n) }
+    out.push(n)
+    let a = x.t.at(n).a
+    if !exported || (a == 0 && unnamed.is_empty()) { return }
+    let name = if a == 0 { unnamed } else { source_of(x.t, a) }
+    let space = x.param(x.space)
+    let left = x.access(space, name, 0)
+    let right = x.ident(name)
+    let e = x.binary(left, .Eq, right, 0)
+    out.push(x.make(Node { kind: .ExprStmt, a: e }, 0))
+}
+
+fn Tx.unexport(mut x: Tx, n: u32, default: bool) {
+    let l = x.t.at(n).mods
+    let out: Vec<u32> = []
+    for m in x.t.items(l) { if x.t.kind(m) != .KwExport && !(default && x.t.kind(m) == .KwDefault) { out.push(m) } }
+    x.set_items(l, move out)
+    x.t.flag(n, UPDATED)
+}
+fn Tx.decorated(x: Tx, n: u32) -> bool {
+    for m in x.t.items(x.t.at(n).mods) { if x.t.kind(m) == .Decorator { return true } }
+    false
+}
+/// Whether a member has decorators.
+fn Tx.parts_decorated(x: Tx, n: u32) -> bool {
+    for m in x.t.items(x.t.at(n).list) {
+        if x.legacy_decorators { if x.has_legacy_decorators(m) { return true }; continue }
+        if x.t.kind(m) is .Method | .Constructor && x.bodyless(m) { continue }
+        if x.decorated(m) { return true }
+    }
+    false
+}
+
+/// Writes `var X;` for the first enum or namespace `X` in its scope. Says whether it did.
+fn Tx.var_for(mut x: Tx, n: u32, mut out: Vec<u32>) -> bool {
+    let a = x.t.at(n).a
+    x.record(a, n)
+    if (x.first.lookup(name_of(x.t, a)) ?? 0) != n { return false }
+    let id = x.ident(source_of(x.t, a))
+    let v = x.make(Node { kind: .VarDecl, a: id }, 0)
+    let list = x.make_list([v])
+    let l = x.make(Node { kind: .VarDeclList, op: if x.place == .File { .KwVar } else { .KwLet }, list }, 0)
+    let kept: Vec<u32> = []
+    for m in x.t.items(x.t.at(n).mods) { if x.t.kind(m) is .KwDefault | .KwAsync | .KwStatic | .KwAccessor || (x.space == 0 && x.t.kind(m) == .KwExport) { kept.push(m) } }
+    let mods: u32 = 0
+    if kept.len() > 0 {
+        let old = x.t.at(n).mods.to_u64()
+        let pos = x.t.lists[old].pos
+        let end = x.t.lists[old].end
+        mods = x.t.add_list(List { pos, end, nodes: move kept })
+    }
+    out.push(x.make(Node { kind: .VariableStmt, a: l, mods, flags: NO_TRAILING }, n))
+    true
+}
+/// Wraps `body` in the function that fills enum or namespace `n`, whose body scope is `scope`.
+fn Tx.fill(mut x: Tx, n: u32, scope: u32, body: u32, quiet: bool, mut out: Vec<u32>) {
+    let exported = x.is_export(n) || (x.space != 0 && x.t.has(n, NO_NESTED))
+    let name = source_of(x.t, x.t.at(n).a)
+    let param_name = x.param(scope)
+    let q = x.make(Node { kind: .Param, a: param_name }, 0)
+    let params = x.make_list([q])
+    let f = x.make(Node { kind: .FunctionExpr, params, c: body }, 0)
+    let paren = x.make(Node { kind: .Paren, a: f }, 0)
+    let list = x.make_list([])
+    let empty = x.make(Node { kind: .ObjectLit, list }, 0)
+    let left = x.filled_name(name, exported)
+    let again = x.filled_name(name, exported)
+    if x.cjs && !exported { x.refs.insert(again, x.sym_of[n.to_u64()]) }
+    let assign = x.binary(again, .Eq, empty, 0)
+    let arg = x.binary(left, .BarBar, assign, 0)
+    if exported { let id = x.ident(name); arg = x.binary(id, .Eq, arg, 0) }
+    let args = x.make_list([arg])
+    let call = x.make(Node { kind: .Call, a: paren, list: args }, 0)
+    out.push(x.make(Node { kind: .ExprStmt, a: call, flags: if quiet { NO_LEADING } else { 0 } }, n))
+}
+fn Tx.filled_name(mut x: Tx, name: str, exported: bool) -> u32 {
+    if !exported { return x.ident(name) }
+    let space = x.param(x.space)
+    x.access(space, name, 0)
+}
+
+fn Tx.enumeration(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    if x.t.modified(n, .KwConst) && !x.preserves { x.elide(n, mut out); return }
+    let added = x.var_for(n, mut out)
+    let scope = x.scope_of[n.to_u64()]
+    // Outer names are made up before inner ones.
+    x.param(scope)
+    let l = x.t.at(n).list
+    let old = x.cur
+    x.cur = scope
+    let items: Vec<u32> = []
+    for i in 0..x.t.count(l) {
+        let m = x.t.items(l)[i]
+        let v = x.member_value(m)
+        let name = x.t.at(m).a
+        if x.t.kind(name) == .ComputedName { x.expr(name) }
+        x.in_enum = true
+        x.expr_c(m)
+        x.in_enum = false
+        let value = x.t.at(m).c
+        if v.kind != 0 { value = x.constant(v) }
+        else if value == 0 {
+            let zero = x.constant(number(0.0))
+            value = x.make(Node { kind: .Void, a: zero }, 0)
+        }
+        let key = x.member_key(name)
+        let holder = x.param(scope)
+        let slot = x.make(Node { kind: .ElemAccess, a: holder, c: key, flags: NO_LEADING | NO_TRAILING | NO_NESTED }, 0)
+        let e = x.binary(slot, .Eq, value, 0)
+        if v.kind == 1 || (v.kind == 0 && !v.stringy) {
+            holder = x.param(scope)
+            key = x.member_key(name)
+            slot = x.make(Node { kind: .ElemAccess, a: holder, c: e }, 0)
+            e = x.binary(slot, .Eq, key, 0)
+        }
+        x.t.nodes[e.to_u64()].pos = x.t.at(m).pos
+        x.t.nodes[e.to_u64()].end = x.t.at(m).end
+        items.push(x.make(Node { kind: .ExprStmt, a: e }, m))
+    }
+    x.cur = old
+    let pos = x.t.lists[l.to_u64()].pos
+    let end = x.t.lists[l.to_u64()].end
+    let list = x.t.add_list(List { pos, end, nodes: move items })
+    let body = x.make(Node { kind: .Block, list, flags: MULTILINE }, 0)
+    x.fill(n, scope, body, added, mut out)
+}
+fn Tx.member_key(mut x: Tx, name: u32) -> u32 {
+    match x.t.kind(name) {
+        .ComputedName => x.t.at(name).a,
+        .PrivateIdentifier => x.ident(""),
+        .Number => { let s = x.prop_name(name); x.make(Node { kind: .Number, text: s }, 0) }
+        .BigInt => name,
+        _ => { let s = quoted(x.prop_name(name)); x.make(Node { kind: .String, text: s }, 0) }
+    }
+}
+
+fn Tx.namespace_(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    let added = x.var_for(n, mut out)
+    let scope = x.scope_of[n.to_u64()]
+    // Outer names are made up before inner ones.
+    x.param(scope)
+    let body = x.t.at(n).b
+    let cur = x.cur
+    let space = x.space
+    let first = std.mem.replace(mut x.first, Map.new())
+    let place = x.enter(.Module)
+    let temps = std.mem.replace(mut x.temps, [])
+    x.cur = scope
+    x.space = scope
+    let block: u32 = 0
+    if x.t.kind(body) == .ModuleDecl {
+        let items: Vec<u32> = []
+        // Marks the inner namespace as exported, though nothing says so in the source.
+        x.t.flag(body, NO_NESTED)
+        // Upstream only sets the scope for a real block, so `var` or `let` depends on the outer one.
+        x.place = place
+        x.namespace_(body, mut items)
+        let inner = body
+        while x.t.kind(x.t.at(inner).b) == .ModuleDecl { inner = x.t.at(inner).b }
+        let end = x.t.lists[x.t.at(x.t.at(inner).b).list.to_u64()].end
+        let list = x.t.add_list(List { pos: -1, end, nodes: move items })
+        block = x.make(Node { kind: .Block, list, flags: MULTILINE | NO_LEADING | NO_TRAILING }, 0)
+    } else {
+        let l = x.t.at(body).list
+        x.statements(l)
+        if x.temps.len() > 0 {
+            let own = x.temps.clone()
+            let items: Vec<u32> = [x.temp_vars(own)]
+            for s in x.t.items(l) { items.push(s) }
+            x.set_items(l, move items)
+        }
+        let pos = x.t.at(body).pos
+        let end = x.t.at(body).end
+        block = x.t.add(Node { kind: .Block, pos, end, list: l, flags: MULTILINE | FRESH | UPDATED })
+    }
+    x.temps = move temps
+    x.cur = cur
+    x.space = space
+    x.place = place
+    x.first = move first
+    x.fill(n, scope, block, added, mut out)
+}
+
+/// `export const a = 1` in a namespace becomes `N.a = 1`.
+fn Tx.export_variables(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    let l = x.t.at(x.t.at(n).a).list
+    let parts: Vec<u32> = []
+    for i in 0..x.t.count(l) {
+        let v = x.t.items(l)[i]
+        let a = x.t.at(v).a
+        if x.t.at(v).c == 0 { continue }
+        if x.t.kind(a) == .Identifier {
+            let left = x.reference(a)
+            let c = x.expr(x.t.at(v).c)
+            parts.push(x.binary(left, .Eq, c, v))
+        } else {
+            let old = std.mem.replace(mut x.flat, [])
+            x.flatten(v, 0)
+            for e in x.flat { parts.push(e) }
+            x.flat = move old
+        }
+    }
+    if parts.is_empty() { return }
+    let e = parts[0]
+    for i in 1..parts.len() { e = x.binary(e, .Comma, parts[i], 0) }
+    out.push(x.make(Node { kind: .ExprStmt, a: e }, n))
+}
+fn Tx.temp_vars(mut x: Tx, names: Vec<str>) -> u32 {
+    let vars: Vec<u32> = []
+    for name in names {
+        let id = x.ident(name)
+        vars.push(x.make(Node { kind: .VarDecl, a: id }, 0))
+    }
+    x.var_stmt(move vars, .KwVar, 0)
+}
+fn Tx.temp(mut x: Tx) -> str {
+    let name = x.next_temp_name()
+    x.temps.push(name.clone())
+    name
+}
+fn Tx.next_temp_name(mut x: Tx) -> str {
+    x.load_names()
+    while true {
+        let c = x.temp_count
+        x.temp_count += 1
+        if c == 8 || c == 13 { continue }
+        let name = temp_name(c)
+        if x.names.contains(name) { continue }
+        return name
+    }
+    ""
+}
+fn temp_name(count: u64) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    if count < 26 { "_${letters[count..count + 1]}" } else { "_${count - 26}" }
+}
+fn Tx.hold(mut x: Tx, value: u32, reuse: bool) -> u32 {
+    if reuse && x.t.kind(value) == .Identifier { return value }
+    let name = x.temp()
+    let id = x.ident(name)
+    x.flat.push(x.binary(id, .Eq, value, 0))
+    x.ident(name)
+}
+/// `__rest(value, ["a", typeof _b === "symbol" ? _b : _b + ""])`: what's left of `value` without `keys`.
+fn Tx.rest_of(mut x: Tx, value: u32, keys: Vec<u32>) -> u32 {
+    let out: Vec<u32> = []
+    for k in keys {
+        if x.t.kind(k) == .Identifier && x.t.has(k, GENERATED) {
+            let name = source_of(x.t, k)
+            let id = x.ident(name)
+            let kind = x.make(Node { kind: .TypeOf, a: id }, 0)
+            let symbol = x.text("symbol")
+            let check = x.binary(kind, .EqEqEq, symbol, 0)
+            let yes = x.ident(name)
+            let again = x.ident(name)
+            let empty = x.text("")
+            let no = x.binary(again, .Plus, empty, 0)
+            let b = x.make(Node { kind: .Question }, 0)
+            let d = x.make(Node { kind: .Colon }, 0)
+            out.push(x.make(Node { kind: .Conditional, a: check, b, c: yes, d, e: no }, 0))
+        } else if x.t.has(k, GENERATED) { out.push(k) }
+        else if x.t.kind(k) is .String | .NoSubst { out.push(x.make(Node { kind: .String, text: source_of(x.t, k) }, 0)) }
+        else { out.push(x.text(x.prop_name(k))) }
+    }
+    let l = x.make_list(move out)
+    let list = x.make(Node { kind: .ArrayLit, list: l }, 0)
+    x.t.need(H_REST)
+    let f = x.helper_ref("__rest")
+    x.call(f, [value, list])
+}
+/// Turns one variable or binding element into assignments, reading from `value` if that's not 0.
+fn Tx.flatten(mut x: Tx, n: u32, from: u32) {
+    let value = from
+    let a = x.t.at(n).a
+    let c = x.expr(x.t.at(n).c)
+    let kind = x.t.kind(a)
+    let nested = kind is .ObjectPattern | .ArrayPattern
+    if c != 0 && value != 0 {
+        value = x.hold(value, true)
+        let zero = x.constant(number(0.0))
+        let nothing = x.make(Node { kind: .Void, a: zero }, 0)
+        let check = x.binary(value, .EqEqEq, nothing, 0)
+        let b = x.make(Node { kind: .Question }, 0)
+        let d = x.make(Node { kind: .Colon }, 0)
+        value = x.make(Node { kind: .Conditional, a: check, b, c, d, e: value }, 0)
+        let simple = x.t.kind(c) is .String | .NoSubst | .Number | .Identifier || x.t.kind(c).is_keyword()
+        if nested && !simple { value = x.hold(value, true) }
+    } else if c != 0 { value = c }
+    else if value == 0 {
+        let zero = x.constant(number(0.0))
+        value = x.make(Node { kind: .Void, a: zero }, 0)
+    }
+    if !nested {
+        let left = x.reference(a)
+        let pos = x.t.at(n).pos
+        let end = x.t.at(n).end
+        let b = x.make(Node { kind: .Eq }, 0)
+        x.flat.push(x.t.add(Node { kind: .Binary, op: .Eq, a: left, b, c: value, pos, end, flags: FRESH | UPDATED }))
+        return
+    }
+    let list = x.t.at(a).list
+    let count = x.t.count(list)
+    let holes = true
+    for i in 0..count { if !(x.t.kind(x.t.items(list)[i]) == .Omitted || x.t.at(x.t.items(list)[i]).a == 0) { holes = false } }
+    if count != 1 || (kind == .ArrayPattern && holes) { value = x.hold(value, count != 0) }
+    let keys: Vec<u32> = []
+    for i in 0..count {
+        let e = x.t.items(list)[i]
+        let target = x.t.at(e).a
+        if target == 0 { continue }
+        let rest = x.t.at(e).b != 0
+        let part: u32 = 0
+        if kind == .ArrayPattern {
+            let index = x.constant(number(i.to_f64()))
+            if rest {
+                let slice = x.access(value, "slice", 0)
+                let args = x.make_list([index])
+                part = x.make(Node { kind: .Call, a: slice, list: args }, 0)
+            } else { part = x.make(Node { kind: .ElemAccess, a: value, c: index }, 0) }
+        } else {
+            if rest {
+                part = x.rest_of(value, keys)
+                x.flatten(e, part)
+                continue
+            }
+            let name = if x.t.at(e).d != 0 { x.t.at(e).d } else { target }
+            if x.t.kind(name) == .ComputedName {
+                let key = x.expr(x.t.at(name).a)
+                key = x.hold(key, false)
+                keys.push(key)
+                part = x.make(Node { kind: .ElemAccess, a: value, c: key }, 0)
+            } else if x.t.kind(name) is .String | .Number | .BigInt | .NoSubst {
+                keys.push(name)
+                part = x.make(Node { kind: .ElemAccess, a: value, c: name }, 0)
+            } else {
+                keys.push(name)
+                part = x.access(value, name_of(x.t, name), 0) }
+        }
+        x.flatten(e, part)
+    }
+}
+
+// Imports and exports
+
+fn Tx.import_equals(mut x: Tx, n: u32, mut out: Vec<u32>) {
+    let a = x.t.at(n).a
+    let b = x.t.at(n).b
+    if x.t.has(n, TYPE_ONLY) { return }
+    if x.t.kind(b) == .ExternalModuleRef {
+        if (x.cjs || x.interop != .Drop) && x.place == .File {
+            let s = x.sym_of[n.to_u64()]
+            out.push(n)
+            x.pending.push(Pending { list: x.list, node: n, sym: s, keep: x.js || x.verbatim || (x.is_kept(s) && x.t.modified(n, .KwExport)) })
+            return
+        }
+        // Other ES modules have no form for `import x = require()`, and upstream drops it. Blocks aren't visited.
+        if x.place is .Block | .Cases {
+            if x.is_es() && x.interop != .Drop { x.load_module(n, mut out) }
+            else if !x.module && !x.is_es() { out.push(n) }
+        }
+        return
+    }
+    let root = b
+    while x.t.kind(root) == .QualifiedName { root = x.t.at(root).a }
+    if b == 0 || (!x.verbatim && x.t.at(root).pos == x.t.at(root).end) { return }
+    if x.space != 0 && x.place == .Block { return }
+    let s = x.sym_of[n.to_u64()]
+    let kept = x.import_kept(s)
+    let exported = x.t.modified(n, .KwExport)
+    let merged = x.fact_of.lookup(s) ?? 0
+    let script_var = !x.module && x.flags(s) & S_VAR == 0 && merged != 0 && x.facts.list[merged.to_u64()].flags & S_VAR != 0
+    let keep = x.verbatim || script_var || (kept && (exported || (!x.module && x.cur == 0))) || x.place is .Block | .Cases
+    // Upstream doesn't follow an exported alias of a const enum, even if it's preserved.
+    if exported && x.import_real(s, false) { x.mark(s) }
+    let value = x.entity_value(b, true)
+    x.t.flag(value, NO_LEADING | NO_TRAILING | NO_NESTED)
+    let r: u32 = 0
+    if x.is_export(n) {
+        let space = x.param(x.space)
+        let left = x.access(space, source_of(x.t, a), 0)
+        let e = x.binary(left, .Eq, value, 0)
+        let pos = x.t.at(n).pos
+        let end = x.t.at(n).end
+        r = x.t.add(Node { kind: .ExprStmt, pos, end, a: e, flags: FRESH | UPDATED })
+    } else {
+        let v = x.make(Node { kind: .VarDecl, a, c: value }, 0)
+        let list = x.make_list([v])
+        let l = x.make(Node { kind: .VarDeclList, op: .KwVar, list }, 0)
+        let kept: Vec<u32> = []
+        for m in x.t.items(x.t.at(n).mods) { if x.t.kind(m) == .KwExport { kept.push(m) } }
+        if x.t.at(n).mods != 0 { x.set_items(x.t.at(n).mods, move kept) }
+        r = x.make(Node { kind: .VariableStmt, a: l, mods: x.t.at(n).mods }, n)
+    }
+    out.push(r)
+    x.pending.push(Pending { list: x.list, node: r, sym: s, keep })
+}
+/// Rewrites `A.B` as an expression.
+fn Tx.entity_value(mut x: Tx, n: u32, first: bool) -> u32 {
+    if x.t.kind(n) == .Identifier {
+        if x.t.at(n).pos == x.t.at(n).end { return n }
+        let h = x.lookup(name_of(x.t, n), x.cur, false)
+        return if h.sym == 0 { n } else { x.qualify(n, h) }
+    }
+    let _ = first
+    let a = x.entity_value(x.t.at(n).a, false)
+    let i = n.to_u64()
+    x.t.nodes[i].kind = .PropAccess
+    x.t.nodes[i].a = a
+    x.t.nodes[i].c = x.t.nodes[i].b
+    x.t.nodes[i].b = 0
+    x.t.flag(n, UPDATED)
+    n
+}
+
+/// Keeps an import or export for `drop_unused`, once every use is known.
+fn Tx.linkage(mut x: Tx, n: u32, kind: K, mut out: Vec<u32>) {
+    let a = x.t.at(n).a
+    let b = x.t.at(n).b
+    if kind == .ExportDecl && b == 0 && x.t.kind(a) == .NamedExports && !x.t.has(n, TYPE_ONLY) {
+        for i in 0..x.t.count(x.t.at(a).list) {
+            let s = x.t.items(x.t.at(a).list)[i]
+            let name = if x.t.at(s).b != 0 { x.t.at(s).b } else { x.t.at(s).a }
+            if x.t.has(s, TYPE_ONLY) || x.t.kind(name) != .Identifier { continue }
+            x.exporting = true
+            x.mark(x.lookup(name_of(x.t, name), x.cur, true).sym)
+            x.exporting = false
+        }
+    }
+    if x.space != 0 && x.place != .Block { return }
+    if kind == .ExportDecl && !x.verbatim && x.t.at(n).mods != 0 { x.t.nodes[n.to_u64()].mods = 0; x.t.flag(n, UPDATED) }
+    if x.place is .Block | .Cases {
+        // Upstream only removes types from these, which are errors here anyway.
+        if x.t.has(n, TYPE_ONLY) || x.t.has(a, TYPE_ONLY) { return }
+        let names = if kind == .ImportDecl { x.t.at(a).b } else { a }
+        if x.t.kind(names) is .NamedImports | .NamedExports {
+            let l = x.t.at(names).list
+            let kept: Vec<u32> = []
+            for s in x.t.items(l) { if !x.t.has(s, TYPE_ONLY) { kept.push(s) } }
+            if kept.is_empty() && x.t.count(l) > 0 && !x.verbatim { return }
+            if kept.len() != x.t.count(l) { x.set_items(l, move kept) }
+        }
+        out.push(n)
+        return
+    }
+    out.push(n)
+    if kind == .ImportDecl && a == 0 { return }
+    x.pending.push(Pending { list: x.list, node: n, sym: 0, keep: false })
+}
+fn Tx.drop_unused(mut x: Tx) {
+    let dead: Set<u32> = Set.new()
+    let lists: Set<u32> = Set.new()
+    for i in 0..x.pending.len() {
+        let p = x.pending[i]
+        let keep = if p.sym != 0 { p.keep || x.syms[p.sym.to_u64()].used }
+            else if x.t.kind(p.node) == .ImportDecl { x.keep_import(p.node) } else { x.keep_export(p.node) }
+        if !keep { dead.insert(p.node); lists.insert(p.list) }
+    }
+    if dead.is_empty() { return }
+    for l in lists.items_view() {
+        let out: Vec<u32> = []
+        for s in x.t.items(l) { if !dead.contains(s) { out.push(s) } }
+        x.set_items(l, move out)
+    }
+}
+fn Tx.is_used(x: Tx, n: u32) -> bool {
+    if x.js || x.verbatim { return true }
+    let s = x.sym_of[n.to_u64()]
+    s != 0 && x.syms[s.to_u64()].used
+}
+fn Tx.keep_import(mut x: Tx, n: u32) -> bool {
+    let a = x.t.at(n).a
+    if x.t.has(a, TYPE_ONLY) { return false }
+    let name = x.t.at(a).a
+    let names = x.t.at(a).b
+    if x.verbatim && name == 0 && names == 0 { return true }
+    if name != 0 && !x.is_used(a) { x.t.nodes[a.to_u64()].a = 0; name = 0; x.t.flag(n, UPDATED) }
+    if x.t.kind(names) == .NamespaceImport { if !x.is_used(names) { names = 0 } }
+    else if names != 0 {
+        let l = x.t.at(names).list
+        let out: Vec<u32> = []
+        for s in x.t.items(l) { if !x.t.has(s, TYPE_ONLY) && x.is_used(s) { out.push(s) } }
+        let bare = x.t.count(l) == 0
+        // With `verbatimModuleSyntax`, `import { type T } from "a"` still loads "a".
+        if out.is_empty() && !(x.js && bare) && !(x.verbatim && (bare || name == 0)) { names = 0 }
+        else if out.len() != x.t.count(l) { x.set_items(l, move out); x.t.flag(names, UPDATED) }
+    }
+    x.t.nodes[a.to_u64()].b = names
+    name != 0 || names != 0
+}
+fn Tx.keep_export(mut x: Tx, n: u32) -> bool {
+    if x.t.has(n, TYPE_ONLY) { return false }
+    let a = x.t.at(n).a
+    if x.t.kind(a) != .NamedExports { return true }
+    let l = x.t.at(a).list
+    let from = x.t.at(n).b != 0
+    let out: Vec<u32> = []
+    for s in x.t.items(l) {
+        if x.t.has(s, TYPE_ONLY) { continue }
+        let name = if x.t.at(s).b != 0 { x.t.at(s).b } else { x.t.at(s).a }
+        if from && !x.js && !x.verbatim {
+            let file = x.linked(x.t.at(n).b)
+            let id = if file < 0 { 0 } else { x.facts.exported(file.to_u64(), x.prop_name(name), 0) }
+            if id != 0 && !x.is_kept(id | FOREIGN) { continue }
+        }
+        if !from && !x.js && !x.verbatim && x.t.kind(name) == .Identifier {
+            let h = x.lookup(name_of(x.t, name), 0, false)
+            let any = x.lookup(name_of(x.t, name), 0, true)
+            let merged = x.fact_of.lookup(any.sym) ?? 0
+            let has_value = merged != 0 && x.facts.list[merged.to_u64()].flags & (S_VALUE | S_FULL) == (S_VALUE | S_FULL)
+            if !has_value && any.sym != 0 && (h.sym == 0 || !x.is_kept(h.sym)) { continue }
+        }
+        out.push(s)
+    }
+    if out.is_empty() && !x.verbatim { return x.js && x.t.count(l) == 0 }
+    if out.len() != x.t.count(l) { x.set_items(l, move out); x.t.flag(a, UPDATED) }
+    true
+}
+/// Adds `"use strict"` to scripts, and `export {}` to modules that lost all their imports and exports.
+fn Tx.finish(mut x: Tx, l: u32) {
+    if x.module && !x.cjs {
+        let found = false
+        for s in x.t.items(l) { if x.t.kind(s) != .NotEmitted && module_indicator(x.t, s) { found = true } }
+        if !found && x.interop != .Keep {
+            let names = x.make_list([])
+            let a = x.make(Node { kind: .NamedExports, list: names }, 0)
+            let e = x.make(Node { kind: .ExportDecl, a }, 0)
+            let out = x.t.lists[l.to_u64()].nodes.clone()
+            out.push(e)
+            x.set_items(l, move out)
+        }
+        if !x.strict { return }
+    }
+    if x.t.count(l) > 0 {
+        let first = x.t.items(l)[0]
+        if x.is_directive(first) && cooked(source_of(x.t, x.t.at(first).a)) == "use strict" { return }
+    }
+    let a = x.make(Node { kind: .String, text: "\"use strict\"" }, 0)
+    let out: Vec<u32> = [x.make(Node { kind: .ExprStmt, a }, 0)]
+    for s in x.t.items(l) { out.push(s) }
+    x.set_items(l, move out)
+}

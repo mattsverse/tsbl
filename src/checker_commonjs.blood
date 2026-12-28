@@ -1,0 +1,381 @@
+namespace tsbl.checker
+
+/// The exports that assignments in a CommonJS file declare.
+priv struct CommonJs {
+    scope: u64 = 0
+    label: str
+    /// The declaring assignments of each export. `module.exports` is `WHOLE`.
+    names: Map<str, Vec<u64>>
+    /// The type of `exports`, until another export is known.
+    object: u64 = 0
+    /// The exports that `Object.defineProperty` makes readonly.
+    readonly: Vec<str> = []
+    /// Whether the value of `module.exports` was looked up ahead of its assignment.
+    ahead: bool = false
+}
+
+/// The key of `module.exports` itself among the exports of a file.
+const WHOLE: str = "="
+/// The two ways to refer to the exports of a file.
+const EXPORT_PATHS: [str; 2] = ["exports", "module.exports"]
+/// Marks the import that stands for `const name = require("module")`.
+const REQUIRE: str = "require"
+
+pub fn Checker.is_exports(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if n.kind == .Identifier { return n.s == "exports" }
+    let object = c.n[n.a]
+    (n.kind is .PropertyAccess | .ElementAccess) && object.kind == .Identifier && object.s == "module" && c.access_name(x) == "exports"
+}
+
+pub fn Checker.is_require(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    n.kind == .Call && n.xs.len() == 1 && c.n[n.a].kind == .Identifier && c.n[n.a].s == "require"
+}
+
+/// The export that `x` declares, or nothing. `WHOLE` stands for all of them.
+priv fn Checker.export_name(c: Checker, x: u64) -> str {
+    let n = c.n[x]
+    if c.defines_property(x) { return if c.is_exports(n.xs[0]) { c.member_name(x) } else { "" } }
+    if n.kind != .Assignment || n.s != "=" || !(c.n[n.a].kind is .PropertyAccess | .ElementAccess) { return "" }
+    if c.is_exports(n.a) {
+        return if c.n[n.b].kind == .Identifier && c.n[n.b].s == "exports" { "" } else { WHOLE }
+    }
+    if c.is_exports(c.n[n.a].a) { c.access_name(n.a) } else { "" }
+}
+
+/// Find the CommonJS exports of a JavaScript file. The syntax of ES modules
+/// takes precedence. Returns whether the file is a CommonJS module.
+pub fn Checker.bind_commonjs(mut c: Checker, file: tsbl.modules.File, start: u64, first: u64, end: u64, es_module: bool, statements: Vec<u64>, mut exports: Map<str, str>) -> bool {
+    if es_module || !file.text.contains("exports") && !file.text.contains("require") { return false }
+    let names: Map<str, Vec<u64>> = Map.new()
+    let module = false
+    for x in first..end {
+        if c.is_require(x) { module = true; continue }
+        let name = c.export_name(x)
+        if name.is_empty() { continue }
+        module = true
+        let declarations = names.lookup(name) ?? []
+        declarations.push(x)
+        names.insert(name.clone(), move declarations)
+        c.commonjs_exports.insert(x, name)
+    }
+    if !module { return false }
+    let declarations = statements.filter { x => c.n[x].kind is .Class | .FunctionDeclaration }
+    for name in names.keys_view() {
+        if name == "default" && names.contains(WHOLE) { continue }
+        let public_name = if name == WHOLE { "default" } else { name.clone() }
+        exports.insert(public_name.clone(), "@commonjs:$name")
+        let x = (names.lookup(name) ?? [])[0]
+        // A direct alias stays available to cyclic imports before execution
+        // reaches the assignment. Classes also export an instance type.
+        let value = c.node(c.n[x].b)
+        if c.n[x].kind == .Assignment && value.kind == .Identifier && (names.lookup(name) ?? []).len() == 1 && declarations.any({ y => c.n[y].s == value.s }) { exports.insert(public_name, value.s) }
+    }
+    if names.lookup(WHOLE) is .Some(whole) && names.len() > 1 {
+        c.err(c.n[c.n[whole[0]].a].t, 2309, "An export assignment cannot be used in a module with other exported elements.")
+    }
+    if c.options.implicit_any {
+        for name in names.keys_view() {
+            if name != WHOLE { c.check_expando_types([names.lookup(name) ?? []], true) }
+        }
+    }
+    // Only the exports themselves can be read ahead of their assignment.
+    if c.options.strict_nulls && !names.contains(WHOLE) {
+        let scopes = c.syntax_scopes(first, end, start, file.tokens.len())
+        for name in names.keys_view() {
+            let x = (names.lookup(name) ?? [])[0]
+            if c.n[x].kind != .Assignment || c.n[c.n[x].a].kind != .PropertyAccess { continue }
+            let container = scopes.function(c.n[x].t)
+            // Assignments to one spelling say nothing about reads of the other.
+            for i in 0..EXPORT_PATHS.len() {
+                c.bind_member_slot("${EXPORT_PATHS[i]}:$start.$name", x * 2 + i, if container == 0 { start } else { container })
+            }
+        }
+    }
+    c.commonjs_files.insert(start, CommonJs { label: module_label(".", file.path), names: move names })
+    true
+}
+
+/// Declare the exports before the file is checked, so that a cycle of
+/// modules finds them. Their types follow from the assignments.
+pub fn Checker.declare_commonjs(mut c: Checker, start: u64) {
+    let .Some(module) = c.commonjs_files.lookup(start) else { return }
+    module.scope = c.cur
+    for name in module.names.keys_view() {
+        let x = (module.names.lookup(name) ?? [])[0]
+        c.declare("@commonjs:$name", .Export, ANY, 0, c.n[x].t)
+    }
+    c.commonjs_files.insert(start, move module)
+}
+
+/// Record the type of the value that an assignment exports.
+pub fn Checker.publish_export(mut c: Checker, x: u64, value: u64) {
+    if c.quiet > 0 { return }
+    let .Some(module) = c.commonjs_files.lookup(c.file_start) else { return }
+    let name = c.commonjs_exports.lookup(x) ?? ""
+    c.export_values.insert(x, value)
+    let declarations = module.names.lookup(name) ?? []
+    let seen: Vec<u64> = []
+    let values: Vec<u64> = []
+    for y in declarations {
+        if c.export_values.lookup(y) is .Some(known) { seen.push(y); values.push(known) }
+    }
+    let ty = c.assigned_union(seen, values, declarations.len() > 1)
+    if c.n[x].kind == .Call && c.readonly_descriptor(c.n[x].xs[2]) && !module.readonly.contains(name) { module.readonly.push(name.clone()) }
+    if c.sc[module.scope].vals.lookup("@commonjs:$name") is .Some(id) { c.syms[id].ty = ty }
+    // A class expression exports its instance type as well.
+    let source = c.n[x].b
+    while c.n[source].kind == .Assignment { source = c.n[source].b }
+    if c.n[source].kind == .Class && c.is_k(value, .Constructor) { c.sc[module.scope].types.insert("@commonjs:$name", c.ty[value].sym) }
+    module.object = 0
+    c.commonjs_files.insert(c.file_start, move module)
+}
+
+/// Whether `x` is the `exports` or `module` that a CommonJS file provides.
+pub fn Checker.commonjs_name(c: Checker, x: u64, name: str) -> bool {
+    let n = c.n[x]
+    if !c.js || n.kind != .Identifier || n.s != name || !c.commonjs_files.contains(c.file_start) { return false }
+    !c.local_value(name)
+}
+
+/// Whether the current file declares the value that a name refers to.
+pub fn Checker.local_value(c: Checker, name: str) -> bool {
+    let id = c.find_val(name)
+    id != 0 && c.syms[id].pos >= c.file_start && c.syms[id].pos < c.file_end
+}
+
+priv fn Checker.commonjs_whole(c: Checker) -> bool { c.assigns_exports(c.file_start) }
+
+/// Whether the CommonJS file at `start` assigns `module.exports` itself.
+pub fn Checker.assigns_exports(c: Checker, start: u64) -> bool {
+    let .Some(module) = c.commonjs_files.lookup(start) else { return false }
+    module.names.contains(WHOLE)
+}
+
+/// The type of `module.exports` in the current file.
+pub fn Checker.module_exports(mut c: Checker) -> u64 {
+    let .Some(module) = c.commonjs_files.lookup(c.file_start) else { return ANY }
+    if module.names.contains(WHOLE) {
+        let id = c.sc[module.scope].vals.lookup("@commonjs:$WHOLE") ?? 0
+        return if id == 0 { ANY } else { c.syms[id].ty }
+    }
+    if module.object != 0 { return module.object }
+    let props: Vec<Prop> = []
+    for name in module.names.keys_view() {
+        let id = c.sc[module.scope].vals.lookup("@commonjs:$name") ?? 0
+        props.push(Prop { name: name.clone(), ty: if id == 0 { ANY } else { c.syms[id].ty }, fl: if module.readonly.contains(name) { RO } else { 0 } })
+    }
+    let object = c.mk(Ty { kind: .Object, ps: move props, name: "typeof import(\"${module.label}\")" })
+    module.object = object
+    c.commonjs_files.insert(c.file_start, move module)
+    object
+}
+
+/// An export assigned before `module.exports` has to fit the value that replaces it.
+priv fn Checker.look_ahead_export(mut c: Checker) {
+    let .Some(module) = c.commonjs_files.lookup(c.file_start) else { return }
+    let whole = module.names.lookup(WHOLE) ?? []
+    let id = c.sc[module.scope].vals.lookup("@commonjs:$WHOLE") ?? 0
+    if module.ahead || whole.is_empty() || id == 0 || whole.any({ x => c.export_values.contains(x) }) { return }
+    module.ahead = true
+    c.commonjs_files.insert(c.file_start, move module)
+    let values: Vec<u64> = []
+    c.quiet += 1
+    for x in whole {
+        let value = c.exported_value(x)
+        let ty = match c.n[value].kind {
+            .Function => c.fn_type(value),
+            .Identifier | .ObjectLiteral => c.ex(value, 0),
+            .Call => if c.is_require(value) && !c.local_value("require") { c.required.lookup(c.n[c.n[value].xs[0]].t) ?? ANY } else { ANY },
+            _ => ANY,
+        }
+        values.push(if c.widening(value) { c.widen(ty) } else { ty })
+    }
+    c.quiet -= 1
+    c.syms[id].ty = c.assigned_union(whole, values, true)
+}
+
+/// The innermost value in the chain of assignments `x`.
+priv fn Checker.exported_value(c: Checker, x: u64) -> u64 {
+    let value = c.n[x].b
+    while c.n[value].kind == .Assignment { value = c.n[value].b }
+    value
+}
+
+/// The annotation of the first assignment to an export that has one, or 0.
+/// It types all the others.
+priv fn Checker.export_annotation(c: Checker, name: str) -> u64 {
+    let .Some(module) = c.commonjs_files.lookup(c.file_start) else { return 0 }
+    for x in module.names.lookup(name) ?? [] {
+        let annotation = c.member_annotation(x)
+        if annotation != 0 { return annotation }
+    }
+    0
+}
+
+/// Whether `x` is the first of several assignments to an export.
+priv fn Checker.leads_exports(c: Checker, x: u64, name: str) -> bool {
+    let .Some(module) = c.commonjs_files.lookup(c.file_start) else { return false }
+    let writes = module.names.lookup(name) ?? []
+    writes.len() > 1 && writes[0] == x
+}
+
+/// Whether evaluating `x` reads the exports of the current file. The bodies
+/// of functions run later.
+priv fn Checker.reads_exports(c: Checker, x: u64) -> bool {
+    if x == 0 || (c.n[x].kind is .Function | .Class) { return false }
+    if c.commonjs_name(x, "exports") || c.is_exports(x) && c.commonjs_name(c.n[x].a, "module") { return true }
+    c.children(x).any({ y => c.reads_exports(y) })
+}
+
+/// Check that the export which `n` reads was assigned on all paths.
+pub fn Checker.check_export_read(mut c: Checker, n: Node, ty: u64) {
+    if !c.js || c.unassigned.is_empty() || c.quiet > 0 || !c.current_exports(n.a) { return }
+    let known = ty
+    if ty == ANY && c.commonjs_files.lookup(c.file_start) is .Some(module) && module.names.lookup(n.s) is .Some(writes) && !c.export_values.contains(writes[0]) {
+        // The assignment that declares the type is still ahead.
+        let value = c.exported_value(writes[0])
+        known = if c.n[value].kind == .Function { c.fn_type(value) } else { c.peek(value, 0) }
+    }
+    c.check_member_slot("${c.exports_path(n.a)}:${c.file_start}.${n.s}", n, known)
+}
+
+/// Whether `x` is `exports` or `module.exports` in a CommonJS file.
+pub fn Checker.current_exports(c: Checker, x: u64) -> bool {
+    c.js && (c.commonjs_name(x, "exports") || c.is_exports(x) && c.commonjs_name(c.n[x].a, "module"))
+}
+
+/// The reference that narrowing tracks for the exports. The flow of a file
+/// keeps `exports` and `module.exports` apart.
+pub fn Checker.exports_path(c: Checker, x: u64) -> str {
+    if c.n[x].kind == .Identifier { "exports" } else { "module.exports" }
+}
+
+/// Forget the values that a function finds in the exports once it runs.
+pub fn Checker.forget_exports(mut c: Checker) {
+    let .Some(module) = c.commonjs_files.lookup(c.file_start) else { return }
+    for name in module.names.keys_view() {
+        let .Some(id) = c.sc[module.scope].vals.lookup("@commonjs:$name") else { continue }
+        for path in EXPORT_PATHS {
+            if c.last_narrow.contains("$path.$name") { c.set_nar("$path.$name", c.syms[id].ty) }
+        }
+    }
+}
+
+/// Evaluate an assignment that declares an export.
+pub fn Checker.write_export(mut c: Checker, x: u64) -> u64 {
+    let n = c.node(x)
+    let name = c.commonjs_exports.lookup(x) ?? ""
+    let declared = c.export_annotation(name)
+    let expected = if declared == 0 { 0 } else { c.resolve(declared) }
+    let whole = name == WHOLE
+    let merged = !whole && c.commonjs_whole()
+    // `module.exports = value` leaves only the members of the value.
+    if merged {
+        c.look_ahead_export()
+        expected = c.target(n.a)
+    }
+    // The export gives its value no contextual type, unlike an annotation.
+    let value = c.ex(n.b, 0)
+    let annotated = !merged && declared != 0
+    // Assigning undefined to an export that has other values is harmless.
+    if merged || annotated && c.member_annotation(x) != declared && value != UNDEF { c.assignable(n.b, value, expected, c.n[n.a].t, false) }
+    let inner = c.exported_value(x)
+    let literal = value == TRUE || value == FALSE || (c.ty[value].kind is .NumberLiteral | .StringLiteral | .BigIntLiteral)
+    let circular = whole && !annotated && c.reads_exports(inner)
+    if circular && c.options.implicit_any {
+        let reason = "implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer."
+        c.err(c.file_start, 7022, "'exports' $reason")
+        c.err(c.n[n.a].t, 7022, "'export=' $reason")
+    }
+    let ty = if annotated { expected } else if circular { ANY }
+        else if c.n[inner].kind == .ArrayLiteral && c.n[inner].xs.is_empty() && c.options.strict_nulls { c.arr(ANY) }
+        else if literal || !c.widening(inner) { value } else { c.widen(value) }
+    c.publish_export(x, ty)
+    let path = c.exports_path(c.n[n.a].a)
+    if !whole && c.member_slots.lookup("$path:${c.file_start}.$name") is .Some(slot) { c.unassigned.remove(slot) }
+    // An initial undefined is no value of the export, so later reads see the declared type.
+    let placeholder = value == UNDEF && !annotated && c.leads_exports(x, name)
+    if !whole && !merged && c.quiet == 0 { c.set_nar("$path.$name", if placeholder { ANY } else if annotated || c.member_annotation(x) != 0 { expected } else { ty }) }
+    value
+}
+
+/// Turn the variables that hold a module into imports. An annotation or a
+/// nested pattern makes one an ordinary variable.
+pub fn Checker.bind_requires(mut c: Checker, mut statements: Vec<u64>) {
+    let result: Vec<u64> = []
+    let changed = false
+    for x in statements {
+        if c.n[x].kind != .VariableStatement || has(c.n[x].fl, EXPORTED | RESOURCE) { result.push(x); continue }
+        let rest: Vec<u64> = []
+        for d in c.n[x].xs.clone() {
+            let import = c.require_import(d)
+            if import == 0 { rest.push(d) } else { result.push(import); changed = true }
+        }
+        if rest.is_empty() && !c.n[x].xs.is_empty() { continue }
+        c.n[x].xs = move rest
+        result.push(x)
+    }
+    if changed { statements = move result }
+}
+
+priv fn Checker.require_import(mut c: Checker, d: u64) -> u64 {
+    let n = c.node(d)
+    if n.a != 0 || n.b == 0 || !c.is_require(n.b) { return 0 }
+    let module = c.node(c.n[n.b].xs[0])
+    if module.kind != .StringLiteral { return 0 }
+    let pattern = c.node(n.c)
+    let bindings: Vec<u64> = []
+    if pattern.kind == .BindingIdentifier {
+        bindings.push(c.add(Node { kind: .BindingIdentifier, s: pattern.s.clone(), t: pattern.t, e: pattern.e }))
+    } else if pattern.kind == .ObjectBinding {
+        for id in pattern.xs {
+            let item = c.node(id)
+            let local = c.node(item.a)
+            if item.b != 0 || item.c != 0 || has(item.fl, REST) || local.kind != .BindingIdentifier { return 0 }
+            bindings.push(c.add(Node { kind: .BindingIdentifier, s: local.s, t: local.t, e: local.e, a: item.t }))
+        }
+    } else { return 0 }
+    c.add(Node { kind: .Import, s: REQUIRE, t: n.t, e: n.e, a: module.t, xs: move bindings })
+}
+
+/// The value of a module that `require` loads.
+pub fn Checker.module_value(mut c: Checker, unit: Unit, display: str) -> u64 {
+    if c.options.node_version >= 20 && unit.esm && unit.exports.lookup("module.exports") is .Some(local) {
+        let scope = unit.origins.lookup("module.exports") ?? unit.scope
+        if c.sc[scope].vals.lookup(local) is .Some(id) { return c.sym_type(id) }
+    }
+    if unit.export_assignment || unit.path.ends_with(".json") {
+        let local = unit.exports.lookup("default") ?? ""
+        return if c.sc[unit.scope].vals.lookup(local) is .Some(id) { c.sym_type(id) } else { ANY }
+    }
+    // A script has no exports to describe.
+    if unit.scope == 0 { return ANY }
+    c.mk(Ty { kind: .Object, ps: c.export_props(unit), name: "typeof import(\"$display\")" })
+}
+
+/// Bind `const { remote: local } = require("module")` if one value is all
+/// that the module exports.
+pub fn Checker.link_member(mut c: Checker, binding: Node, unit: Unit, display: str, spec: str) {
+    let whole = c.module_value(unit, display)
+    let id = c.find_val(binding.s)
+    if id == 0 || c.syms[id].kind != .Import { return }
+    let remote = unquote(c.at(binding.a))
+    if whole == ANY { return }
+    c.sc[c.cur].types.remove(binding.s)
+    let .Some(field) = c.prop(whole, remote) else {
+        if unit.commonjs && unit.exports.contains(remote) { c.err(binding.a, 2305, "Module '\"$spec\"' has no exported member '$remote'.") }
+        else { c.err(binding.a, 2339, "Property '$remote' does not exist on type '${c.show(whole)}'.") }
+        return
+    }
+    c.syms[id].ty = field.ty
+    c.relink()
+}
+
+/// A class expression can be the module's type without a local class name.
+pub fn Checker.exports_class(c: Checker, start: u64) -> bool {
+    let .Some(module) = c.commonjs_files.lookup(start) else { return false }
+    let .Some(writes) = module.names.lookup(WHOLE) else { return false }
+    writes.any({ x => c.n[c.n[x].b].kind == .Class })
+}

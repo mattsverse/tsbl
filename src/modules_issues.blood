@@ -1,0 +1,270 @@
+/// The diagnostics that depend on how imports resolved. Ported from `resolveExternalModule` in
+/// `internal/checker/checker.go`.
+namespace tsbl.modules
+
+/// The syntax around a module specifier. `Tag` is a JSDoc `@import`, and `Source` is a source phase
+/// import, which never resolves to a TypeScript file. `Misplaced` is an import inside a block, a
+/// namespace or an augmentation, where nothing resolves.
+@derive(std.Eq, Copy)
+enum Role { Import, SideEffect, ImportOnlyType, Export, ExportOnlyType, StarOnlyType, Equals, EqualsOnlyType, ImportType, Call, Require, Tag, Source, Misplaced, Augmentation }
+
+/// The `resolution-mode` attribute of an import.
+@derive(std.Eq, Copy)
+enum Mode { Default, Import, Require }
+
+struct Specifier {
+    text: str
+    start: u64
+    role: Role
+    mode: Mode
+    /// Whether import attributes follow, which can select a pattern module over a script.
+    attributes: bool = false
+    requirements: Vec<(str,str)> = []
+}
+
+/// What a specifier resolved to. `target` is a file of the program. `path` is set for a JavaScript
+/// file that stays out of the program.
+struct Import {
+    file: u64
+    spec: Specifier
+    /// Whether the specifier resolves as an `import` rather than as a `require`.
+    esm: bool
+    target: Option<u64> = .None
+    /// The file that the specifier resolved to, even if another copy of it is in the program.
+    found: str = ""
+    /// Whether the specifier spells the TypeScript extension of that file.
+    ts_ending: bool = false
+    /// Whether the specifier spells an extension that a content mapper registers.
+    mapped: bool = false
+    /// A file that no content mapper takes, though one registers its extension.
+    unclaimed: str = ""
+    path: str = ""
+    package: str = ""
+    /// Declarations that only the package's `exports` keep from being found.
+    hidden: str = ""
+    /// Why the resolved file cannot be used.
+    rejected: Option<Issue> = .None
+}
+
+/// What the diagnostics need to know about a file besides its imports.
+struct Traits { external: bool, format: str, quiet: bool }
+
+/// Codes that only the loader reports. A checker can drop its own diagnostics with these codes.
+pub fn owns(code: u64) -> bool {
+    for own in [1471u64, 1479, 1541, 1542, 2306, 2307, 2732, 2834, 2835, 2846, 2876, 2877, 2882, 5097, 6142, 6263, 6305, 7016, 18132, 18134, 18135, 18136, 18137, 18138, 18139, 18140] { if own == code { return true } }
+    false
+}
+
+/// Whether the program declares the module `name`, exactly or with a `*` pattern.
+struct Declared { names: Set<str>, patterns: Vec<ModulePattern> }
+struct ModulePattern { name: str, attributes: Vec<(str,str)> }
+
+fn Declared.exact(d: Declared, name: str) -> bool { !relative_name(name) && d.names.contains(name) }
+
+fn Declared.pattern(d: Declared, spec: Specifier) -> bool {
+    let name = spec.text
+    for candidate in d.patterns {
+        if !candidate.attributes.all({ pair => spec.requirements.contains(pair) }) { continue }
+        let pattern = candidate.name
+        let star = pattern.find("*") ?? 0
+        let tail = pattern[star+1..pattern.len()]
+        if name.len() + 1 >= pattern.len() && name.starts_with(pattern[0..star]) && name.ends_with(tail) { return true }
+    }
+    false
+}
+
+fn token_at(file: File, i: u64) -> str {
+    if i >= file.tokens.len() { "" } else { file.text[file.tokens[i].start..file.tokens[i].end].clone() }
+}
+
+/// Whether a file is a module rather than a script. Scripts are the only files whose
+/// `declare module "name"` declares a module instead of augmenting one.
+fn external(o: Resolution, file: File, format: str) -> bool {
+    if file.path.ends_with(".json") { return true }
+    let script = javascript(file.path)
+    let depth: u64 = 0
+    for i in 0..file.tokens.len() {
+        let token = file.tokens[i]
+        let text = file.text[token.start..token.end]
+        if text == "{" { depth += 1; continue }
+        if text == "}" { if depth > 0 { depth -= 1 }; continue }
+        if script && (text == "module" || text == "exports" || text == "require") { return true }
+        if text == "import" && token_at(file, i + 1) == "." { return true }
+        if depth > 0 || i > 0 && token_at(file, i - 1) == "." { continue }
+        if text == "export" { return true }
+        if text != "import" || token_at(file, i + 1) == "(" { continue }
+        // `import a = b.c` is only an alias.
+        if token_at(file, i + 2) != "=" || token_at(file, i + 3) == "require" { return true }
+    }
+    if declaration(file.path) { return false }
+    if format == "import" || o.force_modules { return true }
+    for ext in [".mts", ".cts", ".mjs", ".cjs"] { if file.path.ends_with(ext) { return true } }
+    o.jsx_runtime && (file.path.ends_with(".tsx") || file.path.ends_with(".jsx")) && (file.text.contains("</") || file.text.contains("/>"))
+}
+
+/// Whether the checker reports nothing for a file.
+fn unchecked(o: Resolution, file: File) -> bool {
+    let comments = file.text[0..(if file.tokens.is_empty() { file.text.len() } else { file.tokens[0].start })]
+    comments.contains("@ts-nocheck") || javascript(file.path) && !o.check_js && !comments.contains("@ts-check")
+        || declaration(file.path) && o.skip_lib_check || o.skip_default_lib_check && !file.replaces.is_empty()
+}
+
+const CORE: str = " assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns dns/promises domain events fs fs/promises http http2 https inspector inspector/promises module net os path path/posix path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi worker_threads zlib "
+const PREFIXED: str = " node:quic node:sea node:sqlite node:test node:test/reporters "
+
+fn core_module(name: str) -> bool {
+    if name.is_empty() || name.contains(" ") { return false }
+    let short = if name.starts_with("node:") { name[5..name.len()].clone() } else { name.clone() }
+    CORE.contains(" $short ") || PREFIXED.contains(" $name ")
+}
+
+fn suggested_extension(o: Resolution, stem: str) -> str needs { std.sys.Fs } {
+    let jsx = if o.preserve_jsx { ".jsx" } else { ".js" }
+    let choices = [(".mts", ".mjs"), (".ts", ".js"), (".cts", ".cjs"), (".mjs", ".mjs"), (".js", ".js"), (".cjs", ".cjs"), (".tsx", jsx), (".jsx", ".jsx"), (".json", ".json")]
+    for (source, output) in choices { if is_file("$stem$source") { return output.clone() } }
+    ""
+}
+
+/// The diagnostic for an import that found no file.
+fn missing_issue(o: Resolution, file: File, m: Import) -> Issue needs { std.sys.Fs } {
+    let name = m.spec.text
+    let start = m.spec.start
+    if !m.unclaimed.is_empty() && m.spec.role != .SideEffect { return Issue { start, code: 18140, message: unclaimed_message(m.unclaimed) } }
+    if name.ends_with(".json") && !o.json {
+        return Issue { start, code: 2732, message: "Cannot find module '$name'. Consider using '--resolveJsonModule' to import module with '.json' extension." }
+    }
+    let last = base_name(if name.ends_with("/") { name[0..name.len()-1].clone() } else { name.clone() })
+    if o.node && m.esm && relative_name(name) && !last.contains(".") {
+        let advice = "Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'."
+        let ext = if name.ends_with("/") { "" } else { suggested_extension(o, child(directory(file.path), name)) }
+        if ext.is_empty() { return Issue { start, code: 2834, message: "$advice Consider adding an extension to the import path." } }
+        return Issue { start, code: 2835, message: "$advice Did you mean '$name$ext'?" }
+    }
+    if m.spec.role == .SideEffect {
+        return Issue { start, code: 2882, message: "Cannot find module or type declarations for side-effect import of '$name'." }
+    }
+    if core_module(name) {
+        let install = "Cannot find name '$name'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node`"
+        if o.types.contains("*") { return Issue { start, code: 2580, message: "$install." } }
+        return Issue { start, code: 2591, message: "$install and then add 'node' to the types field in your tsconfig." }
+    }
+    Issue { start, code: 2307, message: "Cannot find module '$name' or its corresponding type declarations." }
+}
+
+/// The diagnostic for an import of JavaScript that has no types.
+fn untyped_issue(m: Import, typed: Set<str>) -> Issue {
+    let message = "Could not find a declaration file for module '${m.spec.text}'. '${m.path}' implicitly has an 'any' type."
+    let types = "@types/${mangle(m.package)}"
+    if !m.package.is_empty() {
+        message.push("\n  ")
+        if !m.hidden.is_empty() {
+            let library = if m.hidden.contains("node_modules/@types/") { types.clone() } else { m.package.clone() }
+            message.push("There are types at '${m.hidden}', but this result could not be resolved when respecting package.json \"exports\". The '$library' library may need to update its package.json or typings.")
+        } else if typed.contains(types) {
+            message.push("If the '${m.package}' package actually exposes this module, consider sending a pull request to amend 'https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/${mangle(m.package)}'")
+        } else if typed.contains(m.package) {
+            message.push("If the '${m.package}' package actually exposes this module, try adding a new declaration (.d.ts) file containing `declare module '${m.spec.text}';`")
+        } else {
+            message.push("Try `npm i --save-dev $types` if it exists or add a new declaration (.d.ts) file containing `declare module '${m.spec.text}';`")
+        }
+    }
+    Issue { start: m.spec.start, code: 7016, message }
+}
+
+/// The diagnostic for a specifier that ends in a TypeScript extension, or only looks like it.
+fn ending_issue(o: Resolution, r: Resolver, m: Import, files: Vec<File>) -> Option<Issue> {
+    let file = files[m.file]
+    let target = m.found
+    let name = m.spec.text
+    let start = m.spec.start
+    let emitted = m.spec.role == .Import || m.spec.role == .Export || m.spec.role == .Equals || m.spec.role == .Call
+    let allowed = o.allow_ts_extensions || o.emit.rewrite_extensions
+    if m.ts_ending && declaration(name) {
+        if !emitted { return .None }
+        for (source, script, output) in [(".d.mts", ".mts", ".mjs"), (".d.cts", ".cts", ".cjs"), (".d.ts", ".ts", ".js")] {
+            if !name.ends_with(source) { continue }
+            let suggestion = name[0..name.len()-source.len()].clone()
+            if m.esm || !o.commonjs && !o.node { suggestion.push(if allowed { script } else { output }) }
+            return .Some(Issue { start, code: 2846, message: "A declaration file cannot be imported without 'import type'. Did you mean to import an implementation file '$suggestion' instead?" })
+        }
+        return .None
+    }
+    if declaration(file.path) { return .None }
+    let ending = extension(name)
+    if m.ts_ending && !allowed {
+        if !emitted { return .None }
+        // A pattern in package.json can match an extension in the middle of the specifier.
+        if ending.is_empty() { for ext in [".ts", ".tsx", ".cts", ".mts"] { if name.contains(ext) { ending = ext.clone(); break } } }
+        return .Some(Issue { start, code: 5097, message: "An import path can only end with a '$ending' extension when 'allowImportingTsExtensions' is enabled." })
+    }
+    if !o.emit.rewrite_extensions || declaration(name) { return .None }
+    let near = relative_name(name)
+    // What the rewrite makes of the specifier, and what it would make of the file it leads to.
+    let source: Option<Mapped> = if m.target is .Some(id) { files[id].mapped.clone() } else { .None }
+    let registered = if source is .Some(s) { s.extension.clone() } else { "" }
+    let expected = if near { o.mappers.rewrite_from(r.absolute(file.path), name) } else { o.mappers.rewrite_any(name) }
+    let moved = if source is .Some(s) { o.mappers.rewrite(s.path, s.extension).is_some() } else { false }
+    let declared = o.emit_declarations && (expected.is_some() || moved) && near
+    // Only what no output can contain is exempt. Other type imports count, although they get erased.
+    if m.spec.role is .StarOnlyType | .EqualsOnlyType | .ImportType | .Misplaced | .Augmentation && !declared { return .None }
+    let rewritten = near && (expected.is_some() || !ending.is_empty())
+    let resolved = o.mappers.rewrite(name, registered)
+    if near && source.is_some() && (path_key(expected ?? name, o.case_sensitive) != path_key(resolved ?? name, o.case_sensitive) || moved && resolved.is_none() && m.mapped) {
+        let dirs = !o.root_dirs.is_empty()
+        let suffixes = !o.suffixes.is_empty()
+        let unsafe = "This relative import path is unsafe to rewrite because"
+        if !dirs && !suffixes || expected.is_some() == moved {
+            return .Some(Issue { start, code: 18132, message: "$unsafe the content mapper's 'outputExtensions' mapping depends on module resolution." })
+        }
+        let (code, options) = if dirs && suffixes { (18138u64, "'rootDirs' and 'moduleSuffixes'") } else if dirs { (18134u64, "'rootDirs'") } else { (18136u64, "'moduleSuffixes'") }
+        return .Some(if expected.is_some() {
+            Issue { start, code, message: "$unsafe it appears to match the content mapper's 'include', but does not after resolution with $options." }
+        } else { Issue { start, code: code + 1, message: "$unsafe it appears not to match the content mapper's 'include', but does after resolution with $options." } })
+    }
+    let spelled = m.ts_ending || m.mapped && moved
+    if rewritten && !spelled {
+        let path = tsbl.config.dotted(std.path.relative(directory(file.path), m.found))
+        return .Some(Issue { start, code: 2876, message: "This relative import path is unsafe to rewrite because it looks like a file name, but actually resolves to \"$path\"." })
+    }
+    if spelled && !rewritten && (moved || !declaration(target) && !in_node_modules(target)) {
+        let last = base_name(name).split(".")
+        let extension = if moved { registered.clone() } else { ".${last[last.len()-1]}" }
+        return .Some(Issue { start, code: 2877, message: "This import uses a '$extension' extension to resolve to an input TypeScript file, but will not be rewritten during emit because it is not a relative path." })
+    }
+    .None
+}
+
+/// The diagnostic for a CommonJS file that loads an ES module, which node16 and node18 reject.
+fn Resolver.sync_issue(mut r: Resolver, o: Resolution, m: Import, file: File, format: str) -> Option<Issue> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = m.spec.start
+    let name = m.spec.text
+    if m.spec.mode != .Default { return .None }
+    if m.spec.role == .Equals || m.spec.role == .EqualsOnlyType {
+        return .Some(Issue { start, code: 1471, message: "Module '$name' cannot be imported using this construct. The specifier only resolves to an ES module, which cannot be imported with 'require'. Use an ECMAScript import instead." })
+    }
+    if format == "import" || m.spec.role == .Call { return .None }
+    let code: u64 = 1479
+    let message = "The current file is a CommonJS module whose imports will produce 'require' calls; however, the referenced file is an ECMAScript module and cannot be imported with 'require'. Consider writing a dynamic 'import(\"$name\")' call instead."
+    if m.spec.role == .ImportOnlyType {
+        code = 1541
+        message = "Type-only import of an ECMAScript module from a CommonJS module must have a 'resolution-mode' attribute."
+    } else if m.spec.role == .ImportType {
+        code = 1542
+        message = "Type import of an ECMAScript module from a CommonJS module must have a 'resolution-mode' attribute."
+    }
+    let react = file.path.ends_with(".tsx") || file.path.ends_with(".jsx")
+    if react || file.path.ends_with(".ts") && !declaration(file.path) || file.path.ends_with(".js") {
+        let ext = if react { "" } else if file.path.ends_with(".js") { ".mjs" } else { ".mts" }
+        let scope = r.scope(o, directory(file.path))?
+        let how = "\n  To convert this file to an ECMAScript module, "
+        if !scope.is_empty() && string_field(r.package(scope)?, "type").is_empty() {
+            how.push(if ext.is_empty() { "" } else { "change its file extension to '$ext', or " })
+            how.push("add the field `\"type\": \"module\"` to '${child(scope, "package.json")}'.")
+        } else {
+            how.push(if ext.is_empty() { "" } else { "change its file extension to '$ext' or " })
+            how.push("create a local package.json file with `{ \"type\": \"module\" }`.")
+        }
+        message.push(how)
+    }
+    .Some(Issue { start, code, message })
+}

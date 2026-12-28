@@ -1,0 +1,424 @@
+namespace tsbl.checker
+
+pub fn Checker.expr(mut c: Checker) -> u64 {
+    let t = c.p
+    let r = c.assign()
+    while c.eat(",") {
+        let b = c.assign()
+        r = c.add(Node { kind: .Binary, s: ",", t, a: r, b })
+    }
+    r
+}
+pub fn Checker.is_arrow(c: Checker) -> bool { c.arrow_in_arm(false) }
+
+/// In a conditional's true arm, a colon may belong to the conditional
+/// itself. An ambiguous arrow return type needs another colon after its body.
+priv fn Checker.arm_terminator(c: Checker, start: u64) -> bool {
+    let i = start
+    let level: u64 = 0
+    while i < c.tok.len() {
+        let token = c.at(i)
+        if one_of(token, ") ] } ; ,") { return false }
+        if i > start && c.nl(i) && (c.wordy(i) || one_of(c.kind(i), "number string bigint")) &&
+            !one_of(token, "in instanceof satisfies as") && (c.wordy(i-1) || one_of(c.at(i-1), ") ] }") || one_of(c.kind(i-1), "number string bigint")) { return false }
+        if token == ":" {
+            if level == 0 { return true }
+            level -= 1
+        }
+        if token == "?" { level += 1 }
+        if one_of(token, "( [ {") { i = c.skip_group(i) } else { i += 1 }
+    }
+    false
+}
+
+priv fn Checker.arrow_in_arm(c: Checker, arm: bool) -> bool {
+    if !c.cur_is("(") { return false }
+    let j = c.skip_group(c.p)
+    if c.at(j) == "=>" { return true }
+    // A type annotation on the first parameter commits the parser to an
+    // arrow even when its arrow token is missing. Syntax reports the error.
+    if c.wordy(c.p + 1) && c.at(c.p + 2) == ":" { return true }
+    if c.at(j) != ":" { return false }
+    let nx = c.at(c.p + 1)
+    let shape = nx == ")" || nx == "{" || nx == "[" || nx == "..." || one_of(c.at(c.p + 2), ": , ? = )")
+    if !shape { return false }
+    j += 1
+    let angles: u64 = 0
+    // The `?` and `:` of a conditional type can come before the arrow.
+    let conditions: u64 = 0
+    let branches: u64 = 0
+    while j < c.tok.len() {
+        let s = c.at(j)
+        if s == "<" { angles += 1 }
+        else if s == ">" && angles > 0 { angles -= 1 }
+        else if angles != 0 && s == "," { j += 1; continue }
+        if s == "=>" && angles == 0 { return !arm || nx == ")" || nx == "..." || c.arm_terminator(j+1) }
+        if s == "extends" { conditions += 1 }
+        if s == "?" && conditions > 0 { conditions -= 1; branches += 1; j += 1; continue }
+        if s == ":" && branches > 0 { branches -= 1; j += 1; continue }
+        if s == "{" || s == "(" || s == "[" { j = c.skip_group(j) } else if one_of(s, "; , ) } ] = :") { return false } else { j += 1 }
+    }
+    false
+}
+priv fn Checker.arrow_tail(mut c: Checker, t: u64, move ys: Vec<u64>, move xs: Vec<u64>, a: u64, fl: u64, arm: bool) -> u64 {
+    c.reject_parameter_decorators(xs)
+    if c.cur_is("=>") && c.nl(c.p) { c.grammar_error(c.p, 1200, "Line terminator not permitted before arrow.") }
+    c.eat("=>")
+    let outer = c.yield_context
+    c.yield_context = false
+    let sync = std.mem.replace(mut c.sync_function, !has(fl, ASYNC))
+    defer { c.yield_context = outer; c.sync_function = sync }
+    let b = if c.cur_is("{") { c.block() } else { c.assign_arm(arm) }
+    c.add(Node { kind: .Function, t, xs: move xs, ys: move ys, a, b, fl: fl | ARROW })
+}
+pub fn Checker.assign(mut c: Checker) -> u64 { c.assign_arm(false) }
+priv fn Checker.assign_arm(mut c: Checker, arm: bool) -> u64 {
+    let t = c.p
+    let fl: u64 = 0
+    if c.cur_is("async") && !c.nl(t+1) && c.at(t + 1) != "function" && (c.at(t+1) == "<" || c.at(t + 1) == "(" && c.at(c.skip_group(t + 1)) != ";" || c.at(t + 2) == "=>") {
+        c.p += 1
+        if c.arrow_in_arm(arm) || c.cur_is("<") && c.generic_arrow() || c.at(c.p + 1) == "=>" { fl = ASYNC } else { c.p = t }
+    }
+    if c.wordy(c.p) && c.at(c.p + 1) == "=>" {
+        let pat = c.binding()
+        let s = c.n[pat].s.clone()
+        let x = c.add(Node { kind: .Parameter, s, t: c.p - 1, c: pat })
+        return c.arrow_tail(t, [], [x], 0, fl, arm)
+    }
+    if c.arrow_in_arm(arm) || c.cur_is("<") && c.generic_arrow() {
+        if c.explicit_module && c.cur_is("<") && c.at(c.p+2) == ">" {
+            c.grammar_error(c.p+1, 7060, "This syntax is reserved in files with the .mts or .cts extension. Add a trailing comma or explicit constraint.")
+        }
+        let ys = c.tparams(.Function)
+        let sync = std.mem.replace(mut c.sync_function, !has(fl, ASYNC))
+        let xs = c.params()
+        c.sync_function = sync
+        let a = c.type_ann()
+        return c.arrow_tail(t, move ys, move xs, a, fl, arm)
+    }
+    // Outside a generator, yield(x) is a call and yield * x is a product.
+    // Recover a misplaced yield only when an ordinary identifier cannot fit.
+    if c.cur_is("yield") && (c.yield_context || !c.nl(t+1) && (c.wordy(t+1) || one_of(c.kind(t+1), "number string bigint"))) {
+        c.p += 1
+        let a: u64 = 0
+        if !c.eof() && !c.nl(c.p) && !one_of(c.at(c.p), "; ) } ] , :") {
+            c.eat("*")
+            a = c.assign()
+        }
+        return c.add(Node { kind: .Yield, t, a })
+    }
+    let l = c.binary(0)
+    if c.eat("?") {
+        let b = c.assign_arm(true)
+        c.eat(":")
+        let e = c.assign_arm(arm)
+        return c.add(Node { kind: .Conditional, t, a: l, b, c: e })
+    }
+    let op = c.operator()
+    // Only a left-hand side can take a value. After an operator, the assignment is a separate statement.
+    if c.n[l].kind is .Binary | .Unary | .As | .Satisfies | .Await { return l }
+    if one_of(op, "= += -= *= /= %= **= <<= >>= >>>= &= |= ^= &&= ||= ??=") {
+        let ot = c.p
+        let s = op.clone()
+        c.p += if op.starts_with(">") { op.len() } else { 1 }
+        let b = c.assign()
+        return c.add(Node { kind: .Assignment, s, t, a: l, b, c: ot })
+    }
+    l
+}
+priv fn prec(s: str) -> u64 {
+    if s == "??" || s == "||" { 1 } else if s == "&&" { 2 } else if s == "|" { 3 } else if s == "^" { 4 } else if s == "&" { 5 } else if one_of(s, "== != === !==") { 6 } else if one_of(s, "< > <= >= instanceof in as satisfies") { 7 } else if one_of(s, "<< >> >>>") { 8 } else if one_of(s, "+ -") { 9 } else if one_of(s, "* / %") { 10 } else if s == "**" { 11 } else { 0 }
+}
+priv fn Checker.binary(mut c: Checker, min: u64) -> u64 {
+    let t = c.p
+    let l = c.jsx_siblings(c.unary())
+    while !c.eof() {
+        let s = c.operator()
+        let p = prec(s)
+        if p == 0 || p <= min || c.kind(c.p) == "string" { break }
+        c.p += if s.starts_with(">") { s.len() } else { 1 }
+        if s == "as" || s == "satisfies" {
+            let b = if c.eat("const") { 0 } else { c.type_expr() }
+            l = c.add(Node { kind: if s == "as" { .As } else { .Satisfies }, t, a: l, b })
+            continue
+        }
+        // Separated greater-than tokens cannot form a shift. Leave the
+        // next operator for this precedence level after the missing operand.
+        let b = if s == ">" && c.cur_is(">") { c.add(Node { kind: .Unknown, t: c.p }) }
+            else { c.binary(if s == "**" { p - 1 } else { p }) }
+        l = c.add(Node { kind: .Binary, s, t, a: l, b })
+    }
+    l
+}
+pub fn Checker.unary(mut c: Checker) -> u64 {
+    let t = c.p
+    let s = c.at(t)
+    if s == "<" && !c.jsx {
+        if c.explicit_module { c.err(t, 7059, "This syntax is reserved in files with the .mts or .cts extension. Use an `as` expression instead.") }
+        c.p += 1
+        let assertion = if c.eat("const") { 0 } else { c.type_expr() }
+        c.close_angle()
+        let value = c.unary()
+        return c.add(Node { kind: .As, t, a: value, b: assertion })
+    }
+    // A synchronous function can bind an identifier named await. Parse
+    // an operator only if an operand follows on the same line.
+    let operator = s == "await" && (!c.sync_function || !c.nl(t+1) && (c.wordy(t+1) || one_of(c.kind(t+1), "number string bigint")))
+    if c.kind(t) != "string" && (operator || one_of(s, "! ~ + - ++ -- typeof void delete")) {
+        c.p += 1
+        // Preserve the delimiter for recovery after a missing operand.
+        if operator && one_of(c.at(c.p), ") ] } ; ,") { return c.add(Node { kind: .Await, s, t }) }
+        // A prefix update consumes a left-hand side, without a second
+        // postfix update. Preserve a missing operand for parser recovery.
+        let a = if c.jsx && c.cur_is("<") { c.jsx_element() }
+            else if s == "++" || s == "--" {
+                if c.eof() || one_of(c.at(c.p), ") ] } ; ,") || c.cur_is("await") && !c.sync_function {
+                    c.add(Node { kind: .Unknown, t: c.p })
+                } else { c.postfix() }
+            } else { c.unary() }
+        return c.add(Node { kind: if s == "await" { .Await } else { .Unary }, s, t, a })
+    }
+    let r = c.postfix()
+    if one_of(c.at(c.p), "++ --") && !c.nl(c.p) {
+        let op = c.take_txt()
+        r = c.add(Node { kind: .Unary, s: op, t, a: r })
+    }
+    r
+}
+priv fn Checker.args(mut c: Checker) -> Vec<u64> {
+    let r: Vec<u64> = []
+    c.eat("(")
+    while !c.eof() && !one_of(c.at(c.p), ") } ] ;") {
+        let before = c.p
+        r.push(c.element())
+        c.eat(",")
+        if c.p == before { c.p += 1 }
+    }
+    c.eat(")")
+    r
+}
+priv fn Checker.element(mut c: Checker) -> u64 {
+    let t = c.p
+    if c.eat("...") {
+        let a = c.assign()
+        return c.add(Node { kind: .Spread, t, a })
+    }
+    c.assign()
+}
+pub fn Checker.postfix(mut c: Checker) -> u64 {
+    let t = c.p
+    let decorator = c.starts_decorator()
+    let r: u64 = 0
+    if c.cur_is("new") && c.at(t + 1) != "." {
+        c.p += 1
+        let ct = c.p
+        let cal = c.primary()
+        while c.cur_is(".") || c.cur_is("[") {
+            if c.eat("[") {
+                let b = c.expr()
+                c.eat("]")
+                cal = c.add(Node { kind: .ElementAccess, t: ct, a: cal, b })
+                continue
+            }
+            c.p += 1
+            let mt = c.p
+            let s = c.take_txt()
+            cal = c.add(Node { kind: .PropertyAccess, s, t: ct, a: cal, c: mt })
+        }
+        let ys = c.type_args()
+        let xs: Vec<u64> = []
+        if c.cur_is("(") { xs = c.args() }
+        r = c.add(Node { kind: .New, t, a: cal, xs: move xs, ys: move ys })
+    } else {
+        let element = c.starts_element()
+        r = c.primary()
+        // Nothing can follow an element without parentheses around it.
+        if element || c.at(t) == "/" && c.n[r].kind == .Unknown { return r }
+    }
+    while !c.eof() {
+        if c.cur_is(".") || c.cur_is("?.") {
+            let fl: u64 = if c.cur_is("?.") { OPT } else { 0 }
+            c.p += 1
+            if fl == OPT && c.cur_is("(") {
+                let xs = c.args()
+                r = c.add(Node { kind: .Call, t, a: r, xs: move xs, fl })
+                continue
+            }
+            if fl == OPT && c.cur_is("[") {
+                c.p += 1
+                let b = c.expr()
+                c.eat("]")
+                r = c.add(Node { kind: .ElementAccess, t, a: r, b, fl })
+                continue
+            }
+            if !c.wordy(c.p) && !(fl == OPT && c.cur_is("<")) { break }
+            let mt = c.p
+            let s = c.take_txt()
+            r = c.add(Node { kind: .PropertyAccess, s, t, a: r, c: mt, fl })
+        } else if c.cur_is("[") && !decorator && !c.nl(c.p) {
+            c.p += 1
+            let b = c.expr()
+            c.eat("]")
+            r = c.add(Node { kind: .ElementAccess, t, a: r, b })
+        } else if c.cur_is("(") || c.cur_is("<") && c.angle_expression(c.p) {
+            let ys = c.type_args()
+            if c.at(c.p).starts_with("`") {
+                r = c.tagged(r, t, ys)
+                continue
+            }
+            if !c.cur_is("(") {
+                r = c.add(Node { kind: .Instantiation, t, a: r, ys: move ys })
+                continue
+            }
+            let ot = c.p
+            let xs = c.args()
+            r = c.add(Node { kind: .Call, t, a: r, xs: move xs, ys: move ys, c: ot })
+        } else if c.cur_is("!") && !c.nl(c.p) {
+            c.p += 1
+            if c.n[r].kind == .Identifier { c.n[r].fl = c.n[r].fl | DEFINITE }
+            r = c.add(Node { kind: .NonNull, t, a: r })
+        } else if c.at(c.p).starts_with("`") {
+            r = c.tagged(r, t, [])
+        } else { break }
+    }
+    r
+}
+priv fn Checker.tagged(mut c: Checker, tag: u64, t: u64, ys: Vec<u64>) -> u64 {
+    let head = c.p
+    let strings = c.add(Node { kind: .TemplateStrings, t: head })
+    let args: Vec<u64> = [strings]
+    for expression in c.template() { args.push(expression) }
+    c.add(Node { kind: .Call, t, a: tag, xs: move args, ys: ys.clone(), c: head })
+}
+priv fn Checker.template(mut c: Checker) -> Vec<u64> {
+    let expressions: Vec<u64> = []
+    while !c.eof() && c.kind(c.p) == "template" {
+        let fragment = c.take_txt()
+        if !fragment.ends_with("$${") || c.eof() { break }
+        let start = c.p
+        expressions.push(c.expr())
+        if start == c.p { break }
+    }
+    expressions
+}
+priv fn Checker.starts_element(c: Checker) -> bool {
+    c.jsx && c.cur_is("<") && (c.wordy(c.p+1) || c.at(c.p+1) == ">")
+}
+pub fn Checker.primary(mut c: Checker) -> u64 {
+    if c.starts_element() { return c.jsx_element() }
+    let t = c.p
+    let s = c.at(t)
+    let k = c.kind(t)
+    // An operand is missing here, and what follows is a comparison.
+    if c.jsx && s == "<" { return c.add(Node { kind: .Unknown, t }) }
+    if s == "(" {
+        c.p += 1
+        let a = c.expr()
+        c.eat(")")
+        return c.add(Node { kind: .Parenthesized, t, a })
+    }
+    if s == "[" {
+        c.p += 1
+        let xs: Vec<u64> = []
+        while !c.eof() && !c.cur_is("]") {
+            let before = c.p
+            if c.eat(",") { xs.push(c.add(Node { kind: .Elision, t: before })); continue }
+            xs.push(c.element())
+            c.eat(",")
+            if c.p == before { c.p += 1 }
+        }
+        c.eat("]")
+        return c.add(Node { kind: .ArrayLiteral, t, xs: move xs })
+    }
+    if s == "{" {
+        c.p += 1
+        let xs: Vec<u64> = []
+        while !c.eof() && !c.cur_is("}") {
+            let before = c.p
+            if c.eat(";") || c.eat(",") { continue }
+            // Recover a missing brace before a bare template. The object
+            // becomes the tag when postfix parsing resumes.
+            if c.at(c.p).starts_with("`") { break }
+            if c.cur_is("...") { xs.push(c.element()) } else {
+                let fl = c.modifiers()
+                if !c.take_decorators(before).is_empty() { c.syntax_error(before, 1206, NOT_VALID) }
+                if c.eat("*") { fl = fl | GEN }
+                let pt = c.p
+                let name = ""
+                let computed: u64 = 0
+                if c.cur_is("[") {
+                    c.p += 1
+                    computed = c.expr()
+                    if c.n[computed].kind == .Binary && c.n[computed].s == "," {
+                        c.grammar_error(c.n[computed].t, 1171, "A comma expression is not allowed in a computed property name.")
+                    }
+                    c.eat("]")
+                    name = c.computed_name(computed)
+                } else if c.kind(c.p) == "number" {
+                    name = tsbl.numeric.show_number(tsbl.numeric.read_number(c.take_txt()))
+                } else { name = unquote(c.take_txt()) }
+                if c.cur_is("?") {
+                    c.grammar_error(c.p, 1162, "An object member cannot be declared optional.")
+                    c.p += 1
+                }
+                let method = c.cur_is("(") || c.cur_is("<")
+                if before < pt && c.at(before) != "@" {
+                    for i in before..pt {
+                        let modifier = c.at(i)
+                        if one_of(modifier, "get set *") || modifier == "async" && method && !has(fl, GET | REST) { continue }
+                        c.grammar_error(i, 1042, "'$modifier' modifier cannot be used here.")
+                        if method && !has(fl, GET | REST) { c.grammar_error(i, 1184, "Modifiers cannot appear here.") }
+                        break
+                    }
+                }
+                if method {
+                    let a = c.func(pt, name.clone(), (fl & (ASYNC | GEN | GET | REST)) | METHOD, false)
+                    xs.push(c.add(Node { kind: .PropertyAssignment, s: name, t: pt, a, c: computed, fl }))
+                } else if c.eat(":") {
+                    let a = c.assign()
+                    // A class expression takes the name of the property that holds it.
+                    if computed == 0 && c.n[a].kind == .Class && c.n[a].s.is_empty() { c.class_names.insert(a, name.clone()) }
+                    xs.push(c.add(Node { kind: .PropertyAssignment, s: name, t: pt, a, c: computed }))
+                } else {
+                    // Recovery can reach a name in a malformed method body.
+                    // Only a complete property may bind a shorthand value.
+                    let shorthand = computed == 0 && c.wordy(pt) && c.at(pt) == name &&
+                        c.kind(pt) != "keyword" && !c.cur_is(".") && !c.cur_is(">")
+                    let a = c.add(Node { kind: .Identifier, s: name.clone(), t: pt, fl: if shorthand { SHORTHAND } else { 0 } })
+                    let b = if c.eat("=") { c.assign() } else { 0 }
+                    xs.push(c.add(Node { kind: .PropertyAssignment, s: name, t: pt, a, b, c: computed }))
+                }
+                if c.reject_bigint_name(pt) { let _ = xs.pop() ?? 0 }
+            }
+            c.eat(",")
+            if c.p == before { c.p += 1 }
+        }
+        c.eat("}")
+        return c.add(Node { kind: .ObjectLiteral, t, xs: move xs })
+    }
+    if s == "function" || s == "async" && c.at(t + 1) == "function" {
+        let fl: u64 = if s == "async" { ASYNC } else { 0 }
+        c.eat("async")
+        c.p += 1
+        if c.eat("*") { fl = fl | GEN }
+        let name = if c.wordy(c.p) { c.take_txt() } else { "" }
+        return c.func(t, name, fl | FUNCTION_EXPRESSION, false)
+    }
+    if s == "@" { while c.cur_is("@") { c.decorator(0) } }
+    if c.cur_is("class") { return c.class_(0, true) }
+    if s.starts_with("`") {
+        let xs = c.template()
+        return c.add(Node { kind: .Template, t, xs: move xs })
+    }
+    c.p += 1
+    if k == "string" { return c.add(Node { kind: .StringLiteral, s, t }) }
+    if k == "number" || k == "bigint" { return c.add(Node { kind: .NumberLiteral, s, t }) }
+    if one_of(s, "true false null this super undefined") { let kind: NodeKind = match s {
+        "true" => .True, "false" => .False, "null" => .Null,
+        "this" => .This, "super" => .Super, _ => .Undefined,
+    }
+    return c.add(Node { kind, t }) }
+    if k == "regex" || k == "regexp" { return c.add(Node { kind: .RegexLiteral, t }) }
+    if c.wordy(t) && s != "import" && s != "new" { return c.add(Node { kind: .Identifier, s, t }) }
+    c.add(Node { kind: .Unknown, t })
+}

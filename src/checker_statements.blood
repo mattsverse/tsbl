@@ -1,0 +1,1342 @@
+namespace tsbl.checker
+
+// ---------------------------------------------------------------- statements
+
+/// Whether control cannot continue past statement `x`.
+pub fn Checker.exits(c: Checker, x: u64) -> bool {
+    if x == 0 { return false }
+    let n = c.n[x]
+    if (n.kind is .Return | .Throw | .Break | .Continue) { return true }
+    if n.kind == .Block {
+        for y in n.xs { if c.exits(y) { return true } }
+        return false
+    }
+    if n.kind == .If { return n.c != 0 && c.exits(n.b) && c.exits(n.c) }
+    if n.kind == .Try { return c.exits(n.c) || c.exits(n.a) && (n.b == 0 || c.exits(n.b)) }
+    if n.kind == .While || n.kind == .For || n.kind == .DoWhile { return c.stops_flow(x) }
+    if n.kind == .Switch { return !n.xs.is_empty() && !c.partial_switches.contains(x) && c.exits_switch(n) }
+    if n.kind == .ExpressionStatement && c.n[n.a].kind == .Call {
+        if c.terminating_targets.contains(c.n[n.a].a) { return true }
+        let f = c.node(c.n[n.a].a)
+        if f.kind == .Identifier {
+            let id = c.find_val(f.s)
+            if id != 0 && c.syms[id].kind == .Function { return c.n[c.n[c.n[c.syms[id].node].a].a].s == "never" }
+        }
+    }
+    false
+}
+/// Only jumps belonging to this switch count. Nested loops and switches
+/// consume their own unlabeled breaks.
+priv fn Checker.breaks_case(c: Checker, x: u64) -> bool {
+    if x == 0 { return false }
+    let n = c.n[x]
+    match n.kind {
+        .Break => n.s == "",
+        .Block => n.xs.any({ item => c.breaks_case(item) }),
+        .If => c.breaks_case(n.b) || c.breaks_case(n.c),
+        .Try => c.breaks_case(n.a) || c.breaks_case(n.b) || c.breaks_case(n.c),
+        .Label => c.breaks_case(n.a),
+        _ => false,
+    }
+}
+pub fn Checker.exits_switch(c: Checker, n: Node) -> bool {
+    let last = c.node(n.xs[n.xs.len() - 1])
+    let ok = false
+    for y in last.xs { if c.exits(y) && c.n[y].kind != .Break { ok = true } }
+    for q in n.xs { for y in c.n[q].xs { if c.breaks_case(y) { ok = false } } }
+    ok
+}
+/// Collect possible writes reaching the next iteration. Walk expressions
+/// instead of scanning tokens so property names and nested functions are
+/// kept separate from assignments to the enclosing function's locals.
+priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> Vec<Narrow> {
+    let todo: Vec<u64> = [loop_node]
+    let writes: Vec<Narrow> = []
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        let n = c.node(x)
+        if n.kind is .Function | .FunctionDeclaration | .Class { continue }
+        for child in c.children(x) { todo.push(child) }
+        if n.kind != .Assignment && !(n.kind == .Unary && one_of(n.s, "++ --")) { continue }
+        if c.n[n.a].kind != .Identifier { continue }
+        let id = c.find_val(c.n[n.a].s)
+        if id == 0 { continue }
+        let key = "#$id"
+        let .Some(incoming) = c.narrowed(key) else { continue }
+        c.note_loop(loop_node, id, incoming)
+        let declared = c.syms[id].ty
+        let rhs = c.node(n.b)
+        let awaits = rhs.kind == .Await
+        if awaits { rhs = c.node(rhs.a) }
+        let next = ANY
+        if n.s == "=" && (rhs.kind is .StringLiteral | .NumberLiteral | .Null | .True | .False) {
+            next = c.peek(n.b, 0)
+        } else if n.s == "=" && rhs.kind == .Call && c.n[rhs.a].kind == .Identifier {
+            let callee = c.find_val(c.n[rhs.a].s)
+            if callee != 0 {
+                let target = c.syms[callee].node
+                let signature = if c.n[target].kind == .FunctionDeclaration && c.n[target].a != 0 { c.sym_type(callee) } else { c.syms[callee].ty }
+                if c.is_k(signature, .Function) { next = c.ty[signature].ret }
+                else if c.is_k(signature, .Overloads) && c.ty[signature].xs.all({ id => c.ty[id].xs.is_empty() }) {
+                    // Which overload applies can depend on what the loop writes.
+                    next = c.union(c.ty[signature].xs.map { id => c.ty[id].ret })
+                }
+                if awaits { next = c.awaited(next) }
+            }
+        }
+        // An unresolved call may produce any constituent of the declared
+        // union. Keep the union available for guards within the loop.
+        let binding = c.n[c.syms[id].node]
+        let inferred = binding.kind == .Variable && binding.a == 0
+        let function_call = rhs.kind == .Call && c.n[rhs.a].kind == .Identifier
+        let result = if declared != 0 && (inferred || function_call && c.is_k(declared, .Union)) { declared } else { ANY }
+        if next != ANY && next != 0 && declared != 0 && c.ok(next, declared) {
+            let alternatives = c.parts(declared).filter { part => c.ok(incoming, part) || c.parts(next).any({ given => c.ok(given, part) }) }
+            result = if alternatives.is_empty() { declared } else { c.union(alternatives) }
+        }
+        // A later assignment in the loop does not supply an element type
+        // on the first iteration, or after a loop that may never run.
+        let empty = c.evolving_element(id) == NEVER && c.n[loop_node].kind != .DoWhile
+        writes.push(Narrow { key, ty: result, symbol: id, evolving: if empty { NEVER } else { 0 } })
+    }
+    writes
+}
+
+/// The body of a catch clause cannot declare the caught variable again.
+priv fn Checker.check_catch_names(mut c: Checker, clause: Node) {
+    let names = c.bound_names(clause.xs)
+    for x in c.n[clause.b].xs.clone() {
+        if c.n[x].kind != .VariableStatement || c.n[x].s == "var" { continue }
+        for d in c.n[x].xs.clone() {
+            let name = c.n[d].s.clone()
+            if names.any({ b => c.n[b].s == name }) { c.grammar_error(c.n[d].t, 2492, "Cannot redeclare identifier '$name' in catch clause.") }
+        }
+    }
+}
+
+priv fn Checker.enter_loop(mut c: Checker, writes: Vec<Narrow>) {
+    for write in writes {
+        let old = c.narrowed(write.key) ?? write.ty
+        c.set_nar(write.key, c.union([old, write.ty]))
+        c.nar[c.nar.len()-1].evolving = write.evolving
+    }
+}
+
+// A union provides a contextual signature if its callable constituents
+// agree on parameter types. Non-callable alternatives impose no signature.
+pub fn Checker.context_signature(mut c: Checker, wanted: u64) -> u64 {
+    let want = wanted
+    if want == 0 { return ANY }
+    if c.ty[want].kind is .Reference | .Object {
+        if c.prop(want, "()") is .Some(signature) && signature.index_key == 0 { want = signature.ty }
+    }
+    if c.is_k(want, .Overloads) {
+        // A callback must accept arguments from every overload. Combine
+        // corresponding slots of the longest non-generic signatures.
+        let signatures = c.ty[want].xs.clone()
+        let longest = signatures[0]
+        if signatures.all({ id => c.ty[id].ps == c.ty[longest].ps }) { return longest }
+        for id in signatures {
+            if !c.ty[id].xs.is_empty() { return want }
+            if c.ty[id].ps.len() > c.ty[longest].ps.len() { longest = id }
+        }
+        let combined = c.t(longest)
+        let returns: Vec<u64> = []
+        for id in signatures {
+            let item = c.t(id)
+            if item.ps.len() != combined.ps.len() { continue }
+            for i in 0..item.ps.len() {
+                if has(item.ps[i].fl, REST) != has(combined.ps[i].fl, REST) { return want }
+                if combined.ps[i].ty != item.ps[i].ty {
+                    combined.ps[i].ty = if c.options.implicit_any { c.union([combined.ps[i].ty, item.ps[i].ty]) } else { ANY }
+                }
+            }
+            returns.push(item.ret)
+        }
+        combined.ret = c.union(returns)
+        return c.mk(move combined)
+    }
+    if !c.is_k(want, .Union) { return want }
+    let found: u64 = 0
+    let returns: Vec<u64> = []
+    for part in c.parts(want) {
+        let signatures = c.call_signatures(part, "()")
+        if signatures.is_empty() { continue }
+        // A union supplies context only when its callable constituents
+        // each have a single signature with matching parameter types.
+        if signatures.len() != 1 { return ANY }
+        let signature = signatures[0]
+        if found == 0 { found = signature }
+        let left = c.t(found)
+        let right = c.t(signature)
+        if left.ps.len() != right.ps.len() { return ANY }
+        for i in 0..left.ps.len() {
+            if left.ps[i].ty != right.ps[i].ty || left.ps[i].fl != right.ps[i].fl { return ANY }
+        }
+        returns.push(right.ret)
+    }
+    if found == 0 { return ANY }
+    if returns.len() == 1 { return found }
+    let sig = c.t(found)
+    sig.ret = c.union(returns)
+    c.mk(move sig)
+}
+
+pub fn Checker.context_return(mut c: Checker, w: Ty, fl: u64) -> u64 {
+    if w.kind != .Function || w.ret == VOID || w.ret == 0 { return 0 }
+    if !has(fl, ASYNC) { return w.ret }
+    let results: Vec<u64> = []
+    for p in c.parts(w.ret) {
+        if c.is_k(p, .Library) && c.ty[p].name == "Promise" { results.push(c.ty[p].xs[0]) }
+        else { results.push(p) }
+    }
+    c.union(results)
+}
+
+/// Only direct reads in the initializing function participate in a
+/// variable's temporal dead zone. Captures in deferred bodies are allowed.
+priv fn Checker.initializer(mut c: Checker, decl: u64, expr: u64, hint: u64) -> u64 {
+    let old = c.initializing_variable
+    let mark = c.initializing_bindings.len()
+    defer { c.initializing_variable = old; c.initializing_bindings.truncate(mark) }
+    if c.n[c.n[decl].c].kind == .BindingIdentifier {
+        let id = c.find_val(c.n[decl].s)
+        if id != 0 && c.syms[id].node == decl { c.initializing_variable = id }
+    } else {
+        for name in c.bound_names([decl]) {
+            let id = c.find_val(c.n[name].s)
+            if id != 0 && c.syms[id].pos == c.n[name].t { c.initializing_bindings.push(id) }
+        }
+    }
+    c.ex(expr, hint)
+}
+
+/// Type queries in a variable annotation are evaluated eagerly through type
+/// arguments, arrays and unions. Object members and signatures are deferred,
+/// so recursion there describes a valid recursive type.
+priv fn Checker.circular_annotation(c: Checker, decl: u64) -> bool {
+    let initial = c.n[decl].a
+    if initial == 0 || c.n[c.n[decl].c].kind != .BindingIdentifier { return false }
+    if c.n[initial].kind == .TypeName && c.n[initial].xs.is_empty() { return false }
+    let pending: Vec<u64> = [initial]
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        if !seen.insert(x) { continue }
+        let n = c.n[x]
+        if n.kind == .TypeQuery {
+            let id = c.find_val(n.s)
+            if id == 0 { continue }
+            let target = c.syms[id].node
+            if target == decl { return true }
+            if c.n[target].kind == .Variable && c.syms[id].scope == c.cur { pending.push(c.n[target].a) }
+        } else if n.kind is .TypeName | .UnionType | .IntersectionType | .TupleType {
+            for arg in n.xs { pending.push(arg) }
+            if n.kind == .TupleType { pending.push(n.a) }
+        } else if n.kind is .ArrayType | .ReadonlyType | .KeyOf | .IndexedAccessType {
+            pending.push(n.a)
+            if n.kind == .IndexedAccessType { pending.push(n.b) }
+        }
+    }
+    false
+}
+
+priv fn Checker.decl(mut c: Checker, x: u64, kind: str, elem: u64, element_source: u64) {
+    let n = c.node(x)
+    let t: u64 = 0
+    if n.a != 0 {
+        let saved = c.annotated_variable
+        let symbol = c.find_val(n.s)
+        if symbol != 0 && c.syms[symbol].node == x { c.annotated_variable = symbol }
+        if symbol != 0 && c.namespace_declarations.contains(symbol) && c.syms[symbol].node == x &&
+            c.n[n.a].kind == .OtherType && c.n[n.a].s == n.s && c.at(c.n[n.a].t+1) == "." {
+            c.qualified_annotations.push(symbol)
+        }
+        t = c.resolve(n.a)
+        c.annotated_variable = saved
+    }
+    if c.n[n.a].kind == .ObjectType { c.member_cycles(c.n[n.a].xs.clone(), n.s, true) }
+    if c.circular_annotation(x) {
+        c.err(n.t, 2502, "'${n.s}' is referenced directly or indirectly in its own type annotation.")
+        t = ANY
+    }
+    let v = elem
+    if n.b != 0 {
+        let hint = if t == 0 && ((c.n[n.b].kind is .ArrayLiteral | .ObjectLiteral) || c.n[n.b].kind == .As && c.n[c.n[n.b].a].kind == .ArrayLiteral) { c.binding_hint(n.c) } else { t }
+        v = c.initializer(x, n.b, hint)
+        if kind == "const" && c.n[n.b].kind == .Call && c.symbol_factory(c.n[n.b].a) {
+            v = c.mk(Ty { kind: .UniqueSymbol, name: "typeof ${n.s}", sym: n.t })
+        }
+        if t != 0 {
+            c.note_union(n.t, t)
+            // An empty binding pattern has no assignment targets. Its
+            // annotation still has to support iteration or object coercion.
+            if !(c.n[n.c].kind is .ArrayBinding | .ObjectBinding) || !c.n[n.c].xs.is_empty() {
+                c.assignable(n.b, v, t, n.t, false)
+            }
+        }
+        else if elem != 0 && !c.ok(v, elem) { c.mismatch(n.t, v, elem, false) }
+    }
+    if has(n.fl, RESOURCE) { c.check_resource(n, v) }
+    else if v == 0 && (c.n[n.c].kind is .ArrayBinding | .ObjectBinding) && !has(n.fl, AMBIENT) && !c.ambient_scope {
+        c.grammar_error(n.t, 1182, "A destructuring declaration must have an initializer.")
+        if t == 0 && c.options.implicit_any {
+            for id in c.bound_names([n.c]) {
+                c.err(c.n[id].t, 7031, "Binding element '${c.n[id].s}' implicitly has an 'any' type.")
+            }
+        }
+    }
+    else if kind == "const" && v == 0 && !has(n.fl, AMBIENT) && !c.ambient_scope {
+        c.grammar_error(n.t, 1155, "'const' declarations must be initialized.")
+        if t == 0 && c.options.implicit_any { c.err(n.t, 7005, "Variable '${n.s}' implicitly has an 'any' type.") }
+    }
+    if c.options.implicit_any && t == 0 && v == 0 && has(n.fl, AMBIENT) && !n.s.is_empty() {
+        c.err(n.t, 7005, "Variable '${n.s}' implicitly has an 'any' type.")
+    }
+    let ty = if t != 0 { t } else if v == 0 { ANY } else if elem != 0 || kind == "const" || n.b != 0 && !c.widening(n.b) { v } else { c.widen(v) }
+    if t == 0 && (v == NULL || v == UNDEF) && (kind != "const" || !c.options.strict_nulls) { ty = ANY }
+    // A standalone variable can acquire an element type from later writes.
+    if t == 0 && c.options.implicit_any && c.n[n.c].kind == .BindingIdentifier && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() { ty = c.arr(ANY) }
+    if !c.options.strict_nulls && c.options.implicit_any && !c.js && t == 0 && n.b != 0 && c.n[n.c].kind == .BindingIdentifier &&
+        (kind == "const" || c.ty[ty].kind is .Array | .Tuple) && !(c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty()) && c.implicit_widening(n.b, ty) {
+        c.err(n.t, 7005, "Variable '${n.s}' implicitly has an '${c.show(ty)}' type.")
+    }
+    if c.n[n.c].kind != .BindingIdentifier {
+        // Widening a standalone null initializer to any must not hide
+        // the input checked by a destructuring pattern.
+        if (v == NULL || v == UNDEF) && t == 0 && (c.options.strict_nulls || !c.n[n.c].xs.is_empty()) { ty = v }
+        c.pattern_from(n.c, ty, if t != 0 { .Annotated } else if kind == "const" { .Inferred } else { .Mutable }, if elem != 0 { element_source } else if t == 0 { n.b } else { 0 })
+        if ty == ANY && (n.b != 0 && c.surely_any(n.b)) { c.know_any(n.c) }
+        return
+    }
+    let id = c.find_val(n.s)
+    if id == 0 { return }
+    // A simple catch binding shadows references in the block, but var
+    // redeclarations still belong to the enclosing function.
+    let shadowed = false
+    while kind == "var" && c.syms[id].kind == .Parameter && c.syms[id].node == 0 && c.syms[id].scope != 0 {
+        let saved = c.cur
+        c.cur = c.sc[c.syms[id].scope].parent
+        let outer = c.find_val(n.s)
+        c.cur = saved
+        if outer == 0 || outer == id || c.syms[outer].func != c.syms[id].func { break }
+        id = outer
+        shadowed = true
+    }
+    let s = c.syms[id].clone()
+    if kind == "var" && (s.kind is .Let | .Const) && s.func == c.sc[c.cur].func && s.node != x && s.pos >= c.file_start && (c.file_end == 0 || s.pos < c.file_end) {
+        c.err(n.t, 2481, "Cannot initialize outer scoped variable '${n.s}' in the same scope as block scoped declaration '${n.s}'.")
+        return
+    }
+    if kind == "var" && (s.kind == .Var || s.kind == .Parameter && s.ty != UNKNOWN && s.ty != ANY) && s.ty != 0 && s.node != x {
+        // An unresolved initializer or annotation also produces ANY. Only
+        // compare that sentinel when it came from a declared or implicit any.
+        let original = c.node(s.node)
+        let first = s.ty != ANY || c.n[original.a].s == "any" || original.a == 0 && original.b == 0
+        let next = ty != ANY || c.n[n.a].s == "any" || n.a == 0 && n.b == 0
+        if first && next && !c.separate_exports(s.node, x) && !c.identical(s.ty, ty) {
+            c.err(n.t, 2403, "Subsequent variable declarations must have the same type.  Variable '${n.s}' must be of type '${c.show(s.ty)}', but here has type '${c.show(ty)}'.")
+        }
+    }
+    if s.ty == 0 { c.syms[id].ty = ty }
+    if c.options.strict_nulls && s.node == x && !has(n.fl, AMBIENT | DEFINITE) && v == 0 && t != 0 && t != ANY && t != UNKNOWN && t != VOID && !c.parts(t).contains(UNDEF) {
+        c.unassigned.insert(id)
+    }
+    if shadowed { return }
+    if v != 0 { c.unassigned.remove(id) }
+    if t == 0 && c.options.implicit_any && !c.js && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() { c.evolve_array(id, NEVER) }
+    if ty == ANY && t == 0 && c.options.implicit_any && c.options.strict_nulls && (v == NULL || v == UNDEF) && kind != "const" { c.set_nar("#$id", v) }
+    if n.b != 0 && c.is_k(ty, .Enum) && c.is_k(v, .EnumLiteral) && c.ok(v, ty) { c.set_nar("#$id", v) }
+    else if t != 0 && n.b != 0 && c.is_k(t, .Union) && v != ANY { c.set_nar("#$id", c.assignment_type(t, v)) }
+}
+/// Checks a destructuring pattern against the value's type and types its names.
+/// Array patterns give an array literal a positional contextual type. Nested
+/// patterns must see the corresponding element, not a union of all siblings.
+priv fn Checker.binding_hint(mut c: Checker, pattern: u64) -> u64 {
+    if c.n[pattern].kind == .ObjectBinding {
+        let fields: Vec<Prop> = []
+        for id in c.n[pattern].xs.clone() {
+            if id == 0 || has(c.n[id].fl, REST) { continue }
+            let hint = c.binding_hint(c.n[id].a)
+            if hint != 0 { fields.push(Prop { name: c.n[id].s.clone(), ty: hint }) }
+        }
+        if fields.is_empty() { return 0 }
+        return c.mk(Ty { kind: .Object, ps: move fields })
+    }
+    if c.n[pattern].kind != .ArrayBinding { return 0 }
+    if c.n[pattern].xs.len() == 1 && has(c.n[c.n[pattern].xs[0]].fl, REST) { return 0 }
+    let parts: Vec<u64> = []
+    for id in c.n[pattern].xs.clone() {
+        let hint = if id == 0 { 0 } else { c.binding_hint(c.n[id].a) }
+        parts.push(if hint == 0 { ANY } else { hint })
+    }
+    c.mk(Ty { kind: .Tuple, xs: move parts })
+}
+
+priv fn Checker.binding_wrapper(mut c: Checker, t: u64) -> str {
+    let base = c.primitive_base(t)
+    if base == STR { "String" } else if base == NUM { "Number" } else if base == BOOL { "Boolean" }
+    else if base == SYMB { "Symbol" } else if base == BIG { "BigInt" } else { "" }
+}
+
+/// A computed key in a binding pattern reads the apparent object type.
+pub fn Checker.binding_index(mut c: Checker, t: u64, key: u64, tok: u64) -> u64 {
+    let wrapper = c.binding_wrapper(t)
+    if !wrapper.is_empty() {
+        if c.is_k(key, .StringLiteral) || c.is_k(key, .NumberLiteral) {
+            return c.binding_property(t, Node { kind: .Property, t: tok, s: c.ty[key].name.clone() }, false)
+        }
+        if key == ANY && wrapper != "String" {
+            c.err(tok, 2538, "Type 'any' cannot be used as an index type.")
+            return ANY
+        }
+        if key == STR || key == NUM && wrapper != "String" {
+            c.err(tok, 2537, "Type '$wrapper' has no matching index signature for type '${c.show(key)}'.")
+            return ANY
+        }
+    }
+    c.written_index(t, key, tok)
+}
+
+/// Destructuring must find the property on every member of a union.
+pub fn Checker.binding_property(mut c: Checker, t: u64, e: Node, fresh: bool) -> u64 {
+    if c.kind(e.t) == "bigint" {
+        c.invalid_index(BIG, e.t, true)
+        return ANY
+    }
+    let choices: Vec<u64> = []
+    for owner in c.parts(t) {
+        if c.ty[owner].kind is .Array | .Tuple {
+            choices.push(c.sequence_binding(owner, e, e.b != 0))
+        } else if c.ty[owner].kind is .Function | .Overloads {
+            if c.index_member(owner, e.s) is .Some(field) { choices.push(field.ty) }
+            else if one_of(e.s, OBJ_MEMBERS) || one_of(e.s, "call apply bind prototype arguments caller") { choices.push(ANY) }
+            else {
+                c.err(e.t, 2339, "Property '${e.s}' does not exist on type '${c.show(t)}'.")
+                return ANY
+            }
+        } else if owner == UNKNOWN || owner == NULL || owner == UNDEF || c.is_k(owner, .Object) || c.is_k(owner, .Reference) {
+            if c.prop(owner, e.s) is .Some(field) {
+                if has(field.fl, PRIV | PROT) { c.check_visibility(Node { c: e.t, s: e.s.clone() }, owner, field.owner, field.fl) }
+                if has(field.fl, PRIV) { c.read_private(field.owner, field.name, false) }
+                choices.push(field.ty)
+                if has(field.fl, OPT) || c.options.unchecked_index && field.index_key != 0 { choices.push(UNDEF) }
+            } else if fresh && c.ty[owner].object_literal && (e.b != 0 || c.is_k(t, .Union)) {
+                choices.push(UNDEF)
+            } else {
+                let shown = if t == UNKNOWN && !c.options.strict_nulls { "{}" } else { c.show(t) }
+                c.err(e.t, 2339, "Property '${e.s}' does not exist on type '$shown'.")
+                return ANY
+            }
+        } else {
+            let base = c.primitive_base(owner)
+            let wrapper = c.binding_wrapper(owner)
+            if wrapper.is_empty() { return ANY }
+            let member = c.primitive_method(wrapper, e.s)
+            if member != 0 { choices.push(member) }
+            else if base == STR && e.s == "length" { choices.push(NUM) }
+            else if base == STR && tsbl.numeric.numeric_name(e.s) { choices.push(if c.options.unchecked_index { c.union([STR, UNDEF]) } else { STR }) }
+            else if base == STR && one_of(e.s, STR_MEMBERS) { choices.push(c.lib_method(base, e.s)) }
+            else if one_of(e.s, OBJ_MEMBERS) || base == SYMB && e.s == "description" { choices.push(ANY) }
+            else {
+                let shown = if c.is_k(t, .Union) { c.show(t) } else { wrapper }
+                c.err(e.t, 2339, "Property '${e.s}' does not exist on type '$shown'.")
+                return ANY
+            }
+        }
+    }
+    c.union(choices)
+}
+
+/// A computed key can depend on the very binding it selects. Resolve
+/// the name first for declaration-order diagnostics, then use an available
+/// default or a sibling's property type to break the inference cycle.
+priv fn Checker.computed_binding(mut c: Checker, source: u64, pattern: Node, entry: Node) -> u64 {
+    let name = c.node(entry.c)
+    let reads = c.early_binding_reads.len()
+    let key = c.ex(entry.c, 0)
+    // The binding's eventual default does not establish a type for
+    // its own circular key. Only the declaration-order error applies.
+    if name.kind == .Identifier && c.n[entry.a].kind == .BindingIdentifier && name.s == c.n[entry.a].s {
+        c.early_binding_reads.truncate(reads)
+    }
+    if source == ANY { return ANY }
+    if key != ANY || name.kind != .Identifier { return c.binding_index(source, key, name.t) }
+    let id = c.find_val(name.s)
+    if id == 0 || c.syms[id].pos <= name.t { return c.binding_index(source, key, name.t) }
+    let pos = c.syms[id].pos
+    if c.n[entry.a].kind == .BindingIdentifier && pos == c.n[entry.a].t {
+        if entry.b == 0 { return c.binding_index(source, c.mk(Ty { kind: .Object }), name.t) }
+        let fallback = c.peek(entry.b, 0)
+        if c.primitive_base(fallback) == BOOL {
+            c.err(entry.t, 2464, "A computed property name must be of type 'string', 'number', 'symbol', or 'any'.")
+        }
+        return fallback
+    }
+    let declaration = c.node(c.syms[id].node)
+    if declaration.kind == .Variable {
+        if declaration.a != 0 { key = c.resolve(declaration.a) }
+        else if declaration.b != 0 {
+            key = c.peek(declaration.b, 0)
+            if c.syms[id].kind != .Const { key = c.widen(key) }
+        }
+    } else {
+        for sibling in pattern.xs {
+            let other = c.node(sibling)
+            if other.c == 0 && c.n[other.a].t == pos && c.prop(source, other.s) is .Some(field) { key = field.ty }
+        }
+    }
+    c.binding_index(source, key, name.t)
+}
+
+/// The binding's source determines whether defaults must fit a known
+/// type, contribute literal values or contribute widened values.
+@derive(Copy, Eq)
+priv enum BindingMode { Annotated, Inferred, Mutable }
+
+/// Object rest omits every property a computed key could have selected.
+pub fn Checker.object_rest(mut c: Checker, source: u64, tok: u64, entries: Vec<u64>) -> u64 {
+    let fields: Vec<Prop> = []
+    c.copy_properties(source, tok, mut fields)
+    for id in entries {
+        let item = c.node(id)
+        if item.kind == .Spread || has(item.fl, REST) { continue }
+        if item.c == 0 { fields.retain { field => field.name != item.s }; continue }
+        let key = c.peek(item.c, 0)
+        for part in c.parts(key) {
+            if part == STR || part == ANY { fields.retain { field => field.index_key != 0 || field.name.starts_with("[Symbol.") } }
+            else if part == NUM { fields.retain { field => !tsbl.numeric.numeric_name(field.name) } }
+            else if c.ty[part].kind is .StringLiteral | .NumberLiteral {
+                let name = c.ty[part].name.clone()
+                fields.retain { field => field.name != name }
+            }
+        }
+    }
+    c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+pub fn Checker.pattern_from(mut c: Checker, pat: u64, t: u64, mode: BindingMode, source: u64) {
+    let p = c.node(pat)
+    if p.kind == .ObjectBinding && p.xs.is_empty() {
+        let _ = c.object(pat, if t == VOID && c.options.strict_nulls { UNDEF } else { t }, false)
+        return
+    }
+    let fresh = c.n[source].kind == .ObjectLiteral
+    if fresh && p.kind == .ObjectBinding && !p.xs.is_empty() { c.pattern_excess(pat, source) }
+    // A contextual object literal can omit a property supplied by a
+    // sibling branch. Its contribution to the read is then undefined.
+    if p.kind == .ObjectBinding && c.is_k(t, .Union) && !p.xs.is_empty() {
+        let rhs = c.node(source)
+        if rhs.kind == .Conditional {
+            for branch in [rhs.b, rhs.c] {
+                if c.n[branch].kind == .ObjectLiteral { c.pattern_excess(pat, branch); fresh = true }
+            }
+        } else if rhs.kind == .Binary && one_of(rhs.s, "?? ||") && c.n[rhs.b].kind == .ObjectLiteral { fresh = true }
+    }
+    if p.kind == .BindingIdentifier {
+        let id = c.find_val(p.s)
+        if id != 0 {
+            let ty = if mode == .Mutable { c.widen(t) } else { t }
+            let original = c.syms[id].ty
+            if c.syms[id].kind == .Var && c.syms[id].pos < p.t && original != 0 {
+                if original != ANY && ty != ANY && !c.identical(original, ty) {
+                    c.err(p.t, 2403, "Subsequent variable declarations must have the same type.  Variable '${p.s}' must be of type '${c.show(original)}', but here has type '${c.show(ty)}'.")
+                }
+            } else { c.syms[id].ty = ty }
+            c.unassigned.remove(id)
+        }
+        return
+    }
+    if (p.kind is .ObjectBinding | .ArrayBinding) && c.is_k(t, .Union) {
+        let fields: Vec<BoundField> = []
+        for i in 0..p.xs.len() {
+            let item = c.n[p.xs[i]]
+            if item.b != 0 || has(item.fl, REST) || c.n[item.a].kind != .BindingIdentifier { continue }
+            let sym = c.find_val(c.n[item.a].s)
+            if sym != 0 && (c.syms[sym].kind is .Const | .Parameter) {
+                fields.push(BoundField { sym, name: if p.kind == .ArrayBinding { "$i" } else { item.s.clone() } })
+            }
+        }
+        if mode == .Inferred && source != 0 && p.kind == .ObjectBinding && c.n[source].kind == .Identifier {
+            for field in fields { c.binding_owners.insert(field.sym, (source, field.name.clone())) }
+        }
+        if fields.len() > 1 {
+            for field in fields {
+                c.binding_sources.insert(field.sym, BindingSource { ty: t, key: field.name.clone(), fields: fields.clone() })
+            }
+        }
+    }
+    let element = if p.kind == .ArrayBinding { c.iterated_type(t, p.t) } else { ANY }
+    if p.kind == .ArrayBinding && p.xs.is_empty() && c.options.strict_nulls { let _ = c.object(pat, t, false) }
+    for i in 0..p.xs.len() {
+        if p.xs[i] == 0 { continue }
+        let e = c.node(p.xs[i])
+        let et = element
+        let y = c.t(t)
+        if has(e.fl, REST) {
+            if p.kind == .ArrayBinding { et = c.rest_binding(t, i, element) }
+            else if t == NEVER || !c.spreadable(t) {
+                c.err(c.n[e.a].t, 2700, "Rest types may only be created from object types.")
+            } else if y.kind is .Reference | .Object | .Constructor {
+                et = c.object_rest(t, e.t, p.xs)
+            }
+        } else if p.kind == .ObjectBinding && e.c != 0 {
+            et = c.computed_binding(t, p, e)
+        } else if p.kind == .ObjectBinding && e.s != "[]" {
+            if c.n[source].kind == .This && c.prop(t, e.s) is .Some(field) { c.check_abstract_read(source, e.t, field) }
+            et = c.binding_property(t, e, fresh)
+        } else if p.kind == .ArrayBinding { et = c.position_type(t, i, e.t, e.b != 0, source, element) }
+        if !c.options.strict_nulls && c.options.implicit_any && !c.js && mode != .Annotated && e.b == 0 && c.n[e.a].kind == .BindingIdentifier &&
+            p.kind == .ArrayBinding && c.n[source].kind == .ArrayLiteral && i < c.n[source].xs.len() && c.implicit_widening(c.n[source].xs[i], et) {
+            c.err(c.n[e.a].t, 7031, "Binding element '${c.n[e.a].s}' implicitly has an '${c.show(c.widen(et))}' type.")
+        }
+        if e.b != 0 {
+            let enclosing = c.default_parameter
+            if enclosing != 0 { c.default_parameter = p.xs[i] }
+            let previous = c.initializing_variable
+            if enclosing == 0 && c.n[e.a].kind == .BindingIdentifier {
+                let id = c.find_val(c.n[e.a].s)
+                if id != 0 && (c.syms[id].kind is .Let | .Const) {
+                    c.initializing_variable = id
+                }
+            }
+            if et == ANY && enclosing == 0 { c.note_any_source(c.n[e.a].t) }
+            let required = c.without(et, [UNDEF])
+            let initial = c.ex(e.b, et)
+            if c.js && enclosing != 0 && mode == .Inferred && c.options.implicit_any &&
+                (required == NEVER || required == ANY) && c.n[e.a].kind == .BindingIdentifier &&
+                c.n[e.b].kind == .ArrayLiteral && c.n[e.b].xs.is_empty() {
+                c.err(c.n[e.a].t, 7031, "Binding element '${c.n[e.a].s}' implicitly has an 'any[]' type.")
+            }
+            if mode == .Annotated {
+                c.assignable(e.b, initial, required, c.n[e.a].t, false)
+                et = required
+            } else {
+                let fallback = if mode == .Mutable { c.widen(initial) } else { initial }
+                et = if c.is_k(fallback, .Object) && c.ok(fallback, required) { required } else { c.union([required, fallback]) }
+            }
+            c.initializing_variable = previous
+            c.default_parameter = enclosing
+        }
+        let child = e.b
+        if c.n[e.a].kind is .ArrayBinding | .ObjectBinding {
+            if fresh {
+                for key in c.n[source].xs {
+                    if c.n[key].kind == .PropertyAssignment && c.n[key].s == e.s { child = c.n[key].a }
+                }
+            } else if c.n[source].kind == .ArrayLiteral && i < c.n[source].xs.len() {
+                child = c.n[source].xs[i]
+            }
+        }
+        c.pattern_from(e.a, et, mode, child)
+    }
+}
+priv fn Checker.body(mut c: Checker, xs: Vec<u64>) {
+    let old = c.push_scope(0)
+    c.hoist(xs)
+    c.query_types(xs)
+    c.check_reachability(xs)
+    for y in xs { c.st(y) }
+    c.cur = old
+}
+// A variable is definitely assigned only if every reachable path wrote it.
+pub fn Checker.join_flow(mut c: Checker, other: Set<u64>) {
+    for id in other.items_view() { c.unassigned.insert(id) }
+}
+
+pub fn Checker.st(mut c: Checker, x: u64) {
+    if x == 0 { return }
+    let n = c.node(x)
+    let k = n.kind
+    if k is .Class | .Interface { c.check_merged_parameters(x) }
+    if c.options.erasable && !has(n.fl, AMBIENT) {
+        if k == .Enum || k == .ExportAssignment || k == .Namespace && c.executable(x) { c.non_erasable(n.t) }
+        if k == .Import && (c.at(n.t+2) == "=" || c.at(n.t+1) == "type" && c.at(n.t+3) == "=") { c.non_erasable(n.t) }
+    }
+    if k == .Import { c.namespace_alias(x, true); return }
+    if k == .With {
+        if c.strict_mode || c.external || c.cls != 0 { c.err(n.t, 1101, "'with' statements are not allowed in strict mode.") }
+        let owner = c.sc[c.cur].func
+        if owner != 0 && has(c.n[owner].fl, ASYNC) { c.err(n.t, 1300, "'with' statements are not allowed in an async function block.") }
+        c.ex(n.a, 0)
+        // The dynamic environment shadows all lexical bindings in the body.
+        c.err(n.t, 2410, "The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.")
+        return
+    }
+    if k == .Break || k == .Continue || k == .Return { c.check_jump(n) }
+    if k == .Label {
+        if c.strict_mode && (c.n[n.a].kind is .VariableStatement | .FunctionDeclaration | .Class | .Interface | .Enum | .TypeAlias | .Namespace | .Import) {
+            c.err(n.t, 1344, "A label is not allowed here.")
+        }
+        let i = c.jump_stack.len()
+        while i > 0 {
+            i -= 1
+            let parent = c.node(c.jump_stack[i])
+            if (parent.kind is .Function | .StaticBlock) { break }
+            if parent.kind == .Label && parent.s == n.s { c.err(n.t, 1114, "Duplicate label '${n.s}'."); break }
+        }
+        c.jump_stack.push(x)
+        c.st(n.a)
+        let _ = c.jump_stack.pop() ?? 0
+        return
+    }
+    let target = (k is .For | .ForOf | .DoWhile | .While | .Switch)
+    if target { c.jump_stack.push(x) }
+    defer { if target { let _ = c.jump_stack.pop() ?? 0 } }
+    let mark = c.nar.len()
+    let am = c.asg.len()
+    if k == .If || k == .While || k == .DoWhile || k == .For || k == .ForOf {
+        if k != .For && k != .ForOf { c.check_unbraced(n.b) }
+        if k == .If || k == .For || k == .ForOf { c.check_unbraced(n.c) }
+    }
+    if k == .ExpressionStatement {
+        if c.n[n.a].kind == .Yield { c.n[n.a].fl = c.n[n.a].fl | SKIP_UNUSED }
+        let exported = c.exported_type(x)
+        if exported != 0 {
+            let _ = c.used.insert(exported)
+            let rhs = c.node(n.a)
+            let id = c.find_val(rhs.s)
+            if c.options.isolated && !c.options.verbatim && id != 0 && c.syms[id].kind == .Import && !has(c.n[c.syms[id].node].fl, TYPE_IMPORT) {
+                c.err(rhs.t, 1292, "'${rhs.s}' resolves to a type and must be marked type-only in this file before re-exporting when 'isolatedModules' is enabled. Consider using 'export type { ${rhs.s} as default }'.")
+            }
+        } else {
+            let saved = c.statement_target
+            c.statement_target = if c.n[n.a].kind == .Call { c.n[n.a].a } else { 0 }
+            let ty = c.ex(n.a, 0)
+            c.statement_target = saved
+            if c.at(n.t) == "export" && c.at(n.t+1) == "default" && c.n[n.a].kind != .Identifier {
+                let _ = c.declare("@default:$x", .Export, ty, x, n.t)
+            }
+        }
+    } else if k == .VariableStatement {
+        if has(n.fl, RESOURCE) { c.resource_context(n) }
+        for d in n.xs {
+            if has(n.fl, AMBIENT) || c.ambient_scope { c.ambient_initializer(c.node(d), n.s == "const") }
+            c.decl(d, n.s, 0, 0)
+        }
+    } else if k == .Block { c.body(n.xs) } else if k == .FunctionDeclaration {
+        let ambient = c.ambient_scope
+        if has(n.fl, AMBIENT) { c.ambient_scope = true }
+        let _ = c.func_body(n.a, 0)
+        c.ambient_scope = ambient
+    } else if k == .Class {
+        let sym = c.find_type(if n.s.is_empty() { "@default:$x" } else { n.s.clone() })
+        c.class_check(x, sym, 0, .Declaration)
+        c.check_decorators(x, sym)
+        c.expando_class(x)
+    } else if k == .Interface || k == .TypeAlias {
+        if k == .TypeAlias && c.quiet == 0 && c.sc[c.cur].func == 0 && (c.n[n.a].kind is .TypeName | .OtherType | .TupleType | .MappedType | .TypeQuery) {
+            let id = c.find_type(n.s)
+            if id != 0 && c.syms[id].node == x { c.direct_type_aliases.push(id) }
+        }
+        let scope = c.enter_types(0)
+        c.bind_tparams(n.ys, [])
+        if k == .TypeAlias {
+            if c.n[n.a].kind == .ObjectType { c.member_cycles(c.n[n.a].xs.clone(), n.s, false) }
+            let body = c.resolve(n.a)
+            c.check_variance(n, c.find_type(n.s), body)
+        } else {
+            c.member_cycles(n.xs, n.s, false)
+            let sym = c.find_type(n.s)
+            let args: Vec<u64> = []
+            for y in n.ys { args.push(c.type_key(y)) }
+            let me = if sym == 0 { ANY } else { c.mk(Ty { kind: .Reference, name: n.s.clone(), xs: move args, sym }) }
+            c.check_variance(n, sym, me)
+            let compatible = c.interface_bases(x, me)
+            c.check_keys(n.xs, "interface")
+            c.check_member_names(n.xs, sym)
+            c.member_types(n.xs, 0, false)
+            if compatible && (!c.n[n.b].xs.is_empty() || c.syms[sym].decls.len() > 1) { c.combined_indexes(n, me) }
+        }
+        c.leave_types(scope)
+    } else if k == .Enum {
+        c.check_enum(n)
+    } else if k == .Namespace {
+        let outer = std.mem.replace(mut c.namespace_this, true)
+        if (c.options.isolated || c.options.verbatim) && !c.external && !c.ambient_scope && !has(n.fl, AMBIENT) && c.namespace_has_value(x, true) {
+            let option = if c.options.verbatim { "verbatimModuleSyntax" } else { "isolatedModules" }
+            c.err(n.t, 1280, "Namespaces are not allowed in global script files when '$option' is enabled. If this file is not intended to be a global script, set 'moduleDetection' to 'force' or add an empty 'export {}' statement.")
+        }
+        c.check_namespace_merge(x)
+        c.namespace_body(n)
+        c.namespace_this = outer
+    } else if k == .Return {
+        let function = c.sc[c.cur].func
+        if n.a != 0 && function != 0 && has(c.n[function].fl, REST) { c.err(n.t, 2408, "Setters cannot return a value.") }
+        let want = if c.rets.is_empty() { 0 } else { c.rets[0] }
+        let owner = function
+        let constructor = c.constructor_body && n.a != 0 && c.cls != 0 && c.is_k(c.this_ty, .Reference) && c.ty[c.this_ty].sym == c.cls && has(c.n[owner].fl, METHOD)
+        let v = if n.a == 0 { UNDEF }
+            else if constructor { c.constructor_return(n, c.this_ty) }
+            else { c.return_operand(n.a, if want == 0 { c.return_context } else { want }, want, owner, .Some(n.t)) }
+        if want == 0 && owner != 0 && has(c.n[owner].fl, ASYNC) { v = c.checked_await(v, c.async_return_site(owner, n.t), true) }
+        if n.a == 0 && owner != 0 && !has(c.n[owner].fl, GEN) {
+            if want != 0 && want != VOID && want != NEVER && !c.ok(UNDEF, want) { c.mismatch(n.t, UNDEF, want, false) }
+            c.empty_returns.push(n.t)
+        }
+        if want == 0 && n.a != 0 && c.widening(n.a) { c.widen_return = true }
+        if want == 0 && !c.options.strict_nulls && c.options.implicit_any && n.a != 0 && c.implicit_widening(n.a, v) { c.implicit_return = true }
+        c.rets.push(v)
+        if std.mem.take(mut c.invocation_returns) is .Some(exits) {
+            for id in c.unassigned.items_view() { exits.insert(id) }
+            c.invocation_returns = .Some(move exits)
+        }
+    } else if k == .Throw { let _ = c.ex(n.a, 0) } else if k == .If {
+        c.check_condition(n.a)
+        let outer_body = c.condition_body
+        c.condition_body = n.b
+        let condition = c.ex(n.a, 0)
+        c.condition_body = outer_body
+        c.check_void_test(n.a, condition)
+        c.check_truth_test(n.a, condition, n.b)
+        let before = c.unassigned.clone()
+        // The condition's writes reach both branches. Each branch starts
+        // with that state, independently of writes on the other path.
+        let branch = c.nar.len()
+        let writes = c.asg.len()
+        let edge = c.flow_boolean(n.a, 0)
+        if edge == .False { c.unassigned = Set.new() }
+        c.narrow(n.a, true)
+        c.st(n.b)
+        let yes = std.mem.replace(mut c.unassigned, move before)
+        let stops = c.exits(n.b)
+        let first: Map<str,Narrow> = Map.new()
+        if !stops {
+            for i in branch..c.nar.len() {
+                let key = c.nar[i].key
+                if key.starts_with("#") { first.insert(key.clone(), c.nar[i].clone()) }
+            }
+        }
+        c.restore_narrow(branch)
+        if stops { c.asg.truncate(writes) }
+        if edge == .True { c.unassigned = Set.new() }
+        c.narrow(n.a, false)
+        if n.c != 0 { c.st(n.c) }
+        if !stops {
+            let other_stops = c.exits(n.c)
+            if other_stops { c.unassigned = move yes } else { c.join_flow(yes) }
+            let joined: Map<str,Narrow> = Map.new()
+            for i in writes..c.asg.len() {
+                let id = c.asg[i].symbol
+                if id == 0 || id >= c.syms.len() || c.syms[id].ty == 0 { continue }
+                let key = c.asg[i].key.clone()
+                if joined.contains(key) { continue }
+                let declared = c.syms[id].ty
+                // An untouched branch inherits the incoming flow type.
+                let prior = c.last_narrow.lookup(key) ?? 0
+                while prior > branch { prior = c.nar[prior - 1].previous }
+                let incoming = if prior == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[prior - 1].clone() }
+                let left = first.lookup(key) ?? incoming
+                let current = c.last_narrow.lookup(key) ?? 0
+                let right = if other_stops { left.clone() } else if current == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[current-1].clone() }
+                // Arrays still being built join their elements. A branch
+                // with an already fixed array instead joins the two arrays.
+                let growing = left.evolving != 0 && right.evolving != 0
+                let element = if growing { c.inferred_union([left.evolving, right.evolving]) } else { 0 }
+                let ty = if growing || left.ty == right.ty { left.ty } else { c.union([left.ty, right.ty]) }
+                joined.insert(key.clone(), Narrow { key, ty, symbol: if growing || left.symbol == id && right.symbol == id { id } else { 0 }, evolving: element })
+            }
+            c.merge(branch, writes)
+            if other_stops { c.narrow(n.a, true) }
+            for key in joined.keys_view() {
+                let .Some(state) = joined.lookup(key) else { continue }
+                if state.evolving != 0 { c.evolve_array(state.symbol, state.evolving) }
+                else { c.set_nar(key, state.ty); c.nar[c.nar.len()-1].symbol = state.symbol }
+            }
+        }
+    } else if (k is .While | .DoWhile | .For | .ForOf) {
+        let before = c.unassigned.clone()
+        let old = c.push_scope(0)
+        let writes = c.loop_writes(x)
+        c.enter_loop(writes)
+        if k == .For || k == .ForOf { if c.n[n.a].kind == .VariableStatement { c.hoist([n.a]) } }
+        if k == .For {
+            if c.n[n.a].kind == .VariableStatement { c.st(n.a); let _ = c.loop_writes(x) } else { c.ex(n.a, 0) }
+            c.check_condition(n.b)
+            c.check_void_test(n.b, c.ex(n.b, 0))
+            before = c.unassigned.clone()
+            let m = c.nar.len()
+            c.narrow(n.b, true)
+            c.st(n.c)
+            if !c.exits(n.c) { c.to_increment(x) }
+            c.merge(m, am)
+            if c.increment_inputs.remove(x) is .Some(inputs) {
+                for input in inputs { c.set_nar(input.key, input.ty) }
+            }
+            c.ex(n.xs[0], 0)
+        } else if k == .ForOf {
+            if c.at(n.t + 1) == "await" && c.in_static_block() {
+                c.grammar_error(n.t + 1, 18038, "'for await' loops cannot be used inside a class static block.")
+            } else if c.at(n.t + 1) == "await" && c.sc[c.cur].func != 0 && !has(c.n[c.sc[c.cur].func].fl, ASYNC) {
+                c.err(n.t + 1, 1103, "'for await' loops are only allowed within async functions and at the top levels of modules.")
+            } else if c.at(n.t + 1) == "await" && c.sc[c.cur].func == 0 && c.file_end != 0 && c.cjs && c.external {
+                c.err(n.t + 1, 1309, "The current file is a CommonJS module and cannot use 'await' at the top level.")
+            }
+            let t = if c.n[n.a].kind == .VariableStatement && c.n[n.a].xs.len() == 1 {
+                c.initializer(c.n[n.a].xs[0], n.b, 0)
+            } else { c.ex(n.b, 0) }
+            let e = if n.s == "in" {
+                let key = if c.ty[t].kind is .Mapped | .TypeParameter { c.key_type(t) } else { STR }
+                if c.deferred(key) { key } else { STR }
+            } else if c.at(n.t+1) == "await" { c.async_element(t, n.b) }
+                else if c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() { if c.options.strict_nulls { NEVER } else { UNDEF } }
+                else {
+                    let input = if t == UNKNOWN && !c.options.strict_nulls { t } else { c.object(n.b, t, false) }
+                    c.note_iterated(n.t, input)
+                    c.for_of_element(input, c.n[n.b].t)
+                }
+            let left = c.node(n.a)
+            if n.s == "in" {
+                let source = c.without(t, [NULL, UNDEF])
+                // A nullish source has no enumerable keys. Reaching the
+                // body proves both the source and its optional path exist.
+                c.defined_on_path(n.b)
+                if source != t { c.set_nar(c.key(n.b), source) }
+                if source == NEVER || source == UNKNOWN || c.parts(source).any({ part => c.primitive_operand(part) }) {
+                    c.err(c.n[n.b].t, 2407, "The right-hand side of a 'for...in' statement must be of type 'any', an object type or a type parameter, but here has type '${c.show(source)}'.")
+                }
+            }
+            if left.kind == .VariableStatement {
+                for d in left.xs {
+                    let decl = c.node(d)
+                    if decl.s == "let" && one_of(left.s, "let const") {
+                        c.grammar_error(decl.t, 2480, "'let' is not allowed to be used as a name in 'let' or 'const' declarations.")
+                    }
+                    if decl.a != 0 {
+                        c.grammar_error(decl.t, if n.s == "in" { 2404 } else { 2483 }, "The left-hand side of a 'for...${n.s}' statement cannot use a type annotation.")
+                    } else if decl.b != 0 {
+                        c.grammar_error(decl.t, if n.s == "in" { 1189 } else { 1190 }, "The variable declaration of a 'for...${n.s}' statement cannot have an initializer.")
+                    }
+                    if n.s == "in" && (c.n[decl.c].kind is .ArrayBinding | .ObjectBinding) {
+                        c.err(decl.t, 2491, "The left-hand side of a 'for...in' statement cannot be a destructuring pattern.")
+                        c.decl(d, "let", ANY, 0)
+                    } else {
+                        let source = if c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.len() == 1 { c.n[n.b].xs[0] } else { 0 }
+                        c.decl(d, left.s, e, source)
+                        if n.s == "of" && c.effect_target(n.b, false) { c.explicit_iterators.insert(d) }
+                    }
+                }
+            } else {
+                let optional = c.in_chain(n.a)
+                let target = if optional { c.ex(n.a, 0) } else { c.target(n.a) }
+                if optional {
+                    c.err(left.t, if n.s == "in" { 2780 } else { 2781 }, "The left-hand side of a 'for...${n.s}' statement may not be an optional property access.")
+                } else if !(left.kind is .Identifier | .ElementAccess | .PropertyAccess | .Parenthesized | .ArrayLiteral | .ObjectLiteral | .NonNull | .As) {
+                    c.err(left.t, if n.s == "in" { 2406 } else { 2487 }, "The left-hand side of a 'for...${n.s}' statement must be a variable or a property access.")
+                } else if n.s == "in" && !c.ok(e, target) {
+                    c.err(left.t, 2405, "The left-hand side of a 'for...in' statement must be of type 'string' or 'any'.")
+                } else if n.s == "of" && !c.ok(e, target) { c.mismatch(left.t, e, target, false) }
+                c.assigned(n.a, if (left.kind is .ArrayLiteral | .ObjectLiteral) || c.is_k(target, .Union) && c.ok(e, target) { e } else { target })
+            }
+            // The loop variable is a string. Only direct uses as an index
+            // inside this loop get the source's numeric index type.
+            let symbol: u64 = 0
+            if n.s == "in" && c.numeric_keys(t) {
+                if left.kind == .Identifier { symbol = c.find_val(left.s) }
+                else if left.kind == .VariableStatement && !left.xs.is_empty() { symbol = c.find_val(c.n[left.xs[0]].s) }
+            }
+            let added = symbol != 0 && c.numeric_loop_keys.insert(symbol)
+            c.st(n.c)
+            if added { c.numeric_loop_keys.remove(symbol) }
+        } else {
+            if k == .DoWhile { c.st(n.b) }
+            c.check_condition(n.a)
+            c.check_void_test(n.a, c.ex(n.a, 0))
+            if k == .While { c.narrow(n.a, true); c.st(n.b) }
+        }
+        if k != .DoWhile { c.join_flow(before) }
+        c.cur = old
+        c.merge(mark, am)
+        c.enter_loop(writes)
+        if k == .For || k == .While {
+            c.loop_exit_assignments(x, if k == .For { n.b } else { n.a })
+        }
+        // The loop can visit each append repeatedly, in any iteration.
+        let end = c.asg.len()
+        let elements: Map<u64,u64> = Map.new()
+        for i in am..end {
+            let item = c.asg[i]
+            if item.evolving == 0 || item.symbol == 0 { continue }
+            let prior = elements.lookup(item.symbol) ?? NEVER
+            elements.insert(item.symbol, c.inferred_union([prior, item.evolving]))
+        }
+        for id in elements.keys_view() { c.evolve_array(id, elements.lookup(id) ?? NEVER) }
+    } else if k == .Try {
+        let before = c.unassigned.clone()
+        c.st(n.a)
+        c.merge(mark, am)
+        if n.b != 0 {
+            // An exception can precede the first assignment in the try block.
+            let normal = std.mem.replace(mut c.unassigned, move before)
+            let old = c.push_scope(0)
+            let caught = if c.options.unknown_catch { UNKNOWN } else { ANY }
+            if n.ys[0] != 0 {
+                caught = c.resolve(n.ys[0])
+                if caught != UNKNOWN && caught != ANY {
+                    c.err(c.n[n.ys[0]].t, 1196, "Catch clause variable type annotation must be 'any' or 'unknown' if specified.")
+                    caught = ANY
+                }
+            }
+            for b in n.xs {
+                c.bind_names(b, .Parameter, caught, 0)
+                if caught == UNKNOWN && c.n[b].kind != .BindingIdentifier { c.pattern_from(b, caught, .Annotated, 0) }
+            }
+            c.check_catch_names(n)
+            c.st(n.b)
+            c.cur = old
+            if c.exits(n.b) { c.unassigned = move normal }
+            else if !c.exits(n.a) { c.join_flow(normal) }
+        }
+        c.merge(mark, am)
+        c.st(n.c)
+    } else if k == .Switch {
+        let t = c.ex(n.a, 0)
+        let old = c.push_scope(0)
+        for q in n.xs { c.hoist(c.n[q].xs.clone()) }
+        let all: Vec<u64> = []
+        let covered: Vec<u64> = []
+        let replaced: Vec<u64> = []
+        let tag_test = c.n[n.a].kind == .Unary && c.n[n.a].s == "typeof"
+        let tags: Set<str> = Set.new()
+        let defaults: u64 = 0
+        let guarded = c.n[n.a].kind == .True
+        let rejected: Vec<u64> = []
+        let labels: Vec<u64> = []
+        let exit_guards: Vec<u64> = []
+        let can_leave = false
+        let has_default = false
+        for q in n.xs {
+            let s = c.node(q)
+            if s.a == 0 {
+                defaults += 1
+                if defaults == 2 { c.grammar_error(s.t, 1113, "A 'default' clause cannot appear more than once in a 'switch' statement.") }
+            }
+            if s.a != 0 {
+                let v = c.ex(s.a, t)
+                all.push(s.a)
+                covered.push(v)
+                let subject = if c.is_k(t, .TypeParameter) { c.bounds.lookup(c.ty[t].sym) ?? t } else { t }
+                // Case expressions use the same comparability relation as
+                // strict equality. Restore assignment rules before narrowing.
+                let saved = std.mem.replace(mut c.comparable, true)
+                let matches = v == UNDEF || v == NULL || subject == ANY || c.ok(v, subject) || c.ok(subject, v) ||
+                    c.parts(subject).any({ part => c.scalar_intersection(part) && c.ok(part, c.widen(v)) ||
+                        c.parts(v).any({ other => c.ok(part, other) || c.ok(other, part) }) })
+                c.comparable = saved
+                if !matches {
+                    let shown = if t == STR || t == NUM || t == BIG || t == BOOL { c.widen(v) } else { v }
+                    let detail = ""
+                    if c.is_k(shown, .Union) {
+                        let parts = c.parts(shown)
+                        c.order_union(mut parts, false)
+                        detail = "\n  Type '${c.show(parts[parts.len()-1])}' is not comparable to type '${c.show(t)}'."
+                    }
+                    c.err(c.n[s.a].t, 2678, "Type '${c.show(shown)}' is not comparable to type '${c.show(t)}'.$detail")
+                } else if c.n[s.a].kind == .ObjectLiteral && c.ok(v, t) {
+                    c.assignable(s.a, v, t, c.n[s.a].t, false)
+                }
+                if guarded { labels.push(s.a) } else { c.narrow_case(n.a, [s.a], true) }
+                if tag_test && c.guard_string(s.a) is .Some(tag) && !tags.insert(tag) {
+                    c.set_nar(c.key(c.n[n.a].a), NEVER)
+                }
+            } else if guarded { has_default = true }
+            else if tag_test {
+                for other in n.xs {
+                    let label = c.n[other].a
+                    if label != 0 { c.narrow_case(n.a, [label], false) }
+                }
+            } else { c.narrow_case(n.a, all, false) }
+            if guarded {
+                // In switch (true), reaching a label excludes earlier groups.
+                // Fallthrough joins the current test with preceding labels.
+                for guard in rejected { c.narrow(guard, false) }
+                if has_default {
+                    for other in n.xs {
+                        let guard = c.n[other].a
+                        if guard != 0 && !labels.contains(guard) && !rejected.contains(guard) { c.narrow(guard, false) }
+                    }
+                } else if !labels.is_empty() {
+                    let predicate = labels[0]
+                    for i in 1..labels.len() {
+                        predicate = c.add(Node { kind: .Binary, s: "||", t: c.n[predicate].t, a: predicate, b: labels[i] })
+                    }
+                    c.narrow(predicate, true)
+                }
+            }
+            let writes = c.asg.len()
+            c.check_reachability(s.xs)
+            for y in s.xs {
+                let item = c.node(y)
+                if item.kind == .VariableStatement && has(item.fl, RESOURCE) {
+                    let awaited = has(item.fl, AWAIT_RESOURCE)
+                    let kind = if awaited { "await using" } else { "using" }
+                    c.err(item.t, if awaited { 1548 } else { 1547 }, "'$kind' declarations are not allowed in 'case' or 'default' clauses unless contained within a block.")
+                }
+                c.st(y)
+            }
+            // A final assignment can eliminate the label just as a return
+            // does, provided there is no intervening break or later write.
+            if !guarded && s.a != 0 && q == n.xs[n.xs.len()-1] && c.n[n.a].kind == .Identifier &&
+                c.asg.len() > writes && !s.xs.any({ y => c.breaks_case(y) }) {
+                let key = c.key(n.a)
+                let label = covered[covered.len()-1]
+                if c.narrowed(key) is .Some(after) && c.case_literal(after) && c.case_literal(label) && !c.same_tag(after, label) {
+                    replaced.push(s.a)
+                }
+            }
+            if c.options.no_fallthrough && q != n.xs[n.xs.len()-1] && !s.xs.is_empty() && !s.xs.any({ y => c.exits(y) }) {
+                c.err(s.t, 7029, "Fallthrough case in switch.")
+            }
+            if guarded && s.xs.any({ y => c.breaks_case(y) }) { can_leave = true }
+            if guarded && s.xs.any({ y => c.exits(y) }) {
+                for label in labels {
+                    rejected.push(label)
+                    if !can_leave { exit_guards.push(label) }
+                }
+                labels.clear()
+                has_default = false
+            }
+            // A case that falls through shares its body with the next label.
+            c.merge(mark, am)
+            if s.xs.is_empty() || !c.exits(s.xs[s.xs.len() - 1]) {
+                c.set_nar(c.key(n.a), ANY)
+                if c.n[n.a].kind == .PropertyAccess { c.set_nar(c.key(c.n[n.a].a), ANY) }
+            }
+        }
+        // Only a finite literal domain can be decided by comparing
+        // constituent identities. An explicit default covers the rest.
+        c.partial_switches.remove(x)
+        if tag_test && defaults == 0 {
+            let input = c.peek(c.n[n.a].a, 0)
+            if tags.len() < 8 && !c.covered_typeof(input, tags, 0) { c.partial_switches.insert(x) }
+        } else if all.len() == n.xs.len() && covered.all({ v => c.case_literal(v) || c.is_k(v, .EnumLiteral) }) {
+            let domain = c.units(t)
+            if domain.all({ v => c.case_literal(v) || c.is_k(v, .EnumLiteral) }) &&
+                domain.any({ v => !covered.any({ item => c.same_tag(v, item) }) }) { c.partial_switches.insert(x) }
+        }
+        c.cur = old
+        c.merge(mark, am)
+        // A label cannot reach the following statement if it returns,
+        // throws or falls through to another terminating clause.
+        if !guarded && defaults == 0 {
+            if !replaced.is_empty() {
+                let key = c.key(n.a)
+                let declared = c.sym_type(c.find_val(c.n[n.a].s))
+                if declared != 0 { c.set_nar(key, declared) }
+            }
+            let excluded = move replaced
+            let terminal = false
+            let i = n.xs.len()
+            while i > 0 {
+                i -= 1
+                let clause = c.n[n.xs[i]]
+                if clause.xs.any({ y => c.breaks_case(y) }) { terminal = false }
+                else if clause.xs.any({ y => c.exits(y) }) { terminal = true }
+                if terminal { excluded.push(clause.a) }
+            }
+            c.narrow_case(n.a, excluded, false)
+        }
+        for guard in exit_guards { c.narrow(guard, false) }
+    }
+}
+
+pub fn Checker.case_literal(c: Checker, t: u64) -> bool {
+    t == TRUE || t == FALSE || t == UNDEF || t == NULL || (c.ty[t].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral)
+}
+
+priv fn Checker.narrow_case(mut c: Checker, subject: u64, cases: Vec<u64>, yes: bool) {
+    let expression = subject
+    while c.n[expression].kind == .Parenthesized { expression = c.n[expression].a }
+    let tag = c.n[expression].kind == .Unary && c.n[expression].s == "typeof"
+    let path = if tag { c.n[expression].a } else { expression }
+    for v in cases {
+        // Only a matching case establishes that an optional receiver was
+        // evaluated. Excluding an undefined case does not establish that fact.
+        if !yes && c.in_chain(path) {
+            if tag && c.guard_string(v) == .Some("undefined") { continue }
+            if !tag && c.peek(v, 0) == UNDEF {
+                // In an exhaustive discriminated union only the nullish
+                // receiver remains. Excluding that case leaves never.
+                let receiver = c.peek(c.n[path].a, 0)
+                if c.without(receiver, [NULL, UNDEF]) != NEVER { continue }
+            }
+        }
+        c.n.push(Node { kind: .Binary, s: "===", t: c.n[expression].t, a: expression, b: v })
+        c.narrow(c.n.len() - 1, yes)
+    }
+}
+
+priv fn Checker.check_resource(mut c: Checker, decl: Node, ty: u64) {
+    let awaited = has(decl.fl, AWAIT_RESOURCE)
+    let name = if awaited { "await using" } else { "using" }
+    if decl.b == 0 && has(decl.fl, AMBIENT) { return }
+    if decl.b == 0 {
+        c.grammar_error(decl.t, 1155, "'$name' declarations must be initialized.")
+        if decl.a == 0 && c.options.implicit_any { c.err(decl.t, 7005, "Variable '${decl.s}' implicitly has an 'any' type.") }
+        return
+    }
+    let asynchronous = !awaited || c.require_global("AsyncDisposable")
+    if !c.require_global("Disposable") || !asynchronous { return }
+    let at = c.n[decl.b].t
+    for part in c.parts(ty) {
+        if part == NULL || part == UNDEF || part == ANY || part == NEVER { continue }
+        if c.prop(part, "[Symbol.dispose]") is .Some(_) { continue }
+        let async_only = c.prop(part, "[Symbol.asyncDispose]").is_some()
+        if awaited && async_only { continue }
+        if awaited {
+            c.err(at, 2851, "The initializer of an 'await using' declaration must be either an object with a '[Symbol.asyncDispose]()' or '[Symbol.dispose]()' method, or be 'null' or 'undefined'.")
+        } else {
+            let missing = "Property '[Symbol.dispose]' is missing in type '${c.show(part)}' but required in type 'Disposable'."
+            let message = "The initializer of a 'using' declaration must be either an object with a '[Symbol.dispose]()' method, or be 'null' or 'undefined'."
+            let single = part == ty && (c.is_k(part, .Object) || c.is_k(part, .Reference))
+            if single { message = missing.clone() }
+            else if c.is_k(part, .Object) || c.is_k(part, .Reference) { message.push("\n  $missing") }
+            if async_only { message.push("\n  This initializer has a '[Symbol.asyncDispose]()' method. Did you mean to use 'await using'?") }
+            c.err(at, if single { 2741 } else { 2850 }, message)
+        }
+        return
+    }
+}
+
+priv fn Checker.check_unbraced(mut c: Checker, x: u64) {
+    let body = x
+    while c.n[body].kind == .Label { body = c.n[body].a }
+    let n = c.node(body)
+    if n.kind is .Class | .TypeAlias | .Interface {
+        let kind = if n.kind == .Class { "class" } else if n.kind == .Interface { "interface" } else { "type" }
+        c.grammar_error(n.t, 1156, "'$kind' declarations can only be declared inside a block.")
+        return
+    }
+    if n.kind != .VariableStatement { return }
+    if has(n.fl, EXPORTED | AMBIENT) && n.t > c.file_start && one_of(c.at(n.t-1), "export declare") {
+        c.grammar_error(n.t-1, 1184, "Modifiers cannot appear here.")
+        return
+    }
+    if n.s == "var" { return }
+    let kind = if has(n.fl, AWAIT_RESOURCE) { "await using" } else if has(n.fl, RESOURCE) { "using" } else { n.s.clone() }
+    c.grammar_error(n.t, 1156, "'$kind' declarations can only be declared inside a block.")
+}
+priv fn Checker.resource_context(mut c: Checker, n: Node) {
+    let awaited = has(n.fl, AWAIT_RESOURCE)
+    if n.t > c.file_start && one_of(c.at(n.t-1), "export declare") {
+        let kind = if awaited { "an 'await using'" } else { "a 'using'" }
+        c.err(n.t-1, if awaited { 1495 } else { 1491 }, "'${c.at(n.t-1)}' modifier cannot appear on $kind declaration.")
+        return
+    }
+    if has(n.fl, AMBIENT) {
+        if awaited { c.err(n.t, 1546, "'await using' declarations are not allowed in ambient contexts.") }
+        else { c.err(n.t, 1545, "'using' declarations are not allowed in ambient contexts.") }
+        return
+    }
+    if !awaited || c.file_end == 0 { return }
+    if c.in_static_block() {
+        c.err(n.t, 18054, "'await using' statements cannot be used inside a class static block.")
+        return
+    }
+    let f = c.sc[c.cur].func
+    if f != 0 {
+        if !has(c.n[f].fl, ASYNC) { c.err(n.t, 2852, "'await using' statements are only allowed within async functions and at the top levels of modules.") }
+        return
+    }
+    if !c.external {
+        c.err(n.t, 2853, "'await using' statements are only allowed at the top level of a file when that file is a module, but this file has no imports or exports. Consider adding an empty 'export {}' to make this file a module.")
+    }
+    if !c.options.top_level_await {
+        c.err(n.t, 2854, "Top-level 'await using' statements are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.")
+    }
+}
+
+/// The incrementor runs on both normal completion and continue edges.
+/// Join the flow types for the identifiers read by this incrementor only.
+priv fn Checker.to_increment(mut c: Checker, loop_id: u64) {
+    let step = c.n[loop_id].xs[0]
+    if step == 0 { return }
+    let inputs = c.increment_inputs.remove(loop_id) ?? []
+    let todo: Vec<u64> = [step]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        if c.n[x].kind is .Function | .Class { continue }
+        if c.n[x].kind != .Identifier {
+            for child in c.children(x) { todo.push(child) }
+            continue
+        }
+        let id = c.find_val(c.n[x].s)
+        if id == 0 || c.syms[id].ty == 0 { continue }
+        let key = "#$id"
+        let ty = c.narrowed(key) ?? c.syms[id].ty
+        if inputs.find_index({ item => item.symbol == id }) is .Some(i) {
+            inputs[i].ty = c.union([inputs[i].ty, ty])
+        } else { inputs.push(Narrow { key, ty, symbol: id }) }
+    }
+    c.increment_inputs.insert(loop_id, move inputs)
+}
+
+/// The condition must be false on a normal exit. A break can bypass
+/// that test, so keep any binding that might still be unassigned there.
+priv fn Checker.loop_exit_assignments(mut c: Checker, loop_id: u64, condition: u64) {
+    let breaks = c.break_unassigned.remove(loop_id) ?? Set.new()
+    if condition == 0 || c.unassigned.is_empty() { return }
+    let mark = c.nar.len()
+    c.narrow(condition, false)
+    for id in c.unassigned.items() {
+        if !breaks.contains(id) && c.narrowed("defined:$id").is_some() { c.unassigned.remove(id) }
+    }
+    c.restore_narrow(mark)
+}
+
+priv fn Checker.record_break(mut c: Checker, loop_id: u64) {
+    if c.unassigned.is_empty() || !(c.n[loop_id].kind is .While | .For) { return }
+    let pending = c.break_unassigned.remove(loop_id) ?? Set.new()
+    for id in c.unassigned.items_view() {
+        if c.narrowed("defined:$id").is_none() { pending.insert(id) }
+    }
+    c.break_unassigned.insert(loop_id, move pending)
+}
+
+priv fn Checker.check_jump(mut c: Checker, n: Node) {
+    let i = c.jump_stack.len()
+    while i > 0 {
+        i -= 1
+        let p = c.node(c.jump_stack[i])
+        if (p.kind is .Function | .StaticBlock) {
+            if n.kind != .Return { c.err(n.t, 1107, "Jump target cannot cross function boundary.") }
+            else if p.kind == .StaticBlock { c.grammar_error(n.t, 18041, "A 'return' statement cannot be used inside a class static block.") }
+            return
+        }
+        if n.kind == .Return { continue }
+        if n.s.is_empty() {
+            if n.kind == .Continue && p.kind == .For { c.to_increment(c.jump_stack[i]) }
+            if n.kind == .Break && (p.kind is .For | .While) { c.record_break(c.jump_stack[i]) }
+            if (p.kind is .For | .ForOf | .DoWhile | .While) || p.kind == .Switch && n.kind == .Break { return }
+        } else if p.kind == .Label && p.s == n.s {
+            let child = p.a
+            while c.n[child].kind == .Label { child = c.n[child].a }
+            if n.kind == .Break { c.record_break(child) }
+            // The binder targets the loop header directly for a labelled continue.
+            if n.kind == .Break || (c.n[child].kind is .For | .ForOf | .DoWhile | .While) { return }
+            break
+        }
+    }
+    if n.kind == .Return { c.grammar_error(n.t, 1108, "A 'return' statement can only be used within a function body.") }
+    else if !n.s.is_empty() {
+        if n.kind == .Break { c.err(n.t, 1116, "A 'break' statement can only jump to a label of an enclosing statement.") }
+        else { c.err(n.t, 1115, "A 'continue' statement can only jump to a label of an enclosing iteration statement.") }
+    } else if n.kind == .Break { c.err(n.t, 1105, "A 'break' statement can only be used within an enclosing iteration or switch statement.") }
+    else { c.err(n.t, 1104, "A 'continue' statement can only be used within an enclosing iteration statement.") }
+}
+
+pub fn Checker.non_erasable(mut c: Checker, t: u64) {
+    c.err(t, 1294, "This syntax is not allowed when 'erasableSyntaxOnly' is enabled.")
+}
+
+priv fn Checker.numeric_keys(mut c: Checker, source: u64) -> bool {
+    let t = c.base_constraint(c.without(source, [UNDEF, NULL]))
+    if c.ty[t].kind is .Array | .Tuple { return true }
+    let numeric = false
+    for p in c.members_of(t) {
+        if p.index_key == 0 { continue }
+        if p.index_key != NUM { return false }
+        numeric = true
+    }
+    numeric
+}

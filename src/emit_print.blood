@@ -1,0 +1,1378 @@
+/// Prints the transformed tree, ported from TypeScript 7.1.2's `internal/printer`.
+/// Comments and line breaks come from the source positions the nodes keep. `print_with_mappings` also
+/// records those positions for a source map, in the same pass (`emit_mappings.blood`).
+namespace tsbl.emit
+
+// List formats, with upstream's meanings.
+const F_MULTI: u32 = 1
+const F_PRESERVE: u32 = 2
+const F_COMMA: u32 = 16
+const F_TRAILING: u32 = 64
+const F_INDENT: u32 = 128
+const F_SPACE_IN: u32 = 256
+const F_SPACE: u32 = 512
+const F_BRACES: u32 = 1024
+const F_PARENS: u32 = 2048
+const F_SQUARE: u32 = 8192
+const F_NIL_OK: u32 = 16384
+const F_EMPTY_OK: u32 = 32768
+const F_PREFER: u32 = 65536
+const F_NO_END_LINE: u32 = 131072
+const F_NO_COMMENTS: u32 = 262144
+const F_EMPTY_TIGHT: u32 = 524288
+const F_SPACE_AFTER: u32 = 2097152
+
+const F_LIST: u32 = 528
+const F_OBJECT: u32 = 526226
+const F_ARGS: u32 = 2576
+const F_NAMED: u32 = 525136
+const F_BLOCK: u32 = 129
+const F_INLINE: u32 = 768
+const F_MODIFIERS: u32 = 2359808
+const F_DECORATORS: u32 = 2146305
+
+const T_NO_COMMENTS: u32 = 1
+const T_INDENT: u32 = 2
+
+@derive(Copy, Eq)
+enum Sep { None, Before, After }
+
+/// How comments behind a comma or before a list item are set apart.
+@derive(Copy, Eq)
+enum Apart { Spaced, Inline, Followed }
+
+@derive(Copy)
+struct Comment { pos: u64, end: u64, line: bool, newline: bool }
+
+@derive(Copy)
+struct Saved { on: bool, cpos: i64, cend: i64, dend: i64, mapping: bool }
+
+@derive(Copy)
+struct Detached { pos: i64, end: i64 }
+
+struct Printer {
+    t: Tree
+    lines: Vec<u64>
+    out: std.bytes.Bytes
+    ind: u64 = 0
+    line_start: bool = true
+    after_comment: bool = false
+    /// Comments are turned off.
+    off: bool = false
+    /// Ends of the enclosing nodes, whose comments the enclosing nodes print.
+    cpos: i64 = -1
+    cend: i64 = -1
+    dend: i64 = -1
+    next_pos: i64 = -1
+    detached: Vec<Detached> = []
+    /// Positions are recorded in `marks`.
+    mapping: bool = false
+    /// Spans that differ from the node's own position.
+    spans: Map<u32, Span>
+    marks: Vec<Mark> = []
+}
+
+fn Printer.new(move t: Tree) -> Printer {
+    let lines = line_starts(t.src)
+    let out = std.bytes.Bytes.with_capacity(t.src.len())
+    Printer { t: move t, lines: move lines, out: move out, spans: Map.new() }
+}
+
+fn print(move t: Tree, root: u32, remove_comments: bool) -> str {
+    let w = Printer.new(move t)
+    w.off = remove_comments
+    w.source_file(root)
+    w.out.to_str() ?? ""
+}
+
+fn line_starts(s: str) -> Vec<u64> {
+    let v: Vec<u64> = [0]
+    let i: u64 = 0
+    let b: [u8] = s
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\r' && i < b.len() && b[i] == '\n' { i += 1; v.push(i); continue }
+        if c == '\n' || c == '\r' { v.push(i); continue }
+        if c == 0xE2 && i + 1 < b.len() && b[i] == 0x80 && (b[i + 1] == 0xA8 || b[i + 1] == 0xA9) { i += 2; v.push(i) }
+    }
+    v
+}
+
+// Writer
+
+fn Printer.pad(mut w: Printer) {
+    if !w.line_start { return }
+    for _ in 0..w.ind { w.out.push_str("    ") }
+    w.line_start = false
+}
+fn Printer.write(mut w: Printer, s: str) {
+    if s.is_empty() { return }
+    w.after_comment = false
+    w.pad()
+    w.out.push_str(s)
+}
+fn Printer.space(mut w: Printer) { w.write(" ") }
+/// Writes a piece of the source.
+fn Printer.source(mut w: Printer, from: u64, to: u64) {
+    if from >= to { return }
+    w.after_comment = false
+    w.pad()
+    w.out.push_str(w.t.src[from..to])
+    let c = w.t.src.byte(to - 1)
+    if c == '\n' || c == '\r' { w.line_start = true }
+}
+fn Printer.line(mut w: Printer) { if !w.line_start { w.force_line() } }
+fn Printer.force_line(mut w: Printer) {
+    if w.t.crlf { w.out.push_byte('\r') }
+    w.out.push_byte('\n')
+    w.line_start = true
+    w.after_comment = false
+}
+fn Printer.after_space(w: Printer) -> bool {
+    let n = w.out.len()
+    n > 0 && w.out.view_of()[n - 1] is ' ' | '\n' | '\t' | '\r'
+}
+fn Printer.indent(mut w: Printer, on: bool) { if on { w.ind += 1 } }
+fn Printer.dedent(mut w: Printer, on: bool) { if on { w.ind -= 1 } }
+
+// Positions
+
+fn Printer.real(w: Printer, n: u32) -> bool { n != 0 && w.t.at(n).pos >= 0 && w.t.at(n).end >= 0 && !w.t.has(n, GENERATED) }
+fn Printer.pos(w: Printer, n: u32) -> i64 { if w.t.has(n, GENERATED) { -1 } else { w.t.at(n).pos } }
+fn Printer.end(w: Printer, n: u32) -> i64 { if n == 0 || w.t.has(n, GENERATED) { -1 } else { w.t.at(n).end } }
+fn Printer.skip(w: Printer, pos: i64) -> i64 {
+    if pos < 0 { return pos }
+    tsbl.scan.emit_skip_trivia(w.t.src, pos.to_u64()).to_i64()
+}
+fn Printer.line_of(w: Printer, pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = w.lines.len()
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if w.lines[m] <= pos { lo = m } else { hi = m }
+    }
+    lo
+}
+fn Printer.same_line(w: Printer, a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 { return a == b }
+    let lo = std.num.min(a, b).to_u64()
+    let hi = std.num.max(a, b).to_u64()
+    let l = w.line_of(lo)
+    l + 1 >= w.lines.len() || hi < w.lines[l + 1]
+}
+fn Printer.one_line(w: Printer, n: u32) -> bool { w.same_line(w.skip(w.pos(n)), w.end(n)) }
+
+/// Lines to put between two children: 0 or 1.
+fn Printer.between(w: Printer, parent: u32, x: u32, y: u32) -> bool {
+    if w.t.has(y, NEW_LINE) { return true }
+    w.real(parent) && w.real(x) && w.real(y) && !w.same_line(w.end(x), w.skip(w.pos(y)))
+}
+fn Printer.line_indent(mut w: Printer, broken: bool) {
+    if broken { w.ind += 1; w.line() } else { w.space() }
+}
+fn Printer.leading_line(w: Printer, parent: u32, first: u32, f: u32) -> bool {
+    if f & F_PRESERVE != 0 {
+        if f & F_PREFER != 0 { return true }
+        if first == 0 { return !w.one_line(parent) }
+        let p = w.pos(first)
+        if w.next_pos > 0 && p == w.next_pos { return false }
+        if w.t.kind(first) == .JsxText { return false }
+        if w.real(parent) && w.real(first) && w.t.has(first, UPDATED) { return !w.same_line(w.skip(w.pos(parent)), w.skip(p)) }
+        if w.t.has(first, NEW_LINE) { return true }
+    }
+    f & F_MULTI != 0
+}
+fn Printer.separating_line(w: Printer, x: u32, y: u32, f: u32) -> bool {
+    if f & F_PRESERVE != 0 {
+        if x == 0 || y == 0 || w.t.kind(y) == .JsxText { return false }
+        if w.real(x) && w.real(y) {
+            if w.t.has(x, FRESH) || w.t.has(y, FRESH | APART) { return f & F_PREFER != 0 }
+            return !w.same_line(w.end(x), w.skip(w.pos(y)))
+        }
+        if f & F_PREFER != 0 || w.t.has(x, NEW_LINE) || w.t.has(y, NEW_LINE) { return true }
+    } else if w.t.has(y, NEW_LINE) { return true }
+    f & F_MULTI != 0
+}
+fn Printer.closing_line(w: Printer, parent: u32, last: u32, f: u32) -> bool {
+    if f & F_PRESERVE != 0 {
+        if f & F_PREFER != 0 { return true }
+        if last == 0 { return !w.one_line(parent) }
+        // Upstream compares lines only while the last child still belongs to this parent.
+        if w.real(parent) && w.real(last) && (!w.t.has(parent, UPDATED) || w.t.has(last, UPDATED)) {
+            return !w.same_line(w.end(parent), w.end(last))
+        }
+        if w.t.has(last, NEW_LINE) { return true }
+    }
+    f & F_MULTI != 0 && f & F_NO_END_LINE == 0
+}
+
+// Comments
+
+/// The comments after `from`: the rest of its line if `trailing`, else those on the next lines.
+fn comments_at(s: str, from: i64, trailing: bool) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    if from < 0 { return out }
+    let p = from.to_u64()
+    let collecting = trailing
+    if p == 0 {
+        collecting = true
+        if s.starts_with("#!") { p = tsbl.scan.emit_end_of_line(s, 0) }
+    }
+    while p < s.len() {
+        let c = s.byte(p)
+        if c == '\n' || c == '\r' {
+            if trailing { break }
+            p += 1
+            collecting = true
+            if out.len() > 0 { out[out.len() - 1].newline = true }
+            continue
+        }
+        if c is ' ' | '\t' | 11 | 12 { p += 1; continue }
+        if c == '/' && p + 1 < s.len() && s.byte(p + 1) is '/' | '*' {
+            let line = s.byte(p + 1) == '/'
+            let e = if line { tsbl.scan.emit_end_of_line(s, p) } else { tsbl.scan.emit_block_comment_end(s, p) }
+            if collecting { out.push(Comment { pos: p, end: e, line, newline: line && e < s.len() }) }
+            p = e
+            continue
+        }
+        if c < 128 { break }
+        let wide = tsbl.scan.emit_space_at(s, p)
+        let broken = tsbl.scan.emit_break_at(s, p)
+        if wide + broken == 0 { break }
+        if broken > 0 && out.len() > 0 { out[out.len() - 1].newline = true }
+        p += std.num.max(wide, broken)
+    }
+    out
+}
+fn skip_blank(s: str, from: u64) -> u64 {
+    let p = from
+    while p < s.len() && s.byte(p) is ' ' | '\t' { p += 1 }
+    p
+}
+/// Whether it's a `/// <reference ... />` or `/// <amd-... />` comment.
+fn is_directive(s: str) -> bool {
+    if !s.starts_with("///") { return false }
+    let p = skip_blank(s, 3)
+    let rest = s[p..]
+    if rest.starts_with("<amd-module") { return rest.contains("/>") }
+    let names: Vec<str> = []
+    let q: u64 = 0
+    if rest.starts_with("<reference") { q = 10; names = ["path", "types", "lib", "no-default-lib"] }
+    else if rest.starts_with("<amd-dependency") { q = 15; names = ["path"] }
+    else { return false }
+    let r = skip_blank(rest, q)
+    if r == q { return false }
+    for name in names {
+        if !rest[r..].starts_with(name) { continue }
+        let e = skip_blank(rest, r + name.len())
+        if e >= rest.len() || rest.byte(e) != '=' { return false }
+        e = skip_blank(rest, e + 1)
+        if e >= rest.len() || !(rest.byte(e) is '"' | '\'') { return false }
+        let quote = rest.byte(e)
+        e += 1
+        while e < rest.len() && rest.byte(e) != quote { e += 1 }
+        return e < rest.len() && rest[e..].contains("/>")
+    }
+    false
+}
+fn Printer.columns(w: Printer, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let p = from
+    while p < to && p < w.t.src.len() {
+        let c = w.t.src.byte(p)
+        if c == '\t' { n += 4 - n % 4 } else if c is ' ' | 11 | 12 { n += 1 }
+        else if c >= 128 && tsbl.scan.emit_space_at(w.t.src, p) > 0 { n += 1; p += tsbl.scan.emit_space_at(w.t.src, p); continue }
+        else { break }
+        p += 1
+    }
+    n
+}
+fn Printer.write_comment(mut w: Printer, c: Comment) {
+    w.mark(c.pos.to_i64())
+    w.comment_text(c)
+    w.mark(c.end.to_i64())
+}
+fn Printer.comment_text(mut w: Printer, c: Comment) {
+    if c.line {
+        w.pad()
+        w.out.push_str(w.t.src[c.pos..c.end])
+        w.after_comment = true
+        return
+    }
+    let line = w.line_of(c.pos)
+    let first: i64 = -1
+    let pos = c.pos
+    while pos < c.end {
+        let next = if line + 1 < w.lines.len() { w.lines[line + 1] } else { w.t.src.len() + 1 }
+        if pos != c.pos {
+            if first < 0 { first = w.columns(w.lines[w.line_of(c.pos)], c.pos).to_i64() }
+            let n = (w.ind * 4).to_i64() - first + w.columns(pos, next).to_i64()
+            if n > 0 { for _ in 0..n { w.out.push_byte(' ') } }
+            w.line_start = false
+        }
+        let end = std.num.min(c.end, next)
+        while end > pos && w.t.src.byte(end - 1) is '\n' | '\r' { end -= 1 }
+        if end == next && end >= pos + 3 && tsbl.scan.emit_break_at(w.t.src, end - 3) == 3 { end -= 3 }
+        let from = pos
+        let to = end
+        while from < to && w.t.src.byte(from) is ' ' | '\t' | 11 | 12 { from += 1 }
+        while to > from && w.t.src.byte(to - 1) is ' ' | '\t' | 11 | 12 { to -= 1 }
+        if from < to {
+            w.pad()
+            w.out.push_str(w.t.src[from..to])
+            w.after_comment = true
+            if end != c.end { w.line() }
+        } else { w.force_line() }
+        pos = next
+        line += 1
+    }
+}
+fn Printer.comments(mut w: Printer, list: Vec<Comment>, sep: Sep) -> bool {
+    if list.is_empty() { return false }
+    if sep == .Before { w.space() }
+    let gap = false
+    for c in list {
+        if gap { w.space(); gap = false }
+        w.write_comment(c)
+        if c.line || (c.newline && sep != .None) { w.line() } else { gap = sep != .None }
+    }
+    if gap && sep == .After { w.space() }
+    true
+}
+fn Printer.leading(mut w: Printer, from: i64, elided: bool) -> bool {
+    if w.off || from < 0 || from == w.cpos || (elided && from != 0) { return false }
+    let pos = from
+    let n = w.detached.len()
+    if n > 0 && w.detached[n - 1].pos == pos { pos = w.detached[n - 1].end; w.detached.truncate(n - 1) }
+    let list = comments_at(w.t.src, pos, false)
+    if elided {
+        let kept: Vec<Comment> = []
+        for c in list { if is_directive(w.t.src[c.pos..c.end]) { kept.push(c) } }
+        list = move kept
+    }
+    if list.is_empty() { return false }
+    if !w.same_line(pos, list[0].pos.to_i64()) { w.line() }
+    w.comments(list, .After)
+}
+fn Printer.held(w: Printer, pos: i64) -> bool { w.off || pos < 0 || (w.cend != -1 && (pos == w.cend || pos == w.dend)) }
+fn Printer.trailing(mut w: Printer, pos: i64, sep: Sep) {
+    if w.held(pos) { return }
+    let list = comments_at(w.t.src, pos, true)
+    let _ = w.comments(list, sep)
+}
+fn Printer.trailing_at(mut w: Printer, pos: i64, apart: Apart) {
+    if w.held(pos) { return }
+    for c in comments_at(w.t.src, pos, true) {
+        if apart == .Spaced && !w.line_start { w.space() }
+        w.write_comment(c)
+        if if apart == .Inline { c.line } else { c.newline } { w.line() } else if apart == .Followed { w.space() }
+    }
+}
+/// Starts a node: prints the comments before it, then marks where it comes from.
+fn Printer.enter(mut w: Printer, n: u32) -> Saved {
+    let s = w.enter_comments(n)
+    if w.mapping { w.mark_start(n) }
+    s
+}
+fn Printer.exit(mut w: Printer, n: u32, s: Saved) {
+    w.mapping = s.mapping
+    if w.mapping { w.mark_end(n) }
+    w.exit_comments(n, s)
+}
+fn Printer.enter_comments(mut w: Printer, n: u32) -> Saved {
+    let s = Saved { on: !w.off, cpos: w.cpos, cend: w.cend, dend: w.dend, mapping: w.mapping }
+    if w.off { return s }
+    let pos = w.t.at(n).pos
+    let end = w.t.at(n).end
+    let kind = w.t.kind(n)
+    if (pos >= 0 || end >= 0) && pos != end && kind != .JsxText {
+        if pos >= 0 {
+            if !w.t.has(n, NO_LEADING) { w.leading(pos, kind == .NotEmitted) }
+            w.cpos = pos
+        }
+        if end >= 0 {
+            w.cend = end
+            if kind == .VarDeclList { w.dend = end }
+        }
+    }
+    if w.t.has(n, NO_NESTED) { w.off = true }
+    s
+}
+fn Printer.exit_comments(mut w: Printer, n: u32, s: Saved) {
+    if !s.on { return }
+    if w.t.has(n, NO_NESTED) { w.off = false }
+    if !w.t.at(n).note.is_empty() {
+        if !w.line_start { w.space() }
+        let note = w.t.at(n).note.clone()
+        w.write("/*$note*/")
+        w.after_comment = true
+    }
+    let pos = w.t.at(n).pos
+    let end = w.t.at(n).end
+    if (pos < 0 && end < 0) || pos == end { return }
+    w.cpos = s.cpos
+    w.cend = s.cend
+    w.dend = s.dend
+    if end >= 0 && !w.t.has(n, NO_TRAILING) && !(w.t.kind(n) is .JsxText | .NotEmitted) { w.trailing(end, .Before) }
+}
+
+/// Prints comments that stand apart from the first statement.
+fn Printer.detach(mut w: Printer, pos: i64) {
+    if w.off || pos < 0 { return }
+    let list = comments_at(w.t.src, pos, false)
+    if list.is_empty() { return }
+    let group: Vec<Comment> = []
+    for c in list {
+        let n = group.len()
+        if n > 0 && w.line_of(c.pos) >= w.line_of(group[n - 1].end) + 2 { break }
+        group.push(c)
+    }
+    let last = group[group.len() - 1].end
+    if w.line_of(w.skip(pos).to_u64()) < w.line_of(last) + 2 { return }
+    if !w.same_line(pos, group[0].pos.to_i64()) { w.line() }
+    w.comments(group, .After)
+    w.detached.push(Detached { pos, end: last.to_i64() })
+}
+fn Printer.after_list(mut w: Printer, end: i64) { if w.leading(end, false) { w.line() } }
+
+// Tokens
+
+/// Writes a token that isn't a node, with its comments, and returns where it ends in the source.
+fn Printer.tok(mut w: Printer, k: K, from: i64, ctx: u32, flags: u32) -> i64 {
+    let on = flags & T_NO_COMMENTS == 0 && !w.off && (w.real(ctx) && !w.t.has(ctx, FRESH) || w.t.has(ctx, STANDS_IN))
+    let pos = w.skip(from)
+    if on && w.pos(ctx) != from {
+        let deeper = flags & T_INDENT != 0 && !w.same_line(from, pos)
+        w.indent(deeper)
+        w.leading(from, false)
+        w.dedent(deeper)
+    }
+    let text = k.text()
+    // Of the tokens that aren't nodes, only braces have mappings.
+    let brace = k is .OpenBrace | .CloseBrace
+    if brace { w.mark(pos) }
+    w.write(text)
+    if pos >= 0 { pos += text.len().to_i64() }
+    if brace { w.mark(pos) }
+    if on && w.end(ctx) != pos { w.trailing(pos, if w.t.kind(ctx) == .JsxExpr { .None } else { .Before }) }
+    pos
+}
+fn Printer.token(mut w: Printer, n: u32) {
+    if n == 0 { return }
+    let s = w.enter(n)
+    w.write(w.t.kind(n).text())
+    w.exit(n, s)
+}
+fn start_of(t: Tree, n: u32) -> u64 {
+    let pos = t.at(n).pos.to_u64()
+    let end = t.at(n).end.to_u64()
+    if t.kind(n) is .JsxText { return pos }
+    std.num.min(end, tsbl.scan.emit_skip_trivia(t.src, pos))
+}
+fn source_of(t: Tree, n: u32) -> str {
+    let x = t.at(n)
+    if x.pos < 0 || t.has(n, GENERATED | FRESH | RESPELLED) { return x.text.clone() }
+    t.src[start_of(t, n)..x.end.to_u64()].clone()
+}
+fn Printer.literal(mut w: Printer, n: u32) {
+    let x = w.t.at(n)
+    if x.pos < 0 || w.t.has(n, GENERATED | FRESH | RESPELLED) {
+        let s = x.text.clone()
+        w.write(s)
+        return
+    }
+    let from = start_of(w.t, n)
+    let to = x.end.to_u64()
+    let kind = x.kind
+    if kind == .Number && has_bad_separator(w.t.src[from..to]) {
+        let s = separated_number(w.t.src[from..to])
+        w.write(s)
+        return
+    }
+    if kind == .BigInt || (kind == .Number && to > from + 1 && w.t.src.byte(from) == '0' && w.t.src.byte(from + 1) >= '0' && w.t.src.byte(from + 1) <= '9') {
+        let s = plain_number(w.t.src[from..to])
+        w.write(s)
+        return
+    }
+    w.source(from, to)
+}
+
+// Lists
+
+fn Printer.trailing_comma(w: Printer, l: u32) -> bool {
+    let x = w.t.lists[l.to_u64()]
+    let n = x.nodes.len()
+    n > 0 && w.end(x.nodes[n - 1]) < x.end && (x.last < 0 || x.last < x.end)
+}
+fn Printer.list(mut w: Printer, parent: u32, l: u32, f: u32, prec: i64) { w.list_from(parent, l, f, prec, 0) }
+fn Printer.list_from(mut w: Printer, parent: u32, l: u32, f: u32, prec: i64, from: u64) {
+    if l == 0 && f & F_NIL_OK != 0 { return }
+    let n = w.t.count(l)
+    let empty = from >= n
+    if empty && f & F_EMPTY_OK != 0 { return }
+    let pos = w.t.lists[l.to_u64()].pos
+    let end = w.t.lists[l.to_u64()].end
+    let bracket = f & (F_BRACES | F_PARENS | F_SQUARE)
+    if bracket != 0 {
+        w.write(if bracket == F_BRACES { "{" } else if bracket == F_PARENS { "(" } else { "[" })
+        if empty && l != 0 { w.trailing(pos, .Before) }
+    }
+    if empty {
+        if f & F_MULTI != 0 { w.line() }
+        else if f & F_SPACE_IN != 0 && f & F_EMPTY_TIGHT == 0 { w.space() }
+    } else { w.items(parent, l, from, n, f, prec, w.trailing_comma(l), end) }
+    if bracket != 0 {
+        if empty && l != 0 { w.leading(end, false) }
+        w.write(if bracket == F_BRACES { "}" } else if bracket == F_PARENS { ")" } else { "]" })
+    }
+}
+fn Printer.items(mut w: Printer, parent: u32, l: u32, from: u64, to: u64, f: u32, prec: i64, comma: bool, list_end: i64) {
+    let may = f & F_NO_COMMENTS == 0
+    let between = may
+    let comma_list = f & F_COMMA != 0
+    if w.leading_line(parent, w.t.items(l)[from], f) { w.line(); between = false }
+    else if f & F_SPACE_IN != 0 { w.space() }
+    w.indent(f & F_INDENT != 0)
+    let parent_end = w.end(parent)
+    let prev: u32 = 0
+    for i in from..to {
+        let child = w.t.items(l)[i]
+        let deeper = false
+        if prev != 0 {
+            if comma_list {
+                if w.end(prev) != parent_end && !w.t.has(prev, NO_TRAILING) { w.leading(w.end(prev), false) }
+                w.write(",")
+            }
+            if w.separating_line(prev, child, f) {
+                if f & (F_MULTI | F_PRESERVE | F_INDENT) == 0 { w.ind += 1; deeper = true }
+                if between && comma_list && w.real(child) && !w.t.has(child, NO_LEADING) {
+                    w.trailing_at(w.t.at(child).pos, if f & F_SPACE != 0 { .Spaced } else { .Inline })
+                }
+                w.line()
+                between = false
+            } else if f & F_SPACE != 0 { w.space() }
+        }
+        if between && !w.t.has(child, NO_LEADING) { w.trailing_at(w.t.at(child).pos, .Followed) } else { between = may }
+        w.next_pos = w.pos(child)
+        w.node(child, prec)
+        w.dedent(deeper)
+        prev = child
+    }
+    let quiet = w.off || w.t.has(prev, NO_TRAILING)
+    let hole = w.t.kind(prev) == .Omitted || (w.t.kind(prev) == .BindingElement && w.t.at(prev).a == 0)
+    let last_comma = (comma || hole) && f & F_TRAILING != 0 && comma_list
+    if last_comma { if quiet { w.write(",") } else { w.tok(.Comma, w.end(prev), prev, 0) } }
+    if parent_end != w.end(prev) && comma_list && !quiet {
+        w.leading(if last_comma && list_end > 0 { list_end } else { w.end(prev) }, false)
+    }
+    w.dedent(f & F_INDENT != 0)
+    if w.closing_line(parent, prev, f) { w.line() }
+    else if f & (F_SPACE_AFTER | F_SPACE_IN) != 0 { w.space() }
+}
+/// Writes modifiers and decorators, and returns where the declaration's own first token can start.
+fn Printer.modifiers(mut w: Printer, n: u32, decorators: bool) -> i64 {
+    let l = w.t.at(n).mods
+    let count = w.t.count(l)
+    if count == 0 { return w.pos(n) }
+    let end = w.t.lists[l.to_u64()].end
+    let from: u64 = 0
+    while from < count {
+        let decorator = w.t.kind(w.t.items(l)[from]) == .Decorator
+        let to = from
+        while to < count && (w.t.kind(w.t.items(l)[to]) == .Decorator) == decorator { to += 1 }
+        if from == 0 && to == count && decorator && !decorators { return w.pos(n) }
+        if !decorator || decorators { w.items(n, l, from, to, if decorator { F_DECORATORS } else { F_MODIFIERS }, 0, false, end) }
+        from = to
+    }
+    std.num.max(w.pos(n), w.end(w.t.items(l)[count - 1]))
+}
+
+// Expressions
+
+const LOWEST: i64 = 0
+const SPREAD: i64 = 1
+const NO_COMMA: i64 = 2
+const ASSIGNMENT: i64 = 3
+const RELATIONAL: i64 = 11
+const UNARY: i64 = 16
+const UPDATE: i64 = 17
+const LEFT_HAND: i64 = 18
+const CHAIN: i64 = 19
+const MEMBER: i64 = 20
+const PRIMARY: i64 = 21
+const PARENTHESES: i64 = 22
+const HIGHEST: i64 = 23
+
+fn Printer.inner(w: Printer, n: u32) -> u32 {
+    let x = n
+    while w.t.kind(x) == .PartiallyEmitted { x = w.t.at(x).a }
+    x
+}
+fn Printer.precedence(w: Printer, n: u32) -> i64 {
+    let x = w.t.at(n)
+    match x.kind {
+        .Spread => SPREAD,
+        .Yield => NO_COMMA,
+        .ArrowFn => ASSIGNMENT,
+        .Conditional => 4,
+        .Binary => if x.op == .Comma { LOWEST } else if x.op.is_assign() { ASSIGNMENT } else { binary_prec(x.op) },
+        .As | .Satisfies => RELATIONAL,
+        .TypeAssertion | .NonNull | .Prefix | .TypeOf | .Void | .Delete | .Await => UNARY,
+        .Postfix => UPDATE,
+        .PropAccess | .ElemAccess | .Call => if w.t.has(n, OPTIONAL_CHAIN) { CHAIN } else { MEMBER },
+        .New => if x.list == 0 { LEFT_HAND } else { MEMBER },
+        .TaggedTemplate | .MetaProperty | .ExprWithTypeArgs => MEMBER,
+        .Paren => PARENTHESES,
+        _ => PRIMARY,
+    }
+}
+fn Printer.leftmost(w: Printer, n: u32) -> u32 {
+    let x = n
+    while w.t.kind(x) is .Postfix | .Binary | .Conditional | .TaggedTemplate | .Call | .As | .ElemAccess | .PropAccess | .NonNull | .PartiallyEmitted | .Satisfies { x = w.t.at(x).a }
+    x
+}
+fn Printer.binary(mut w: Printer, n: u32) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let op = x.op
+    let prec = w.precedence(n)
+    let left = prec
+    let right = prec
+    if prec == 3 { left = 4; right = 2 }
+    else if prec == 13 { if !(op == .Plus && w.plus_literals(a, c)) { right = 14 } }
+    else if prec == 14 { if !(op == .Star && w.is_binary(c, .Star)) { right = 15 } }
+    else if prec == 15 { left = 17 }
+    else if prec == 10 || prec == 11 || prec == 12 || prec == 5 || prec == 6 { right = prec + 1 }
+    if w.mixes(op, a) { left = HIGHEST }
+    if w.mixes(op, c) { right = HIGHEST }
+    w.expr(a, left)
+    let before = w.between(n, a, b)
+    let after = w.between(n, b, c)
+    if before || op != .Comma { w.line_indent(before) }
+    // Unlike other tokens that are nodes, operators have no mappings.
+    let s = w.enter_comments(b)
+    w.write(w.t.kind(b).text())
+    w.exit_comments(b, s)
+    w.line_indent(after)
+    w.expr(c, right)
+    w.dedent(after)
+    w.dedent(before)
+}
+fn Printer.is_binary(w: Printer, n: u32, op: K) -> bool {
+    let x = w.inner(n)
+    w.t.kind(x) == .Binary && w.t.at(x).op == op
+}
+/// Whether a made-up operand mixes `??` with `&&` or `||`.
+fn Printer.mixes(w: Printer, op: K, n: u32) -> bool {
+    let x = w.inner(n)
+    if w.real(x) || w.t.kind(x) != .Binary { return false }
+    let y = w.t.at(x).op
+    (op == .QQ && y is .AmpAmp | .BarBar) || (y == .QQ && op is .AmpAmp | .BarBar)
+}
+fn Printer.plus_literals(w: Printer, a: u32, c: u32) -> bool {
+    if !w.is_binary(c, .Plus) { return false }
+    let k = w.plus_kind(a)
+    k != .Unknown && k == w.plus_kind(c)
+}
+fn Printer.plus_kind(w: Printer, n: u32) -> K {
+    let x = w.inner(n)
+    let k = w.t.kind(x)
+    if k is .Number | .BigInt | .String | .Regex | .NoSubst { return k }
+    if k == .Binary && w.t.at(x).op == .Plus {
+        let l = w.plus_kind(w.t.at(x).a)
+        if l != .Unknown && l == w.plus_kind(w.t.at(x).c) { return l }
+    }
+    .Unknown
+}
+fn Printer.conditional(mut w: Printer, n: u32) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let d = x.d
+    let e = x.e
+    let l1 = w.between(n, a, b)
+    let l2 = w.between(n, b, c)
+    let l3 = w.between(n, c, d)
+    let l4 = w.between(n, d, e)
+    w.expr(a, 5)
+    w.line_indent(l1)
+    w.token(b)
+    w.line_indent(l2)
+    w.expr(c, NO_COMMA)
+    w.dedent(l2)
+    w.dedent(l1)
+    w.line_indent(l3)
+    w.token(d)
+    w.line_indent(l4)
+    w.expr(e, NO_COMMA)
+    w.dedent(l4)
+    w.dedent(l3)
+}
+/// A JSX name. Upstream prints nothing for a private one, which is an error.
+fn Printer.tag(mut w: Printer, n: u32) {
+    if n == 0 || w.t.kind(n) == .JsxNamespacedName || !source_of(w.t, n).starts_with("#") { w.node(n, 0); return }
+    // What it does print is an empty name after the private one.
+    let end = w.end(n)
+    w.mark(w.skip(end))
+    w.mark(end)
+}
+/// Whether `1.x` needs a second dot.
+fn Printer.needs_dot(w: Printer, n: u32) -> bool {
+    let x = w.inner(n)
+    if w.t.kind(x) != .Number || w.after_comment || w.after_space() { return false }
+    let s = source_of(w.t, x)
+    if has_bad_separator(s) { s = separated_number(s) }
+    else if s.len() > 1 && s.byte(0) == '0' && s.byte(1) >= '0' && s.byte(1) <= '9' { s = plain_number(s) }
+    if s.len() > 1 && s.byte(0) == '0' && s.byte(1) is 'x' | 'X' | 'o' | 'O' | 'b' | 'B' { return false }
+    !s.contains(".") && !s.contains("e") && !s.contains("E")
+}
+fn Printer.prop_access(mut w: Printer, n: u32) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    w.expr(a, if w.t.has(n, OPTIONAL_CHAIN) { CHAIN } else { MEMBER })
+    let whole = w.real(n) && w.real(a)
+    let before = false
+    let after = false
+    if b != 0 { before = w.between(n, a, b); after = w.between(n, b, c) }
+    else if whole && w.real(c) {
+        before = !w.same_line(w.end(a), w.skip(w.end(a)))
+        after = !w.same_line(w.pos(c), w.skip(w.pos(c)))
+    } else { after = w.t.has(c, NEW_LINE) }
+    if before { w.ind += 1; w.line() }
+    if b != 0 { w.token(b) }
+    else {
+        if w.needs_dot(a) { w.write(".") }
+        let _ = w.tok(.Dot, w.end(a), n, 0)
+    }
+    if after { w.ind += 1; w.line() }
+    w.node(c, 0)
+    w.dedent(after)
+    w.dedent(before)
+}
+fn Printer.callee(mut w: Printer, n: u32, a: u32) {
+    let x = w.inner(a)
+    if w.t.kind(n) == .Call && w.t.kind(x) == .New && w.t.at(x).list == 0 { w.expr(a, PARENTHESES) }
+    else { w.expr(a, if w.t.has(n, OPTIONAL_CHAIN) { CHAIN } else { MEMBER }) }
+}
+/// Whether `new` in front would take the call's arguments.
+fn Printer.starts_with_call(w: Printer, from: u32) -> bool {
+    let n = from
+    while true {
+        n = w.inner(n)
+        if w.precedence(n) < MEMBER { return false }
+        let k = w.t.kind(n)
+        if k == .Call { return true }
+        if !(k is .PropAccess | .ElemAccess | .ExprWithTypeArgs | .TaggedTemplate) { return false }
+        n = w.t.at(n).a
+    }
+    false
+}
+fn Printer.concise_body(mut w: Printer, n: u32) {
+    if w.t.kind(n) == .Block { w.function_body(n) }
+    else if w.t.kind(w.leftmost(n)) == .ObjectLit {
+        let pos = w.t.at(n).pos
+        let end = w.t.at(n).end
+        let flags = FRESH | w.t.at(n).flags & GENERATED
+        let paren = w.t.add(Node { kind: .Paren, pos, end, flags, a: n })
+        w.node(paren, 0)
+    } else { w.expr(n, NO_COMMA) }
+}
+fn Printer.simple_head(w: Printer, n: u32) -> bool {
+    let x = w.t.at(n)
+    if w.t.count(x.params) != 1 || w.t.count(x.mods) > 0 || w.trailing_comma(x.params) { return false }
+    let q = w.t.items(x.params)[0]
+    let y = w.t.at(q)
+    w.pos(q) == w.pos(n) && y.mods == 0 && y.b == 0 && y.e == 0 && y.c == 0 && w.t.kind(y.a) == .Identifier
+}
+
+/// Wraps what would let a comment's line break end a `return`.
+fn Printer.no_asi(mut w: Printer, n: u32) -> u32 {
+    if w.off { return n }
+    let k = w.t.kind(n)
+    if k == .PartiallyEmitted {
+        if w.breaks_line(n) {
+            let pos = w.t.at(n).pos
+            let end = w.t.at(n).end
+            if w.t.at(n).op == .Paren { return w.t.add(Node { kind: .Paren, pos, end, a: w.t.at(n).a }) }
+            return w.t.add(Node { kind: .Paren, a: n })
+        }
+    } else if !(k is .PropAccess | .ElemAccess | .Call | .TaggedTemplate | .Postfix | .Binary | .Conditional) { return n }
+    let a = w.no_asi(w.t.at(n).a)
+    w.t.nodes[n.to_u64()].a = a
+    n
+}
+fn Printer.breaks_line(w: Printer, n: u32) -> bool {
+    let pos = w.pos(n)
+    for c in comments_at(w.t.src, pos, false) {
+        if c.line || c.newline || w.t.has(n, IN_PAREN) { return true }
+    }
+    if w.t.kind(n) != .PartiallyEmitted { return false }
+    let a = w.t.at(n).a
+    if w.pos(a) != pos {
+        for c in comments_at(w.t.src, w.pos(a), true) { if c.line || c.newline { return true } }
+    }
+    w.breaks_line(a)
+}
+
+fn Printer.expr(mut w: Printer, n: u32, prec: i64) { w.node(n, prec) }
+
+fn Printer.keyword_expr(mut w: Printer, n: u32, k: K) {
+    w.tok(k, w.pos(n), n, 0)
+    w.space()
+    w.expr(w.t.at(n).a, UNARY)
+}
+
+/// Prints any node. Expressions that bind looser than `prec` get parentheses.
+fn Printer.node(mut w: Printer, n: u32, prec: i64) {
+    if n == 0 { return }
+    let parens = prec > 0 && w.precedence(w.inner(n)) < prec
+    if parens { w.write("(") }
+    let kind = w.t.kind(n)
+    if kind != .MissingDecl {
+        let s = w.enter(n)
+        w.body(n, kind)
+        w.exit(n, s)
+    }
+    if parens { w.write(")") }
+}
+fn Printer.body(mut w: Printer, n: u32, kind: K) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let list = x.list
+    let op = x.op
+    let pos = w.pos(n)
+    match kind {
+        .Identifier | .PrivateIdentifier | .Number | .BigInt | .String | .Regex | .NoSubst | .TemplateHead | .TemplateMiddle | .TemplateTail | .JsxText => w.literal(n),
+        .ArrayLit => w.list(n, list, F_PRESERVE | F_LIST | F_TRAILING | F_INDENT | F_SQUARE | (if w.t.has(n, MULTILINE) { F_PREFER } else { 0 }), SPREAD),
+        .ObjectLit => w.list(n, list, F_OBJECT | F_TRAILING | (if w.t.has(n, MULTILINE) { F_PREFER } else { 0 }), 0),
+        .PropAccess => w.prop_access(n),
+        .ElemAccess => {
+            w.expr(a, if w.t.has(n, OPTIONAL_CHAIN) { CHAIN } else { MEMBER })
+            w.token(b)
+            w.tok(.OpenBracket, std.num.max(w.end(a), w.end(b)), n, 0)
+            w.expr(c, LOWEST)
+            let _ = w.tok(.CloseBracket, w.end(c), n, 0)
+        }
+        .Call => {
+            w.callee(n, a)
+            w.token(b)
+            w.list(n, list, F_ARGS, SPREAD)
+        }
+        .New => {
+            w.tok(.KwNew, pos, n, 0)
+            w.space()
+            w.expr(a, if w.starts_with_call(a) { PARENTHESES } else { MEMBER })
+            w.list(n, list, F_ARGS | F_NIL_OK, SPREAD)
+        }
+        .TaggedTemplate => { w.callee(n, a); w.space(); w.node(c, 0) }
+        .Template => { w.node(a, 0); w.list(n, list, F_NO_COMMENTS, 0) }
+        .TemplateSpan => { w.expr(a, LOWEST); w.node(b, 0) }
+        .Paren => {
+            let p = w.tok(.OpenParen, pos, n, 0)
+            w.expr(a, LOWEST)
+            let _ = w.tok(.CloseParen, if a != 0 { w.end(a) } else { p }, n, 0)
+        }
+        .FunctionExpr | .FunctionDecl => {
+            w.modifiers(n, false)
+            w.write("function")
+            w.token(b)
+            w.space()
+            w.node(a, 0)
+            w.signature(n)
+        }
+        .ArrowFn => {
+            w.modifiers(n, false)
+            w.list(n, w.t.at(n).params, if w.simple_head(n) { F_LIST } else { F_ARGS }, 0)
+            w.space()
+            w.token(b)
+            w.space()
+            w.concise_body(c)
+        }
+        .Delete => w.keyword_expr(n, .KwDelete),
+        .TypeOf => w.keyword_expr(n, .KwTypeof),
+        .Void => w.keyword_expr(n, .KwVoid),
+        .Await => w.keyword_expr(n, .KwAwait),
+        .Prefix => {
+            w.tok(op, pos, n, 0)
+            if w.t.kind(a) == .Prefix {
+                let o = w.t.at(a).op
+                if (op == .Plus && o is .Plus | .PlusPlus) || (op == .Minus && o is .Minus | .MinusMinus) { w.space() }
+            }
+            w.expr(a, UNARY)
+        }
+        .Postfix => { w.expr(a, LEFT_HAND); let _ = w.tok(op, w.end(a), n, 0) }
+        // Recovery can leave an assertion in the module specifier of a
+        // malformed import. That subtree never went through type erasure.
+        .As | .Satisfies => {
+            let from = w.skip(pos)
+            let to = w.end(n)
+            if from >= 0 && to > from { w.source(from.to_u64(), to.to_u64()) }
+        }
+        .Binary => w.binary(n),
+        .Conditional => w.conditional(n),
+        .Yield => {
+            w.tok(.KwYield, pos, n, 0)
+            w.token(b)
+            if a != 0 { w.space(); w.expr(w.no_asi(a), NO_COMMA) }
+        }
+        .Spread | .SpreadAssign => if a != 0 { w.tok(.DotDotDot, pos, n, 0); w.expr(a, NO_COMMA) },
+        .ClassExpr | .ClassDecl => w.class(n),
+        .ExprWithTypeArgs => w.expr(a, MEMBER),
+        .MetaProperty => {
+            let p = w.tok(op, pos, n, 0)
+            w.tok(.Dot, p, n, 0)
+            w.node(a, 0)
+        }
+        .PartiallyEmitted => {
+            if !w.t.has(n, NO_LEADING) && pos != w.pos(a) { w.trailing_at(w.pos(a), .Followed) }
+            w.expr(a, LOWEST)
+            if !w.t.has(n, NO_TRAILING) && w.end(n) != w.end(a) { let _ = w.leading(w.end(a), false) }
+        }
+        .Omitted | .NotEmitted => {}
+        .QualifiedName => { w.node(a, 0); w.write("."); w.node(b, 0) }
+        .ComputedName => { w.write("["); w.expr(a, NO_COMMA); w.write("]") }
+        .Param => {
+            let end = w.modifiers(n, true)
+            w.token(b)
+            w.node(a, 0)
+            w.init(c, std.num.max(end, w.end(a)), n)
+        }
+        .Decorator => { w.write("@"); w.expr(a, LEFT_HAND) }
+        .Property => {
+            w.modifiers(n, true)
+            w.node(a, 0)
+            w.init(c, w.end(a), n)
+            w.write(";")
+        }
+        .Method => { w.modifiers(n, true); w.token(b); w.node(a, 0); w.signature(n) }
+        .Constructor => { w.modifiers(n, false); w.write("constructor"); w.signature(n) }
+        .GetAccessor | .SetAccessor => {
+            let p = w.modifiers(n, true)
+            w.tok(if kind == .GetAccessor { .KwGet } else { .KwSet }, p, n, 0)
+            w.space()
+            w.node(a, 0)
+            w.signature(n)
+        }
+        .StaticBlock => { w.write("static"); w.space(); w.function_body(c) }
+        .ObjectPattern => { w.write("{"); w.list(n, list, F_NAMED, 0); w.write("}") }
+        .ArrayPattern => { w.write("["); w.list(n, list, F_LIST | F_TRAILING | F_EMPTY_TIGHT, 0); w.write("]") }
+        .BindingElement => {
+            w.token(b)
+            let d = w.t.at(n).d
+            if d != 0 { w.node(d, 0); w.write(":"); w.space() }
+            if a != 0 { w.node(a, 0); w.init(c, w.end(a), n) }
+        }
+        .PropAssign => { w.node(a, 0); w.value(c) }
+        .ImportAttribute => { w.node(a, 0); w.value(b) }
+        .ShorthandAssign => {
+            w.node(a, 0)
+            if c != 0 { w.write(" = "); w.expr(c, NO_COMMA) }
+        }
+        .JsxElement | .JsxFragment => { w.node(a, 0); w.list(n, list, F_NO_COMMENTS, 0); w.node(b, 0) }
+        .JsxSelfClosing => { w.write("<"); w.tag(a); w.space(); w.node(b, 0); w.write("/>") }
+        .JsxOpening => {
+            w.write("<")
+            w.tag(a)
+            if w.t.count(w.t.at(b).list) > 0 { w.space() }
+            w.node(b, 0)
+            w.write(">")
+        }
+        .JsxClosing => { w.write("</"); w.tag(a); w.write(">") }
+        .JsxOpeningFragment => w.write("<>"),
+        .JsxClosingFragment => w.write("</>"),
+        .JsxAttributes => w.list(n, list, F_SPACE | F_NO_COMMENTS, 0),
+        .JsxAttribute => { w.tag(a); if b != 0 { w.write("="); w.node(b, 0) } }
+        .JsxSpreadAttribute => { w.write("{..."); w.expr(a, LOWEST); w.write("}") }
+        .JsxNamespacedName => { w.tag(a); w.write(":"); w.tag(b) }
+        .JsxExpr => {
+            if b == 0 && (w.off || pos < 0 || (comments_at(w.t.src, pos + 1, true).is_empty() && comments_at(w.t.src, pos + 1, false).is_empty())) { return }
+            let deeper = pos >= 0 && !w.same_line(pos, w.end(n))
+            w.indent(deeper)
+            let end = w.tok(.OpenBrace, pos, n, 0)
+            w.token(a)
+            w.expr(b, NO_COMMA)
+            w.tok(.CloseBrace, std.num.max(end, std.num.max(w.end(a), w.end(b))), n, 0)
+            w.dedent(deeper)
+        }
+        .CaseClause | .DefaultClause | .HeritageClause | .CatchClause => w.clause(n, kind),
+        _ => if kind.is_keyword() { w.write(kind.text()) } else { w.statement(n, kind) },
+    }
+}
+fn Printer.init(mut w: Printer, value: u32, pos: i64, ctx: u32) {
+    if value == 0 { return }
+    w.space()
+    w.tok(.Eq, pos, ctx, 0)
+    w.space()
+    w.expr(value, NO_COMMA)
+}
+fn Printer.value(mut w: Printer, n: u32) {
+    w.write(":")
+    w.space()
+    if !w.t.has(n, NO_LEADING) { w.trailing(w.t.at(n).pos, .After) }
+    w.expr(n, NO_COMMA)
+}
+fn Printer.signature(mut w: Printer, n: u32) {
+    w.list(n, w.t.at(n).params, F_ARGS, 0)
+    let c = w.t.at(n).c
+    if c == 0 { w.write(";") } else { w.space(); w.function_body(c) }
+}
+fn Printer.class(mut w: Printer, n: u32) {
+    let x = w.t.at(n)
+    let a = x.a
+    let list = x.list
+    let heritage = x.params
+    let pos = w.modifiers(n, true)
+    w.tok(.KwClass, pos, n, 0)
+    if a != 0 { w.space(); w.node(a, 0) }
+    let deeper = w.t.has(n, INDENTED)
+    w.indent(deeper)
+    w.list(n, heritage, 0, 0)
+    w.write(" {")
+    w.list(n, list, F_BLOCK, 0)
+    w.write("}")
+    if deeper { w.ind -= 1 }
+}
+
+// Statements
+
+fn Printer.is_directive_statement(w: Printer, n: u32) -> bool {
+    w.t.kind(n) == .ExprStmt && w.t.kind(w.t.at(n).a) == .String
+}
+fn Printer.prologue(mut w: Printer, l: u32) -> u64 {
+    let i: u64 = 0
+    while i < w.t.count(l) && w.is_directive_statement(w.t.items(l)[i]) {
+        w.line()
+        w.node(w.t.items(l)[i], 0)
+        i += 1
+    }
+    i
+}
+fn Printer.source_file(mut w: Printer, n: u32) {
+    let l = w.t.at(n).list
+    if w.t.src.starts_with("#!") {
+        w.out.push_str(w.t.src[0..tsbl.scan.emit_end_of_line(w.t.src, 0)])
+        w.force_line()
+    }
+    let first = if w.t.count(l) > 0 { w.t.items(l)[0] } else { 0 }
+    let i = w.prologue(l)
+    w.line()
+    let pos = w.t.lists[l.to_u64()].pos
+    let detach = pos >= 0 && (first == 0 || !w.is_directive_statement(first) || !w.real(first))
+    let end = w.t.lists[l.to_u64()].end
+    if detach && w.off {
+        // A detached file header can carry pinned license comments even
+        // when ordinary leading, inline and trailing comments are removed.
+        let pinned: Vec<Comment> = []
+        for comment in comments_at(w.t.src, pos, false) {
+            if w.t.src[comment.pos..comment.end].starts_with("/*!") { pinned.push(comment) }
+        }
+        if !pinned.is_empty() && w.line_of(w.skip(pos).to_u64()) >= w.line_of(pinned[pinned.len()-1].end) + 2 {
+            w.comments(pinned, .After)
+        }
+    } else if detach { w.detach(pos) }
+    for text in helpers(w.t.helpers) { for line in text.split("\n") { w.write(line); w.force_line() } }
+    w.list_from(n, l, F_MULTI, 0, i)
+    if detach { w.after_list(end) }
+}
+fn Printer.function_body(mut w: Printer, n: u32) {
+    let l = w.t.at(n).list
+    let pos = w.t.lists[l.to_u64()].pos
+    let end = w.t.lists[l.to_u64()].end
+    w.write("{")
+    w.ind += 1
+    if !w.t.has(n, NO_LEADING) { w.detach(pos) }
+    let from = w.prologue(l)
+    // `_superIndex`, which has no nodes.
+    let own = w.t.at(n).text.clone()
+    if !own.is_empty() { for line in own.split("\n") { w.line(); w.write(line) } }
+    if from == 0 && own.is_empty() && w.fits_line(n, l) {
+        w.ind -= 1
+        w.list(n, l, F_INLINE, 0)
+        w.ind += 1
+    } else { w.list_from(n, l, F_MULTI, 0, from) }
+    if !w.t.has(n, NO_TRAILING) { w.after_list(end) }
+    w.ind -= 1
+    let _ = w.tok(.CloseBrace, end, n, T_NO_COMMENTS)
+}
+fn Printer.fits_line(w: Printer, n: u32, l: u32) -> bool {
+    if w.t.has(n, MULTILINE) || (w.real(n) && !w.one_line(n)) { return false }
+    let items = w.t.items(l)
+    let prev: u32 = 0
+    for s in items {
+        if (prev == 0 && w.leading_line(n, s, F_PRESERVE)) || w.separating_line(prev, s, F_PRESERVE) { return false }
+        prev = s
+    }
+    !w.closing_line(n, prev, F_PRESERVE)
+}
+fn Printer.block(mut w: Printer, n: u32) {
+    let l = w.t.at(n).list
+    w.tok(.OpenBrace, w.pos(n), n, 0)
+    let inline = w.t.has(n, SINGLE_LINE) || !w.t.has(n, MULTILINE) && w.t.count(l) == 0 && (!w.real(n) || w.same_line(w.end(n), w.skip(w.pos(n))))
+    w.list(n, l, if inline { F_INLINE } else { F_BLOCK }, 0)
+    let _ = w.tok(.CloseBrace, w.t.lists[l.to_u64()].end, n, if inline { 0 } else { T_INDENT })
+}
+fn Printer.embedded(mut w: Printer, n: u32) {
+    if w.t.kind(n) == .Block { w.space(); w.node(n, 0); return }
+    w.line()
+    w.ind += 1
+    w.node(n, 0)
+    w.ind -= 1
+}
+/// `keyword (condition)`, starting at `pos`.
+fn Printer.head(mut w: Printer, k: K, pos: i64, a: u32, n: u32) {
+    let p = w.tok(k, pos, n, 0)
+    w.space()
+    w.tok(.OpenParen, p, n, 0)
+    w.expr(a, LOWEST)
+    let _ = w.tok(.CloseParen, w.end(a), n, 0)
+}
+fn Printer.clause(mut w: Printer, n: u32, kind: K) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let list = x.list
+    let op = x.op
+    let pos = w.pos(n)
+    match kind {
+        .HeritageClause => {
+            w.space()
+            w.tok(op, pos, n, 0)
+            w.space()
+            w.list(n, list, F_LIST, 0)
+        }
+        .CatchClause => {
+            let p = w.tok(.KwCatch, pos, n, 0)
+            w.space()
+            if a != 0 {
+                w.tok(.OpenParen, p, n, 0)
+                w.node(a, 0)
+                w.tok(.CloseParen, w.end(a), n, 0)
+                w.space()
+            }
+            w.node(b, 0)
+        }
+        _ => {
+            let p = w.tok(if kind == .CaseClause { .KwCase } else { .KwDefault }, pos, n, 0)
+            if kind == .CaseClause { w.space(); w.expr(a, LOWEST); p = w.end(a) }
+            let f = F_NO_END_LINE | F_EMPTY_OK
+            let single = false
+            if w.t.count(list) == 1 {
+                let s = w.t.items(list)[0]
+                single = !w.real(n) || !w.real(s) || w.same_line(w.skip(pos), w.skip(w.pos(s)))
+            }
+            if single { w.write(": ") } else { w.tok(.Colon, p, n, 0); f = f | F_BLOCK }
+            w.list(n, list, f, 0)
+        }
+    }
+}
+fn Printer.statement(mut w: Printer, n: u32, kind: K) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let d = x.d
+    let op = x.op
+    let list = x.list
+    let pos = w.pos(n)
+    match kind {
+        .Block => w.block(n),
+        .EmptyStmt | .SemiClassElement => w.write(";"),
+        .VariableStmt => { w.modifiers(n, false); w.node(a, 0); w.write(";") }
+        .VarDeclList => {
+            w.write(match op { .KwLet => "let ", .KwConst => "const ", .KwUsing => "using ", .KwAwait => "await using ", _ => "var " })
+            w.list(n, list, F_LIST, 0)
+        }
+        .VarDecl => {
+            let on = !w.off
+            w.node(a, 0)
+            if d != 0 && on && w.pos(d) != w.end(d) { w.trailing(w.end(d), .Before) }
+            w.init(c, std.num.max(w.end(a), w.end(d)), n)
+        }
+        .ExprStmt => {
+            let e = w.inner(a)
+            if w.t.kind(e) == .Call && w.t.kind(w.inner(w.t.at(e).a)) is .FunctionExpr | .ArrowFn {
+                let s = w.enter(e)
+                w.write("(")
+                w.expr(w.t.at(e).a, LOWEST)
+                w.write(")")
+                w.token(w.t.at(e).b)
+                w.list(e, w.t.at(e).list, F_ARGS, SPREAD)
+                w.exit(e, s)
+            } else { w.expr(a, if w.t.kind(w.leftmost(a)) is .FunctionExpr | .ObjectLit { PARENTHESES } else { LOWEST }) }
+            w.write(";")
+        }
+        .If => {
+            w.head(.KwIf, pos, a, n)
+            if w.t.has(n, SINGLE_LINE) { w.space(); w.node(b, 0) } else { w.embedded(b) }
+            if c != 0 {
+                w.line()
+                w.tok(.KwElse, w.end(b), n, 0)
+                if w.t.kind(c) == .If { w.space(); w.node(c, 0) } else { w.embedded(c) }
+            }
+        }
+        .Do => {
+            w.tok(.KwDo, pos, n, 0)
+            w.embedded(a)
+            if w.t.kind(a) == .Block { w.space() } else { w.line() }
+            w.head(.KwWhile, w.end(a), b, n)
+            w.write(";")
+        }
+        .While => { w.head(.KwWhile, pos, a, n); w.embedded(b) }
+        .With => { w.head(.KwWith, pos, a, n); w.embedded(b) }
+        .For => {
+            let p = w.tok(.KwFor, pos, n, 0)
+            w.space()
+            p = w.tok(.OpenParen, p, n, 0)
+            if a != 0 { w.expr(a, LOWEST); p = w.end(a) }
+            p = w.tok(.Semi, p, n, 0)
+            if b != 0 { w.space(); w.expr(b, LOWEST); p = w.end(b) }
+            p = w.tok(.Semi, p, n, 0)
+            if c != 0 { w.space(); w.expr(c, LOWEST); p = w.end(c) }
+            w.tok(.CloseParen, p, n, 0)
+            w.embedded(d)
+        }
+        .ForIn | .ForOf => {
+            let p = w.tok(.KwFor, pos, n, 0)
+            w.space()
+            if d != 0 { w.token(d); w.space() }
+            w.tok(.OpenParen, p, n, 0)
+            w.expr(a, LOWEST)
+            w.space()
+            w.tok(if kind == .ForIn { .KwIn } else { .KwOf }, w.end(a), n, 0)
+            w.space()
+            w.expr(b, LOWEST)
+            w.tok(.CloseParen, w.end(b), n, 0)
+            w.embedded(c)
+        }
+        .Continue | .Break => {
+            w.tok(if kind == .Break { .KwBreak } else { .KwContinue }, pos, n, 0)
+            if a != 0 { w.space(); w.node(a, 0) }
+            w.write(";")
+        }
+        .Return | .Throw => {
+            w.tok(if kind == .Return { .KwReturn } else { .KwThrow }, pos, n, 0)
+            if a != 0 || kind == .Throw { w.space(); w.expr(w.no_asi(a), LOWEST) }
+            w.write(";")
+        }
+        .Switch => { w.head(.KwSwitch, pos, a, n); w.space(); w.node(b, 0) }
+        .CaseBlock => {
+            w.tok(.OpenBrace, pos, n, 0)
+            w.list(n, list, F_BLOCK, 0)
+            let _ = w.tok(.CloseBrace, w.t.lists[list.to_u64()].end, n, T_INDENT)
+        }
+        .Labeled => { w.node(a, 0); w.tok(.Colon, w.end(a), n, 0); w.space(); w.node(b, 0) }
+        .Try => {
+            w.tok(.KwTry, pos, n, 0)
+            w.space()
+            w.node(a, 0)
+            if b != 0 { w.line(); w.node(b, 0) }
+            if c != 0 {
+                w.line()
+                w.tok(.KwFinally, w.end(if b != 0 { b } else { a }), n, 0)
+                w.space()
+                w.node(c, 0)
+            }
+        }
+        .Debugger => { w.tok(.KwDebugger, pos, n, 0); w.write(";") }
+        _ => w.module_item(n, kind),
+    }
+}
+fn Printer.module_item(mut w: Printer, n: u32, kind: K) {
+    let x = w.t.at(n)
+    let a = x.a
+    let b = x.b
+    let c = x.c
+    let op = x.op
+    let list = x.list
+    let pos = w.pos(n)
+    match kind {
+        .ImportDecl => {
+            w.tok(.KwImport, w.modifiers(n, false), n, 0)
+            w.space()
+            if a != 0 {
+                w.node(a, 0)
+                w.space()
+                w.tok(.KwFrom, w.end(a), n, 0)
+                w.space()
+            }
+            w.expr(b, LOWEST)
+            if c != 0 { w.space(); w.node(c, 0) }
+            w.write(";")
+        }
+        .ImportClause => {
+            if op != .Unknown { w.tok(op, pos, n, 0); w.space() }
+            if a != 0 {
+                w.node(a, 0)
+                if b != 0 { w.tok(.Comma, w.end(a), n, 0); w.space() }
+            }
+            w.node(b, 0)
+        }
+        .NamespaceImport | .NamespaceExport => {
+            let p = w.tok(.Star, pos, n, 0)
+            w.space()
+            w.tok(.KwAs, p, n, 0)
+            w.space()
+            w.node(a, 0)
+        }
+        .NamedImports | .NamedExports => { w.write("{"); w.list(n, list, F_NAMED, 0); w.write("}") }
+        .ImportSpecifier | .ExportSpecifier => {
+            if b != 0 {
+                w.node(b, 0)
+                w.space()
+                w.tok(.KwAs, w.end(b), n, 0)
+                w.space()
+            }
+            w.node(a, 0)
+        }
+        .ExportAssign => {
+            let p = w.tok(.KwExport, pos, n, 0)
+            w.space()
+            if w.t.has(n, EXPORT_EQUALS) {
+                w.tok(.Eq, p, n, 0)
+                w.space()
+                w.expr(a, ASSIGNMENT)
+                w.write(";")
+                return
+            }
+            w.tok(.KwDefault, p, n, 0)
+            w.space()
+            w.expr(a, if w.t.kind(w.leftmost(a)) is .ClassExpr | .FunctionExpr { PARENTHESES } else { ASSIGNMENT })
+            w.write(";")
+        }
+        .ExportDecl => {
+            w.modifiers(n, false)
+            let p = w.tok(.KwExport, pos, n, 0)
+            w.space()
+            if a != 0 { w.node(a, 0); p = std.num.max(p, w.end(a)) } else { p = w.tok(.Star, p, n, 0) }
+            if b != 0 {
+                w.space()
+                w.tok(.KwFrom, p, n, 0)
+                w.space()
+                w.expr(b, LOWEST)
+            }
+            if c != 0 { w.space(); w.node(c, 0) }
+            w.write(";")
+        }
+        .ImportEquals => {
+            w.tok(.KwImport, w.modifiers(n, false), n, 0)
+            w.space()
+            w.node(a, 0)
+            w.space()
+            w.tok(.Eq, w.end(a), n, 0)
+            w.space()
+            w.node(b, 0)
+            w.write(";")
+        }
+        .ExternalModuleRef => { w.write("require("); w.expr(a, NO_COMMA); w.write(")") }
+        .ImportAttributes => { w.tok(op, pos, n, 0); w.space(); w.list(n, list, F_OBJECT, 0) }
+        _ => {}
+    }
+}

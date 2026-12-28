@@ -1,0 +1,917 @@
+/// The scanner the parser drives, with the lexical diagnostics of TypeScript 7.1.2. Ported from
+/// `internal/scanner/scanner.go`.
+///
+/// Unlike `scan`, which guesses the context in one flat pass, `Lexer` scans one token at a time and
+/// rescans `/`, `>`, `}` and JSX text when the parser asks.
+namespace tsbl.scan
+
+/// `start..end` are byte offsets. The order is the one errors are printed in.
+@derive(Eq, Ord)
+pub struct LexError { pub start: u64, pub end: u64, pub code: u64, pub message: str }
+
+/// Token flags.
+priv const LINE_BREAK: u32 = 1
+priv const UNTERMINATED: u32 = 2
+priv const UNICODE_ESCAPE: u32 = 4
+priv const INVALID: u32 = 8
+priv const SCIENTIFIC: u32 = 16
+priv const LEADING_ZERO: u32 = 32
+/// The asterisk that begins a line of a documentation comment was skipped.
+priv const SKIPPED_ASTERISK: u32 = 64
+
+/// Escape modes. `REPORT` turns on errors in strings and templates; regexes always report.
+priv const REPORT: u32 = 1
+priv const REGEX: u32 = 2
+priv const UNICODE_MODE: u32 = 4
+priv const ATOM: u32 = 8
+
+/// What an escape or a regex class atom stands for. `Text` is anything but one code point.
+@derive(Copy, Eq)
+enum Unit { Class, Text, Char { code: u32 } }
+
+/// The current token: `full_start` includes the trivia before it, and `value_start..value_end` is
+/// the last name or literal, which stays when punctuation follows, as `tokenValue` does upstream.
+@derive(Copy)
+pub struct LexState {
+    pub pos: u64,
+    pub full_start: u64,
+    pub start: u64,
+    pub value_start: u64,
+    pub value_end: u64,
+    pub kind: Kind,
+    flags: u32,
+}
+
+pub struct Lexer {
+    pub src: view str,
+    pub st: LexState,
+    pub errors: Vec<LexError>,
+    jsx: bool,
+    end: u64,
+    /// Whether an asterisk that begins a line is only decoration, as it is around the types of a
+    /// documentation comment.
+    pub decorated: bool = false,
+}
+
+pub fn Lexer.new(source: str, jsx: bool) -> Lexer {
+    let st = LexState { pos: 0, full_start: 0, start: 0, value_start: 0, value_end: 0, kind: .Unknown, flags: 0 }
+    Lexer { src: source, st, errors: [], jsx, end: source.len() }
+}
+
+pub fn Lexer.line_break_before(l: Lexer) -> bool { (l.st.flags & LINE_BREAK) != 0 }
+pub fn Lexer.has_escape(l: Lexer) -> bool { (l.st.flags & UNICODE_ESCAPE) != 0 }
+pub fn Lexer.has_invalid_escape(l: Lexer) -> bool { (l.st.flags & INVALID) != 0 }
+
+/// Goes back to scan from `pos`.
+pub fn Lexer.reset(mut l: Lexer, pos: u64) {
+    l.st.pos = pos
+    l.st.full_start = pos
+    l.st.start = pos
+}
+
+/// Records an error, unless the last one starts at the same place.
+pub fn Lexer.error(mut l: Lexer, start: u64, end: u64, code: u64, message: str) {
+    if !l.errors.is_empty() && l.errors[l.errors.len() - 1].start == start { return }
+    l.errors.push(LexError { start, end, code, message: message.clone() })
+}
+
+/// The byte `n` after the position, or 0 past the end.
+fn Lexer.peek(l: Lexer, n: u64) -> u8 {
+    if l.st.pos + n < l.end { l.src.byte(l.st.pos + n) } else { 0 }
+}
+fn Lexer.at_end(l: Lexer) -> bool { l.st.pos >= l.end }
+
+/// The Unicode escape at `i`, or the two that stand for a pair of surrogates.
+fn escaped_character(s: str, i: u64) -> Escape {
+    if at(s, i + 2) == '{' { return unicode_escape(s, i) }
+    literal_character(s, i)
+}
+
+/// JavaScript strings join adjacent UTF-16 units regardless of the escape
+/// notation. Identifiers impose separate restrictions on braced escapes.
+priv fn literal_character(s: str, i: u64) -> Escape {
+    let first = unicode_escape(s, i)
+    if at(s, first.end) != '\\' || at(s, first.end + 1) != 'u' { return first }
+    let second = unicode_escape(s, first.end)
+    let .Some(high) = first.code else { return first }
+    let .Some(low) = second.code else { return first }
+    if high < 0xD800 || high > 0xDBFF || low < 0xDC00 || low > 0xDFFF { return first }
+    Escape { end: second.end, code: .Some(0x10000 + (high - 0xD800) * 1024 + low - 0xDC00) }
+}
+
+/// The value of a name or literal in `start..end`, with the escapes of a name decoded.
+pub fn name_value(s: str, start: u64, end: u64) -> str {
+    let raw: view str = s[start..end]
+    if !raw.contains("\\") { return raw.to_owned() }
+    let out = ""
+    let p = start
+    while p < end {
+        if s.byte(p) == '\\' {
+            let e = escaped_character(s, p)
+            if e.code is .Some(c) {
+                if std.text.Char.check(c) is .Some(ch) { std.text.push_char(mut out, ch) }
+            }
+            p = std.num.max(e.end, p + 1)
+        } else {
+            let n = char_len(s.byte(p))
+            out.push(s[p..p + n])
+            p = p + n
+        }
+    }
+    out
+}
+
+/// The text of the last name or literal, without quotes.
+pub fn Lexer.value(l: Lexer) -> str {
+    let a = l.st.value_start
+    let b = l.st.value_end
+    if a >= b { return "" }
+    let q = l.src.byte(a)
+    if q == '"' || q == '\'' {
+        let closed = b > a + 1 && l.src.byte(b - 1) == q
+        return l.src[a + 1..if closed { b - 1 } else { b }].clone()
+    }
+    if is_digit(q) || q == '.' { return number_value(l.src[a..b].clone()) }
+    name_value(l.src, a, b)
+}
+
+/// The value of a number, as JavaScript prints it. Fractions and numbers from 10^18 on stay as
+/// they're written.
+priv fn number_value(raw: str) -> str {
+    let n: u64 = 0
+    let radix: u64 = 10
+    let i: u64 = 0
+    if raw.len() > 1 && raw.byte(0) == '0' {
+        let c = raw.byte(1)
+        if c == 'x' || c == 'X' { radix = 16 } else if c == 'o' || c == 'O' { radix = 8 } else if c == 'b' || c == 'B' { radix = 2 }
+        if radix != 10 { i = 2 }
+    }
+    while i < raw.len() {
+        let c = raw.byte(i)
+        i = i + 1
+        if c == '_' { continue }
+        if radix == 10 && (c == 'e' || c == 'E') {
+            // An exponent without digits is an error, and doesn't change the value.
+            for rest in i..raw.len() { if raw.byte(rest) >= '1' && raw.byte(rest) <= '9' { return raw.clone() } }
+            break
+        }
+        if radix == 10 && c == '.' { return "$n${fraction(raw, i)}" }
+        if !is_hex(c) || n >= 1000000000000000000 { return raw.clone() }
+        n = n * radix + hex_value(c).to_u64()
+    }
+    "$n"
+}
+
+/// The digits of `raw` from `from` with a dot in front, or nothing if they're all zeros.
+priv fn fraction(raw: str, from: u64) -> str {
+    let out = "."
+    let used: u64 = 0
+    for i in from..raw.len() {
+        let c = raw.byte(i)
+        if c == '_' { continue }
+        if !is_digit(c) { break }
+        out.push(raw[i..i + 1])
+        if c != '0' { used = out.len() }
+    }
+    out[0..used].clone()
+}
+
+priv fn Lexer.set_value(mut l: Lexer) {
+    l.st.value_start = l.st.start
+    l.st.value_end = l.st.pos
+}
+
+/// Scans the next token.
+pub fn Lexer.scan(mut l: Lexer) -> Kind {
+    l.st.full_start = l.st.pos
+    l.st.flags = 0
+    l.st.kind = l.scan_token()
+    l.st.kind
+}
+
+fn Lexer.take(mut l: Lexer, n: u64, k: Kind) -> Kind {
+    l.st.pos = l.st.pos + n
+    k
+}
+
+priv fn Lexer.conflict(mut l: Lexer) {
+    let p = l.st.pos
+    l.error(p, p + 7, 1185, "Merge conflict marker encountered.")
+    l.st.pos = conflict_end(l.src, p)
+}
+
+priv fn Lexer.scan_token(mut l: Lexer) -> Kind {
+    while !l.at_end() {
+        l.st.start = l.st.pos
+        let start = l.st.pos
+        let c = l.src.byte(start)
+        let b = l.peek(1)
+        match c {
+            ' ' | '\t' | 11 | 12 => { l.st.pos = start + 1 }
+            '\n' | '\r' => {
+                l.st.flags = l.st.flags | LINE_BREAK
+                l.st.pos = start + 1
+            }
+            '!' => { return if b != '=' { l.take(1, .Exclamation) } else if l.peek(2) == '=' { l.take(3, .ExclamationEqualsEquals) } else { l.take(2, .ExclamationEquals) } }
+            '"' | '\'' => {
+                l.string(false)
+                l.set_value()
+                return .StringLiteral
+            }
+            '`' => { return l.template(false) }
+            '%' => { return if b == '=' { l.take(2, .PercentEquals) } else { l.take(1, .Percent) } }
+            '&' => { return if b == '&' { if l.peek(2) == '=' { l.take(3, .AmpersandAmpersandEquals) } else { l.take(2, .AmpersandAmpersand) } } else if b == '=' { l.take(2, .AmpersandEquals) } else { l.take(1, .Ampersand) } }
+            '(' => { return l.take(1, .OpenParen) }
+            ')' => { return l.take(1, .CloseParen) }
+            '*' if b != '=' && l.decorated && (l.st.flags & (LINE_BREAK | SKIPPED_ASTERISK)) == LINE_BREAK => {
+                l.st.flags = l.st.flags | SKIPPED_ASTERISK
+                l.st.pos = start + 1
+            }
+            '*' => { return if b == '=' { l.take(2, .AsteriskEquals) } else if b == '*' { if l.peek(2) == '=' { l.take(3, .AsteriskAsteriskEquals) } else { l.take(2, .AsteriskAsterisk) } } else { l.take(1, .Asterisk) } }
+            '+' => { return if b == '=' { l.take(2, .PlusEquals) } else if b == '+' { l.take(2, .PlusPlus) } else { l.take(1, .Plus) } }
+            ',' => { return l.take(1, .Comma) }
+            '-' => { return if b == '=' { l.take(2, .MinusEquals) } else if b == '-' { l.take(2, .MinusMinus) } else { l.take(1, .Minus) } }
+            '.' => {
+                if is_digit(b) { return l.number_literal() }
+                return if b == '.' && l.peek(2) == '.' { l.take(3, .DotDotDot) } else { l.take(1, .Dot) }
+            }
+            '/' => {
+                if b == '/' { l.st.pos = line_end(l.src, start) }
+                else if b == '*' { l.block_comment() }
+                else { return if b == '=' { l.take(2, .SlashEquals) } else { l.take(1, .Slash) } }
+            }
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { return l.number_literal() }
+            ':' => { return l.take(1, .Colon) }
+            ';' => { return l.take(1, .Semicolon) }
+            '<' => {
+                if is_conflict(l.src, start) { l.conflict() }
+                else if b == '<' { return if l.peek(2) == '=' { l.take(3, .LessThanLessThanEquals) } else { l.take(2, .LessThanLessThan) } }
+                else if b == '=' { return l.take(2, .LessThanEquals) }
+                else if l.jsx && b == '/' && l.peek(2) != '*' { return l.take(2, .LessThanSlash) }
+                else { return l.take(1, .LessThan) }
+            }
+            '=' => {
+                if is_conflict(l.src, start) { l.conflict() }
+                else if b == '=' { return if l.peek(2) == '=' { l.take(3, .EqualsEqualsEquals) } else { l.take(2, .EqualsEquals) } }
+                else { return if b == '>' { l.take(2, .EqualsGreaterThan) } else { l.take(1, .Equals) } }
+            }
+            '>' => {
+                if is_conflict(l.src, start) { l.conflict() } else { return l.take(1, .GreaterThan) }
+            }
+            '?' => {
+                if b == '.' && !is_digit(l.peek(2)) { return l.take(2, .QuestionDot) }
+                if b == '?' { return if l.peek(2) == '=' { l.take(3, .QuestionQuestionEquals) } else { l.take(2, .QuestionQuestion) } }
+                return l.take(1, .Question)
+            }
+            '[' => { return l.take(1, .OpenBracket) }
+            ']' => { return l.take(1, .CloseBracket) }
+            '^' => { return if b == '=' { l.take(2, .CaretEquals) } else { l.take(1, .Caret) } }
+            '{' => { return l.take(1, .OpenBrace) }
+            '|' => {
+                if is_conflict(l.src, start) { l.conflict() }
+                else if b == '|' { return if l.peek(2) == '=' { l.take(3, .BarBarEquals) } else { l.take(2, .BarBar) } }
+                else { return if b == '=' { l.take(2, .BarEquals) } else { l.take(1, .Bar) } }
+            }
+            '}' => { return l.take(1, .CloseBrace) }
+            '~' => { return l.take(1, .Tilde) }
+            '@' => { return l.take(1, .At) }
+            '#' => {
+                if b == '!' {
+                    if start != 0 {
+                        l.error(start, start + 2, 18026, "'#!' can only be used at the start of a file.")
+                        return l.take(2, .Unknown)
+                    }
+                    l.st.pos = line_end(l.src, start)
+                } else {
+                    l.st.pos = start + 1
+                    if !l.identifier() { l.error(start, start + 1, 1127, "Invalid character.") }
+                    l.set_value()
+                    return .PrivateIdentifier
+                }
+            }
+            _ => {
+                if l.identifier() { return l.word_kind() }
+                let code = code_at(l.src, start)
+                if code == 0xFFFD {
+                    l.error(0, 0, 1490, "File appears to be binary.")
+                    l.st.pos = l.end
+                    return .NonTextFileMarkerTrivia
+                }
+                let n = char_len(c)
+                l.st.pos = start + n
+                if is_line_break(code) { l.st.flags = l.st.flags | LINE_BREAK }
+                else if !is_space(code) {
+                    l.error(start, start + n, 1127, "Invalid character.")
+                    return .Unknown
+                }
+            }
+        }
+    }
+    l.st.start = l.st.pos
+    .EndOfFile
+}
+
+priv fn Lexer.block_comment(mut l: Lexer) {
+    let p = l.st.pos + 2
+    while p < l.end {
+        let c = l.src.byte(p)
+        if c == '*' && p + 1 < l.end && l.src.byte(p + 1) == '/' {
+            l.st.pos = p + 2
+            return
+        }
+        if c < 0x80 { p = p + 1 } else { p = p + char_len(c) }
+        if c == '\n' || c == '\r' || (c == 0xE2 && is_line_break(code_at(l.src, p - 3))) { l.st.flags = l.st.flags | LINE_BREAK }
+    }
+    l.st.pos = l.end
+    l.error(l.end, l.end, 1010, "'*/' expected.")
+}
+
+// Names
+
+/// The kind of the name that ends at the position.
+fn Lexer.word_kind(mut l: Lexer) -> Kind {
+    l.set_value()
+    let raw: view str = l.src[l.st.start..l.st.pos]
+    if (l.st.flags & UNICODE_ESCAPE) != 0 { keyword_kind(name_value(l.src, l.st.start, l.st.pos)) } else { keyword_kind(raw) }
+}
+
+/// Moves past a name, or returns false if there's none.
+fn Lexer.identifier(mut l: Lexer) -> bool {
+    if l.at_end() { return false }
+    let c = l.src.byte(l.st.pos)
+    if is_id_start(code_at(l.src, l.st.pos)) {
+        l.st.pos = l.st.pos + char_len(c)
+    } else if !l.identifier_escape(true, false) { return false }
+    l.identifier_parts(false)
+    true
+}
+
+fn Lexer.identifier_parts(mut l: Lexer, jsx: bool) {
+    while !l.at_end() {
+        let c = l.src.byte(l.st.pos)
+        if (c < 0x80 && is_id_part(c.to_u32())) || (jsx && c == '-') { l.st.pos = l.st.pos + 1 }
+        else if c >= 0x80 && is_id_part(code_at(l.src, l.st.pos)) { l.st.pos = l.st.pos + char_len(c) }
+        else if !l.identifier_escape(false, jsx) { break }
+    }
+}
+
+/// Moves past a Unicode escape that fits in a name.
+priv fn Lexer.identifier_escape(mut l: Lexer, first: bool, jsx: bool) -> bool {
+    if l.peek(0) != '\\' || l.peek(1) != 'u' { return false }
+    let e = unicode_escape(l.src, l.st.pos)
+    let .Some(c) = e.code else { return false }
+    if e.end > l.end || !(if first { is_id_start(c) } else { is_id_part(c) || (jsx && c == 45) }) { return false }
+    l.st.pos = e.end
+    l.st.flags = l.st.flags | UNICODE_ESCAPE
+    true
+}
+
+// Strings and templates
+
+/// Scans a string. One in a JSX attribute has no escapes and can span lines.
+priv fn Lexer.string(mut l: Lexer, jsx: bool) {
+    let quote = l.src.byte(l.st.pos)
+    l.st.pos = l.st.pos + 1
+    while !l.at_end() {
+        let c = l.src.byte(l.st.pos)
+        if c == quote {
+            l.st.pos = l.st.pos + 1
+            return
+        }
+        if !jsx && c == '\\' { l.escape(REPORT) }
+        else if !jsx && (c == '\n' || c == '\r') { break }
+        else { l.st.pos = l.st.pos + 1 }
+    }
+    l.st.flags = l.st.flags | UNTERMINATED
+    l.error(l.st.pos, l.st.pos, 1002, "Unterminated string literal.")
+}
+
+/// Scans a template piece from its backtick or `}`. Tagged templates allow invalid escapes, so
+/// those are only reported on a rescan, once the parser knows.
+priv fn Lexer.template(mut l: Lexer, report: bool) -> Kind {
+    let head = l.src.byte(l.st.pos) == '`'
+    l.st.pos = l.st.pos + 1
+    while !l.at_end() {
+        let c = l.src.byte(l.st.pos)
+        if c == '`' {
+            l.st.pos = l.st.pos + 1
+            l.set_value()
+            return if head { .NoSubstitutionTemplateLiteral } else { .TemplateTail }
+        }
+        if c == '$' && l.peek(1) == '{' {
+            l.st.pos = l.st.pos + 2
+            l.set_value()
+            return if head { .TemplateHead } else { .TemplateMiddle }
+        }
+        if c == '\\' { l.escape(if report { REPORT } else { 0 }) } else { l.st.pos = l.st.pos + 1 }
+    }
+    l.st.flags = l.st.flags | UNTERMINATED
+    l.error(l.st.pos, l.st.pos, 1160, "Unterminated template literal.")
+    l.set_value()
+    if head { .NoSubstitutionTemplateLiteral } else { .TemplateTail }
+}
+
+priv fn hex2(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let h = (n / 16 % 16).to_u64()
+    let l = (n % 16).to_u64()
+    let out = ""
+    if n >= 256 { out.push(digits[(n / 256).to_u64()..(n / 256).to_u64() + 1]) }
+    out.push(digits[h..h + 1])
+    out.push(digits[l..l + 1])
+    out
+}
+
+priv fn octal_escape_message(code: u32, class: bool) -> str {
+    let x = hex2(code)
+    if class { "Octal escape sequences and backreferences are not allowed in a character class. If this was intended as an escape sequence, use the syntax '\\x$x' instead." }
+    else { "Octal escape sequences are not allowed. Use the syntax '\\x$x'." }
+}
+
+/// Scans the escape at the position, which is a backslash.
+fn Lexer.escape(mut l: Lexer, mode: u32) -> Unit {
+    let start = l.st.pos
+    let report = (mode & (REPORT | REGEX)) != 0
+    let regex = (mode & REGEX) != 0
+    l.st.pos = start + 1
+    if l.at_end() {
+        l.error(l.st.pos, l.st.pos, 1126, "Unexpected end of text.")
+        return .Text
+    }
+    let c = l.src.byte(l.st.pos)
+    l.st.pos = l.st.pos + 1
+    match c {
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            if c == '0' && !is_digit(l.peek(0)) { return .Char(0) }
+            let code = c.to_u32() - 48
+            let more: u64 = if c <= '3' { 2 } else { 1 }
+            while more > 0 && is_octal(l.peek(0)) {
+                code = code * 8 + l.peek(0).to_u32() - 48
+                l.st.pos = l.st.pos + 1
+                more = more - 1
+            }
+            l.st.flags = l.st.flags | INVALID
+            if !report { return .Text }
+            let class = regex && (mode & ATOM) == 0 && c != '0'
+            let message = octal_escape_message(code, class)
+            l.error(start, l.st.pos, if class { 1536 } else { 1487 }, message)
+            return .Char(code)
+        }
+        '8' | '9' => {
+            l.st.flags = l.st.flags | INVALID
+            if !report { return .Text }
+            if regex && (mode & ATOM) == 0 {
+                l.error(start, l.st.pos, 1537, "Decimal escape sequences and backreferences are not allowed in a character class.")
+            } else {
+                l.error(start, l.st.pos, 1488, if c == '8' { "Escape sequence '\\8' is not allowed." } else { "Escape sequence '\\9' is not allowed." })
+            }
+            return .Char(c.to_u32())
+        }
+        'b' => { return .Char(8) }
+        't' => { return .Char(9) }
+        'n' => { return .Char(10) }
+        'v' => { return .Char(11) }
+        'f' => { return .Char(12) }
+        'r' => { return .Char(13) }
+        'u' => {
+            let braced = l.peek(0) == '{'
+            l.st.pos = start
+            let code = l.unicode(report)
+            if braced && regex && (mode & UNICODE_MODE) == 0 {
+                l.st.flags = l.st.flags | INVALID
+                l.error(start, l.st.pos, 1538, "Unicode escape sequences are only available when the Unicode (u) flag or the Unicode Sets (v) flag is set.")
+            }
+            let .Some(high) = code else { return .Text }
+            if high >= 0xD800 && high <= 0xDBFF && l.peek(0) == '\\' && l.peek(1) == 'u'
+                && (!regex || ((mode & UNICODE_MODE) != 0 && !braced && l.peek(2) != '{')) {
+                // A pair of surrogates is one character. Otherwise the next escape is scanned again.
+                let before = l.st
+                if l.unicode(regex) is .Some(low) {
+                    if low >= 0xDC00 && low <= 0xDFFF { return .Char(0x10000 + (high - 0xD800) * 1024 + low - 0xDC00) }
+                }
+                l.st.pos = before.pos
+                if !regex { l.st.flags = before.flags }
+            }
+            return .Char(high)
+        }
+        'x' => {
+            let code: u32 = 0
+            while l.st.pos < start + 4 {
+                if !is_hex(l.peek(0)) {
+                    l.st.flags = l.st.flags | INVALID
+                    if report { l.error(l.st.pos, l.st.pos, 1125, "Hexadecimal digit expected.") }
+                    return .Text
+                }
+                code = code * 16 + hex_value(l.peek(0))
+                l.st.pos = l.st.pos + 1
+            }
+            return .Char(code)
+        }
+        '\r' => {
+            if l.peek(0) == '\n' { l.st.pos = l.st.pos + 1 }
+            return .Text
+        }
+        '\n' => { return .Text }
+        _ => {}
+    }
+    let code = code_at(l.src, start + 1)
+    l.st.pos = start + 1 + char_len(c)
+    if (mode & UNICODE_MODE) != 0 && c != '\'' && c != '"' {
+        l.error(start, l.st.pos, 1535, "This character cannot be escaped in a regular expression.")
+    }
+    .Char(code)
+}
+
+/// Scans the `\u` escape at the position and returns its code, or `.None` if it's malformed.
+priv fn Lexer.unicode(mut l: Lexer, report: bool) -> Option<u32> {
+    let start = l.st.pos + 2
+    let p = start
+    let braced = p < l.end && l.src.byte(p) == '{'
+    if braced { p = p + 1 } else { l.st.flags = l.st.flags | UNICODE_ESCAPE }
+    let first = p
+    let code: u32 = 0
+    while p < l.end && is_hex(l.src.byte(p)) && (braced || p < start + 4) {
+        if code <= 0x10FFFF { code = code * 16 + hex_value(l.src.byte(p)) }
+        p = p + 1
+    }
+    l.st.pos = p
+    if p == first || (!braced && p < start + 4) {
+        l.st.flags = l.st.flags | INVALID
+        if report { l.error(p, p, 1125, "Hexadecimal digit expected.") }
+        return .None
+    }
+    if !braced { return .Some(code) }
+    let ok = true
+    if code > 0x10FFFF {
+        if report { l.error(first, p, 1198, "An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive.") }
+        ok = false
+    }
+    if p >= l.end {
+        if report { l.error(p, p, 1126, "Unexpected end of text.") }
+        ok = false
+    } else if l.src.byte(p) == '}' { l.st.pos = p + 1 }
+    else {
+        if report { l.error(p, p, 1199, "Unterminated Unicode escape sequence.") }
+        ok = false
+    }
+    if !ok {
+        l.st.flags = l.st.flags | INVALID
+        return .None
+    }
+    l.st.flags = l.st.flags | UNICODE_ESCAPE
+    .Some(code)
+}
+
+// Numbers
+
+priv fn Lexer.separator_error(mut l: Lexer, pos: u64, repeated: bool) {
+    if repeated { l.error(pos, pos + 1, 6189, "Multiple consecutive numeric separators are not permitted.") }
+    else { l.error(pos, pos + 1, 6188, "Numeric separators are not allowed here.") }
+}
+
+/// Moves past the digits of `base` and their `_` separators. Returns whether there was a digit.
+priv fn Lexer.digits(mut l: Lexer, base: u32) -> bool {
+    let any = false
+    let allowed = false
+    let separated = false
+    while !l.at_end() {
+        let c = l.src.byte(l.st.pos)
+        if hex_value(c) < base {
+            any = true
+            allowed = true
+            separated = false
+        } else if c == '_' {
+            if allowed {
+                allowed = false
+                separated = true
+            } else { l.separator_error(l.st.pos, separated) }
+        } else { break }
+        l.st.pos = l.st.pos + 1
+    }
+    if separated { l.separator_error(l.st.pos - 1, false) }
+    any
+}
+
+priv fn Lexer.bigint_suffix(mut l: Lexer) -> Kind {
+    if l.peek(0) != 'n' { return .NumericLiteral }
+    l.st.pos = l.st.pos + 1
+    .BigIntLiteral
+}
+
+priv fn Lexer.number_literal(mut l: Lexer) -> Kind {
+    let kind = l.number_token()
+    l.set_value()
+    kind
+}
+
+priv fn octal_message(digits: str, minus: bool) -> str {
+    if minus { "Octal literals are not allowed. Use the syntax '-0o$digits'." }
+    else { "Octal literals are not allowed. Use the syntax '0o$digits'." }
+}
+
+priv fn Lexer.number_token(mut l: Lexer) -> Kind {
+    let start = l.st.pos
+    let zero = l.src.byte(start) == '0'
+    let prefix = l.peek(1) | 0x20
+    if zero && (prefix == 'x' || prefix == 'b' || prefix == 'o') {
+        l.st.pos = start + 2
+        if !l.digits(if prefix == 'x' { 16 } else if prefix == 'b' { 2 } else { 8 }) {
+            let p = l.st.pos
+            if prefix == 'x' { l.error(p, p, 1125, "Hexadecimal digit expected.") }
+            else if prefix == 'b' { l.error(p, p, 1177, "Binary digit expected.") }
+            else { l.error(p, p, 1178, "Octal digit expected.") }
+        }
+        return l.bigint_suffix()
+    }
+    if zero && l.peek(1) == '_' {
+        l.separator_error(start + 1, false)
+        l.digits(10)
+    } else if zero && is_digit(l.peek(1)) {
+        let octal = true
+        while is_digit(l.peek(0)) {
+            if !is_octal(l.peek(0)) { octal = false }
+            l.st.pos = l.st.pos + 1
+        }
+        if octal {
+            let p = start
+            while p + 1 < l.st.pos && l.src.byte(p) == '0' { p = p + 1 }
+            // A minus right before belongs to the literal in the suggestion.
+            let minus = l.st.kind == .Minus
+            let message = octal_message(l.src[p..l.st.pos], minus)
+            l.error(if minus { start - 1 } else { start }, l.st.pos, 1121, message)
+            return .NumericLiteral
+        }
+        l.st.flags = l.st.flags | LEADING_ZERO
+    } else { l.digits(10) }
+    let whole = l.st.pos
+    if l.peek(0) == '.' {
+        l.st.pos = l.st.pos + 1
+        l.digits(10)
+    }
+    if (l.peek(0) | 0x20) == 'e' {
+        l.st.pos = l.st.pos + 1
+        l.st.flags = l.st.flags | SCIENTIFIC
+        if l.peek(0) == '+' || l.peek(0) == '-' { l.st.pos = l.st.pos + 1 }
+        if !l.digits(10) { l.error(l.st.pos, l.st.pos, 1124, "Digit expected.") }
+    }
+    if (l.st.flags & LEADING_ZERO) != 0 {
+        l.error(start, l.st.pos, 1489, "Decimals with leading zeros are not allowed.")
+        return .NumericLiteral
+    }
+    let kind: Kind = if whole == l.st.pos { l.bigint_suffix() } else { .NumericLiteral }
+    let name = l.st.pos
+    if l.at_end() || !is_id_start(code_at(l.src, name)) { return kind }
+    let flags = l.st.flags
+    l.identifier_parts(false)
+    l.st.flags = flags
+    let end = l.st.pos
+    if kind != .BigIntLiteral && end == name + 1 && l.src.byte(name) == 'n' {
+        if (flags & SCIENTIFIC) != 0 {
+            l.error(start, end, 1352, "A bigint literal cannot use exponential notation.")
+            return kind
+        }
+        if whole < name {
+            l.error(start, end, 1353, "A bigint literal must be an integer.")
+            return kind
+        }
+    }
+    l.error(name, end, 1351, "An identifier or keyword cannot immediately follow a numeric literal.")
+    l.st.pos = name
+    kind
+}
+
+// Rescans
+
+/// Splits `<<`, so the first `<` can open type arguments.
+pub fn Lexer.rescan_less_than(mut l: Lexer) -> Kind {
+    if l.st.kind == .LessThanLessThan {
+        l.st.pos = l.st.start + 1
+        l.st.kind = .LessThan
+    }
+    l.st.kind
+}
+
+/// Joins `>` with the `>` and `=` after it.
+pub fn Lexer.rescan_greater_than(mut l: Lexer) -> Kind {
+    if l.st.kind != .GreaterThan { return l.st.kind }
+    l.st.pos = l.st.start
+    let b = l.peek(1)
+    let c = l.peek(2)
+    l.st.kind = if b == '>' {
+        if c == '>' { if l.peek(3) == '=' { l.take(4, .GreaterThanGreaterThanGreaterThanEquals) } else { l.take(3, .GreaterThanGreaterThanGreaterThan) } }
+        else if c == '=' { l.take(3, .GreaterThanGreaterThanEquals) }
+        else { l.take(2, .GreaterThanGreaterThan) }
+    } else if b == '=' { l.take(2, .GreaterThanEquals) }
+    else { l.take(1, .GreaterThan) }
+    l.st.kind
+}
+
+/// Scans the template piece at the token's start: a template with an invalid escape, or the `}`
+/// after a substitution.
+pub fn Lexer.rescan_template(mut l: Lexer, tagged: bool) -> Kind {
+    l.st.pos = l.st.start
+    l.st.kind = l.template(!tagged)
+    l.st.kind
+}
+
+/// Keeps the first character of `*=` or `??`, where a type starts with `*` or `?`.
+pub fn Lexer.rescan_first(mut l: Lexer) { l.st.pos = l.st.start + 1 }
+
+/// Scans a regex from its `/` or `/=`.
+pub fn Lexer.rescan_slash(mut l: Lexer) -> Kind {
+    let start = l.st.start
+    let p = start + 1
+    let escaped = false
+    let class = false
+    let closed = false
+    while p < l.end {
+        let c = l.src.byte(p)
+        if c == '\n' || c == '\r' { break }
+        if escaped { escaped = false }
+        else if c == '/' && !class {
+            closed = true
+            break
+        }
+        else if c == '[' { class = true }
+        else if c == '\\' { escaped = true }
+        else if c == ']' { class = false }
+        p = p + 1
+    }
+    if closed {
+        p = p + 1
+        while p < l.end && is_id_part(code_at(l.src, p)) { p = p + char_len(l.src.byte(p)) }
+    } else {
+        l.st.flags = l.st.flags | UNTERMINATED
+        p = unterminated_regex_end(l.src, start + 1, p)
+        l.error(start, p, 1161, "Unterminated regular expression literal.")
+    }
+    l.st.pos = p
+    l.st.kind = .RegularExpressionLiteral
+    l.set_value()
+    .RegularExpressionLiteral
+}
+
+// JSX
+
+/// Scans the trivia before the token and the token again, as JSX text.
+pub fn Lexer.rescan_jsx(mut l: Lexer) -> Kind {
+    l.st.pos = l.st.full_start
+    l.scan_jsx()
+}
+
+/// Scans JSX text, or the `<`, `</` or `{` that ends it.
+pub fn Lexer.scan_jsx(mut l: Lexer) -> Kind {
+    let start = l.st.pos
+    l.st.full_start = start
+    l.st.start = start
+    l.st.kind = if l.at_end() { .EndOfFile }
+    else if l.peek(0) == '<' { if l.peek(1) == '/' { l.take(2, .LessThanSlash) } else { l.take(1, .LessThan) } }
+    else if l.peek(0) == '{' { l.take(1, .OpenBrace) }
+    else { l.jsx_text() }
+    l.st.kind
+}
+
+priv fn Lexer.jsx_text(mut l: Lexer) -> Kind {
+    // Blank text is dropped if it has a line break.
+    let blank = true
+    let lines = false
+    while !l.at_end() {
+        let p = l.st.pos
+        let c = l.src.byte(p)
+        if c == '{' { break }
+        if c == '<' {
+            if !is_conflict(l.src, p) { break }
+            l.conflict()
+            return .ConflictMarkerTrivia
+        }
+        if c == '>' { l.error(p, p + 1, 1382, "Unexpected token. Did you mean `{'>'}` or `&gt;`?") }
+        else if c == '}' { l.error(p, p + 1, 1381, "Unexpected token. Did you mean `{'}'}` or `&rbrace;`?") }
+        let code = code_at(l.src, p)
+        if is_line_break(code) { lines = true } else if !is_space(code) { blank = false }
+        l.st.pos = p + char_len(c)
+    }
+    l.set_value()
+    if blank && lines { .JsxTextAllWhiteSpaces } else { .JsxText }
+}
+
+/// Extends the name at the token to a JSX one, which can have dashes.
+pub fn Lexer.extend_jsx_name(mut l: Lexer) -> Kind {
+    if l.st.kind != .PrivateIdentifier && l.st.kind.is_word() {
+        l.identifier_parts(true)
+        l.st.kind = l.word_kind()
+    }
+    l.st.kind
+}
+
+/// Scans the value of a JSX attribute after its `=`.
+pub fn Lexer.scan_jsx_value(mut l: Lexer) -> Kind {
+    let full = l.st.pos
+    while !l.at_end() {
+        let code = code_at(l.src, l.st.pos)
+        if !is_space(code) && !is_line_break(code) { break }
+        l.st.pos = l.st.pos + char_len(l.src.byte(l.st.pos))
+    }
+    if l.peek(0) != '"' && l.peek(0) != '\'' { return l.scan() }
+    l.st.full_start = full
+    l.st.start = l.st.pos
+    l.string(true)
+    l.set_value()
+    l.st.kind = .StringLiteral
+    .StringLiteral
+}
+
+/// The end of the trivia from `pos`.
+pub fn skip_trivia(s: str, pos: u64) -> u64 {
+    let p = pos
+    while p < s.len() {
+        let c = s.byte(p)
+        if c == '/' && at(s, p + 1) == '/' { p = line_end(s, p) }
+        else if c == '/' && at(s, p + 1) == '*' {
+            p = p + 2
+            while p < s.len() && !(s.byte(p) == '*' && at(s, p + 1) == '/') { p = p + 1 }
+            p = std.num.min(p + 2, s.len())
+        } else if (c == '<' || c == '|' || c == '=' || c == '>') && is_conflict(s, p) { p = conflict_end(s, p) }
+        else if p == 0 && c == '#' && at(s, 1) == '!' { p = line_end(s, p) }
+        else {
+            let code = code_at(s, p)
+            if !is_space(code) && !is_line_break(code) { break }
+            p = p + char_len(c)
+        }
+    }
+    p
+}
+
+/// The code points of `s`.
+pub fn code_points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(code_at(s, i))
+        i = i + char_len(s.byte(i))
+    }
+    out
+}
+
+/// The line comments before the first token, as start and end.
+pub fn leading_line_comments(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = if at(s, 0) == '#' && at(s, 1) == '!' { line_end(s, 0) } else { 0 }
+    while i < s.len() {
+        let code = code_at(s, i)
+        if is_space(code) || is_line_break(code) { i = i + char_len(s.byte(i)) }
+        else if code == '/' && at(s, i + 1) == '/' {
+            let end = line_end(s, i)
+            out.push((i, end))
+            i = end
+        } else if code == '/' && at(s, i + 1) == '*' {
+            i = i + 2
+            while i < s.len() && !(s.byte(i) == '*' && at(s, i + 1) == '/') { i = i + 1 }
+            i = i + 2
+        } else { break }
+    }
+    out
+}
+
+/// Resolve Unicode escapes in literal fragments. Preserve isolated UTF-16
+/// surrogates in escaped form until a neighboring fragment supplies a pair.
+pub fn literal_unicode(text: str) -> str {
+    if !text.contains("\\u") { return text.clone() }
+    let i: u64 = 0
+    let out = ""
+    while i < text.len() {
+        if at(text, i) == '\\' && at(text, i+1) == 'u' {
+            let item = literal_character(text, i)
+            if item.code is .Some(code) {
+                if std.text.Char.check(code) is .Some(ch) { std.text.push_char(mut out, ch) }
+                else { out.push(text[i..item.end]) }
+                i = item.end
+                continue
+            }
+        }
+        let width = if at(text, i) == '\\' && at(text, i+1) == '\\' { 2u64 } else { char_len(text.byte(i)) }
+        out.push(text[i..i+width])
+        i += width
+    }
+    out
+}
+
+/// Remove escaped line breaks without consuming the second backslash of a
+/// quoted backslash. A CRLF pair forms one line terminator.
+pub fn join_literal_lines(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        if text.byte(i) != '\\' { i += 1; continue }
+        let ch = text.byte(i+1)
+        if ch == '\\' { i += 2; continue }
+        if ch == '\r' || ch == '\n' || ch == 0xE2 && at(text, i+2) == 0x80 && (at(text, i+3) == 0xA8 || at(text, i+3) == 0xA9) {
+            out.push(text[start..i])
+            i += if ch == 0xE2 { 4 } else if ch == '\r' && at(text, i+2) == '\n' { 3 } else { 2 }
+            start = i
+        } else { i += 1 }
+    }
+    out.push(text[start..])
+    out
+}

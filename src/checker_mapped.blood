@@ -1,0 +1,980 @@
+namespace tsbl.checker
+
+// Mapped types, their keys, and relations whose target is still generic.
+
+/// Expands an enum used as a key into its members. Other keys stand alone.
+pub fn Checker.key_parts(mut c: Checker, keys: u64) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for key in c.parts(keys) {
+        if !c.is_k(key, .Enum) { r.push(key); continue }
+        let sym = c.ty[key].sym
+        for d in c.syms[sym].decls.clone() {
+            for member in c.n[d].xs.clone() { r.push(c.enum_literal(sym, member)) }
+        }
+    }
+    r
+}
+
+/// The member that a key type declares: a property for a literal or unique
+/// symbol, an index signature for a primitive. Other types declare none.
+priv fn Checker.keyed_member(mut c: Checker, key: u64) -> Option<Prop> {
+    if c.valid_index_key(key) { return .Some(Prop { name: "[]", ty: ANY, index_key: key, index_name: "x" }) }
+    let kind = c.ty[key].kind
+    if kind == .StringLiteral { return .Some(Prop { name: c.ty[key].name.clone(), ty: ANY }) }
+    if kind == .NumberLiteral { return .Some(Prop { name: c.ty[key].name.clone(), ty: ANY, literal_key: key }) }
+    if kind == .UniqueSymbol { return .Some(Prop { name: c.symbol_property(key), ty: ANY }) }
+    if kind == .EnumLiteral {
+        let value = c.enum_value(key)
+        if c.ty[value].kind is .StringLiteral | .NumberLiteral {
+            return .Some(Prop { name: c.ty[value].name.clone(), ty: ANY, literal_key: key })
+        }
+    }
+    .None
+}
+
+/// The keys a mapped type goes through. An `as` clause over `keyof T` can drop
+/// an index signature and keep the properties that it covers.
+pub fn Checker.member_keys(mut c: Checker, source: u64, keys: u64, remapped: bool) -> Vec<u64> {
+    if remapped && (c.ty[source].kind is .Object | .Reference) && c.listed_keys(source) is .Some(listed) {
+        let unique: Vec<u64> = []
+        for key in listed { if !unique.contains(key) { unique.push(key) } }
+        return unique
+    }
+    c.key_parts(keys)
+}
+
+/// Members of separate enums can share a value, and so name one property. Its
+/// type then comes from the union of those members.
+pub fn Checker.merge_enum_keys(mut c: Checker, keys: Vec<u64>) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for key in keys {
+        let value = c.enum_value(key)
+        let merged = value != ANY && for i in 0..r.len() {
+            if c.enum_value(c.parts(r[i])[0]) == value { r[i] = c.union([r[i], key]); break true }
+        } else { false }
+        if !merged { r.push(key) }
+    }
+    r
+}
+
+/// Whether the operand of `keyof` is a type parameter, so that the mapped type
+/// distributes over unions and leaves primitives alone.
+pub fn Checker.homomorphic_operand(c: Checker, keys_node: u64) -> bool {
+    let operand = c.n[c.n[keys_node].a]
+    if operand.kind != .TypeName || !operand.xs.is_empty() { return false }
+    let id = c.find_type(operand.s)
+    id != 0 && c.syms[id].kind == .TypeParameter
+}
+
+/// A mapping over the keys of its own type parameter is instantiated
+/// on the argument. Its result retains the mapping's name through aliases.
+pub fn Checker.homomorphic_alias(c: Checker, alias: u64) -> bool {
+    let a = c.ty[alias]
+    if a.kind != .Tuple { return false }
+    if a.sym == 0 { return one_of(a.name, "Readonly Partial Required") }
+    c.mapped_parameter(c.syms[a.sym].node).is_some()
+}
+
+/// The parameter whose keys drive a homomorphic alias, in declaration order.
+pub fn Checker.mapped_parameter(c: Checker, declaration: u64) -> Option<u64> {
+    let decl = c.n[declaration]
+    let body = c.n[decl.a]
+    if body.kind != .MappedType || c.n[body.a].kind != .KeyOf { return .None }
+    let source = c.n[c.n[body.a].a]
+    if source.kind != .TypeName || !source.xs.is_empty() { return .None }
+    for i in 0..decl.ys.len() { if c.n[decl.ys[i]].s == source.s { return .Some(i) } }
+    .None
+}
+
+/// Over a `T` limited to arrays, `keyof T` only gives the element positions.
+pub fn Checker.implied_key(mut c: Checker, source: u64, keys: u64) -> u64 {
+    if !c.is_k(source, .TypeParameter) || !c.is_k(keys, .Keys) { return keys }
+    let owner = c.constraint_of(source)
+    if owner == 0 || owner == ANY { return keys }
+    for part in c.parts(owner) { if !(c.ty[part].kind is .Array | .Tuple) { return keys } }
+    c.mk(Ty { kind: .Object, xs: [keys, c.numeric_key()] })
+}
+
+/// `number | `${number}``: the keys of array elements.
+priv fn Checker.numeric_key(mut c: Checker) -> u64 {
+    let empty = c.lit(.StringLiteral, "")
+    c.union([NUM, c.expand_template([empty, NUM, empty])])
+}
+
+/// Whether a mapped type can list its members for these keys.
+pub fn Checker.enumerable_keys(mut c: Checker, keys: Vec<u64>) -> bool {
+    for key in keys { if c.keyed_member(key).is_none() { return false } }
+    true
+}
+
+/// An indexed read includes undefined for an absent optional field. A
+/// homomorphic copy preserves the declared write type of a present field.
+pub fn Checker.copied_value(mut c: Checker, source: u64, key: u64, value: u64) -> u64 {
+    if !c.options.exact_optional || source == 0 || !c.is_k(value, .Union) || !c.ty[value].xs.contains(UNDEF) { return value }
+    let .Some(origin) = c.keyed_member(key) else { return value }
+    let .Some(field) = c.prop(source, origin.name) else { return value }
+    if has(field.fl, OPT) { field.ty } else { value }
+}
+
+/// Adds the members of a mapped type that come from one key of its source.
+pub fn Checker.mapped_property(mut c: Checker, mut props: Vec<Prop>, source: u64, key: u64, mapped: u64, initial: u64, modifiers: u64) {
+    let value = initial
+    if mapped == NEVER { return }
+    let flags: u64 = 0
+    if source != 0 && c.keyed_member(c.parts(key)[0]) is .Some(origin) {
+        if c.member_flags(source, origin.name) is .Some(fl) { flags = fl & (OPT | RO) }
+    }
+    flags = flags | (modifiers & (OPT | RO))
+    if has(modifiers, 4) && has(flags, RO) { flags -= RO }
+    if has(modifiers, 8) && has(flags, OPT) {
+        flags -= OPT
+        // The indexed read includes undefined for an absent property.
+        // Removing optionality preserves an explicitly declared undefined.
+        let explicit = false
+        if c.options.exact_optional && source != 0 && c.keyed_member(c.parts(key)[0]) is .Some(origin) {
+            if c.prop(source, origin.name) is .Some(field) { explicit = c.parts(field.ty).contains(UNDEF) }
+        }
+        if !explicit { value = c.without(value, [UNDEF]) }
+    }
+    if has(flags, OPT) && !c.options.exact_optional { value = c.union([value, UNDEF]) }
+    for item in c.key_parts(mapped) {
+        // A remapped key the checker does not model leaves the shape open.
+        let member = c.keyed_member(item) ?? Prop { name: "?", ty: ANY }
+        if member.name == "?" { props.push(member); continue }
+        member.ty = value
+        member.fl = if member.index_key != 0 { flags & RO } else { flags }
+        // Several source keys can map to one name, which then holds any of them.
+        let known = for i in 0..props.len() {
+            if props[i].name == member.name && props[i].index_key == member.index_key {
+                props[i].ty = c.union([props[i].ty, value])
+                break true
+            }
+        } else { false }
+        if !known { props.push(member) }
+    }
+}
+
+/// Whether an item of an intersection can be a property key and is neither an
+/// object nor a parameter that might become one.
+pub fn Checker.scalar(c: Checker, t: u64) -> bool {
+    t == STR || t == NUM || t == SYMB || t == BIG || t == NEVER || t == BOOL || t == TRUE || t == FALSE ||
+        (c.ty[t].kind is .StringLiteral | .NumberLiteral | .EnumLiteral | .Enum | .UniqueSymbol | .TemplateLiteral | .StringMapping | .Keys) ||
+        c.is_k(t, .Union) && c.ty[t].xs.all({ x => c.scalar(x) })
+}
+
+/// An intersection that has to wait for a type parameter, such as `K & string`.
+pub fn Checker.scalar_intersection(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Object) && c.ty[t].xs.any({ x => c.scalar(x) })
+}
+
+/// Reduces an intersection with a primitive, such as `K & string`. Gives
+/// nothing if every item is an object, or if an object brands the primitive.
+pub fn Checker.reduce_scalars(mut c: Checker, items: Vec<u64>) -> Option<u64> {
+    if !items.any({ x => c.scalar(x) }) { return .None }
+    if items.contains(NEVER) { return .Some(NEVER) }
+    if items.contains(ANY) { return .Some(ANY) }
+    if items.len() == 2 {
+        for i in 0..2 {
+            let param = items[i]
+            let scalar = items[1-i]
+            if c.is_k(param, .TypeParameter) && (scalar == STR || scalar == NUM || scalar == SYMB || scalar == BIG) && c.constraint_of(param) == scalar {
+                return .Some(param)
+            }
+        }
+    }
+    let flat: Vec<u64> = []
+    for item in items {
+        if c.scalar_intersection(item) { for part in c.ty[item].xs.clone() { flat.push(part) } } else { flat.push(item) }
+    }
+    let waiting = false
+    for item in flat {
+        if c.ty[item].kind is .TypeParameter | .Indexed | .Keys | .SignatureUtility | .Conditional | .ConditionalAlias { waiting = true }
+        else if item != UNKNOWN && !c.scalar(item) { return .None }
+    }
+    // Distribute over unions only once every item is known.
+    if !waiting {
+        for i in 0..flat.len() {
+            if !c.is_k(flat[i], .Union) { continue }
+            let results: Vec<u64> = []
+            for part in c.parts(flat[i]) {
+                let single = flat.clone()
+                single[i] = part
+                let .Some(reduced) = c.reduce_scalars(single) else { return .None }
+                results.push(reduced)
+            }
+            return .Some(c.union(results))
+        }
+    }
+    let kept: Vec<u64> = []
+    for item in flat {
+        if item == UNKNOWN || kept.contains(item) { continue }
+        let absorbed = for i in 0..kept.len() {
+            if c.deferred(kept[i]) || c.deferred(item) || c.is_k(item, .Union) || c.is_k(kept[i], .Union) { continue }
+            // A literal selects the matching member, retaining its enum
+            // identity. Unknown computed members cannot be ruled out.
+            let enumeration = if c.ty[item].kind is .Enum | .EnumLiteral { item } else { kept[i] }
+            let literal = if enumeration == item { kept[i] } else { item }
+            if (c.ty[enumeration].kind is .Enum | .EnumLiteral) && (c.ty[literal].kind is .StringLiteral | .NumberLiteral) {
+                let members = c.units(enumeration)
+                if !members.is_empty() && members.all({ member => c.enum_value(member) != ANY }) {
+                    let matched = for member in members {
+                        if c.enum_value(member) == literal { break member }
+                    } else { NEVER }
+                    if matched == NEVER { return .Some(NEVER) }
+                    kept[i] = matched
+                    break true
+                }
+            }
+            // An enum without members brands any primitive.
+            if kept[i] == STR && c.is_k(item, .Enum) || item == STR && c.is_k(kept[i], .Enum) { return .None }
+            if c.ok(kept[i], item) { break true }
+            if c.ok(item, kept[i]) { kept[i] = item; break true }
+            // The value of an enum member can still be unknown here.
+            if (c.ty[item].kind is .Enum | .EnumLiteral) || (c.ty[kept[i]].kind is .Enum | .EnumLiteral) { return .None }
+            let patterns = (c.ty[item].kind is .TemplateLiteral | .StringMapping) && (c.ty[kept[i]].kind is .TemplateLiteral | .StringMapping)
+            if !patterns { return .Some(NEVER) }
+        } else { false }
+        if !absorbed { kept.push(item) }
+    }
+    if kept.len() == 1 { return .Some(kept[0]) }
+    .Some(c.mk(Ty { kind: .Object, xs: move kept }))
+}
+
+/// The constraint of a type parameter, following parameters that name others.
+pub fn Checker.constraint_of(mut c: Checker, t: u64) -> u64 {
+    let owner = t
+    for _ in 0..50 {
+        if !c.is_k(owner, .TypeParameter) { return owner }
+        let sym = c.ty[owner].sym
+        if sym == 0 || has(c.n[sym].fl, CIRCULAR_BOUND) { return 0 }
+        let .Some(bound) = c.bounds.lookup(sym) else {
+            // The declaration of the parameter supplies its constraint later.
+            if c.n[sym].a != 0 { c.provisional += 1; return ANY }
+            return 0
+        }
+        owner = bound
+    }
+    0
+}
+
+/// Whether a generic or pattern target can stand for a single value, so that
+/// an error names the literal that does not fit.
+pub fn Checker.singleton_target(mut c: Checker, t: u64) -> bool {
+    if t == NULL || t == UNDEF || t == TRUE || t == FALSE { return true }
+    match c.ty[t].kind {
+        .TemplateLiteral | .StringLiteral | .NumberLiteral | .BigIntLiteral | .Enum | .EnumLiteral | .UniqueSymbol => true,
+        .Union => c.parts(t).any({ x => c.singleton_target(x) }),
+        .Object => c.scalar_intersection(t) && c.ty[t].xs.clone().any({ x => c.singleton_target(x) }),
+        .Indexed | .TypeParameter => {
+            let limit = if c.is_k(t, .Indexed) { c.index_constraint(t) } else { c.constraint_of(t) }
+            limit != 0 && limit != t && c.parts(limit).any({ x => (c.ty[x].kind is .StringLiteral | .NumberLiteral | .EnumLiteral | .UniqueSymbol) || x == TRUE || x == FALSE || c.is_k(x, .TemplateLiteral) })
+        }
+        .Conditional | .ConditionalAlias => c.parts(c.conditional_constraint(t)).any({ x => (c.ty[x].kind is .StringLiteral | .NumberLiteral | .EnumLiteral | .UniqueSymbol) || x == TRUE || x == FALSE || c.is_k(x, .TemplateLiteral) }),
+        _ => false,
+    }
+}
+
+/// Whether an object type written out by a mapped type still has all members of
+/// the array type `target`.
+pub fn Checker.array_shaped(mut c: Checker, s: u64, target: u64) -> bool {
+    let .Some(element) = c.members_of(s).find({ p => p.name == "[]" && p.index_key == NUM }) else { return false }
+    c.missing_fields(s, target).is_empty() && c.ok(element.ty, c.ty[target].xs[0])
+}
+
+/// Whether the constraint of a type parameter admits `null` or `undefined`.
+pub fn Checker.nullable_parameter(mut c: Checker, t: u64) -> bool {
+    let limit = c.constraint_of(t)
+    limit != ANY && (limit == 0 || limit == UNKNOWN || c.parts(limit).any({ x => x == NULL || x == UNDEF }))
+}
+
+/// The constraint of any generic type, or 0 if it has none.
+pub fn Checker.apparent(mut c: Checker, t: u64) -> u64 {
+    let owner = c.constraint_of(t)
+    if owner == 0 { return 0 }
+    if c.is_k(owner, .Indexed) { return c.index_constraint(owner) }
+    if c.is_conditional(owner) { return c.conditional_constraint(owner) }
+    if !c.is_k(owner, .SignatureUtility) { return owner }
+    let name = c.ty[owner].name.clone()
+    let first = c.apparent(c.ty[owner].xs[0])
+    if name == "NonNullable" { return if first == 0 { 0 } else { c.without(first, [NULL, UNDEF]) } }
+    if name == "Exclude" || name == "NoInfer" { return first }
+    if name != "Extract" { return ANY }
+    let second = c.apparent(c.ty[owner].xs[1])
+    if (c.ty[first].kind is .Object | .Reference) && (c.ty[second].kind is .Object | .Reference) {
+        return c.mk(Ty { kind: .Object, xs: [first, second] })
+    }
+    if second != 0 { second } else { first }
+}
+
+/// The keys a generic mapped type ranges over, before any `as` clause.
+pub fn Checker.mapped_keys(mut c: Checker, t: Ty) -> u64 {
+    if t.xs.len() > 4 { t.xs[4] } else { c.key_type(t.xs[0]) }
+}
+
+/// The keys visible to a consumer after an `as` clause. A conditional
+/// that only filters the input key is equivalent to Extract or Exclude.
+/// Other remappings have to wait for the source to be instantiated.
+pub fn Checker.remapped_keys(mut c: Checker, t: u64) -> u64 {
+    let key = c.ty[t].xs[1]
+    let name = c.ty[t].xs[3]
+    if name == key { return c.mapped_keys(c.t(t)) }
+    if c.ty[t].xs.len() > 4 && c.is_k(name, .Conditional) && c.ty[name].xs[0] == key {
+        let condition = c.t(name)
+        let yes = condition.xs[2]
+        let no = condition.xs[3]
+        if (yes == NEVER && no == key || no == NEVER && yes == key) && !c.mentions(condition.xs[1], key, 0) {
+            let keys = c.mapped_keys(c.t(t))
+            return c.utility(if yes == NEVER { "Exclude" } else { "Extract" }, [keys, condition.xs[1]])
+        }
+    }
+    c.mk(Ty { kind: .Keys, xs: [t] })
+}
+
+/// A mapped type over the keys `K`, which stay generic. `source` supplies the
+/// modifiers, or is 0 if the type is not homomorphic.
+pub fn Checker.mapped_over(mut c: Checker, source: u64, keys: u64, value: u64, modifiers: u64) -> u64 {
+    let key = c.mapped_key()
+    c.mk(Ty { kind: .Mapped, sym: modifiers, xs: [source, key, value, key, keys] })
+}
+
+/// The key parameter of the mapped types that the library declares.
+pub fn Checker.mapped_key(mut c: Checker) -> u64 { c.mk(Ty { kind: .TypeParameter, name: "P" }) }
+
+/// The library's mapped types over arguments that are still generic.
+pub fn Checker.generic_utility(mut c: Checker, name: str, args: Vec<u64>) -> Option<u64> {
+    let t = args[0]
+    let key = c.mapped_key()
+    if name == "Record" && args.len() == 2 {
+        if !c.key_parts(t).any({ x => c.deferred(x) }) { return .None }
+        return .Some(c.mapped_over(0, t, args[1], 0))
+    }
+    if name == "Omit" && args.len() == 2 && (c.ty[t].kind is .TypeParameter | .Indexed | .Mapped) {
+        let keys = c.utility("Exclude", [c.key_type(t), args[1]])
+        let value = c.mk(Ty { kind: .Indexed, xs: [t, key] })
+        return .Some(c.mapped_over(t, keys, value, 0))
+    }
+    if name == "Pick" && args.len() == 2 {
+        if !c.parts(args[1]).any({ x => c.deferred(x) }) && !(c.ty[t].kind is .TypeParameter | .Mapped) { return .None }
+        let value = c.mk(Ty { kind: .Indexed, xs: [t, key] })
+        return .Some(c.mapped_over(t, args[1], value, 0))
+    }
+    if !one_of(name, "Partial Required Readonly") || !(c.deferred(t) || c.is_k(t, .Object) && c.ty[t].xs.any({ x => c.deferred(x) })) { return .None }
+    let value = c.mk(Ty { kind: .Indexed, xs: [t, key] })
+    let flags = if name == "Partial" { OPT } else if name == "Readonly" { RO } else { 8 }
+    .Some(c.mk(Ty { kind: .Mapped, sym: flags, xs: [t, key, value, key] }))
+}
+
+/// Names the type that an alias or a library type stands for.
+pub fn Checker.aliased(mut c: Checker, ty: u64, name: str, args: Vec<u64>) -> u64 {
+    c.named_alias(ty, name, args, 0)
+}
+
+/// Retain the declaration identity for variance checks on named aliases.
+pub fn Checker.named_alias(mut c: Checker, ty: u64, name: str, args: Vec<u64>, declaration: u64) -> u64 {
+    let nameable = (c.ty[ty].kind is .Mapped | .Union | .Function) || c.is_k(ty, .Object) && c.ty[ty].name.is_empty() || c.is_k(ty, .Reference) && c.ty[ty].omitted != 0 || c.is_k(ty, .Conditional) || c.is_k(ty, .Indexed) && (c.is_k(c.ty[ty].xs[0], .Mapped) ||
+        c.is_k(c.ty[ty].xs[0], .TypeParameter) && c.parts(c.ty[ty].xs[1]).all({ key => c.case_literal(key) }))
+    if !nameable { return ty }
+    let alias = c.mk(Ty { kind: .Tuple, name: name.clone(), xs: args.clone(), sym: declaration })
+    let named = c.t(ty)
+    named.alias = alias
+    let result = c.mk(move named)
+    let origin = c.ty[ty].alias
+    if c.is_k(ty, .Union) && c.is_k(origin, .Union) && c.ty[origin].origin { c.union_origins.insert(result, origin) }
+    result
+}
+
+/// `{ [K in keyof T]: X }` over a `T` constrained to arrays is an array too.
+pub fn Checker.mapped_apparent(mut c: Checker, t: u64) -> u64 {
+    let x = c.t(t)
+    if x.xs.len() > 4 || x.xs[1] != x.xs[3] { return t }
+    let bound = if c.is_k(x.xs[0], .Mapped) { c.mapped_apparent(x.xs[0]) } else { c.apparent(x.xs[0]) }
+    if bound == 0 { return t }
+    for part in c.parts(bound) { if !(c.ty[part].kind is .Array | .Tuple) { return t } }
+    let results: Vec<u64> = []
+    for part in c.parts(bound) {
+        let values: Vec<u64> = []
+        let bindings: Map<u64,u64> = Map.new()
+        for key in c.sequence_keys(part) {
+            bindings.insert(x.xs[1], key)
+            values.push(c.subst(x.xs[2], bindings, false))
+        }
+        results.push(c.mapped_sequence(part, x.sym, move values))
+    }
+    c.union(results)
+}
+
+/// How a mapped type changes optionality: less, the same or more.
+priv fn optionality(flags: u64) -> u64 { if has(flags, 8) { 0 } else if has(flags, OPT) { 2 } else { 1 } }
+
+priv fn Checker.combined_optionality(c: Checker, t: Ty) -> u64 {
+    let own = optionality(t.sym)
+    if own != 1 || !c.is_k(t.xs[0], .Mapped) { own } else { c.combined_optionality(c.ty[t.xs[0]]) }
+}
+
+/// Relates two generic mapped types by their keys, modifiers and templates.
+priv fn Checker.mapped_related(mut c: Checker, a: Ty, b: Ty) -> bool {
+    if !c.comparable && c.combined_optionality(a) > c.combined_optionality(b) { return false }
+    let source_keys = c.mapped_keys(a)
+    // Without its optional properties, a source can fit where its operand does not.
+    c.taint(source_keys, if c.combined_optionality(a) == 0 { UNMEASURABLE } else { UNRELIABLE })
+    if !c.ok(c.mapped_keys(b), source_keys) { return false }
+    let keys: Map<u64,u64> = Map.new()
+    keys.insert(a.xs[1], b.xs[1])
+    if c.subst(a.xs[3], keys, false) != b.xs[3] { return false }
+    c.ok(c.subst(c.mapped_template(a), keys, false), c.mapped_template(b))
+}
+
+/// The type of each property, with `undefined` where the type adds `?`.
+priv fn Checker.mapped_template(mut c: Checker, t: Ty) -> u64 {
+    if has(t.sym, OPT) && !c.options.exact_optional { c.union([t.xs[2], UNDEF]) } else { t.xs[2] }
+}
+
+/// `{ [P in keyof T]: T[P] }` is related to `T` if every key is present.
+pub fn Checker.mapped_to_parameter(mut c: Checker, a: Ty, target: u64) -> bool {
+    if a.xs[1] != a.xs[3] || has(a.sym, OPT) || a.xs[0] == 0 { return false }
+    if c.optional_source(a.xs[0]) && !has(a.sym, 8) { return false }
+    c.ok(c.key_type(target), c.mapped_keys(a)) && c.ok(a.xs[2], c.mk(Ty { kind: .Indexed, xs: [target, a.xs[1]] }))
+}
+
+priv fn Checker.optional_source(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Mapped) && c.combined_optionality(c.ty[t]) == 2
+}
+
+/// Relates `s` to a target that depends on a type parameter: `keyof T`,
+/// `T[K]`, or a mapped type over `T`. Type parameters and unions as sources
+/// also have to be tried through their constraints and constituents.
+pub fn Checker.generic_related(mut c: Checker, s: u64, a: Ty, b: Ty) -> bool {
+    c.deepen()
+    defer { c.depth -= 1 }
+    if b.kind == .Keys {
+        if a.kind == .Keys && c.ok(b.xs[0], a.xs[0]) { return true }
+        let bound = c.apparent(b.xs[0])
+        // An unfinished recursive constraint has no known properties yet.
+        // Its provisional any must not authorize arbitrary nested accesses.
+        if bound == ANY && c.is_k(b.xs[0], .Indexed) {
+            let base = c.ty[b.xs[0]].xs[0]
+            if c.is_k(base, .TypeParameter) && c.bounds.lookup(c.ty[base].sym).is_none() { return false }
+        }
+        let limit = if c.is_conditional(bound) { c.conditional_constraint(bound) } else { bound }
+        return limit != 0 && limit != b.xs[0] && c.ok(s, c.key_type(limit))
+    }
+    if b.kind == .Indexed {
+        if a.kind == .Indexed && c.ok(a.xs[0], b.xs[0]) && c.ok(a.xs[1], b.xs[1]) &&
+            (!c.is_k(b.xs[1], .Union) || c.ok(b.xs[1], a.xs[1])) { return true }
+        return c.writes_to(s, b.xs[0], b.xs[1])
+    }
+    if a.kind == .Mapped { return c.mapped_related(a, b) }
+    if has(b.sym, OPT) && a.kind == .Object && a.ps.is_empty() && a.xs.is_empty() { return true }
+    if has(b.sym, 8) { return false }
+    let value = c.t(b.xs[2])
+    let keyed = value.kind == .Indexed && value.xs[1] == b.xs[1] && b.xs[1] == b.xs[3]
+    if keyed && value.xs[0] == s { return true }
+    if b.xs.len() > 4 && b.xs[1] == b.xs[3] && c.is_k(b.xs[4], .TypeParameter) && !keyed && !has(b.sym, OPT) && (a.kind is .Reference | .Object) {
+        // Record is contravariant in its key. A plain index signature,
+        // however, does not establish that the generic properties exist.
+        if a.alias != 0 && b.alias != 0 && c.ty[a.alias].name == "Record" && c.ty[b.alias].name == "Record" {
+            let from = c.t(a.alias)
+            let to = c.t(b.alias)
+            if from.xs.len() == 2 && to.xs.len() == 2 && c.ok(to.xs[0], from.xs[0]) && c.ok(from.xs[1], to.xs[1]) { return true }
+        }
+        let limit = c.key_constraint(b.xs[4])
+        if limit != 0 && limit != ANY && !c.mentions(b.xs[2], b.xs[1], 0) {
+            for key in c.key_parts(limit) {
+                let .Some(member) = c.keyed_member(key) else { return false }
+                if member.index_key != 0 { return false }
+                let .Some(prop) = c.prop(s, member.name) else { return false }
+                if prop.index_key != 0 || has(prop.fl, OPT) || !c.ok(prop.ty, b.xs[2]) { return false }
+            }
+            return true
+        }
+    }
+    let have = c.key_type(s)
+    if !has(b.sym, OPT) && !c.ok(if b.xs[1] == b.xs[3] { c.mapped_keys(b) } else { b.xs[3] }, have) { return false }
+    if keyed { return c.ok(s, value.xs[0]) }
+    b.xs[1] == b.xs[3] && have != ANY && c.ok(c.index_type(s, b.xs[1], 0), b.xs[2])
+}
+
+/// The template of a mapped type for one key.
+priv fn Checker.mapped_value(mut c: Checker, mapped: u64, index: u64) -> u64 {
+    let x = c.t(mapped)
+    let bindings: Map<u64,u64> = Map.new()
+    bindings.insert(x.xs[1], index)
+    c.subst(c.mapped_template(x), bindings, false)
+}
+
+/// The concrete keys that a generic key is limited to, or 0 if none are known.
+priv fn Checker.key_constraint(mut c: Checker, index: u64) -> u64 {
+    if c.is_k(index, .TypeParameter) {
+        let bound = c.constraint_of(index)
+        return if bound == 0 || bound == index { 0 } else { c.key_constraint(bound) }
+    }
+    if c.is_k(index, .Keys) {
+        let owner = c.apparent(c.ty[index].xs[0])
+        return if owner == 0 || c.deferred(owner) { c.union([STR, NUM, SYMB]) } else { c.key_type(owner) }
+    }
+    if c.is_k(index, .SignatureUtility) { return c.key_constraint(c.ty[index].xs[0]) }
+    if c.is_k(index, .Union) {
+        let items: Vec<u64> = []
+        for item in c.parts(index) {
+            let limit = c.key_constraint(item)
+            if limit == 0 { return 0 }
+            items.push(limit)
+        }
+        return c.union(items)
+    }
+    if c.scalar_intersection(index) {
+        let items: Vec<u64> = []
+        for item in c.ty[index].xs.clone() {
+            let limit = c.key_constraint(item)
+            if limit != 0 { items.push(limit) }
+        }
+        return c.reduce_scalars(items) ?? 0
+    }
+    if c.is_conditional(index) {
+        let limit = c.conditional_constraint(index)
+        if c.parts(limit).any({ part => c.is_conditional(part) }) {
+            // Distribution can leave another deferred condition. If both
+            // outcomes are literal keys, they still bound every possible read.
+            let choices = c.conditional_branches(c.t(index))
+            if choices.is_empty() || !choices.all({ choice => c.parts(choice).all({ part => c.ty[part].kind is .StringLiteral | .NumberLiteral | .UniqueSymbol }) }) { return 0 }
+            return c.union(choices)
+        }
+        return if limit == ANY { 0 } else { c.key_constraint(limit) }
+    }
+    index
+}
+
+/// The type parameter `T` if a key is limited to `keyof T`, else 0.
+priv fn Checker.keys_owner(mut c: Checker, index: u64) -> u64 {
+    if c.scalar_intersection(index) {
+        for item in c.ty[index].xs.clone() {
+            let owner = c.keys_owner(item)
+            if owner != 0 { return owner }
+        }
+        return 0
+    }
+    let keys = if c.is_k(index, .TypeParameter) { c.constraint_of(index) } else { index }
+    if keys == index && !c.is_k(keys, .Keys) { return 0 }
+    if c.is_k(keys, .Keys) { c.ty[keys].xs[0] } else if c.scalar_intersection(keys) { c.keys_owner(keys) } else { 0 }
+}
+
+/// What a read of a generic `T[K]` can be assumed to give, or 0 if nothing is
+/// known about it.
+pub fn Checker.index_constraint(mut c: Checker, t: u64) -> u64 {
+    let bound = c.index_constraint_inner(t)
+    if c.ty[t].checked_read && bound != 0 { return c.union([bound, UNDEF]) }
+    bound
+}
+
+priv fn Checker.index_constraint_inner(mut c: Checker, t: u64) -> u64 {
+    if c.depth > 20 { c.limited += 1; return ANY }
+    c.deepen()
+    defer { c.depth -= 1 }
+    let object = c.ty[t].xs[0]
+    let index = c.ty[t].xs[1]
+    // The branches that bound a conditional type are not evaluated here.
+    if c.is_conditional(object) { return ANY }
+    if c.is_k(object, .Mapped) {
+        let x = c.t(object)
+        if x.xs[1] != x.xs[3] { return ANY }
+        let value = c.mapped_value(object, index)
+        return if value == t || c.identical(value, t) { ANY } else { value }
+    }
+    let owner = c.apparent(object)
+    if owner == 0 || owner == ANY { return owner }
+    if c.keys_owner(index) == object && owner != object {
+        // `T` can have more properties than its constraint, but an index
+        // signature of the constraint covers those too.
+        if c.is_k(owner, .Mapped) { return c.index_constraint(c.mk(Ty { kind: .Indexed, xs: [owner, index] })) }
+        if (c.ty[owner].kind is .Array | .Tuple) && c.ok(index, c.numeric_key()) { return c.element_type(owner) ?? ANY }
+        if !(c.ty[owner].kind is .Object | .Reference) { return 0 }
+        for p in c.members_of(owner) { if p.name == "?" { return ANY }; if p.name == "[]" && p.index_key == STR { return p.ty } }
+        return 0
+    }
+    let limit = c.key_constraint(index)
+    if limit == 0 || owner == object && limit == index { return 0 }
+    if c.is_k(owner, .Mapped) { return c.index_constraint(c.mk(Ty { kind: .Indexed, xs: [owner, limit] })) }
+    if c.deferred(owner) || c.deferred(limit) { return ANY }
+    // A missing index signature gives no bound on a type parameter's
+    // additional properties, even if an ordinary lookup recovers with any.
+    if c.is_k(object, .TypeParameter) && (limit == STR || limit == NUM || limit == SYMB) &&
+        (c.ty[owner].kind is .Object | .Reference || owner == OBJECT) {
+        for p in c.members_of(owner) {
+            if p.name == "[]" && (p.index_key == limit || p.index_key == STR && limit == NUM) { return p.ty }
+        }
+        return 0
+    }
+    c.quiet += 1
+    let r = c.index_type(owner, limit, 0)
+    c.quiet -= 1
+    r
+}
+
+/// The type whose modifiers `{ [P in K]: X }` copies: the `T` of a `K` that
+/// is `keyof T` or is declared to extend it.
+pub fn Checker.modifiers_source(mut c: Checker, keys_node: u64, keys: u64) -> u64 {
+    let n = c.node(keys_node)
+    if n.kind == .TypeName && n.xs.is_empty() {
+        let id = c.find_type(n.s)
+        if id != 0 && c.syms[id].kind == .TypeParameter {
+            let limit = c.node(c.n[c.syms[id].node].a)
+            if limit.kind == .KeyOf { return c.resolve(limit.a) }
+        }
+    }
+    c.keys_owner(keys)
+}
+
+/// Relates a generic mapped type to the index signatures of a target. Its
+/// other members come from a type parameter and are not known here.
+pub fn Checker.mapped_to_indexes(mut c: Checker, a: Ty, target: u64) -> bool {
+    let want = c.members_of(target)
+    !want.is_empty() && want.all({ p => p.name == "[]" }) && want.all({ p => c.ok(a.xs[2], p.ty) })
+}
+
+/// A write must fit every possible destination, while a read can
+/// produce the value of any one of the properties.
+pub fn Checker.write_intersection(mut c: Checker, values: Vec<u64>) -> u64 {
+    let result = UNKNOWN
+    for value in values {
+        if result == UNKNOWN { result = value; continue }
+        if value == UNKNOWN || result == value { continue }
+        if result == NEVER || value == NEVER { return NEVER }
+        if result == ANY || value == ANY { return ANY }
+        if c.ok(result, value) { continue }
+        if c.ok(value, result) { result = value; continue }
+        // Only nullish alternatives accepted by both slots are writable.
+        if c.options.strict_nulls && c.is_k(result, .Union) && c.is_k(value, .Union) {
+            let left = c.without(result, [NULL, UNDEF])
+            let right = c.without(value, [NULL, UNDEF])
+            if (left != result || right != value) && c.scalar(left) && c.scalar(right) {
+                let shared: Vec<u64> = [c.meet([left, right])]
+                for key in [NULL, UNDEF] {
+                    if c.ok(key, result) && c.ok(key, value) { shared.push(key) }
+                }
+                result = c.union(shared)
+                continue
+            }
+        }
+        result = c.meet([result, value])
+    }
+    return result
+}
+
+/// The common writable type of the properties selected by a constrained key.
+pub fn Checker.write_bound(mut c: Checker, access: u64) -> u64 {
+    let owner = c.ty[access].xs[0]
+    if !(c.ty[owner].kind is .Reference | .Object) { return 0 }
+    let limit = c.key_constraint(c.ty[access].xs[1])
+    if limit == 0 || limit == ANY || c.deferred(limit) { return 0 }
+    let slots: Vec<u64> = []
+    for key in c.key_parts(limit) {
+        let .Some(member) = c.keyed_member(key) else { return 0 }
+        let .Some(field) = c.prop(owner, member.name) else { return 0 }
+        slots.push(if field.write_ty != 0 { field.write_ty } else { field.ty })
+    }
+    c.write_intersection(slots)
+}
+
+/// Whether `s` may be written to every property that `object[index]` can
+/// denote, given the constraints of both.
+priv fn Checker.writes_to(mut c: Checker, s: u64, object: u64, index: u64) -> bool {
+    if c.is_k(object, .Mapped) && c.ty[object].xs[1] == c.ty[object].xs[3] { return c.ok(s, c.mapped_value(object, index)) }
+    let owner = if c.is_k(object, .TypeParameter) { c.constraint_of(object) } else if c.is_k(object, .Indexed) { c.index_constraint(object) } else { object }
+    let limit = c.key_constraint(index)
+    if owner == ANY || limit == ANY { return true }
+    if owner == 0 || limit == 0 || c.deferred(owner) || c.deferred(limit) { return false }
+    for key in c.key_parts(limit) {
+        let .Some(member) = c.keyed_member(key) else { return false }
+        // Each key has to accept the value. For one key, the constituents of a
+        // union of objects give the union of their property types.
+        let slots: Vec<u64> = []
+        for part in c.parts(owner) {
+            if part == ANY { slots.push(ANY); continue }
+            if c.ty[part].kind is .Array | .Tuple {
+                slots.push(if key == NUM { c.element_type(part) ?? ANY } else { ANY })
+                continue
+            }
+            if !(c.ty[part].kind is .Object | .Reference) { return false }
+            let .Some(field) = c.prop(part, member.name) else { return false }
+            if field.name == "?" { slots.push(ANY); continue }
+            // A subtype of the constraint need not have its index signatures.
+            if owner != object && field.index_key != 0 && field.index_key != NUM { return false }
+            slots.push(if field.write_ty != 0 { field.write_ty } else { field.ty })
+        }
+        if !c.ok(s, c.union(slots)) { return false }
+    }
+    true
+}
+
+/// Reports a `T[K]` whose key need not exist in `T`.
+pub fn Checker.check_index_access(mut c: Checker, token: u64, access: u64) {
+    if c.quiet > 0 || !c.is_k(access, .Indexed) { return }
+    let object = c.ty[access].xs[0]
+    let index = c.ty[access].xs[1]
+    if c.allows_index(object, index) { return }
+    if !c.implied.is_empty() && (c.allows_index(c.implied_operand(object), c.implied_operand(index)) || c.allows_index(c.implied_type(object), c.implied_type(index))) { return }
+    c.report_index(token, access)
+}
+
+priv fn Checker.allows_index(mut c: Checker, object: u64, index: u64) -> bool {
+    let keys = c.key_type(object)
+    let bad = for key in c.parts(index) {
+        if c.ok(key, keys) { continue }
+        // A numeric string literal must round-trip through Number. A
+        // template constraint can stand for a range of numeric spellings.
+        let numeric = if c.is_k(key, .StringLiteral) { tsbl.numeric.numeric_name(c.ty[key].name) } else { c.ok(key, c.numeric_key()) }
+        if !(numeric && c.number_indexed(object)) && !c.names_property(object, key) { break true }
+    } else { false }
+    !bad || c.parallel_keys(object, index)
+}
+
+priv fn Checker.report_index(mut c: Checker, token: u64, access: u64) {
+    let object = c.ty[access].xs[0]
+    let index = c.ty[access].xs[1]
+    let owner = c.constraint_of(object)
+    if c.is_k(object, .TypeParameter) && owner != 0 && c.keyed_member(index) is .Some(member) && member.index_key == 0 {
+        // Conflicting private members reduce an intersection to `never`.
+        let parts = c.ty[owner].xs.clone()
+        if c.is_k(owner, .Object) && parts.len() > 1 && parts.all({ part => c.hidden_member(part, member.name) }) { return }
+        if c.parts(owner).all({ part => c.hidden_member(part, member.name) }) {
+            c.err(token, 4105, "Private or protected member '${member.name}' cannot be accessed on a type parameter.")
+            return
+        }
+    }
+    c.err(token, 2536, "Type '${c.show(index)}' cannot be used to index type '${c.show(object)}'.")
+}
+
+priv fn Checker.hidden_member(mut c: Checker, t: u64, name: str) -> bool {
+    c.member_flags(t, name) is .Some(flags) && has(flags, PRIV | PROT)
+}
+
+/// Whether `N extends keyof A[K]` can index `B[K]`: for each `K`, `B` has the
+/// keys of `A`, as when a mapped type over `A` was already written out as `B`.
+priv fn Checker.parallel_keys(mut c: Checker, object: u64, index: u64) -> bool {
+    if !c.is_k(object, .Indexed) { return false }
+    let other = c.keys_owner(index)
+    if other == 0 || !c.is_k(other, .Indexed) || c.ty[other].xs[1] != c.ty[object].xs[1] { return false }
+    let first = c.ty[other].xs[0]
+    let second = c.ty[object].xs[0]
+    let limit = c.key_constraint(c.ty[object].xs[1])
+    if limit == 0 || c.deferred(first) || c.deferred(second) { return false }
+    c.key_parts(limit).all({ key => c.names_property(second, key) && c.names_property(first, key) &&
+        c.ok(c.key_type(c.index_type(first, key, 0)), c.key_type(c.index_type(second, key, 0))) })
+}
+
+/// The type of `object[key]` when both are generic, which stays `T[K]`. A
+/// mapped object gives its template for that key.
+pub fn Checker.generic_element(mut c: Checker, object: u64, key: u64, token: u64, writing: bool) -> Option<u64> {
+    if !(c.ty[object].kind is .TypeParameter | .Mapped) || !c.parts(key).any({ x => c.deferred(x) }) { return .None }
+    if c.is_k(object, .Mapped) && c.ty[object].xs[1] != c.ty[object].xs[3] { return .None }
+    let access = c.index_type(object, key, 0)
+    if c.key_type(object) == ANY || !c.is_k(access, .Indexed) { return .None }
+    if !c.allows_index(object, key) {
+        // A value that can be `undefined` is reported on its own.
+        let owner = c.without(c.apparent(object), [NULL, UNDEF])
+        if owner == NEVER || !c.allows_index(owner, key) { c.report_index(token, access) }
+        return .Some(ANY)
+    }
+    if !writing && c.options.unchecked_index && c.options.strict_nulls && c.is_k(object, .TypeParameter) {
+        let owner = c.apparent(object)
+        if c.ty[owner].kind is .Array | .Tuple && c.ok(key, NUM) ||
+            (c.ty[owner].kind is .Object | .Reference) && (c.keys_owner(key) == object || !c.names_property(owner, key)) &&
+            c.members_of(owner).any({ p => p.name == "[]" && (p.index_key == STR || c.ok(key, p.index_key)) }) {
+            return .Some(c.mk(Ty { kind: .Indexed, xs: [object, key], checked_read: true }))
+        }
+    }
+    .Some(c.simplified_access(access))
+}
+
+/// Literal properties imposed by a constraint survive keyof and key
+/// filters. An index signature alone does not impose any named properties.
+priv fn Checker.required_keys(mut c: Checker, key: u64) -> Vec<u64> {
+    if c.is_k(key, .Keys) {
+        let bound = c.apparent(c.ty[key].xs[0])
+        if bound == 0 || c.deferred(bound) { return [] }
+        return c.listed_keys(bound) ?? []
+    }
+    if c.is_k(key, .SignatureUtility) && one_of(c.ty[key].name, "Exclude Extract") {
+        let filter = c.t(key)
+        let keys = c.required_keys(filter.xs[0])
+        let results: Vec<u64> = []
+        for candidate in keys {
+            if c.ok(candidate, filter.xs[1]) == (filter.name == "Extract") { results.push(candidate) }
+        }
+        return results
+    }
+    []
+}
+
+/// A mapped key union can name some properties even before the other
+/// keys are instantiated. Only the known properties are safe to write.
+pub fn Checker.partial_mapped_access(mut c: Checker, object: u64, index: u64, access: Node, writing: bool) -> Option<u64> {
+    let dotted = access.kind == .PropertyAccess
+    let at = if dotted { access.c } else { access.t }
+    let shape = c.t(object)
+    if shape.xs.len() < 5 || shape.xs[1] != shape.xs[3] || !c.is_k(shape.xs[4], .Union) { return .None }
+    let names: Vec<str> = []
+    let broad = false
+    for key in c.parts(shape.xs[4]) {
+        if key == index { return .Some(c.mapped_value(object, key)) }
+        if c.deferred(key) {
+            for candidate in c.required_keys(key) {
+                if c.keyed_member(candidate) is .Some(field) && field.index_key == 0 {
+                    if candidate == index { return .Some(c.mapped_value(object, index)) }
+                    names.push(field.name.clone())
+                }
+            }
+            let bound = c.key_constraint(key)
+            if bound != 0 && c.ok(index, bound) { broad = true }
+        } else if c.keyed_member(key) is .Some(field) && field.index_key == 0 { names.push(field.name.clone()) }
+    }
+    if names.is_empty() { return .None }
+    if dotted {
+        let name = c.ty[index].name.clone()
+        let suggestion = spelling(name, names)
+        let message = "Property '$name' does not exist on type '${c.show(object)}'."
+        if suggestion.is_empty() { c.err(at, 2339, message) }
+        else { c.err(at, 2551, "$message Did you mean '$suggestion'?") }
+        return .Some(ANY)
+    }
+    if !broad { return .None }
+    if writing {
+        c.err(at, 2862, "Type '${c.show(object)}' is generic and can only be indexed for reading.")
+        return .Some(ANY)
+    }
+    .Some(c.mapped_value(object, index))
+}
+
+/// Replaces `{ [P in Q]: X }[K]` by `X` with `K` for `P`, also when nested.
+pub fn Checker.simplified_access(mut c: Checker, t: u64) -> u64 {
+    if c.depth > 20 { c.limited += 1; return t }
+    c.deepen()
+    defer { c.depth -= 1 }
+    let results: Vec<u64> = []
+    for part in c.parts(t) {
+        let object = if c.is_k(part, .Indexed) { c.ty[part].xs[0] } else { 0 }
+        let plain = c.is_k(object, .Mapped) && c.ty[object].xs[1] == c.ty[object].xs[3]
+        results.push(if plain { c.simplified_access(c.mapped_value(object, c.ty[part].xs[1])) } else { part })
+    }
+    c.union(results)
+}
+
+/// Whether every value of a key names a property of an object that is known. A
+/// numeric property name serves for both `1` and `"1"`.
+priv fn Checker.names_property(mut c: Checker, object: u64, key: u64) -> bool {
+    if !(c.ty[object].kind is .Object | .Reference) || c.deferred(object) { return false }
+    let limit = c.key_constraint(key)
+    if limit == 0 { return false }
+    for part in c.key_parts(limit) {
+        let .Some(member) = c.keyed_member(part) else { return false }
+        if c.prop(object, member.name).is_none() { return false }
+    }
+    true
+}
+
+priv fn Checker.number_indexed(mut c: Checker, object: u64) -> bool {
+    let owner = c.apparent(object)
+    if owner == 0 { return false }
+    for part in c.parts(owner) {
+        if part == ANY || (c.ty[part].kind is .Array | .Tuple) { continue }
+        if part == STR || c.is_k(part, .StringLiteral) { continue }
+        if !(c.ty[part].kind is .Object | .Reference) { return false }
+        if !c.members_of(part).any({ p => p.name == "?" || p.name == "[]" && (p.index_key == NUM || p.index_key == STR) }) { return false }
+    }
+    true
+}
+
+/// Checks that `ReturnType` and the like are given something to call or construct.
+pub fn Checker.check_utility_signature(mut c: Checker, n: Node, args: Vec<u64>) {
+    if c.quiet > 0 || args.len() != 1 || args[0] == ANY || args[0] == NEVER { return }
+    let constructs = one_of(n.s, "ConstructorParameters InstanceType")
+    if !constructs && !one_of(n.s, "Parameters ReturnType") { return }
+    let signature = c.mk(Ty { kind: .Function, ps: [Prop { name: "args", ty: ANY, fl: REST }], ret: ANY })
+    let bound = if constructs { c.mk(Ty { kind: .Object, name: "abstract new (...args: any) => any", ps: [Prop { name: "new", ty: signature, fl: ABS }] }) } else { signature }
+    if !c.limited_elsewhere(args[0]) { c.check_bound(n.xs[0], args[0], bound) }
+}
+
+/// Whether another declaration of the same interface limits a type parameter.
+priv fn Checker.limited_elsewhere(mut c: Checker, t: u64) -> bool {
+    if !c.is_k(t, .TypeParameter) || c.constraint_of(t) != 0 { return false }
+    let parameter = c.ty[t].sym
+    for symbol in c.syms {
+        if symbol.decls.len() < 2 || !symbol.decls.any({ d => c.n[d].ys.contains(parameter) }) { continue }
+        return symbol.decls.any({ d => c.n[d].ys.any({ y => c.n[y].s == c.n[parameter].s && c.n[y].a != 0 }) })
+    }
+    false
+}
+
+/// Checks the keys given to `Pick`, `Omit` and `Record`.
+pub fn Checker.check_utility_keys(mut c: Checker, n: Node, args: Vec<u64>) {
+    if c.quiet > 0 || args.len() != 2 || !one_of(n.s, "Pick Omit Record") { return }
+    let i: u64 = if n.s == "Record" { 0 } else { 1 }
+    let keys = args[i]
+    let allowed = if n.s == "Pick" { c.key_type(args[0]) } else { c.union([STR, NUM, SYMB]) }
+    if keys == ANY || allowed == ANY || c.ok(keys, allowed) { return }
+    if c.implied_fits(keys, allowed) { return }
+    let bound = if n.s != "Pick" { c.show(allowed) } else if c.ty[args[0]].kind is .Union | .Function { "keyof (${c.show(args[0])})" } else { "keyof ${c.show(args[0])}" }
+    let detail = ""
+    if c.is_k(keys, .Union) {
+        for part in c.parts(keys) {
+            if !c.ok(part, allowed) { detail = "\n  Type '${c.show(part)}' is not assignable to type '$bound'."; break }
+        }
+    }
+    c.err(c.n[n.xs[i]].t, 2344, "Type '${c.show(keys)}' does not satisfy the constraint '$bound'.$detail")
+}
+
+/// Checks the parts of a mapped type that do not depend on its members.
+pub fn Checker.check_mapped(mut c: Checker, n: Node) {
+    if c.quiet > 0 { return }
+    if n.b == 0 && c.options.implicit_any { c.err(n.t, 7039, "Mapped object type implicitly has an 'any' template type.") }
+    // The key's own name as its constraint is an error reported elsewhere.
+    if c.n[n.a].kind == .TypeName && c.n[n.a].s == n.s { return }
+    // An `as` clause has to give the property names, whatever the keys are.
+    if c.n[n.a].kind == .KeyOf || n.c != 0 { return }
+    let keys = c.resolve(n.a)
+    if keys == ANY || c.is_k(keys, .TypeParameter) && has(c.n[c.ty[keys].sym].fl, CIRCULAR_BOUND) { return }
+    let allowed = c.union([STR, NUM, SYMB])
+    if c.implied_fits(keys, allowed) { return }
+    if !c.ok(keys, allowed) { c.mismatch(c.n[n.a].t, keys, allowed, false) }
+}
+
+/// A concrete union of keys reads as a union and writes as an intersection.
+/// Keep the original indexed access for identity and alias display.
+pub fn Checker.write_slots(mut c: Checker, target: u64) -> Vec<u64> {
+    let t = target
+    if c.is_k(t, .ConditionalAlias) && c.n[c.n[c.syms[c.ty[t].sym].node].a].kind == .ConditionalType {
+        let condition = c.n[c.syms[c.ty[t].sym].node].a
+        if c.n[c.n[condition].b].s == "unknown" { t = c.conditional_form(t) }
+    }
+    if c.is_k(t, .Conditional) && !c.ty[t].distributes && c.ty[t].xs[1] == UNKNOWN {
+        t = c.ty[t].xs[2]
+    }
+    if !c.is_k(t, .Indexed) || !c.is_k(c.ty[t].xs[0], .TypeParameter) { return [] }
+    let keys = c.ty[t].xs[1]
+    if !c.is_k(keys, .Union) || !c.ty[keys].xs.all({ item => c.case_literal(item) }) { return [] }
+    let owner = c.ty[t].xs[0]
+    let slots: Vec<u64> = []
+    for key in c.parts(keys) { slots.push(c.index_type(owner, key, 0)) }
+    slots
+}
+
+/// Only statically known keys can admit an explicit property in a fresh
+/// literal. A bound on a key parameter does not guarantee any given key.
+pub fn Checker.literal_mapped_keys(mut c: Checker, target: u64) -> Vec<u64> {
+    let shape = c.t(target)
+    let keys = c.mapped_keys(shape)
+    let names: Vec<u64> = []
+    for key in c.parts(keys) {
+        let inputs: Vec<u64> = if c.deferred(key) { c.required_keys(key) } else { [key] }
+        for item in inputs {
+            if shape.xs[1] == shape.xs[3] { names.push(item); continue }
+            let substitutions: Map<u64,u64> = Map.new()
+            substitutions.insert(shape.xs[1], item)
+            let mapped = c.subst(shape.xs[3], substitutions, false)
+            for name in c.parts(mapped) {
+                if !c.generic(name) { names.push(name) }
+            }
+        }
+    }
+    names
+}

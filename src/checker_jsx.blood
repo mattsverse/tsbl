@@ -1,0 +1,1681 @@
+namespace tsbl.checker
+
+/// The module that `jsx: react-jsx` or a pragma imports the element factory from,
+/// or an empty string where a name in scope supplies the factory.
+priv fn Checker.jsx_module(c: Checker, pragmas: Map<str, str>) -> str {
+    let mode = pragmas.lookup("jsxruntime") ?? ""
+    let source = pragmas.lookup("jsximportsource") ?? c.options.jsx_source
+    if mode == "classic" || mode != "automatic" && source.is_empty() && c.options.jsx_runtime.is_empty() { return "" }
+    let library = if source.is_empty() { "react" } else { source }
+    let runtime = if c.options.jsx_runtime.is_empty() { "jsx-runtime" } else { c.options.jsx_runtime.clone() }
+    "$library/$runtime"
+}
+
+/// The unit that declares the implicitly imported element factory of `file`.
+pub fn Checker.jsx_unit(c: Checker, file: tsbl.modules.File, units: Vec<Unit>) -> Option<u64> {
+    let path = c.jsx_module(tsbl.emit.jsx_pragmas(file.text))
+    if path.is_empty() { return .None }
+    if file.target(path, 0) is .Some(unit) { return .Some(unit) }
+    let suffix = if path.starts_with("/") { path.clone() } else { "/$path" }
+    for i in 0..units.len() {
+        for ext in [".ts", ".tsx", ".d.ts", ".js", "/index.d.ts", "/index.ts"] {
+            if units[i].path.ends_with("$suffix$ext") || units[i].path == "$path$ext" { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn Checker.setup_jsx(mut c: Checker, file: tsbl.modules.File, units: Vec<Unit>) {
+    let pragmas = tsbl.emit.jsx_pragmas(file.text)
+    // An option or pragma that is not a dotted name has no effect.
+    let general = tsbl.emit.entity_parts(c.options.jsx_factory)
+    if general.is_empty() { general = [if c.options.jsx_factory.is_empty() { c.options.jsx_namespace.clone() } else { "React" }, "createElement"] }
+    let own = tsbl.emit.entity_parts(pragmas.lookup("jsx") ?? "")
+    let fragment = tsbl.emit.entity_parts(pragmas.lookup("jsxfrag") ?? c.options.jsx_fragment)
+    c.fragment = if fragment.is_empty() { general[0].clone() } else { fragment[0].clone() }
+    c.factory = if own.is_empty() { general } else { own }
+    c.runtime_path = c.jsx_module(pragmas)
+    c.jsx_pragmas = pragmas
+    c.runtime_namespace = 0
+    c.runtime_found = false
+    if c.runtime_path.is_empty() { return }
+    if c.jsx_unit(file, units) is .Some(i) {
+        c.runtime_found = true
+        if units[i].exports.lookup("JSX") is .Some(local) {
+            let scope = units[i].origins.lookup("JSX") ?? units[i].scope
+            c.runtime_namespace = c.sc[scope].vals.lookup(local) ?? 0
+        }
+    } else if c.ambient_scopes.lookup(c.runtime_path) is .Some(scope) {
+        c.runtime_found = true
+        c.runtime_namespace = c.sc[scope].vals.lookup("JSX") ?? 0
+    } else if c.ambient_modules.contains(c.runtime_path) { c.runtime_found = true }
+    c.runtime_checked = c.runtime_found
+}
+
+// ------------------------------------------------------------------- parsing
+
+/// A `Jsx` node holds the text of its tag, an expression for the tag in `b`
+/// unless it names an intrinsic element or a fragment, its type arguments as
+/// an `Instantiation` in `c`, and the token of its closing tag in `a`. The
+/// token of an attribute's value is in the `ys` of its `PropertyAssignment`.
+/// A child in braces is a `Parenthesized` or `Spread` node at its brace.
+pub fn Checker.jsx_element(mut c: Checker) -> u64 { c.jsx_element_in(.None) }
+
+/// Parses an element that is a child of `outer`, or else an expression.
+priv fn Checker.jsx_element_in(mut c: Checker, outer: Option<str>) -> u64 {
+    let t = c.p
+    c.p += 1
+    let name = ""
+    let expression: u64 = 0
+    if !c.cur_is(">") {
+        let start = c.p
+        name = c.jsx_name(true)
+        // A tag without a name is still no fragment.
+        if name.is_empty() { name = "." } else if !intrinsic_name(name) { expression = c.jsx_tag(start, c.p) }
+    }
+    let types: u64 = 0
+    if c.cur_is("<") && c.at(c.p+1) != "/" && !c.js {
+        let open = c.p
+        let ys = c.jsx_type_args()
+        if ys.is_empty() { c.grammar_error(open, 1099, "Type argument list cannot be empty.") }
+        else if c.at(c.p-2) == "," { c.grammar_error(c.p-2, 1009, "Trailing comma not allowed.") }
+        types = c.add(Node { kind: .Instantiation, t: open, ys })
+    }
+    let attrs = c.jsx_attributes()
+    let children: Vec<u64> = []
+    // Whatever else ends the attributes stands for a tag that closes itself.
+    let single = !c.cur_is(">")
+    if single { c.eat("/") }
+    c.eat(">")
+    let close: u64 = 0
+    while !single && !c.eof() {
+        let start = c.p
+        if c.cur_is("<") && c.at(c.p+1) == "/" {
+            c.p += 2
+            // Only the name of an element is part of its closing tag.
+            let closing = if name.is_empty() { "" } else { c.jsx_name(true) }
+            // An element without a closing tag leaves that of its parent alone.
+            if closing != name && outer == .Some(closing.clone()) { c.p = start; break }
+            close = start
+            c.eat(">")
+            break
+        }
+        if c.cur_is("<") { children.push(c.jsx_element_in(if name.is_empty() { .None } else { .Some(name.clone()) })) }
+        else if c.eat("{") {
+            // The closing tag also ends an expression without a value.
+            if !c.cur_is("}") && !(c.cur_is("<") && c.at(c.p+1) == "/") {
+                let kind: NodeKind = if c.eat("...") { .Spread } else { .Parenthesized }
+                let a = c.expr()
+                children.push(c.add(Node { kind, t: start, a }))
+            }
+            c.eat("}")
+        } else {
+            while !c.eof() && !c.cur_is("<") && !c.cur_is("{") { c.p += 1 }
+            children.push(c.add(Node { kind: .Template, t: start }))
+        }
+        if c.p <= start { c.p = start + 1 }
+    }
+    c.add(Node { kind: .Jsx, t, s: name, a: close, b: expression, c: types, xs: move attrs, ys: move children })
+}
+
+/// Joins elements in a row, which lack a parent, as a comma expression does.
+pub fn Checker.jsx_siblings(mut c: Checker, first: u64) -> u64 {
+    if c.n[first].kind != .Jsx || c.at(c.n[first].t) != "<" || !c.cur_is("<") { return first }
+    let next = c.jsx_element()
+    let b = c.jsx_siblings(next)
+    c.add(Node { kind: .Binary, s: ",", t: c.n[first].t, a: first, b, fl: SKIP_UNUSED })
+}
+
+priv fn Checker.jsx_type_args(mut c: Checker) -> Vec<u64> {
+    let r: Vec<u64> = []
+    c.p += 1
+    while !c.eof() && !c.at(c.p).starts_with(">") {
+        r.push(c.type_expr())
+        if !c.eat(",") { break }
+    }
+    if c.at(c.p).starts_with(">") { c.close_angle() }
+    r
+}
+
+/// Parses attributes up to the end of the tag, or to a token that starts
+/// another statement. Any other token that is out of place is skipped.
+priv fn Checker.jsx_attributes(mut c: Checker) -> Vec<u64> {
+    let attrs: Vec<u64> = []
+    while !c.eof() && !one_of(c.at(c.p), "> / < ( [ ; + - ~ ! ++ --") && !one_of(c.kind(c.p), "string number bigint template") {
+        let start = c.p
+        if c.eat("{") {
+            c.eat("...")
+            let a = c.expr()
+            c.eat("}")
+            attrs.push(c.add(Node { kind: .Spread, t: start, a }))
+        } else if c.wordy(c.p) {
+            let key = c.jsx_name(false)
+            let a: u64 = 0
+            let value: Vec<u64> = []
+            if c.eat("=") {
+                if c.cur_is("{") {
+                    value.push(c.p)
+                    c.p += 1
+                    if !c.cur_is("}") && !c.cur_is("...") { a = c.expr() }
+                    c.eat("}")
+                } else if c.cur_is("<") { value.push(c.p); a = c.jsx_element() }
+                else if c.kind(c.p) == "string" { value.push(c.p); a = c.primary() }
+            }
+            if !key.is_empty() { attrs.push(c.add(Node { kind: .PropertyAssignment, s: key, t: start, a, ys: move value })) }
+        }
+        if c.p <= start { c.p = start + 1 }
+    }
+    attrs
+}
+
+/// Takes a name with one namespace or, for a `tag`, with members after dots.
+/// Any part of it can be missing.
+priv fn Checker.jsx_name(mut c: Checker, tag: bool) -> str {
+    let start = c.p
+    c.p = c.name_end(start, tag)
+    c.name_text(start, c.p)
+}
+
+/// The end of the name of a tag or an attribute that starts at token `t`.
+priv fn Checker.name_end(c: Checker, t: u64, tag: bool) -> u64 {
+    let end = if c.wordy(t) { t + 1 } else { t }
+    if c.at(end) == ":" && end > t { return if c.wordy(end+1) { end + 2 } else { end + 1 } }
+    while tag && end > t && c.at(end) == "." { end += if c.wordy(end+1) { 2 } else { 1 } }
+    end
+}
+
+/// The name in the tokens `start..end`. A private name stands for a missing one.
+priv fn Checker.name_text(c: Checker, start: u64, end: u64) -> str {
+    let name = ""
+    for i in start..end { if !c.at(i).starts_with("#") { name.push(c.at(i)) } }
+    name
+}
+
+/// The expression for the dotted name in the tokens `start..end`.
+priv fn Checker.jsx_tag(mut c: Checker, start: u64, end: u64) -> u64 {
+    let s = c.at(start)
+    let r = c.add(if s == "this" { Node { kind: .This, t: start } } else { Node { kind: .Identifier, t: start, s } })
+    let i = start + 1
+    while i + 1 < end {
+        // A member without a name is already an error.
+        if !c.wordy(i+1) || c.at(i+1).starts_with("#") { break }
+        r = c.add(Node { kind: .PropertyAccess, t: start, s: c.at(i+1), a: r, c: i+1 })
+        i += 2
+    }
+    r
+}
+
+/// Whether a tag names an element of `JSX.IntrinsicElements`. Every other tag
+/// is an expression in scope.
+priv fn intrinsic_name(name: str) -> bool {
+    if name.is_empty() || name.contains(".") || name == "this" { return false }
+    let first = name.byte(0)
+    first >= 'a' && first <= 'z' || name.contains("-") || name.contains(":")
+}
+
+/// The source text of the tag at token `t`, with the spacing it was written in.
+priv fn Checker.tag_text(c: Checker, t: u64) -> str {
+    let text = c.at(t)
+    for i in t+1..c.name_end(t, true) {
+        for _ in c.tok[i-1].end..c.tok[i].start { text.push(" ") }
+        text.push(c.at(i))
+    }
+    text
+}
+
+// ------------------------------------------------------------- JSX namespace
+
+/// The scope of the `JSX` namespace that describes the elements of this file:
+/// the one its factory exports, or else the global one.
+priv fn Checker.jsx_scope(mut c: Checker) -> Option<u64> {
+    if c.runtime_found {
+        if c.runtime_namespace != 0 && c.namespace_scopes.lookup(c.runtime_namespace) is .Some(scope) { return .Some(scope) }
+    } else if c.namespace_scopes.lookup(c.find_val(c.jsx_root())) is .Some(root) {
+        if c.sc[root].vals.lookup("JSX") is .Some(id) && c.namespace_scopes.lookup(id) is .Some(scope) { return .Some(scope) }
+    }
+    c.namespace_scopes.lookup(c.sc[0].vals.lookup("JSX") ?? 0)
+}
+
+/// The name in scope that the element factory starts with.
+priv fn Checker.jsx_root(c: Checker) -> str {
+    c.factory[0].clone()
+}
+
+/// The type `JSX.name<args>`, if the namespace declares one with room for `args`.
+priv fn Checker.jsx_type(mut c: Checker, name: str, args: Vec<u64>) -> Option<u64> {
+    let .Some(scope) = c.jsx_scope() else { return .None }
+    let .Some(id) = c.sc[scope].types.lookup(name) else { return .None }
+    let s = c.syms[id].clone()
+    let d = c.node(s.node)
+    if d.ys.len() < args.len() { return .None }
+    let label = s.name.clone()
+    let given: Vec<u64> = args.clone()
+    c.quiet += 1
+    for i in args.len()..d.ys.len() { given.push(c.with_args(s.scope, d.ys, given, c.n[d.ys[i]].b)) }
+    let r = if s.kind == .TypeAlias {
+        let result = c.with_args(s.scope, d.ys, given, d.a)
+        if c.n[d.a].kind == .TypeName || result <= FALSE { result } else if c.n[d.a].kind == .ConditionalType && !(c.ty[result].kind is .Conditional | .ConditionalAlias) { result } else { c.aliased(result, label, given) }
+    } else { c.mk(Ty { kind: .Reference, name: label, sym: id, xs: move given }) }
+    c.quiet -= 1
+    .Some(r)
+}
+
+/// The one property of a `JSX` interface that names a property of components.
+/// `.None` if the interface is missing, and an empty name if it has no property.
+priv fn Checker.jsx_property(mut c: Checker, interface_name: str) -> Option<str> {
+    let .Some(container) = c.jsx_type(interface_name, []) else { return .None }
+    let members = c.members_of(container)
+    if members.is_empty() { return .Some("") }
+    if members.len() == 1 { return .Some(members[0].name.clone()) }
+    if c.is_k(container, .Reference) {
+        let declaration = c.node(c.syms[c.ty[container].sym].node)
+        c.err(declaration.t, 2608, "The global type 'JSX.$interface_name' may not have more than one property.")
+    }
+    .None
+}
+
+priv fn Checker.children_name(mut c: Checker) -> Option<str> {
+    if !c.options.jsx_runtime.is_empty() { return .Some("children") }
+    let .Some(name) = c.jsx_property("ElementChildrenAttribute") else { return .None }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+// ---------------------------------------------------------- opening elements
+
+/// Everything about a tag that does not depend on its attributes.
+priv fn Checker.check_tag(mut c: Checker, tag: Node) {
+    let t = tag.t
+    if !c.options.jsx_enabled { c.err(t, 17004, "Cannot use JSX unless the '--jsx' flag is provided.") }
+    if c.quiet == 0 && !c.runtime_checked && !c.runtime_path.is_empty() {
+        c.runtime_checked = true
+        c.err(t, 2875, "This JSX tag requires the module path '${c.runtime_path}' to exist, but none could be found. Make sure you have types for the appropriate package installed.")
+    }
+    if (c.options.react_jsx || !c.options.jsx_runtime.is_empty()) && tag.s.contains(":") && !(tag.s.byte(0) >= 'a' && tag.s.byte(0) <= 'z') && !tag.s.split(":")[0].contains("-") {
+        c.grammar_error(t+1, 2639, "React components cannot include JSX namespace names")
+    }
+    let names: Set<str> = Set.new()
+    for x in tag.xs {
+        let attr = c.node(x)
+        if attr.kind == .Spread { continue }
+        if !names.insert(attr.s.clone()) {
+            c.grammar_error(attr.t, 17001, "JSX elements cannot have multiple attributes with the same name.")
+            break
+        }
+        if attr.a == 0 && !attr.ys.is_empty() {
+            c.grammar_error(attr.ys[0], 17000, "JSX attributes must only be assigned a non-empty 'expression'.")
+            break
+        }
+    }
+    c.check_factory(tag)
+}
+
+/// The factories of elements and fragments must be in scope to be called.
+priv fn Checker.check_factory(mut c: Checker, tag: Node) {
+    if c.runtime_found { return }
+    let fragment = tag.s.is_empty()
+    let at = if fragment { tag.t } else { tag.t+1 }
+    let names: Vec<str> = []
+    if !fragment { names.push(c.jsx_root()) }
+    else {
+        // A fragment has a factory of its own, and null stands for none.
+        if c.fragment != "null" { names.push(c.fragment.clone()) }
+        if c.jsx_pragmas.contains("jsx") || !c.options.jsx_factory.is_empty() { names.push(c.jsx_root()) }
+    }
+    for name in names {
+        let symbol = c.find_val(name)
+        if symbol != 0 && !c.type_only(symbol) { c.use_factory(symbol, name, at) }
+        else if c.options.react_jsx { c.missing_factory(name, at, 2874) }
+    }
+}
+
+/// A global that a module script would define is out of reach of modules.
+priv fn Checker.use_factory(mut c: Checker, symbol: u64, name: str, at: u64) {
+    c.used.insert(c.syms[symbol].pos)
+    if c.options.react_jsx && c.external && !c.options.allow_umd && c.umd_globals.contains(symbol) && c.sc[0].vals.lookup(name) == .Some(symbol) {
+        c.err(at, 2686, "'$name' refers to a UMD global, but the current file is a module. Consider adding an import instead.")
+    }
+}
+
+priv fn Checker.missing_factory(mut c: Checker, name: str, at: u64, code: u64) {
+    if c.global_value(name) { return }
+    let similar = c.similar_name(name, .Value)
+    let symbol = c.find_val(similar)
+    let types_only = symbol != 0 && c.syms[symbol].kind == .Namespace && !c.instantiated(c.syms[symbol].node)
+    if !similar.is_empty() && !types_only { c.err(at, 2552, "Cannot find name '$name'. Did you mean '$similar'?") }
+    else if code == 2874 { c.err(at, code, "This JSX tag requires '$name' to be in scope, but it could not be found.") }
+    else { c.err(at, code, "Using JSX fragments requires fragment factory '$name' to be in scope, but it could not be found.") }
+}
+
+/// Checks a fragment as a call to the component that its factory names.
+priv fn Checker.check_fragment(mut c: Checker, tag: Node) {
+    let ty = c.fragment_type(tag)
+    let transformed = c.options.react_jsx || !c.options.jsx_runtime.is_empty()
+    let factory = !c.options.jsx_factory.is_empty()
+    if transformed && (factory || c.jsx_pragmas.contains("jsx")) && c.options.jsx_fragment.is_empty() && !c.jsx_pragmas.contains("jsxfrag") {
+        if factory { c.err(tag.t, 17016, "The 'jsxFragmentFactory' compiler option must be provided to use JSX fragments with the 'jsxFactory' compiler option.") }
+        else { c.err(tag.t, 17017, "An @jsxFrag pragma is required when using an @jsx pragma with JSX fragments.") }
+    }
+    let component = if ty == 0 { Component { ty: ANY, known: false } } else { c.component(ty) }
+    if !component.known || component.signatures.len() != 1 { c.attributes(tag, 0, false); return }
+    let attempt = c.instantiate_element(tag, component.signatures[0], component, [])
+    let given = c.attributes(tag, attempt.context, false)
+    if c.accepts(given, attempt.context) { return }
+    let problem = c.explain_attributes(given.ty, attempt.context, attempt.context)
+    c.err(tag.t, problem.code, problem.message)
+}
+
+/// The component that stands for a fragment, or 0 if nothing declares it.
+priv fn Checker.fragment_type(mut c: Checker, tag: Node) -> u64 {
+    if c.fragment == "null" || !c.options.react_jsx && c.options.jsx_fragment.is_empty() { return 0 }
+    if c.runtime_found { return 0 }
+    let name = c.fragment.clone()
+    let symbol = c.find_val(name)
+    if symbol == 0 { c.missing_factory(name, tag.t, 2879); return 0 }
+    if name == "Fragment" { return c.sym_type(symbol) }
+    let .Some(scope) = c.namespace_scopes.lookup(symbol) else { return 0 }
+    c.sym_type(c.sc[scope].vals.lookup("Fragment") ?? 0)
+}
+
+priv fn Checker.type_only(c: Checker, symbol: u64) -> bool {
+    c.syms[symbol].kind == .Import && has(c.n[c.syms[symbol].node].fl, PURE_TYPE)
+}
+
+/// The attributes an intrinsic element accepts. `.None` after an error.
+priv fn Checker.intrinsic_props(mut c: Checker, name: str, token: u64) -> Option<u64> {
+    let .Some(elements) = c.jsx_type("IntrinsicElements", []) else {
+        if c.options.implicit_any { c.err(token, 7026, "JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists.") }
+        return .None
+    }
+    if elements == ANY { return .Some(ANY) }
+    if c.prop(elements, name) is .Some(field) { return .Some(field.ty) }
+    c.err(token, 2339, "Property '$name' does not exist on type 'JSX.IntrinsicElements'.")
+    .None
+}
+
+/// Asking for the type of every name first looks the tag of an intrinsic
+/// element up as a variable, too.
+priv fn Checker.query_tag(mut c: Checker, name: str, t: u64) {
+    if c.options.check_order != .TypesFirst || name.contains("-") || name.contains(":") { return }
+    let _ = c.ident(Node { kind: .Identifier, s: name.clone(), t })
+}
+
+/// Checks an element and gives its type, `JSX.Element`.
+pub fn Checker.check_jsx(mut c: Checker, tag: Node) -> u64 {
+    c.check_tag(tag)
+    if c.n[tag.c].kind == .Instantiation { for y in c.n[tag.c].ys.clone() { c.resolve(y) } }
+    if tag.s.is_empty() { c.check_fragment(tag) }
+    else if intrinsic_name(tag.s) {
+        let props = c.intrinsic_props(tag.s, tag.t)
+        if props is .Some(target) {
+            let context = c.jsx_context(target)
+            let given = c.attributes(tag, context, false)
+            c.check_attributes(tag, given, target, context)
+        } else { c.attributes(tag, 0, false) }
+        let types = c.node(tag.c)
+        if !types.ys.is_empty() { c.err(types.t+1, 2558, "Expected 0 type arguments, but got ${types.ys.len()}.") }
+        c.check_element_type(tag, c.lit(.StringLiteral, tag.s))
+        c.query_tag(tag.s, tag.t+1)
+    } else { c.check_component(tag) }
+    if tag.a != 0 && !tag.s.is_empty() {
+        // The closing tag may have another name.
+        let start = tag.a + 2
+        let end = c.name_end(start, true)
+        let name = c.name_text(start, end)
+        if intrinsic_name(name) { c.intrinsic_props(name, tag.a); c.query_tag(name, start) }
+        else if !name.is_empty() {
+            c.closing_tag = true
+            c.ex(c.jsx_tag(start, end), 0)
+            c.closing_tag = false
+        }
+    }
+    c.jsx_type("Element", []) ?? ANY
+}
+
+// ---------------------------------------------------------------- components
+
+@derive(Copy, Eq)
+priv enum ComponentKind { Class, Function, Mixed }
+
+/// How a tag can be used: the signatures its attributes are checked against.
+/// An unmodeled type has none and is not `known`.
+priv struct Component {
+    ty: u64
+    kind: ComponentKind = .Mixed
+    signatures: Vec<u64> = []
+    known: bool = true
+}
+
+/// Splits a callable type into its signatures.
+priv fn Checker.signatures_in(c: Checker, ty: u64) -> Vec<u64> {
+    if c.is_k(ty, .Overloads) { return c.ty[ty].xs.clone() }
+    if c.is_k(ty, .Function) { [ty] } else { [] }
+}
+
+/// The construct signatures of class `ty`, each with the type parameters of
+/// the class. `.None` if a base class is not known.
+priv fn Checker.class_signatures(mut c: Checker, ty: u64) -> Option<Vec<u64>> {
+    let y = c.t(ty)
+    let n = c.node(c.syms[y.sym].node)
+    let old = c.cur
+    c.quiet += 1
+    c.cur = c.syms[y.sym].scope
+    let mark = c.enter_types(0)
+    defer { c.leave_types(mark); c.cur = old; c.quiet -= 1 }
+    c.bind_tparams(n.ys, [])
+    let params: Vec<u64> = []
+    for slot in n.ys { params.push(c.type_key(slot)) }
+    let ret = c.mk(Ty { kind: .Reference, name: y.name.clone(), sym: y.sym, captures: y.captures, xs: move params })
+    let declared = n.xs.filter { m => c.n[m].kind == .Method && c.n[m].s == "constructor" }
+    if declared.len() > 1 { declared.retain({ m => c.n[c.n[m].a].b == 0 }) }
+    let shapes: Vec<u64> = []
+    for m in declared { shapes.push(c.fn_type(c.n[m].a)) }
+    if declared.is_empty() {
+        if n.a == 0 { shapes.push(c.mk(Ty { kind: .Function, ret })) }
+        else {
+            // The base of a later class is not evaluated yet.
+            if c.n[n.a].kind != .Identifier && !c.base_expressions.contains(n.a) && !c.any_bases.contains(n.a) { return .None }
+            let instance = c.base_of(n, false)
+            let base = c.base_of(n, true)
+            if c.is_k(base, .Constructor) && c.is_k(instance, .Reference) && base != ty {
+                let .Some(inherited) = c.class_signatures(base) else { return .None }
+                let bindings: Map<u64, u64> = Map.new()
+                let slots = c.n[c.syms[c.ty[base].sym].node].ys.clone()
+                for i in 0..std.num.min(slots.len(), c.ty[instance].xs.len()) { bindings.insert(c.type_key(slots[i]), c.ty[instance].xs[i]) }
+                for signature in inherited { shapes.push(c.subst(signature, bindings, false)) }
+            } else {
+                // A class can extend anything of type `any`.
+                if base == ANY { shapes.push(c.mk(Ty { kind: .Function, ret })) }
+                else if instance == ANY { return .None }
+                else { shapes = c.signatures_in(c.construct_signature(base)) }
+            }
+        }
+    }
+    let r: Vec<u64> = []
+    for shape in shapes { r.push(c.mk(Ty { kind: .Function, ps: c.ty[shape].ps.clone(), xs: n.ys.clone(), ret })) }
+    .Some(r)
+}
+
+/// Construct signatures take priority over call signatures.
+priv fn Checker.component(mut c: Checker, ty: u64) -> Component {
+    let unknown = Component { ty, known: false }
+    let shape = c.apparent_receiver(ty)
+    if shape == ANY || shape == STR { return unknown }
+    // The attributes of many elements at once are too many to combine.
+    if c.is_k(shape, .Union) && c.ty[shape].xs.len() > 16 { return unknown }
+    match c.ty[shape].kind {
+        .Constructor => {
+            let .Some(signatures) = c.class_signatures(shape) else { return unknown }
+            return Component { ty, kind: .Class, signatures }
+        }
+        .Function | .Overloads => return Component { ty, kind: .Function, signatures: c.signatures_in(shape) },
+        .Object | .Reference => {
+            for (key, kind) in [("new", ComponentKind.Class), ("()", ComponentKind.Function)] {
+                if c.prop(shape, key) is .Some(field) && field.index_key == 0 {
+                    if field.name == "?" { return unknown }
+                    let signatures = c.signatures_in(field.ty)
+                    return if signatures.is_empty() { unknown } else { Component { ty, kind, signatures } }
+                }
+            }
+            return Component { ty }
+        }
+        .Union => {
+            let parts: Vec<Component> = []
+            let distinct: Vec<u64> = []
+            for part in c.parts(shape) {
+                // Classes that accept each other's instances count as one.
+                if c.is_k(part, .Constructor) && distinct.any({ other => c.is_k(other, .Constructor) && c.ok(part, other) && c.ok(other, part) }) { continue }
+                distinct.push(part)
+                parts.push(c.component(part))
+            }
+            if parts.len() == 1 { return parts[0].clone() }
+            if parts.any({ part => !part.known }) { return unknown }
+            if parts.any({ part => part.signatures.is_empty() }) { return Component { ty } }
+            return c.union_component(ty, parts)
+        }
+        .StringLiteral => {
+            // A literal names an intrinsic element.
+            let .Some(elements) = c.jsx_type("IntrinsicElements", []) else { return unknown }
+            if elements == ANY { return unknown }
+            let .Some(field) = c.prop(elements, c.ty[shape].name.clone()) else { return Component { ty } }
+            let props = c.jsx_context(c.managed(ty, field.ty))
+            let ret = c.jsx_type("Element", []) ?? ANY
+            let signature = c.mk(Ty { kind: .Function, name: "@props", ps: [Prop { name: "props", ty: props }], ret })
+            return Component { ty, kind: .Function, signatures: [signature] }
+        }
+        .Primitive | .NumberLiteral | .Array | .Tuple | .Enum | .EnumObject => return Component { ty },
+        _ => return unknown,
+    }
+}
+
+/// A value of one of several component types accepts the attributes that
+/// satisfy each of them. Overloaded alternatives are not combined, and only
+/// one of them can be generic.
+priv fn Checker.union_component(mut c: Checker, ty: u64, parts: Vec<Component>) -> Component {
+    let kind = if parts.all({ part => part.kind == .Class }) { ComponentKind.Class }
+        else if parts.all({ part => part.kind == .Function }) { ComponentKind.Function } else { ComponentKind.Mixed }
+    // Only classes look for their attributes in a property of the instance.
+    let member = if kind == .Class { c.jsx_property("ElementAttributesProperty") ?? "" } else { "" }
+    let props: u64 = 0
+    let returns: Vec<u64> = []
+    let slots: Vec<u64> = []
+    for part in parts {
+        if part.signatures.len() != 1 { return Component { ty, known: false } }
+        let f = c.t(part.signatures[0])
+        if !f.xs.is_empty() {
+            if !slots.is_empty() { return Component { ty, known: false } }
+            slots = f.xs.clone()
+        }
+        let accepted = c.first_parameter(f)
+        if !member.is_empty() && f.ret != ANY {
+            let .Some(field) = c.prop(f.ret, member) else { return Component { ty, known: false } }
+            accepted = field.ty
+        }
+        props = if props == 0 { accepted } else { c.both(props, accepted) }
+        returns.push(f.ret)
+    }
+    let ret = c.union(returns)
+    let name = if member.is_empty() { "" } else { "@members" }
+    let signature = c.mk(Ty { kind: .Function, name, ps: [Prop { name: "props", ty: props }], xs: move slots, ret })
+    Component { ty, kind, signatures: [signature] }
+}
+
+/// The intersection of two attribute types, distributed over unions.
+pub fn Checker.both(mut c: Checker, a: u64, b: u64) -> u64 {
+    if a == UNKNOWN || a == b { return b }
+    if b == UNKNOWN { return a }
+    if a == ANY || b == ANY { return ANY }
+    if a == NEVER || b == NEVER { return NEVER }
+    if c.is_k(a, .Union) || c.is_k(b, .Union) {
+        let r: Vec<u64> = []
+        for x in c.parts(a) { for y in c.parts(b) { r.push(c.both(x, y)) } }
+        let result = c.union(r)
+        // Errors show what was combined rather than every alternative.
+        if !c.is_k(result, .Union) || c.ty[result].alias != 0 || c.has_nullish(a) || c.has_nullish(b) { return result }
+        let shown = c.t(result)
+        shown.alias = c.mk(Ty { kind: .Object, xs: [a, b] })
+        return c.mk(move shown)
+    }
+    // An empty object type adds nothing to another object type.
+    for (x, y) in [(a, b), (b, a)] {
+        if c.empty_shape(x) && (c.ty[y].kind is .Object | .Reference) { return y }
+    }
+    if a <= FALSE && b <= FALSE { return if a == OBJECT { b } else if b == OBJECT { a } else { NEVER } }
+    let items: Vec<u64> = []
+    for x in [a, b] {
+        let inner: Vec<u64> = if c.is_k(x, .Object) && !c.ty[x].xs.is_empty() { c.ty[x].xs.clone() } else { [x] }
+        for item in inner { if !items.contains(item) { items.push(item) } }
+    }
+    c.mk(Ty { kind: .Object, xs: move items })
+}
+
+priv fn Checker.has_nullish(c: Checker, t: u64) -> bool { c.parts(t).any({ part => part == NULL || part == UNDEF }) }
+
+priv fn Checker.first_parameter(mut c: Checker, f: Ty) -> u64 {
+    if f.ps.is_empty() { UNKNOWN } else if has(f.ps[0].fl, REST) { c.element_type(f.ps[0].ty) ?? UNKNOWN }
+    else if has(f.ps[0].fl, OPT) { c.without(f.ps[0].ty, [UNDEF]) } else { f.ps[0].ty }
+}
+
+/// The attributes that `signature` of component `ty` accepts, before
+/// inference of its type parameters.
+priv fn Checker.signature_props(mut c: Checker, signature: u64, kind: ComponentKind, ty: u64) -> u64 {
+    let f = c.t(signature)
+    if f.name == "@props" { return f.ps[0].ty }
+    let first = c.first_parameter(f)
+    if kind != .Class { return c.jsx_context(c.managed(ty, first)) }
+    let props = first
+    if f.name != "@members" && c.jsx_property("ElementAttributesProperty") is .Some(name) {
+        props = f.ret
+        if !name.is_empty() && f.ret != ANY {
+            let .Some(field) = c.prop(f.ret, name) else { return 0 }
+            // What a class inherits from `any` is no property of its own.
+            if field.name == "?" { return 0 }
+            props = field.ty
+        }
+    }
+    props = c.managed(ty, props)
+    if props == ANY { return ANY }
+    if c.class_attributes(f.ret) is .Some(shared) { props = c.both(shared, props) }
+    c.jsx_context(props)
+}
+
+/// The attributes that every class component accepts, given its `instance`.
+/// Only an interface takes the instance for its type parameter. An alias is
+/// used as it was declared.
+priv fn Checker.class_attributes(mut c: Checker, instance: u64) -> Option<u64> {
+    let name = "IntrinsicClassAttributes"
+    let .Some(scope) = c.jsx_scope() else { return .None }
+    let symbol = c.syms[c.sc[scope].types.lookup(name) ?? 0].clone()
+    let slots = c.n[symbol.node].ys.clone()
+    if symbol.kind != .TypeAlias || slots.is_empty() { return if c.jsx_type(name, [instance]) is .Some(shared) { .Some(shared) } else { c.jsx_type(name, []) } }
+    let own: Vec<u64> = []
+    for slot in slots { own.push(c.type_key(slot)) }
+    let .Some(ty) = c.jsx_type(name, own) else { return .None }
+    if !c.is_k(ty, .Reference) || c.ty[ty].alias != 0 { return .Some(ty) }
+    // An interface keeps its own name elsewhere, but errors here show the alias, too.
+    let named = c.t(ty)
+    named.alias = c.mk(Ty { kind: .Tuple, name, xs: move own })
+    .Some(c.mk(move named))
+}
+
+/// Adds the attributes that every element accepts.
+priv fn Checker.jsx_context(mut c: Checker, props: u64) -> u64 {
+    if c.jsx_type("IntrinsicAttributes", []) is .Some(shared) { c.both(shared, props) } else { props }
+}
+
+/// JSX libraries may adapt the public props through a two-argument alias.
+/// An assigned default supplies a missing property, leaving explicit
+/// attribute values subject to their normal type checks.
+priv fn Checker.managed(mut c: Checker, component: u64, props: u64) -> u64 {
+    c.jsx_type("LibraryManagedAttributes", [component, props]) ?? props
+}
+
+/// Type arguments inferred so far for one signature.
+@derive(Copy)
+priv struct Attempt {
+    props: u64
+    context: u64
+    ret: u64
+}
+
+priv fn Checker.check_component(mut c: Checker, tag: Node) {
+    let ty = c.ex(tag.b, 0)
+    // Nothing is known about a member without a name.
+    if tag.s.ends_with(".") || tag.s.contains("..") { ty = ANY }
+    if c.is_k(ty, .StringLiteral) {
+        // A value of literal type stands for the intrinsic element of that name.
+        let name = c.ty[ty].name.clone()
+        if c.jsx_type("IntrinsicElements", []) is .None { c.attributes(tag, ANY, false); return }
+        if c.intrinsic_props(name, tag.t) is .Some(props) {
+            let context = c.jsx_context(props)
+            c.check_attributes(tag, c.attributes(tag, context, false), context, context)
+        } else {
+            c.attributes(tag, 0, false)
+            c.no_signatures(tag)
+        }
+        c.check_element_type(tag, ty)
+        return
+    }
+    let component = c.component(ty)
+    if !component.known { c.attributes(tag, ANY, false); return }
+    if component.signatures.is_empty() {
+        c.attributes(tag, ANY, false)
+        c.no_signatures(tag)
+        return
+    }
+    let result = c.resolve_element(tag, component)
+    if !c.check_element_type(tag, ty) { c.check_result(tag, component.kind, result) }
+}
+
+priv fn Checker.no_signatures(mut c: Checker, tag: Node) {
+    c.err(tag.t+1, 2604, "JSX element type '${c.tag_text(tag.t+1)}' does not have any construct or call signatures.")
+}
+
+/// An overload that expects an object without required properties does not
+/// apply to attributes that share none with it.
+priv fn Checker.unrelated(mut c: Checker, ty: u64, target: u64) -> bool {
+    if !c.is_k(ty, .Object) { return false }
+    let fields = c.members_of(ty)
+    if fields.is_empty() || fields.any({ field => field.name == "?" }) { return false }
+    let required = c.weak_members(target)
+    let .Some(names) = required else { return false }
+    !names.is_empty() && fields.all({ field => !field.name.contains("-") && !names.contains(field.name) })
+}
+
+/// Selects a signature for the attributes and reports why none applies. Gives
+/// the type that the component returns.
+priv fn Checker.resolve_element(mut c: Checker, tag: Node, component: Component) -> u64 {
+    let types = c.n[tag.c].ys.clone()
+    let explicit: Vec<u64> = []
+    for x in types { explicit.push(c.resolve(x)) }
+    let fits: Vec<u64> = []
+    for id in component.signatures {
+        let slots = c.ty[id].xs.clone()
+        let required = slots.filter { slot => c.n[slot].b == 0 }
+        if explicit.is_empty() || explicit.len() <= slots.len() && explicit.len() >= required.len() { fits.push(id) }
+    }
+    if fits.is_empty() {
+        let slots = c.ty[component.signatures[0]].xs.clone()
+        let least = slots.filter { slot => c.n[slot].b == 0 }.len()
+        let range = if least == slots.len() { "$least" } else { "$least-${slots.len()}" }
+        c.err(c.n[tag.c].t+1, 2558, "Expected $range type arguments, but got ${types.len()}.")
+        c.attributes(tag, ANY, false)
+        return ANY
+    }
+    let fallback = std.mem.replace(mut c.jsx_fallback, 0)
+    defer { c.jsx_fallback = fallback }
+    if fits.len() > 1 {
+        for id in fits {
+            c.quiet += 1
+            let attempt = c.instantiate_element(tag, id, component, explicit)
+            let given = c.attributes(tag, attempt.context, false)
+            let ok = c.accepts(given, attempt.context) && c.unknown_attribute(tag, given, c.discriminated(tag, attempt.context)).is_none()
+            c.quiet -= 1
+            if ok {
+                c.attributes(tag, attempt.context, false)
+                return attempt.ret
+            }
+            // The first overload that knows a callback types its parameters.
+            if c.jsx_fallback == 0 { c.jsx_fallback = attempt.context }
+        }
+    }
+    let last = fits[fits.len()-1]
+    let signature = c.t(last)
+    for i in 0..explicit.len() {
+        if c.bounds.lookup(signature.xs[i]) is .Some(bound) {
+            let known: Map<u64, u64> = Map.new()
+            for j in 0..explicit.len() { known.insert(c.type_key(signature.xs[j]), explicit[j]) }
+            c.check_bound(types[i], explicit[i], c.subst(bound, known, true))
+        }
+    }
+    let attempt = c.instantiate_element(tag, last, component, explicit)
+    if c.excess_parameters(tag, component) { c.attributes(tag, attempt.context, false); return attempt.ret }
+    let given = c.attributes(tag, attempt.context, false)
+    let before = c.out.len()
+    c.check_attributes(tag, given, attempt.context, attempt.context)
+    if fits.len() > 1 {
+        // The error leaves the choice open, so the result is that of every overload.
+        if fits.all({ id => c.ty[id].xs.is_empty() }) {
+            attempt.ret = c.ty[fits[0]].ret
+            for id in fits { attempt.ret = c.both(attempt.ret, c.ty[id].ret) }
+        }
+        c.overload_diagnostics(before)
+    }
+    attempt.ret
+}
+
+/// Binds the type parameters of a signature, from its explicit arguments or
+/// else from the attributes. Callbacks come last, with the context that the
+/// other attributes give.
+priv fn Checker.instantiate_element(mut c: Checker, tag: Node, id: u64, component: Component, explicit: Vec<u64>) -> Attempt {
+    let f = c.t(id)
+    let declared = c.signature_props(id, component.kind, component.ty)
+    if declared == 0 {
+        if !tag.xs.is_empty() && c.jsx_property("ElementAttributesProperty") is .Some(name) {
+            c.err(tag.t, 2607, "JSX element class does not support attributes because it does not have a '$name' property.")
+        }
+        return Attempt { props: UNKNOWN, context: UNKNOWN, ret: c.subst(f.ret, Map.new(), true) }
+    }
+    if f.xs.is_empty() { return Attempt { props: declared, context: declared, ret: f.ret } }
+    let m: Map<u64, u64> = Map.new()
+    for i in 0..explicit.len() { m.insert(c.type_key(f.xs[i]), explicit[i]) }
+    if explicit.is_empty() {
+        c.quiet += 1
+        // An open type parameter in the context keeps literals for inference.
+        let plain = c.attributes(tag, c.subst(declared, m, false), true)
+        c.infer_props(declared, plain.ty, plain.skipped, mut m)
+        c.infer_parameters(declared, plain.ty, mut m)
+        c.limit_inferences(f.xs, mut m)
+        if !plain.skipped.is_empty() {
+            // Typing the callbacks settles what the other attributes gave.
+            let known = m.clone()
+            for slot in f.xs {
+                let key = c.type_key(slot)
+                if known.contains(key) { continue }
+                // A parameter that nothing is known of must not turn the context into `any`.
+                known.insert(key, if c.bounds.lookup(slot) is .Some(bound) { c.subst(bound, known, true) } else { UNKNOWN })
+            }
+            let full = c.attributes(tag, c.subst(declared, known, true), false)
+            let more = m.clone()
+            c.infer_props(declared, full.ty, [], mut more)
+            c.infer_parameters(declared, full.ty, mut more)
+            c.limit_inferences(f.xs, mut more)
+            for (key, ty) in more.entries() { if !m.contains(key) { m.insert(key, ty) } }
+        }
+        c.quiet -= 1
+    }
+    for slot in f.xs {
+        let key = c.type_key(slot)
+        if m.contains(key) { continue }
+        let fallback = c.defaults.lookup(slot) ?? if explicit.is_empty() { c.bounds.lookup(slot) ?? UNKNOWN } else { UNKNOWN }
+        m.insert(key, c.subst(fallback, m, true))
+    }
+    // Every type parameter of the component has an argument by now. Others belong to the surrounding code.
+    let context = c.subst(declared, m, false)
+    Attempt { props: context, context, ret: c.subst(f.ret, m, true) }
+}
+
+/// An inferred type argument that breaks its constraint gives way to it.
+priv fn Checker.limit_inferences(mut c: Checker, slots: Vec<u64>, mut m: Map<u64, u64>) {
+    for slot in slots {
+        let .Some(bound) = c.bounds.lookup(slot) else { continue }
+        let key = c.type_key(slot)
+        if m.lookup(key) is .Some(inferred) {
+            let limit = c.subst(bound, m, true)
+            if !c.ok(inferred, limit) { m.insert(key, limit) }
+        }
+    }
+}
+
+/// Infers from the attributes to each part of the props type. Attributes that
+/// lack one the parameter knows, in `skipped`, say nothing about all of it.
+priv fn Checker.infer_props(mut c: Checker, props: u64, given: u64, skipped: Vec<str>, mut m: Map<u64, u64>) {
+    if given == ANY || given == props { return }
+    let shape = c.t(props)
+    if shape.kind == .Union || shape.kind == .Object && !shape.xs.is_empty() {
+        for part in shape.xs { c.infer_props(part, given, skipped, mut m) }
+        return
+    }
+    let whole = if shape.kind == .Mapped { shape.xs[0] } else { props }
+    if c.is_k(whole, .TypeParameter) && !skipped.is_empty() {
+        let bound = c.constraint_of(whole)
+        if bound == 0 || bound == ANY || skipped.any({ name => c.prop(bound, name) is .Some(_) }) { return }
+    }
+    if !c.is_k(whole, .TypeParameter) && c.disjoint(props, given, skipped) { return }
+    if shape.kind == .Reference && c.ty[given].kind != .Reference {
+        for field in c.members_of(props) {
+            if one_of(field.name, "() new [] ?") { continue }
+            if c.prop(given, field.name) is .Some(value) && value.ty != field.ty { c.infer(field.ty, value.ty, mut m, 0) }
+        }
+        return
+    }
+    c.infer(props, given, mut m, 0)
+    // A callback typed by an open parameter gives back that parameter.
+    if m.lookup(props) == .Some(props) { let _ = m.remove(props) }
+}
+
+/// Whether the attributes and a part of the props type each have a property that
+/// the other lacks. Such types are unrelated and say nothing about each other.
+priv fn Checker.disjoint(mut c: Checker, props: u64, given: u64, skipped: Vec<str>) -> bool {
+    if !(c.ty[props].kind is .Object | .Reference) || !(c.ty[given].kind is .Object | .Reference) { return false }
+    let targets = c.members_of(props)
+    let sources = c.members_of(given)
+    for field in targets { if one_of(field.name, "() new [] ?") { return false } }
+    for field in sources { if one_of(field.name, "[] ?") { return false } }
+    targets.any({ field => !has(field.fl, OPT) && !skipped.contains(field.name) && !sources.any({ own => own.name == field.name }) }) &&
+        (sources.any({ own => !has(own.fl, OPT) && !targets.any({ field => own.name == field.name }) }) ||
+            skipped.any({ name => !targets.any({ field => name == field.name }) }))
+}
+
+/// Infers from the annotated parameters of callbacks. A parameter type limits
+/// what a type argument can be, so it replaces one that is not assignable.
+priv fn Checker.infer_parameters(mut c: Checker, props: u64, given: u64, mut m: Map<u64, u64>) {
+    if given == ANY { return }
+    let shape = c.t(props)
+    if shape.kind == .Union || shape.kind == .Object && !shape.xs.is_empty() {
+        for part in shape.xs { c.infer_parameters(part, given, mut m) }
+        return
+    }
+    if !(shape.kind is .Object | .Reference) { return }
+    for field in c.members_of(props) {
+        if one_of(field.name, "() new [] ?") { continue }
+        let .Some(value) = c.prop(given, field.name) else { continue }
+        if !c.is_k(value.ty, .Function) { continue }
+        for part in c.parts(field.ty) {
+            if !c.is_k(part, .Function) { continue }
+            for i in 0..std.num.min(c.ty[part].ps.len(), c.ty[value.ty].ps.len()) {
+                let ty = c.ty[value.ty].ps[i].ty
+                if ty == ANY || ty == c.ty[part].ps[i].ty || has(c.ty[part].ps[i].fl | c.ty[value.ty].ps[i].fl, REST) { continue }
+                let found: Map<u64, u64> = Map.new()
+                c.infer(c.ty[part].ps[i].ty, ty, mut found, 0)
+                for (key, limit) in found.entries() {
+                    if m.lookup(key) is .Some(known) && c.ok(known, limit) { continue }
+                    m.insert(key, limit)
+                }
+            }
+        }
+    }
+}
+
+/// Compares the parameters that the component needs with those the factory
+/// passes to a function component.
+priv fn Checker.excess_parameters(mut c: Checker, tag: Node, component: Component) -> bool {
+    if c.runtime_found || component.kind != .Function { return false }
+    let path = c.factory.clone()
+    let factory = std.text.join(path, ".")
+    let symbol = c.find_val(path[0])
+    if symbol == 0 { return false }
+    let ty = c.sym_type(symbol)
+    for i in 1..path.len() {
+        if c.namespace_scopes.lookup(symbol) is .Some(scope) && c.sc[scope].vals.lookup(path[i]) is .Some(member) {
+            symbol = member
+            ty = c.sym_type(member)
+        } else if c.prop(ty, path[i]) is .Some(field) && field.name != "?" { ty = field.ty; symbol = 0 }
+        else { return false }
+    }
+    let provided: u64 = 0
+    let found = false
+    for id in c.signatures_in(ty) {
+        if c.ty[id].ps.is_empty() { continue }
+        let first = c.ty[id].ps[0].ty
+        for part in c.parts(first) {
+            let accepted = c.component(part)
+            if accepted.kind != .Function { continue }
+            for signature in accepted.signatures {
+                if has_rest(c.t(signature)) { return false }
+                found = true
+                provided = std.num.max(provided, c.ty[signature].ps.len())
+            }
+        }
+    }
+    if !found { return false }
+    let least = std.u64.MAX
+    for signature in component.signatures { least = std.num.min(least, required_count(c.t(signature))) }
+    if least <= provided { return false }
+    c.err(tag.t+1, 6229, "Tag '${c.tag_text(tag.t+1)}' expects at least '$least' arguments, but the JSX factory '$factory' provides at most '$provided'.")
+    true
+}
+
+/// Checks a tag against `JSX.ElementType`, and says whether that exists.
+priv fn Checker.check_element_type(mut c: Checker, tag: Node, ty: u64) -> bool {
+    let .Some(target) = c.jsx_type("ElementType", []) else { return false }
+    if !c.ok(ty, target) { c.invalid_component(tag, "type", ty, target, " type") }
+    true
+}
+
+/// A component must return an element, or `null` in place of one.
+priv fn Checker.check_result(mut c: Checker, tag: Node, kind: ComponentKind, ty: u64) {
+    if ty == ANY || ty == 0 { return }
+    let element = c.jsx_type("Element", [])
+    let class = c.jsx_type("ElementClass", [])
+    if kind != .Class && element.is_none() || kind != .Function && class.is_none() { return }
+    let targets: Vec<u64> = []
+    if kind != .Class { targets.push(element ?? ANY); targets.push(NULL) }
+    if kind != .Function { targets.push(class ?? ANY) }
+    let target = c.union(targets)
+    if c.ok(ty, target) { return }
+    c.invalid_component(tag, if kind == .Class { "instance type" } else if kind == .Function { "return type" } else { "element type" }, ty, target, "")
+}
+
+priv fn Checker.invalid_component(mut c: Checker, tag: Node, what: str, ty: u64, target: u64, suffix: str) {
+    let problem = c.explain(ty, target, false)
+    // The headline names the type, so only the reasons below it remain.
+    let why = if problem.code == 2322 {
+        let lines = problem.message.split("\n")
+        std.text.join(lines.slice(1, lines.len()), "\n")
+    } else { "  ${problem.message}" }
+    // Neither the parts of an intersection nor those of a union stand out.
+    let vague = c.is_k(ty, .Object) && !c.ty[ty].xs.is_empty() && c.is_k(target, .Union)
+    let detail = if why.is_empty() || vague { "" } else { "\n  ${why.replace("\n", "\n  ")}${c.closest_detail(ty, target)}" }
+    c.err(tag.t+1, 2786, "'${c.tag_text(tag.t+1)}' cannot be used as a JSX component.\n  Its $what '${c.show(ty)}' is not a valid JSX element$suffix.$detail")
+}
+
+/// Goes on to explain why a component that can return one of several types
+/// fails the kind of element whose properties the type at fault shares most.
+priv fn Checker.closest_detail(mut c: Checker, ty: u64, target: u64) -> str {
+    if !c.is_k(ty, .Union) || !c.is_k(target, .Union) { return "" }
+    let parts = c.parts(ty)
+    c.order_union(mut parts, true)
+    let .Some(bad) = parts.find({ part => !c.ok(part, target) }) else { return "" }
+    if !(c.ty[bad].kind is .Object | .Reference) { return "" }
+    let names = c.members_of(bad)
+    let elements = c.without(target, [NULL, UNDEF])
+    if !c.is_k(elements, .Union) { return "" }
+    let closest: u64 = 0
+    let most: u64 = 1
+    for candidate in c.parts(elements) {
+        let shared: u64 = 0
+        for field in c.members_of(candidate) { if names.any({ own => own.name == field.name }) { shared += 1 } }
+        if shared >= most { closest = candidate; most = shared }
+    }
+    if closest == 0 { return "" }
+    let outer = "\n      Type '${c.show(bad)}' is not assignable to type '${c.show(elements)}'."
+    "${if elements == target { "" } else { outer }}${c.nested_detail(bad, closest, if elements == target { "      " } else { "        " })}"
+}
+
+// ---------------------------------------------------------------- attributes
+
+/// The attributes object of an element, as an object literal would give it.
+priv struct Attributes {
+    ty: u64
+    /// Whether attributes that the target does not know are errors.
+    fresh: bool = false
+    /// The attributes with callbacks that were left out.
+    skipped: Vec<str> = []
+    children: Vec<u64> = []
+}
+
+/// One alternative of the attributes object. Spreads of generic values stay
+/// separate parts of an intersection.
+priv struct Spreading {
+    fields: Vec<Prop> = []
+    parts: Vec<u64> = []
+    /// The token that declares each field, which orders them.
+    places: Map<str, u64> = Map.new()
+}
+
+priv fn put(mut fields: Vec<Prop>, field: Prop) {
+    for i in 0..fields.len() { if fields[i].name == field.name { fields[i] = field.clone(); return } }
+    fields.push(field.clone())
+}
+
+/// The token near the declaration of the properties of `x`, whose type is `ty`.
+priv fn Checker.declared_at(mut c: Checker, x: u64, ty: u64) -> u64 {
+    if c.is_k(ty, .Reference) { return c.n[c.syms[c.ty[ty].sym].node].t }
+    if c.n[x].kind != .Identifier { return c.n[x].t }
+    let id = c.find_val(c.n[x].s)
+    let place = c.n[c.syms[id].node].t
+    if place == 0 { c.n[x].t } else { place }
+}
+
+priv fn Checker.close_spread(mut c: Checker, mut s: Spreading) -> u64 {
+    let places = std.mem.take(mut s.places)
+    s.fields.sort_by_key({ field => places.lookup(field.name) ?? 0 })
+    if !s.fields.is_empty() || s.parts.is_empty() { s.parts.push(c.mk(Ty { kind: .Object, ps: std.mem.take(mut s.fields) })) }
+    if s.parts.len() == 1 { return s.parts[0] }
+    c.mk(Ty { kind: .Object, xs: s.parts.clone() })
+}
+
+/// A function whose parameters take their types from the context.
+priv fn Checker.contextual_function(c: Checker, x: u64) -> bool {
+    let i = x
+    while c.n[i].kind == .Parenthesized { i = c.n[i].a }
+    c.n[i].kind == .Function && c.n[i].xs.any({ p => c.n[p].a == 0 })
+}
+
+/// Evaluates the attributes and children of an element with `want` as their
+/// contextual type. No context at all is 0. With `skip`, contextual functions
+/// are left out, since inference has yet to find their parameter types.
+priv fn Checker.attributes(mut c: Checker, tag: Node, want: u64, skip: bool) -> Attributes {
+    let context = c.discriminated(tag, want)
+    let alternatives: Vec<Spreading> = [Spreading {}]
+    let explicit: Map<str, u64> = Map.new()
+    let r = Attributes { ty: ANY }
+    let open = false
+    let invalid: Vec<u64> = []
+    for x in tag.xs {
+        let attr = c.node(x)
+        if attr.kind == .Spread {
+            let source = c.ex(attr.a, if c.lacks_callback(attr.a, context) { c.jsx_fallback } else { context })
+            if source == ANY { open = true; continue }
+            if source == NULL || source == UNDEF || !c.spreadable(source) {
+                c.err(c.first_token(attr), 2698, "Spread types may only be created from object types.")
+                invalid.push(source)
+                continue
+            }
+            if c.options.strict_nulls { c.spread_overrides(source, explicit) }
+            c.spread(mut alternatives, source, c.declared_at(attr.a, source))
+            continue
+        }
+        if skip && c.contextual_function(attr.a) { r.skipped.push(attr.s.clone()); continue }
+        let hint = c.attribute_context(context, attr.s)
+        if hint == 0 && c.jsx_fallback != 0 && c.contextual_function(attr.a) { hint = c.attribute_context(c.jsx_fallback, attr.s) }
+        if attr.a != 0 && c.n[attr.a].kind == .Binary && c.n[attr.a].s == "," && c.at(attr.ys[0]) == "{" {
+            c.grammar_error(attr.ys[0]+1, 18007, "JSX expressions may not use the comma operator. Did you mean to write an array?")
+        }
+        let value = if attr.a == 0 { if attr.ys.is_empty() { TRUE } else { ANY } } else { c.mutable(attr.a, c.settled(attr.a, c.ex(attr.a, hint), hint), hint) }
+        for i in 0..alternatives.len() {
+            put(mut alternatives[i].fields, Prop { name: attr.s.clone(), ty: value })
+            alternatives[i].places.insert(attr.s.clone(), attr.t)
+        }
+        explicit.insert(attr.s.clone(), attr.t)
+        r.fresh = true
+    }
+    let name = c.children_name()
+    if !tag.ys.is_empty() {
+        let hint = match name {
+            .Some(key) => c.attribute_context(context, key),
+            .None => 0,
+        }
+        let deferred = false
+        r.children = c.check_children_with(tag, hint, skip, mut deferred)
+        if deferred { r.skipped.push(name.clone() ?? "children") }
+        if name is .Some(key) && !open && !r.children.is_empty() {
+            if explicit.contains(key) {
+                c.err(c.n[tag.xs[0]].t, 2710, "'$key' are specified twice. The attribute named '$key' will be overwritten.")
+            }
+            let value = if tag.ys.len() == 1 { r.children[0] }
+                else if hint != 0 && c.parts(hint).any({ part => c.is_k(part, .Tuple) }) { c.mk(Ty { kind: .Tuple, xs: r.children.clone() }) }
+                else { c.arr(c.union(r.children)) }
+            for i in 0..alternatives.len() {
+                put(mut alternatives[i].fields, Prop { name: key.clone(), ty: value })
+                alternatives[i].places.insert(key.clone(), std.u64.MAX)
+            }
+        }
+    }
+    if open { return r }
+    let types: Vec<u64> = []
+    for i in 0..alternatives.len() {
+        let bare = alternatives[i].fields.is_empty() && alternatives[i].parts.is_empty()
+        let ty = c.close_spread(mut alternatives[i])
+        if !invalid.is_empty() {
+            let items = invalid.clone()
+            if !bare { items.push(ty) }
+            ty = if items.len() == 1 { items[0] } else { c.mk(Ty { kind: .Object, xs: move items }) }
+        }
+        types.push(ty)
+    }
+    r.ty = c.union(types)
+    r
+}
+
+/// Whether a spread object literal has a callback that only an earlier
+/// overload knows.
+priv fn Checker.lacks_callback(mut c: Checker, x: u64, context: u64) -> bool {
+    if c.jsx_fallback == 0 || c.n[x].kind != .ObjectLiteral { return false }
+    let known = c.jsx_fallback
+    c.n[x].xs.clone().any({ id =>
+        let q = c.node(id)
+        c.contextual_function(q.a) && c.attribute_context(context, q.s) == 0 && c.attribute_context(known, q.s) != 0
+    })
+}
+
+/// The type of an attribute in a contextual type. A context without it has no
+/// say, while an unknown context leaves everything unknown.
+priv fn Checker.attribute_context(mut c: Checker, context: u64, name: str) -> u64 {
+    if context == ANY || context == 0 { return context }
+    if c.prop(context, name) is .Some(field) { field.ty } else { 0 }
+}
+
+/// Where the context is not generic, a variable whose type parameter has a
+/// union for its constraint counts as a value of that union.
+priv fn Checker.settled(mut c: Checker, x: u64, value: u64, hint: u64) -> u64 {
+    if hint == 0 || hint == ANY || !(c.n[x].kind is .Identifier | .PropertyAccess) { return value }
+    if c.parts(hint).any({ part => c.deferred(part) }) || !c.parts(value).any({ part => c.is_k(part, .TypeParameter) }) { return value }
+    let parts: Vec<u64> = []
+    for part in c.parts(value) {
+        let bound = if c.is_k(part, .TypeParameter) { c.constraint_of(part) } else { 0 }
+        parts.push(if bound == BOOL || bound != 0 && (c.ty[bound].kind is .Union | .Enum) { bound } else { part })
+    }
+    c.union(parts)
+}
+
+/// Literals keep their type only where the context asks for one.
+pub fn Checker.mutable(mut c: Checker, x: u64, value: u64, hint: u64) -> u64 {
+    if !c.widening(x) || (value == TRUE || value == FALSE) && hint != 0 && c.parts(hint).contains(BOOL) { return value }
+    c.contextual_widen(value, hint)
+}
+
+/// The types of the children of an element, with the expected type of its
+/// children property.
+priv fn Checker.check_children_with(mut c: Checker, tag: Node, hint: u64, skip: bool, mut deferred: bool) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for i in 0..tag.ys.len() {
+        let child = c.node(tag.ys[i])
+        if child.kind == .Template { r.push(STR); continue }
+        let expected = if tag.ys.len() == 1 || hint == 0 || hint == ANY { hint } else { c.child_context(hint, i) }
+        if child.kind == .Jsx { r.push(c.ex(tag.ys[i], expected)); continue }
+        if c.n[child.a].kind == .Binary && c.n[child.a].s == "," {
+            c.grammar_error(c.first_token(child), 18007, "JSX expressions may not use the comma operator. Did you mean to write an array?")
+        }
+        if skip && c.contextual_function(child.a) { deferred = true; continue }
+        let value = c.ex(child.a, expected)
+        let broken = c.n[child.a].kind == .Jsx && c.jsx_type("Element", []) is .None
+        if child.kind == .Spread && (value != ANY || broken) && !c.is_k(value, .Array) {
+            c.err(child.t, 2609, "JSX spread child must be an array type.")
+        }
+        r.push(c.mutable(child.a, value, expected))
+    }
+    r
+}
+
+/// The expected type of child `i` of several.
+priv fn Checker.child_context(mut c: Checker, hint: u64, i: u64) -> u64 {
+    let r: Vec<u64> = []
+    for part in c.parts(hint) {
+        if c.is_k(part, .Array) { r.push(c.ty[part].xs[0]) }
+        else if c.is_k(part, .Tuple) {
+            if i < c.ty[part].xs.len() { r.push(c.tuple_item(part, i)) } else if c.ty[part].tuple_rest != 0 { r.push(c.ty[part].tuple_rest) }
+        } else { r.push(part) }
+    }
+    if r.is_empty() { 0 } else { c.union(r) }
+}
+
+/// The first token of the expression in braces at `n`.
+priv fn Checker.first_token(c: Checker, n: Node) -> u64 {
+    if c.at(n.t+1) == "..." { n.t+2 } else { n.t+1 }
+}
+
+/// Picks the alternatives of a union that the literal attributes allow.
+priv fn Checker.discriminated(mut c: Checker, tag: Node, want: u64) -> u64 {
+    if !c.is_k(want, .Union) { return want }
+    let candidates = c.parts(c.without(want, [NULL, UNDEF]))
+    let given: Set<str> = Set.new()
+    for x in tag.xs {
+        let attr = c.node(x)
+        if attr.kind == .Spread { return want }
+        given.insert(attr.s.clone())
+        if attr.a != 0 && !(c.n[attr.a].kind is .Identifier | .NumberLiteral | .StringLiteral | .True | .False | .Null | .Undefined) { continue }
+        if attr.a == 0 && !attr.ys.is_empty() || !c.discriminates(candidates, attr.s) { continue }
+        let value = if attr.a == 0 { TRUE } else { c.peek(attr.a, 0) }
+        c.keep_matching(mut candidates, attr.s, value)
+    }
+    if !tag.ys.is_empty() { given.insert(c.children_name() ?? "") }
+    // An attribute left out only fits alternatives that do not require it.
+    for candidate in candidates.clone() {
+        for field in c.members_of(candidate) {
+            if !has(field.fl, OPT) || given.contains(field.name) || !c.discriminates(candidates, field.name) { continue }
+            c.keep_matching(mut candidates, field.name, UNDEF)
+        }
+    }
+    c.union(candidates)
+}
+
+/// Whether some alternative gives this property a literal type.
+priv fn Checker.discriminates(mut c: Checker, candidates: Vec<u64>, name: str) -> bool {
+    for t in candidates {
+        let .Some(field) = c.prop(t, name) else { continue }
+        for part in c.parts(field.ty) {
+            if (c.ty[part].kind is .StringLiteral | .NumberLiteral | .EnumLiteral) || part == TRUE || part == FALSE || part == UNDEF || part == NULL { return true }
+        }
+    }
+    false
+}
+
+priv fn Checker.keep_matching(mut c: Checker, mut candidates: Vec<u64>, name: str, value: u64) {
+    let next: Vec<u64> = []
+    for t in candidates {
+        let .Some(field) = c.prop(t, name) else { next.push(t); continue }
+        if value == UNDEF && has(field.fl, OPT) || c.ok(value, field.ty) { next.push(t) }
+    }
+    if !next.is_empty() { candidates = move next }
+}
+
+/// Adds the properties of one object type. The generic parts of an
+/// intersection stay apart from the properties that are known.
+priv fn Checker.spread_part(mut c: Checker, mut s: Spreading, shape: u64, place: u64) {
+    if c.is_k(shape, .Object) && c.ty[shape].xs.any({ part => c.open_part(part) }) {
+        for part in c.ty[shape].xs.clone() { c.spread_part(mut s, part, place) }
+    } else if c.open_part(shape) || !(c.ty[shape].kind is .Object | .Reference) {
+        if !c.deferred(shape) { return }
+        if !s.fields.is_empty() { s.parts.push(c.mk(Ty { kind: .Object, ps: std.mem.take(mut s.fields) })) }
+        s.parts.push(shape)
+    } else {
+        c.copy_properties(shape, 0, mut s.fields)
+        for field in c.members_of(shape) { s.places.insert(field.name.clone(), place) }
+    }
+}
+
+/// Whether some part of intersection `ty` depends on a type parameter.
+priv fn Checker.open_intersection(c: Checker, ty: u64) -> bool {
+    c.is_k(ty, .Object) && c.ty[ty].xs.any({ part => c.open_part(part) })
+}
+
+/// A part whose properties depend on a type parameter.
+priv fn Checker.open_part(c: Checker, part: u64) -> bool {
+    if c.is_k(part, .TypeParameter) { return true }
+    if !c.is_k(part, .Mapped) { return false }
+    let owner = c.ty[part].xs[0]
+    c.deferred(owner) || c.is_k(owner, .Object) && c.ty[owner].xs.any({ x => c.is_k(x, .TypeParameter) })
+}
+
+priv fn Checker.spread(mut c: Checker, mut alternatives: Vec<Spreading>, source: u64, place: u64) {
+    let next: Vec<Spreading> = []
+    let shapes = c.parts(c.spread_shape(source))
+    if shapes.len() * alternatives.len() > 32 { shapes = [source] }
+    for before in alternatives {
+        for shape in shapes {
+            let s = before.clone()
+            c.spread_part(mut s, shape, place)
+            next.push(move s)
+        }
+    }
+    alternatives = move next
+}
+
+// ---------------------------------------------------------------- assignment
+
+/// Whether a type takes part in the check for unknown attributes.
+priv fn Checker.closed(c: Checker, t: u64) -> bool {
+    if c.is_k(t, .Union) { return c.ty[t].xs.any({ part => c.closed(part) }) }
+    if c.is_k(t, .Object) && !c.ty[t].xs.is_empty() { return c.ty[t].xs.all({ part => c.closed(part) }) }
+    c.ty[t].kind is .Object | .Reference
+}
+
+priv fn Checker.knows_attribute(mut c: Checker, t: u64, name: str) -> bool {
+    if name.contains("-") { return true }
+    if c.is_k(t, .Union) || c.is_k(t, .Object) && !c.ty[t].xs.is_empty() {
+        for part in c.ty[t].xs.clone() { if c.closed(part) && c.knows_attribute(part, name) { return true } }
+        return false
+    }
+    c.prop(t, name).is_some()
+}
+
+/// The node of the first attribute that `target` does not know.
+priv fn Checker.unknown_attribute(mut c: Checker, tag: Node, given: Attributes, target: u64) -> Option<(str, u64)> {
+    // An intersection with a generic value is no longer an object literal.
+    if !given.fresh || !c.closed(target) || !c.ty[given.ty].xs.is_empty() && c.is_k(given.ty, .Object) { return .None }
+    for x in tag.xs {
+        let attr = c.node(x)
+        if attr.kind != .Spread && !c.knows_attribute(target, attr.s) { return .Some((attr.s, attr.t)) }
+    }
+    if !given.children.is_empty() && c.children_name() is .Some(name) && !c.knows_attribute(target, name) { return .Some((name, tag.t+1)) }
+    .None
+}
+
+priv fn Checker.accepts(mut c: Checker, given: Attributes, target: u64) -> bool {
+    given.ty == ANY || target == ANY || c.ok(c.comparable(given.ty, target), target) && !c.unrelated(given.ty, target) && c.rejected_callback(given, target).is_none()
+}
+
+/// The members of an intersection, including those of intersections in it.
+priv fn Checker.constituents(c: Checker, ty: u64) -> Vec<u64> {
+    if !c.is_k(ty, .Object) || c.ty[ty].xs.is_empty() { return [ty] }
+    let r: Vec<u64> = []
+    for part in c.ty[ty].xs { for item in c.constituents(part) { if !r.contains(item) { r.push(item) } } }
+    r
+}
+
+/// The first attribute with a callback that does not fit every signature that
+/// the parts of an intersection declare for it, and what they add up to.
+priv fn Checker.rejected_callback(mut c: Checker, given: Attributes, target: u64) -> Option<(str, u64)> {
+    if !c.is_k(target, .Object) || c.ty[target].xs.len() < 2 || !c.is_k(given.ty, .Object) || !c.ty[given.ty].xs.is_empty() { return .None }
+    for field in c.ty[given.ty].ps.clone() {
+        if !c.is_k(field.ty, .Function) { continue }
+        let expected = c.declared_callback(target, field.name)
+        if expected != 0 && c.ty[expected].xs.clone().any({ part => !c.ok(field.ty, part) }) { return .Some((field.name.clone(), expected)) }
+    }
+    .None
+}
+
+/// The intersection of the function types that several parts of `target`
+/// declare for one property, or 0.
+priv fn Checker.declared_callback(mut c: Checker, target: u64, name: str) -> u64 {
+    if !c.is_k(target, .Object) { return 0 }
+    let declared: Vec<u64> = []
+    for part in c.constituents(target) {
+        if c.deferred(part) { continue }
+        let .Some(field) = c.prop(part, name) else { continue }
+        if field.name == "?" || !c.is_k(field.ty, .Function) { return 0 }
+        if !declared.contains(field.ty) { declared.push(field.ty) }
+    }
+    if declared.len() < 2 { 0 } else { c.mk(Ty { kind: .Object, xs: move declared }) }
+}
+
+/// The part of the attributes that the target restricts. An index signature
+/// says nothing about hyphenated names, nor one of a spread about a property.
+priv fn Checker.comparable(mut c: Checker, ty: u64, target: u64) -> u64 {
+    if !c.is_k(ty, .Object) || !c.ty[ty].xs.is_empty() { return ty }
+    let shape = c.t(ty)
+    let count = shape.ps.len()
+    let kept: Vec<Prop> = []
+    for field in shape.ps {
+        if field.name == "[]" || field.name.contains("-") && !c.declares_attribute(target, field.name) { continue }
+        kept.push(field.clone())
+    }
+    if kept.len() == count { return ty }
+    // Errors still show every attribute.
+    shape.name = c.show(ty)
+    shape.ps = move kept
+    c.mk(move shape)
+}
+
+/// Whether `t` declares the property `name` itself, not by an index signature.
+priv fn Checker.declares_attribute(mut c: Checker, t: u64, name: str) -> bool {
+    if c.is_k(t, .Union) || c.is_k(t, .Object) && !c.ty[t].xs.is_empty() {
+        for part in c.ty[t].xs.clone() { if c.declares_attribute(part, name) { return true } }
+        return false
+    }
+    c.prop(t, name) is .Some(field) && field.name == name && field.index_key == 0
+}
+
+/// Reports attributes that do not fit, at the attribute or child at fault
+/// where there is one.
+priv fn Checker.check_attributes(mut c: Checker, tag: Node, given: Attributes, target: u64, context: u64) {
+    if given.ty == ANY || target == ANY || target == UNKNOWN { return }
+    let fits = c.accepts(given, target) && !c.unfit_child(tag, given, target)
+    let narrowed = c.discriminated(tag, target)
+    let extra = c.unknown_attribute(tag, given, narrowed)
+    if fits && extra.is_none() { return }
+    if !fits {
+        let reported = false
+        // The properties of an intersection with a generic spread stay unresolved.
+        let open = c.open_intersection(given.ty)
+        for x in tag.xs {
+            let attr = c.node(x)
+            if open || attr.kind == .Spread || attr.s.contains("-") { continue }
+            let .Some(value) = c.prop(given.ty, attr.s) else { continue }
+            let .Some(field) = c.prop(target, attr.s) else { continue }
+            let expected = if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty }
+            if c.ok(value.ty, expected) {
+                let .Some((name, all)) = c.rejected_callback(given, target) else { continue }
+                if name != attr.s { continue }
+                let bad = c.ty[all].xs.clone().find({ part => !c.ok(value.ty, part) }) ?? all
+                let why = c.explain(value.ty, bad, false).message
+                c.err(attr.t, 2322, "Type '${c.show(value.ty)}' is not assignable to type '${c.show(all)}'.\n  ${why.replace("\n", "\n  ")}")
+                reported = true
+                continue
+            }
+            c.elaborate(attr.a, value.ty, expected, attr.t, if attr.ys.is_empty() { attr.t } else { attr.ys[0] })
+            reported = true
+        }
+        if c.explain_children(tag, given, target) { reported = true }
+        if reported { return }
+    }
+    let shown = c.show(given.ty)
+    if extra is .Some((name, token)) {
+        let owner = c.show(narrowed)
+        let hint = c.suggest_attribute(narrowed, name)
+        let suggestion = if hint.is_empty() { "" } else { " Did you mean '${c.display_key(hint)}'?" }
+        c.err(token, 2322, "Type '$shown' is not assignable to type '${c.show(target)}'.\n  Property '$name' does not exist on type '$owner'.$suggestion")
+        return
+    }
+    if c.unrelated(given.ty, target) {
+        c.err(tag.t+1, 2559, "Type '$shown' has no properties in common with type '${c.show(target)}'.")
+        return
+    }
+    let problem = c.explain_attributes(c.comparable(given.ty, target), target, narrowed)
+    c.err(tag.t+1, problem.code, problem.message)
+}
+
+priv fn Checker.suggest_attribute(mut c: Checker, target: u64, name: str) -> str {
+    let special = if name == "for" { "htmlFor" } else if name == "class" { "className" } else { "" }
+    if !special.is_empty() && c.prop(target, special) is .Some(_) { return special }
+    if c.is_k(target, .Union) { "" } else { c.suggest_member(target, name) }
+}
+
+/// Why the attributes do not fit the first part of `target` that rejects them.
+priv fn Checker.part_problem(mut c: Checker, source: u64, target: u64) -> Option<Mismatch> {
+    for part in c.constituents(target) {
+        if c.fits_part(source, part) { continue }
+        let expected = c.show(part)
+        if c.is_k(part, .Reference) && c.ty[part].alias != 0 {
+            // The alias of an interface leads to the interface that it names.
+            let named = c.t(part)
+            named.alias = 0
+            let problem = c.explain(source, c.mk(move named), false)
+            return .Some(Mismatch { code: 2322, message: "Type '${c.show(source)}' is not assignable to type '$expected'.\n  ${problem.message.replace("\n", "\n  ")}" })
+        }
+        if c.open_intersection(source) && !c.missing_fields(source, part).is_empty() {
+            // What the constraints lack shows that nothing supplies it.
+            let known: Vec<u64> = []
+            for item in c.constituents(source) {
+                let limit = if c.is_k(item, .TypeParameter) { c.constraint_of(item) } else { item }
+                if limit != 0 && limit != UNKNOWN { known.push(limit) }
+            }
+            let problem = c.explain(if known.len() == 1 { known[0] } else { c.mk(Ty { kind: .Object, xs: move known }) }, part, false)
+            return .Some(Mismatch { code: 2322, message: "Type '${c.show(source)}' is not assignable to type '$expected'.\n  ${problem.message.replace("\n", "\n  ")}" })
+        }
+        return .Some(c.explain(source, part, false))
+    }
+    .None
+}
+
+/// The part of an intersection that does not accept the attributes explains
+/// the failure. Libraries that declare attributes for all classes show only it.
+/// Where `narrowed` is the one alternative that the attributes select, it does.
+priv fn Checker.explain_attributes(mut c: Checker, source: u64, target: u64, narrowed: u64) -> Mismatch {
+    let selected = c.is_k(target, .Union) && !c.is_k(narrowed, .Union)
+    let whole = if selected { narrowed } else { target }
+    if c.is_k(whole, .Reference) && c.ty[whole].alias != 0 && c.part_problem(source, whole) is .Some(problem) { return problem }
+    if !c.is_k(whole, .Object) || c.ty[whole].xs.is_empty() { return c.explain(source, target, false) }
+    let .Some(problem) = c.part_problem(source, whole) else { return c.explain(source, target, false) }
+    let shared = c.jsx_type("IntrinsicAttributes", [])
+    let plain = !selected && c.is_k(source, .Object) && c.ty[source].xs.is_empty()
+    if plain && c.jsx_scope() is .Some(scope) && c.sc[scope].types.contains("IntrinsicClassAttributes") && shared is .Some(all) && c.ty[target].xs.contains(all) { return problem }
+    Mismatch { code: 2322, message: "Type '${c.show(source)}' is not assignable to type '${c.show(target)}'.\n  ${problem.message.replace("\n", "\n  ")}" }
+}
+
+/// Reports why the value of `x` does not fit, at the innermost expression
+/// that causes it. A function whose result would fit is itself at fault, and
+/// `inner` is the token where it starts.
+priv fn Checker.elaborate(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, inner: u64) {
+    if c.callable_result_fits(s, t) { c.mismatch(inner, s, t, false); return }
+    let i = x
+    while c.n[i].kind == .Parenthesized { i = c.n[i].a }
+    let n = c.node(i)
+    if n.kind == .Function && has(n.fl, ARROW) && c.n[n.b].kind != .Block && n.xs.all({ p => c.n[p].a == 0 }) && c.is_k(s, .Function) {
+        let returns: Vec<u64> = []
+        for part in c.parts(t) {
+            let signatures = c.component(part).signatures
+            // Every member has to be callable for the target to be.
+            if signatures.is_empty() { returns.clear(); break }
+            for signature in signatures { returns.push(c.ty[signature].ret) }
+        }
+        if !returns.is_empty() {
+            let expected = c.union(returns)
+            if !c.ok(c.ty[s].ret, expected) {
+                c.elaborate(n.b, c.ty[s].ret, expected, c.n[n.b].t, c.n[n.b].t)
+                return
+            }
+        }
+    }
+    if i == 0 || n.kind == .Jsx || n.kind == .Function { c.mismatch(tok, s, t, false) } else { c.assignable(i, s, t, tok, false) }
+}
+
+/// Whether calling or constructing `s` would give what `t` asks for.
+priv fn Checker.callable_result_fits(mut c: Checker, s: u64, t: u64) -> bool {
+    if !(c.ty[s].kind is .Function | .Overloads | .Constructor) { return false }
+    c.component(s).signatures.any({ id => c.ty[id].ret != ANY && c.ty[id].ret != NEVER && c.ok(c.ty[id].ret, t) })
+}
+
+/// Reports the children that do not fit the expected type of the children
+/// property. Its array types describe several children, and the others one.
+priv fn Checker.explain_children(mut c: Checker, tag: Node, given: Attributes, target: u64) -> bool {
+    if given.children.is_empty() { return false }
+    let name = c.children_name() ?? "children"
+    let .Some(field) = c.prop(target, name) else { return false }
+    let expected = if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty }
+    let many: Vec<u64> = []
+    let one: Vec<u64> = []
+    for part in c.children_alternatives(target, name, expected) {
+        let sequences = c.sequence_parts(part)
+        if sequences.is_empty() { one.push(part) } else { many.append_move(sequences) }
+    }
+    let shown = c.show(expected)
+    let .Some(value) = c.prop(given.ty, name) else { return false }
+    if tag.ys.len() > 1 {
+        let whole = c.recursive_children(field.ty)
+        if many.is_empty() {
+            if c.ok(value.ty, expected) { return false }
+            c.err(tag.t+1, 2746, "This JSX tag's '$name' prop expects a single child of type '$shown', but multiple children were provided.")
+            return true
+        }
+        let reported = false
+        for i in 0..tag.ys.len() {
+            let item = c.child_item(many, i, whole)
+            if item == 0 { continue }
+            if c.ok(given.children[i], item) { continue }
+            c.explain_child(tag, i, given.children[i], item, name, shown)
+            reported = true
+        }
+        return reported
+    }
+    if c.ok(value.ty, expected) { return false }
+    if one.is_empty() {
+        c.err(tag.t+1, 2745, "This JSX tag's '$name' prop expects type '$shown' which requires multiple children, but only a single child was provided.")
+    } else { c.explain_child(tag, 0, value.ty, expected, name, shown) }
+    true
+}
+
+/// `ty`, if it stands for an alias with sequences of itself, like
+/// `type Node = string | Iterable<Node>`. Otherwise 0.
+priv fn Checker.recursive_children(mut c: Checker, ty: u64) -> u64 {
+    if c.ty[ty].alias == 0 { return 0 }
+    let id = c.ty[c.ty[ty].alias].sym
+    if id == 0 || c.syms[id].kind != .TypeAlias { return 0 }
+    let old = c.cur
+    let r = c.sequence_of(id, id, 0)
+    c.cur = old
+    if r { ty } else { 0 }
+}
+
+/// Whether alias `id`, or one that is an alternative of it, has a type whose
+/// only argument is `owner` for an alternative.
+priv fn Checker.sequence_of(mut c: Checker, id: u64, owner: u64, depth: u64) -> bool {
+    if depth > 8 || c.syms[id].kind != .TypeAlias { return false }
+    let body = c.n[c.syms[id].node].a
+    let options: Vec<u64> = if c.n[body].kind == .UnionType { c.n[body].xs.clone() } else { [body] }
+    for x in options {
+        c.cur = c.syms[id].scope
+        let n = c.node(x)
+        if n.kind != .TypeName { continue }
+        if n.xs.len() == 1 && c.n[n.xs[0]].kind == .TypeName && c.find_type(c.n[n.xs[0]].s) == owner { return true }
+        let other = c.find_type(n.s)
+        if other != 0 && n.xs.is_empty() && c.sequence_of(other, owner, depth + 1) { return true }
+    }
+    false
+}
+
+/// The type of child `i` where the children are one of the sequences `many`,
+/// or 0. The elements of a recursive sequence are not modeled, but `whole` is
+/// their type if it is not 0.
+priv fn Checker.child_item(mut c: Checker, many: Vec<u64>, i: u64, whole: u64) -> u64 {
+    let items: Vec<u64> = []
+    for part in many {
+        if c.is_k(part, .Tuple) {
+            if i < c.ty[part].xs.len() { items.push(if c.options.exact_optional { c.ty[part].xs[i] } else { c.tuple_item(part, i) }) }
+            else if c.ty[part].tuple_rest != 0 { items.push(c.ty[part].tuple_rest) }
+        } else {
+            let element = c.element_type(part) ?? ANY
+            items.push(if element == ANY && whole != 0 { whole } else { element })
+        }
+    }
+    if items.len() == 1 { items[0] } else if items.is_empty() { 0 } else { c.union(items) }
+}
+
+/// Whether one of several children fits no sequence that the children property
+/// allows, while all of them together fit nothing else that it allows.
+priv fn Checker.unfit_child(mut c: Checker, tag: Node, given: Attributes, target: u64) -> bool {
+    if tag.ys.len() < 2 || given.children.len() != tag.ys.len() { return false }
+    let name = c.children_name() ?? "children"
+    let .Some(field) = c.prop(target, name) else { return false }
+    let .Some(value) = c.prop(given.ty, name) else { return false }
+    let many: Vec<u64> = []
+    for part in c.children_alternatives(target, name, field.ty) {
+        let sequences = c.sequence_parts(part)
+        if sequences.is_empty() && c.ok(value.ty, part) { return false }
+        many.append_move(sequences)
+    }
+    let whole = c.recursive_children(field.ty)
+    for i in 0..tag.ys.len() {
+        let item = c.child_item(many, i, whole)
+        if item != 0 && !c.ok(given.children[i], item) { return true }
+    }
+    false
+}
+
+/// The alternatives for the children property. Where several parts of an
+/// intersection declare it, each combination of their alternatives is one.
+priv fn Checker.children_alternatives(mut c: Checker, target: u64, name: str, expected: u64) -> Vec<u64> {
+    if !c.is_k(target, .Object) || c.ty[target].xs.is_empty() { return c.parts(expected) }
+    let declared: Vec<u64> = []
+    for part in c.constituents(target) {
+        if c.deferred(part) { continue }
+        let .Some(field) = c.prop(part, name) else { continue }
+        if field.name == "?" || field.ty == ANY { return c.parts(expected) }
+        if !declared.contains(field.ty) { declared.push(field.ty) }
+    }
+    if declared.len() < 2 { return c.parts(expected) }
+    let r = c.parts(declared[0])
+    for i in 1..declared.len() {
+        let next: Vec<u64> = []
+        for a in r {
+            for b in c.parts(declared[i]) {
+                let both = c.meet([a, b])
+                if both != NEVER && !next.contains(both) { next.push(both) }
+            }
+        }
+        if next.len() > 256 { return c.parts(expected) }
+        r = move next
+    }
+    if r.is_empty() { c.parts(expected) } else { r }
+}
+
+/// The parts of a type that describe several children, which are those that can
+/// be iterated. That includes strings where the library has `Iterable`.
+priv fn Checker.sequence_parts(mut c: Checker, ty: u64) -> Vec<u64> {
+    let parts: Vec<u64> = if c.is_k(ty, .Object) && !c.ty[ty].xs.is_empty() { c.ty[ty].xs.clone() } else { [ty] }
+    let r: Vec<u64> = []
+    for part in parts {
+        let sequence = (c.ty[part].kind is .Array | .Tuple | .Library) || c.library.files.contains("es2015.iterable") && c.widen(part) == STR || c.is_k(part, .Reference) && c.prop(part, "[Symbol.iterator]") is .Some(_)
+        if sequence && c.element_type(part) is .Some(_) { r.push(part) }
+    }
+    r
+}
+
+priv fn Checker.explain_child(mut c: Checker, tag: Node, i: u64, s: u64, t: u64, name: str, shown: str) {
+    let child = c.node(tag.ys[i])
+    if child.kind == .Template {
+        c.err(child.t, 2747, "'${c.tag_text(tag.t+1)}' components don't accept text as child elements. Text in JSX has the type 'string', but the expected type of '$name' is '$shown'.")
+    } else if child.kind == .Jsx { c.mismatch(child.t, s, t, false) }
+    else { c.elaborate(child.a, s, t, child.t, c.first_token(child)) }
+}

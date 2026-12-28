@@ -1,0 +1,774 @@
+namespace tsbl.checker
+
+// Statements are checked in order, so a type that depends on itself through a
+// later function or a loop is simply `any` here. This pass finds those cycles.
+// It asks for types in the order that TypeScript does and keeps the same stack
+// of unfinished ones: finding a type on the stack makes it and everything above
+// it circular. It follows only the dependencies that are certain. Anything
+// unknown ends a path without an error.
+
+/// What the checker learned about names, members and calls that syntax alone
+/// does not tell. The keys are tokens, except for `callbacks`.
+priv struct Dependencies {
+    /// The token of the declaration that each value name refers to.
+    names: Map<u64, u64> = Map.new()
+    /// The class that declares the member that a property access reads.
+    owners: Map<u64, MemberOwner> = Map.new()
+    /// The class that each `for`-`of` statement iterates over.
+    iterated: Map<u64, u64> = Map.new()
+    /// Calls that must check their arguments before they have a type.
+    inferred_calls: Set<u64> = Set.new()
+    /// Functions whose context compares the type they return.
+    callbacks: Set<u64> = Set.new()
+    /// Variables with an annotation that is a union type.
+    unions: Set<u64> = Set.new()
+    /// Variables that enter a loop, given by its node, with part of their union type.
+    partial: Set<LoopEntry> = Set.new()
+    /// Bindings that are `any` whatever their default is, because their source is.
+    any_sources: Set<u64> = Set.new()
+    /// Object literals that compare `this` with a class because a spread can replace it.
+    compared: Map<u64, u64> = Map.new()
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LoopEntry { around: u64, declaration: u64 }
+
+@derive(Copy)
+priv struct MemberOwner { class_: u64, statics: bool }
+
+@derive(Copy)
+priv enum DeclaredKind { Variable, Binding, Parameter, Function }
+
+/// A name's declaration. For a binding, `item` is its element.
+@derive(Copy)
+priv struct Declared {
+    kind: DeclaredKind
+    node: u64
+    item: u64 = 0
+    /// The function around a variable, or 0.
+    function: u64 = 0
+    /// Whether the variable keeps its value if nothing here assigns it.
+    settled: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Aspect { Variable, Member, Return }
+
+/// A type that is found on demand: that of a variable, by the token of its
+/// name, or that of a member or what a function returns, by its node.
+@derive(Copy, Eq, Hash)
+priv struct Demand { aspect: Aspect, node: u64 }
+
+@derive(Copy)
+priv struct Unfinished { demand: Demand, circular: bool = false }
+
+@derive(Copy, Eq, Hash)
+priv struct Reading { value: u64, demand: Demand }
+
+/// What a function is called in a message, or an empty name.
+priv struct Label { token: u64, name: str }
+
+priv struct UnionRead { declaration: u64, token: u64, function: u64, loops: Vec<u64> }
+priv struct UnionWrite { node: u64, node_end: u64, function: u64, loops: Vec<u64> }
+
+priv struct Cycles {
+    declared: Map<u64, Declared> = Map.new()
+    labels: Map<u64, Label> = Map.new()
+    /// The values that can reach a use of a variable with a union type.
+    reaching: Map<u64, Vec<u64>> = Map.new()
+    reads: Vec<UnionRead> = []
+    writes: Map<u64, Vec<UnionWrite>> = Map.new()
+    /// The loops that give variables their values.
+    iterations: Map<u64, u64> = Map.new()
+    stack: Vec<Unfinished> = []
+    done: Set<Demand> = Set.new()
+    /// The assigned values being followed, each with the type that needs it.
+    active: Set<Reading> = Set.new()
+    /// Function and class expressions, which are checked after their file.
+    deferred: Vec<u64> = []
+}
+
+/// Notes which declaration a name refers to.
+pub fn Checker.note_name(mut c: Checker, token: u64, symbol: u64) {
+    if !c.options.implicit_any || symbol == 0 { return }
+    let target = symbol
+    if c.syms[target].kind == .Import && c.syms[target].origin != 0 { target = c.syms[target].origin }
+    c.dependencies.names.insert(token, c.syms[target].pos)
+}
+
+pub fn Checker.note_member(mut c: Checker, token: u64, field: Prop, statics: bool) {
+    if !c.options.implicit_any || field.owner == 0 { return }
+    let node = c.syms[field.owner].node
+    if c.n[node].kind == .Class { c.dependencies.owners.insert(token, MemberOwner { class_: node, statics }) }
+}
+
+/// Notes that the type of `x` is compared if it is a function that must return something.
+pub fn Checker.note_callback(mut c: Checker, x: u64, context: Ty) {
+    if context.kind == .Function && context.ret != 0 && context.ret != ANY && context.ret != VOID { let _ = c.dependencies.callbacks.insert(x) }
+}
+
+/// Notes the functions in an argument, given the declared type of its parameter.
+pub fn Checker.note_argument(mut c: Checker, x: u64, parameter: u64) {
+    if !c.options.implicit_any { return }
+    c.note_callback(x, c.t(parameter))
+    if c.n[x].kind != .ObjectLiteral || !c.is_k(parameter, .Object) { return }
+    for y in c.n[x].xs.clone() {
+        let item = c.node(y)
+        if item.kind != .PropertyAssignment || c.n[item.a].kind != .Function { continue }
+        if c.prop(parameter, item.s) is .Some(field) { c.note_callback(item.a, c.t(field.ty)) }
+    }
+}
+
+pub fn Checker.note_any_source(mut c: Checker, token: u64) { let _ = c.dependencies.any_sources.insert(token) }
+
+pub fn Checker.note_iterated(mut c: Checker, token: u64, source: u64) {
+    if !c.is_k(source, .Reference) { return }
+    let node = c.syms[c.ty[source].sym].node
+    if c.n[node].kind == .Class { c.dependencies.iterated.insert(token, node) }
+}
+
+pub fn Checker.note_union(mut c: Checker, token: u64, declared: u64) {
+    if c.options.implicit_any && (declared == BOOL || c.is_k(declared, .Union)) { let _ = c.dependencies.unions.insert(token) }
+}
+
+/// Notes a variable that enters a loop as only part of its union type. Its type
+/// in the loop then also depends on what the loop assigns.
+pub fn Checker.note_loop(mut c: Checker, around: u64, symbol: u64, incoming: u64) {
+    let declared = c.syms[symbol].ty
+    if !c.options.implicit_any || incoming == ANY || incoming == 0 { return }
+    let parts: Vec<u64> = if declared == BOOL { [TRUE, FALSE] } else { c.parts(declared) }
+    // An intersection can reduce to more of the union than its parts suggest.
+    if c.parts(incoming).any({ item => c.is_k(item, .Object) && !c.ty[item].xs.is_empty() }) { return }
+    if parts.len() > 1 && parts.any({ part => !c.parts(incoming).any({ item => c.ok(part, item) }) }) {
+        let _ = c.dependencies.partial.insert(LoopEntry { around, declaration: c.syms[symbol].pos })
+    }
+}
+
+/// Notes a literal such as `{ owner: this, ...options }` where `options` can
+/// have an `owner` of the same class. Its type compares the members of the class.
+pub fn Checker.note_spread(mut c: Checker, literal: Node, spread: u64, source: u64) {
+    if c.cls == 0 || c.static_context || !c.options.implicit_any { return }
+    for x in literal.xs {
+        if x == spread { return }
+        let item = c.node(x)
+        if item.kind != .PropertyAssignment || c.n[item.a].kind != .This { continue }
+        let .Some(field) = c.prop(source, item.s) else { continue }
+        if has(field.fl, OPT) && c.parts(field.ty).any({ part => c.is_k(part, .Reference) && c.syms[c.ty[part].sym].node == c.syms[c.cls].node }) {
+            c.dependencies.compared.insert(literal.t, c.syms[c.cls].node)
+        }
+    }
+}
+
+/// The statements of a file whose types can be inferred.
+pub struct CycleRoots {
+    statements: Vec<u64>
+    /// Whether the file is a script, whose variables are global.
+    script: bool
+    plain: bool = false
+}
+
+pub fn Checker.report_unit_cycles(mut c: Checker, units: Vec<Unit>) {
+    let files: Vec<CycleRoots> = []
+    for unit in units {
+        if unit.skip || tsbl.modules.declaration(unit.path) { continue }
+        files.push(CycleRoots { statements: unit.statements.clone(), script: unit.scope == 0, plain: unit.plain })
+    }
+    c.report_cycles(files)
+}
+
+/// Reports the types without annotations that depend on themselves.
+pub fn Checker.report_cycles(mut c: Checker, files: Vec<CycleRoots>) {
+    if !c.options.implicit_any { return }
+    let w = Cycles {}
+    for file in files { for x in file.statements { c.index_declarations(mut w, x, 0, [], file.script) } }
+    c.index_reads(mut w)
+    let plain = c.plain
+    for file in files {
+        c.plain = file.plain
+        for x in file.statements { c.follow_statement(mut w, x, 0) }
+        while !w.deferred.is_empty() {
+            for x in std.mem.take(mut w.deferred) {
+                if c.n[x].kind == .Class { c.follow_class(mut w, x) } else { c.follow_function(mut w, x) }
+            }
+        }
+    }
+    c.plain = plain
+}
+
+// ---------------------------------------------------------------- declarations
+
+priv fn Checker.index_declarations(c: Checker, mut w: Cycles, x: u64, function: u64, loops: Vec<u64>, global: bool) {
+    let n = c.n[x]
+    match n.kind {
+        .VariableStatement => for d in n.xs {
+            let kind = c.n[d]
+            let pattern = c.n[kind.c]
+            let item = Declared { kind: .Variable, node: d, function, settled: n.s != "var" && (n.s != "let" || !global && !has(n.fl, EXPORTED)) }
+            if pattern.kind == .BindingIdentifier {
+                if !w.declared.contains(pattern.t) { w.declared.insert(pattern.t, item) }
+                c.label_function(mut w, kind.b, pattern.t, pattern.s)
+                if kind.a == 0 && c.n[kind.b].kind == .Function { c.index_parameters(mut w, kind.b) }
+            } else { c.index_pattern(mut w, kind.c, Declared { kind: .Binding, ..item }) }
+        },
+        .ForOf => if c.n[n.a].kind == .VariableStatement {
+            for d in c.n[n.a].xs { w.iterations.insert(d, x) }
+        },
+        .FunctionDeclaration => {
+            w.declared.insert(n.t, Declared { kind: .Function, node: n.a, settled: true })
+            c.index_parameters(mut w, n.a)
+            if !n.s.is_empty() { w.labels.insert(n.a, Label { token: n.t, name: n.s.clone() }) }
+        }
+        .Function => if has(n.fl, FUNCTION_EXPRESSION) && !n.s.is_empty() {
+            let token = n.t + 1 + (if has(n.fl, ASYNC) { 1 } else { 0 }) + (if has(n.fl, GEN) { 1 } else { 0 })
+            w.declared.insert(token, Declared { kind: .Function, node: x, settled: true })
+            w.labels.insert(x, Label { token, name: n.s.clone() })
+        },
+        .Method => {
+            w.labels.insert(n.a, Label { token: n.t, name: c.member_label(n) })
+            c.index_parameters(mut w, n.a)
+        }
+        .PropertyAssignment => {
+            if has(c.n[n.a].fl, METHOD) { w.labels.insert(n.a, Label { token: n.t, name: c.member_label(n) }) }
+            else { c.label_function(mut w, n.a, n.t, c.member_label(n)) }
+        }
+        .Assignment => {
+            let left = c.n[n.a]
+            if left.kind == .Identifier { c.label_function(mut w, n.b, left.t, left.s) }
+            else if left.kind == .PropertyAccess { c.label_function(mut w, n.b, left.c, left.s) }
+            if n.s == "=" && left.kind == .Identifier {
+                let token = c.dependencies.names.lookup(left.t) ?? 0
+                if token != 0 {
+                    let writes = w.writes.lookup(token) ?? []
+                    writes.push(UnionWrite { node: x, node_end: n.e, function, loops: loops.clone() })
+                    w.writes.insert(token, move writes)
+                }
+            }
+        }
+        .Identifier => {
+            let declaration = c.dependencies.names.lookup(n.t) ?? 0
+            if c.dependencies.unions.contains(declaration) || !loops.is_empty() && declaration != 0 {
+                w.reads.push(UnionRead { declaration, token: n.t, function, loops: loops.clone() })
+            }
+        }
+        _ => {}
+    }
+    let inner = if n.kind == .Function { x } else { function }
+    let around: Vec<u64> = if n.kind == .Function { [] } else { loops.clone() }
+    if n.kind is .While | .DoWhile | .For | .ForOf { around.push(x) }
+    for y in c.children(x) { c.index_declarations(mut w, y, inner, around, false) }
+}
+
+/// Without an annotation, a pattern supplies the type of its parameter.
+priv fn Checker.index_parameters(c: Checker, mut w: Cycles, function: u64) {
+    for p in c.n[function].xs {
+        let n = c.n[p]
+        if n.kind == .Parameter && n.a == 0 && n.b == 0 && (c.n[n.c].kind is .ObjectBinding | .ArrayBinding) {
+            c.index_pattern(mut w, n.c, Declared { kind: .Parameter, node: p })
+        }
+    }
+}
+
+/// An anonymous function takes the name of what it is assigned to.
+priv fn Checker.label_function(c: Checker, mut w: Cycles, x: u64, token: u64, name: str) {
+    let n = c.n[x]
+    if n.kind == .Function && (n.s.is_empty() || !has(n.fl, FUNCTION_EXPRESSION)) { w.labels.insert(x, Label { token, name: name.clone() }) }
+}
+
+priv fn Checker.index_pattern(c: Checker, mut w: Cycles, pattern: u64, item: Declared) {
+    for x in c.n[pattern].xs {
+        if x == 0 { continue }
+        let name = c.n[c.n[x].a]
+        if name.kind == .BindingIdentifier && c.kind(name.t) != "number" { w.declared.insert(name.t, Declared { item: x, ..item }) }
+        else { c.index_pattern(mut w, c.n[x].a, item) }
+    }
+}
+
+/// A use of a variable with a union type has the types of the values assigned
+/// before it. In a loop, these include a value that a later statement assigns.
+priv fn Checker.index_reads(c: Checker, mut w: Cycles) {
+    let reads = std.mem.take(mut w.reads)
+    for read in reads {
+        let .Some(writes) = w.writes.lookup(read.declaration) else {
+            // A variable that is never assigned keeps its first value.
+            if w.declared.lookup(read.declaration) is .Some(declared) && declared.kind is .Variable && c.dependencies.unions.contains(read.declaration) {
+                let n = c.n[declared.node]
+                if n.b != 0 && read.token >= n.e && declared.function == read.function { w.reaching.insert(read.token, [n.b]) }
+            }
+            continue
+        }
+        // Follow the last value that every complete iteration assigns.
+        if read.loops.is_empty() { continue }
+        let around = read.loops[read.loops.len() - 1]
+        if !c.dependencies.partial.contains(LoopEntry { around, declaration: read.declaration }) { continue }
+        let inside = writes.filter { write => write.function == read.function && write.loops.contains(around) }
+        if inside.any({ write => write.node_end <= read.token }) { continue }
+        let nodes: Vec<u64> = []
+        for write in inside { nodes.push(write.node) }
+        let values: Vec<u64> = []
+        for write in inside { if c.reaches_loop(around, write.node, nodes) { values.push(c.n[write.node].b) } }
+        if !values.is_empty() { w.reaching.insert(read.token, move values) }
+    }
+}
+
+/// Whether the next iteration of a loop can see what `x` assigns.
+priv fn Checker.reaches_loop(c: Checker, around: u64, x: u64, writes: Vec<u64>) -> bool {
+    let n = c.n[around]
+    if n.kind == .For && n.xs[0] == x { return true }
+    c.reaches_end(if n.kind is .For | .ForOf { n.c } else { n.b }, x, writes)
+}
+
+priv fn Checker.reaches_end(c: Checker, statement: u64, x: u64, writes: Vec<u64>) -> bool {
+    let n = c.n[statement]
+    match n.kind {
+        .ExpressionStatement => n.a == x,
+        .If => c.reaches_end(n.b, x, writes) || c.reaches_end(n.c, x, writes),
+        .Block => {
+            // Later statements must neither leave the loop nor assign again.
+            let i = n.xs.len()
+            while i > 0 {
+                i -= 1
+                let y = n.xs[i]
+                if c.reaches_end(y, x, writes) { return true }
+                let item = c.n[y]
+                if (item.kind is .Return | .Throw | .Break) || writes.any({ write => c.n[write].t >= item.t && c.n[write].e <= item.e }) { return false }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- demands
+
+priv fn Checker.demand(mut c: Checker, mut w: Cycles, demand: Demand) {
+    if w.done.contains(demand) { return }
+    for i in 0..w.stack.len() {
+        if w.stack[i].demand != demand { continue }
+        for j in i..w.stack.len() { w.stack[j].circular = true }
+        return
+    }
+    w.stack.push(Unfinished { demand })
+    if demand.aspect == .Return { c.follow_returns(mut w, demand.node) }
+    else if demand.aspect == .Member { c.follow_member(mut w, demand.node) }
+    else if w.declared.lookup(demand.node) is .Some(declared) { c.follow_variable(mut w, demand.node, declared) }
+    w.done.insert(demand)
+    let circular = w.stack[w.stack.len() - 1].circular
+    w.stack.truncate(w.stack.len() - 1)
+    if circular { c.report_cycle(w, demand) }
+}
+
+priv fn Checker.report_cycle(mut c: Checker, w: Cycles, demand: Demand) {
+    if demand.aspect == .Return {
+        let reason = "implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions."
+        if w.labels.get_view(demand.node) is .Some(label) { c.err(label.token, 7023, "'${label.name}' $reason") }
+        else { c.err(c.n[demand.node].t, 7024, "Function $reason") }
+        return
+    }
+    let token = demand.node
+    let name = c.at(token)
+    if demand.aspect == .Member {
+        token = c.n[demand.node].t
+        name = if c.n[demand.node].kind == .Assignment { c.member_name(demand.node) } else { c.member_label(c.n[demand.node]) }
+    } else { c.forget_unassigned(token) }
+    c.err(token, 7022, "'$name' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+}
+
+/// A circular variable is `any`, which can be read before it is assigned.
+priv fn Checker.forget_unassigned(mut c: Checker, declaration: u64) {
+    if !c.out.any({ d => d.code == 2454 }) { return }
+    let reads: Set<u64> = Set.new()
+    c.dependencies.names.for_each { token, target => if target == declaration { let _ = reads.insert(c.tok[token].start) } }
+    c.out.retain { d => d.code != 2454 || !reads.contains(d.start) }
+}
+
+priv fn Checker.follow_variable(mut c: Checker, mut w: Cycles, token: u64, declared: Declared) {
+    if declared.kind is .Function { return }
+    let n = c.node(declared.node)
+    if declared.kind is .Parameter { c.follow_defaults(mut w, n.c); return }
+    if n.a != 0 && (!(declared.kind is .Binding) || c.any_keyword(n.a)) { return }
+    if w.iterations.lookup(declared.node) is .Some(statement) { c.follow_iteration(mut w, statement) }
+    else { c.follow_initializer(mut w, n.b) }
+    if declared.kind is .Binding && !c.dependencies.any_sources.contains(token) { c.follow_initializer(mut w, c.n[declared.item].b) }
+}
+
+priv fn Checker.follow_defaults(mut c: Checker, mut w: Cycles, pattern: u64) {
+    for x in c.n[pattern].xs.clone() {
+        if x == 0 { continue }
+        c.follow_initializer(mut w, c.n[x].b)
+        c.follow_defaults(mut w, c.n[x].a)
+    }
+}
+
+/// What a `for`-`of` statement gives its variable.
+priv fn Checker.follow_iteration(mut c: Checker, mut w: Cycles, statement: u64) {
+    let n = c.node(statement)
+    c.follow(mut w, n.b)
+    if n.s == "in" { return }
+    let .Some(class_) = c.dependencies.iterated.lookup(n.t) else { return }
+    let owner = MemberOwner { class_, statics: false }
+    let iterator = c.find_method(owner, "[Symbol.iterator]")
+    if iterator == 0 { return }
+    c.demand_return(mut w, iterator)
+    let body = c.node(c.n[iterator].b)
+    if body.xs.len() != 1 || c.n[body.xs[0]].kind != .Return || c.n[c.n[body.xs[0]].a].kind != .This { return }
+    let next = c.find_method(owner, "next")
+    if next != 0 { c.demand_return(mut w, next) }
+}
+
+priv fn Checker.find_method(c: Checker, owner: MemberOwner, name: str) -> u64 {
+    let found: u64 = 0
+    for x in c.n[owner.class_].xs {
+        let n = c.n[x]
+        if n.kind != .Method || has(n.fl, GET | REST) || has(n.fl, STATIC) != owner.statics || c.member_label(n) != name { continue }
+        // The return type of an overloaded method depends on the call.
+        if found != 0 { return 0 }
+        found = n.a
+    }
+    found
+}
+
+/// The property or getter of a class whose type a read has to infer.
+priv fn Checker.find_member(c: Checker, owner: MemberOwner, name: str) -> u64 {
+    let found: u64 = 0
+    for x in c.n[owner.class_].xs {
+        let n = c.n[x]
+        if !(n.kind is .Property | .Method) || has(n.fl, STATIC) != owner.statics || n.s != name { continue }
+        if n.kind == .Property { return if n.a == 0 && n.b != 0 && !has(n.fl, AUTO_ACCESSOR) { x } else { 0 } }
+        if has(n.fl, REST) {
+            if c.n[n.a].xs.any({ p => c.n[p].s != "this" && c.n[p].a != 0 }) { return 0 }
+            continue
+        }
+        if !has(n.fl, GET) || c.n[n.a].a != 0 || c.n[n.a].b == 0 { return 0 }
+        found = n.a
+    }
+    found
+}
+
+priv fn Checker.follow_member(mut c: Checker, mut w: Cycles, x: u64) {
+    let n = c.node(x)
+    if n.kind == .Property { c.follow_initializer(mut w, n.b) }
+    else if n.kind == .Assignment { c.follow(mut w, n.b) }
+}
+
+priv fn Checker.demand_name(mut c: Checker, mut w: Cycles, token: u64) {
+    if w.declared.contains(token) { c.demand(mut w, Demand { aspect: .Variable, node: token }) }
+}
+
+priv fn Checker.demand_member(mut c: Checker, mut w: Cycles, x: u64) {
+    if x == 0 { return }
+    if c.n[x].kind == .Function { c.demand_return(mut w, x) } else { c.demand(mut w, Demand { aspect: .Member, node: x }) }
+}
+
+priv fn Checker.demand_return(mut c: Checker, mut w: Cycles, function: u64) {
+    let n = c.n[function]
+    if n.a != 0 || n.b == 0 || has(n.fl, REST | AMBIENT) || has(n.fl, CLASS_METHOD) && n.s == "constructor" { return }
+    if c.js && n.xs.any({ p => c.n[p].kind != .Parameter }) { return }
+    c.demand(mut w, Demand { aspect: .Return, node: function })
+}
+
+priv fn Checker.follow_returns(mut c: Checker, mut w: Cycles, function: u64) {
+    let n = c.node(function)
+    if c.n[n.b].kind != .Block { c.follow(mut w, n.b); return }
+    for x in c.returned(n.b) {
+        let value = c.bare(x)
+        if has(n.fl, ASYNC) && c.n[value].kind == .Await { value = c.bare(c.n[value].a) }
+        if !c.calls_itself(w, value, function) { c.follow(mut w, value) }
+    }
+    if has(n.fl, GEN) { for x in c.yielded(n.b) { c.follow(mut w, x) } }
+}
+
+/// The operands of `yield` in a body, in order.
+priv fn Checker.yielded(c: Checker, body: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let pending: Vec<u64> = [body]
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        let n = c.n[x]
+        if n.kind is .Function | .FunctionDeclaration | .Class { continue }
+        if n.kind == .Yield && n.a != 0 { result.push(n.a) }
+        let inner = c.children(x)
+        while !inner.is_empty() { pending.push(inner.pop() ?? 0) }
+    }
+    result
+}
+
+/// The values that a body returns, in order.
+priv fn Checker.returned(c: Checker, body: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let pending: Vec<u64> = [body]
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        let n = c.n[x]
+        if n.kind == .Return { if n.a != 0 { result.push(n.a) }; continue }
+        if !(n.kind is .Block | .If | .While | .DoWhile | .For | .ForOf | .Try | .Switch | .Case | .Label | .With) { continue }
+        let inner = c.children(x)
+        while !inner.is_empty() { pending.push(inner.pop() ?? 0) }
+    }
+    result
+}
+
+/// A function that returns a call of itself learns nothing from it.
+priv fn Checker.calls_itself(c: Checker, w: Cycles, x: u64, function: u64) -> bool {
+    let n = c.n[x]
+    if n.kind != .Call || c.n[n.a].kind != .Identifier { return false }
+    let name = c.dependencies.names.lookup(c.n[n.a].t) ?? 0
+    let .Some(declared) = w.declared.lookup(name) else { return false }
+    // The variable can hold another function by then.
+    if !declared.settled || w.writes.contains(name) { return false }
+    c.callees(w, n.a).contains(function)
+}
+
+priv fn Checker.bare(c: Checker, x: u64) -> u64 {
+    let y = x
+    while c.n[y].kind == .Parenthesized { y = c.n[y].a }
+    y
+}
+
+// ---------------------------------------------------------------- expressions
+
+/// An assertion has its written type, and a call of a function that is neither
+/// generic nor overloaded has the return type whatever the arguments are.
+priv fn Checker.follow_initializer(mut c: Checker, mut w: Cycles, x: u64) {
+    let value = c.bare(x)
+    let n = c.node(value)
+    match n.kind {
+        .Await => c.follow_initializer(mut w, n.a),
+        .As => if n.b == 0 { c.follow(mut w, n.a) },
+        .New => c.follow(mut w, n.a),
+        .Call => if c.dependencies.inferred_calls.contains(n.c) { c.follow(mut w, value) } else {
+            c.follow(mut w, n.a)
+            for callee in c.callees(w, n.a) { c.demand_return(mut w, callee) }
+        },
+        _ => c.follow(mut w, x),
+    }
+}
+
+/// Demands the types that the type of an expression depends on.
+priv fn Checker.follow(mut c: Checker, mut w: Cycles, x: u64) {
+    if x == 0 { return }
+    let n = c.node(x)
+    match n.kind {
+        .Identifier => c.follow_name(mut w, n.t),
+        .Function | .Class => {}
+        .PropertyAccess => {
+            c.follow(mut w, n.a)
+            if c.dependencies.owners.lookup(n.c) is .Some(owner) { c.demand_member(mut w, c.find_member(owner, n.s)) }
+            else if c.n[n.a].kind == .This {
+                let object = c.literal_value(w, n.a)
+                for y in c.n[object].xs.clone() {
+                    let field = c.node(y)
+                    if field.s == n.s && has(field.fl, GET) { c.demand_return(mut w, field.a) }
+                }
+            }
+            else if c.js { c.demand_member(mut w, c.find_assigned(w, n)) }
+        }
+        .Call => {
+            c.follow(mut w, n.a)
+            for a in n.xs { c.follow_argument(mut w, a) }
+            c.follow_entries(mut w, n)
+            for callee in c.callees(w, n.a) { c.demand_return(mut w, callee) }
+        }
+        .New => {
+            c.follow(mut w, n.a)
+            for a in n.xs { c.follow_argument(mut w, a) }
+        }
+        .Binary => {
+            // A long chain of operators nests to the left.
+            let rights: Vec<u64> = [n.b]
+            let left = n.a
+            while c.n[left].kind == .Binary { rights.push(c.n[left].b); left = c.n[left].a }
+            c.follow(mut w, left)
+            while !rights.is_empty() { c.follow(mut w, rights.pop() ?? 0) }
+        }
+        .ObjectLiteral => {
+            for y in n.xs { c.follow(mut w, y) }
+            if c.dependencies.compared.lookup(n.t) is .Some(class_) {
+                for m in c.n[class_].xs.clone() { c.demand_member(mut w, c.find_member(MemberOwner { class_, statics: false }, c.n[m].s)) }
+            }
+        }
+        .Parenthesized | .Unary | .Await | .Yield | .Spread | .NonNull | .As | .Satisfies | .Instantiation | .Assignment |
+        .ElementAccess | .Conditional | .Template | .ArrayLiteral | .PropertyAssignment | .Jsx => {
+            for y in c.children(x) { c.follow(mut w, y) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Checker.follow_name(mut c: Checker, mut w: Cycles, token: u64) {
+    let .Some(name) = c.dependencies.names.lookup(token) else { return }
+    c.demand_name(mut w, name)
+    if w.stack.is_empty() { return }
+    let top = w.stack[w.stack.len() - 1].demand
+    for value in w.reaching.lookup(token) ?? [] {
+        let reading = Reading { value, demand: top }
+        if !w.active.insert(reading) { continue }
+        c.follow_initializer(mut w, value)
+        w.active.remove(reading)
+    }
+}
+
+/// Passing a function compares or infers from what it returns.
+priv fn Checker.follow_argument(mut c: Checker, mut w: Cycles, x: u64) {
+    c.follow(mut w, x)
+    let value = c.bare(x)
+    let n = c.node(value)
+    c.follow_callback(mut w, value)
+    if n.kind == .ObjectLiteral {
+        for y in n.xs { if c.n[y].kind == .PropertyAssignment { c.follow_callback(mut w, c.n[y].a) } }
+    }
+}
+
+priv fn Checker.follow_callback(mut c: Checker, mut w: Cycles, x: u64) {
+    let value = c.bare(x)
+    if !c.dependencies.callbacks.contains(value) { return }
+    for callee in c.callees(w, value) { c.demand_return(mut w, callee) }
+}
+
+/// The functions that a call surely runs.
+priv fn Checker.callees(c: Checker, w: Cycles, x: u64) -> Vec<u64> {
+    let n = c.n[x]
+    match n.kind {
+        .Function => [x],
+        .Parenthesized | .NonNull => c.callees(w, n.a),
+        .Identifier => {
+            let .Some(declared) = w.declared.lookup(c.dependencies.names.lookup(n.t) ?? 0) else { return [] }
+            if declared.kind is .Function { return [declared.node] }
+            if !(declared.kind is .Variable) || c.n[declared.node].a != 0 { return [] }
+            let value = c.bare(c.n[declared.node].b)
+            if c.n[value].kind == .Function { [value] } else { [] }
+        }
+        .ElementAccess => {
+            // The items of an array share one type.
+            let items = c.node(c.bare(n.a))
+            let result: Vec<u64> = []
+            if items.kind == .ArrayLiteral && c.n[n.b].kind == .NumberLiteral {
+                for y in items.xs { for callee in c.callees(w, y) { result.push(callee) } }
+            }
+            result
+        }
+        .PropertyAccess => {
+            if c.dependencies.owners.lookup(n.c) is .Some(owner) {
+                let method = c.find_method(owner, n.s)
+                if method != 0 { return [method] }
+                let field = c.find_member(owner, n.s)
+                let value = if field != 0 && c.n[field].kind == .Property { c.bare(c.n[field].b) } else { 0 }
+                return if c.n[value].kind == .Function { [value] } else { [] }
+            }
+            let assigned = if c.js { c.find_assigned(w, n) } else { 0 }
+            if assigned != 0 && c.n[c.bare(c.n[assigned].b)].kind == .Function { return [c.bare(c.n[assigned].b)] }
+            let object = c.literal_value(w, n.a)
+            for y in c.n[object].xs {
+                let item = c.n[y]
+                if item.kind != .PropertyAssignment || item.s != n.s || has(item.fl, GET | REST) { continue }
+                let value = c.bare(item.a)
+                return if c.n[value].kind == .Function { [value] } else { [] }
+            }
+            []
+        }
+        _ => [],
+    }
+}
+
+/// The object literal that a name without an annotation stands for, or 0.
+priv fn Checker.literal_value(c: Checker, w: Cycles, x: u64) -> u64 {
+    if c.n[x].kind == .This {
+        for i in 0..w.stack.len() {
+            let frame = w.stack[w.stack.len() - 1 - i].demand
+            if frame.aspect != .Return || has(c.n[frame.node].fl, ARROW) { continue }
+            let receiver = c.receivers.lookup(frame.node) ?? 0
+            if c.n[receiver].kind != .ObjectLiteral || c.literal_this.contains(receiver) || c.literal_contexts.contains(receiver) { return 0 }
+            return receiver
+        }
+        return 0
+    }
+    if c.n[x].kind != .Identifier { return 0 }
+    let .Some(declared) = w.declared.lookup(c.dependencies.names.lookup(c.n[x].t) ?? 0) else { return 0 }
+    if !(declared.kind is .Variable) || c.n[declared.node].a != 0 { return 0 }
+    let value = c.bare(c.n[declared.node].b)
+    if c.n[value].kind == .ObjectLiteral { value } else { 0 }
+}
+
+/// The assignment that declares a property of an object in JavaScript, or 0.
+priv fn Checker.find_assigned(c: Checker, w: Cycles, access: Node) -> u64 {
+    for x in c.expandos.lookup(c.literal_value(w, access.a)) ?? [] {
+        if c.member_name(x) == access.s { return if c.n[x].kind == .Assignment && c.member_annotation(x) == 0 { x } else { 0 } }
+    }
+    0
+}
+
+/// `Object.values(o)` and `Object.entries(o)` combine the types of all properties.
+priv fn Checker.follow_entries(mut c: Checker, mut w: Cycles, call: Node) {
+    let callee = c.node(call.a)
+    if !c.js || callee.kind != .PropertyAccess || !one_of(callee.s, "values entries") || call.xs.len() != 1 { return }
+    let object = c.node(callee.a)
+    if object.kind != .Identifier || object.s != "Object" || c.dependencies.names.contains(object.t) { return }
+    for x in c.expandos.lookup(c.literal_value(w, call.xs[0])) ?? [] {
+        if c.n[x].kind == .Assignment && c.member_annotation(x) == 0 { c.demand_member(mut w, x) }
+    }
+}
+
+// ---------------------------------------------------------------- statements
+
+/// Demands types in the order that checking the statements of `function` does.
+priv fn Checker.follow_statement(mut c: Checker, mut w: Cycles, x: u64, function: u64) {
+    if x == 0 { return }
+    let n = c.node(x)
+    match n.kind {
+        .VariableStatement => for d in n.xs {
+            let item = c.node(d)
+            for id in c.bound_names([item.c]) { c.demand_name(mut w, c.n[id].t) }
+            c.follow_value(mut w, item.b)
+            c.gather(mut w, item.c)
+        },
+        .FunctionDeclaration => c.follow_function(mut w, n.a),
+        .Class => c.follow_class(mut w, x),
+        .Return => {
+            c.follow_value(mut w, n.a)
+            if function != 0 { c.demand_return(mut w, function) }
+        }
+        .Block | .If | .While | .DoWhile | .For | .ForOf | .Try | .Switch | .Case | .Label | .With | .Namespace | .ExpressionStatement |
+        .Throw | .ExportAssignment => for y in c.children(x) { c.follow_statement(mut w, y, function) },
+        .Function => w.deferred.push(x),
+        .BindingIdentifier | .ObjectBinding | .ArrayBinding => {}
+        _ => c.follow_value(mut w, x),
+    }
+}
+
+priv fn Checker.follow_value(mut c: Checker, mut w: Cycles, x: u64) {
+    c.follow(mut w, x)
+    if c.js && c.n[x].kind == .Assignment && c.expando_writes.contains(x) && c.member_annotation(x) == 0 { c.demand_member(mut w, x) }
+    c.gather(mut w, x)
+}
+
+/// Finds the functions and classes inside an expression.
+priv fn Checker.gather(c: Checker, mut w: Cycles, x: u64) {
+    if x == 0 { return }
+    if c.n[x].kind is .Function | .Class { w.deferred.push(x); return }
+    for y in c.children(x) { c.gather(mut w, y) }
+}
+
+priv fn Checker.follow_function(mut c: Checker, mut w: Cycles, function: u64) {
+    let n = c.node(function)
+    for p in n.xs {
+        for id in c.bound_names([c.n[p].c]) { c.demand_name(mut w, c.n[id].t) }
+        c.gather(mut w, p)
+    }
+    if n.b == 0 { return }
+    let expression = has(n.fl, ARROW | FUNCTION_EXPRESSION) || has(n.fl, METHOD) && !has(n.fl, CLASS_METHOD)
+    if expression || has(n.fl, GET) { c.demand_return(mut w, function) }
+    if c.n[n.b].kind == .Block { for y in c.n[n.b].xs.clone() { c.follow_statement(mut w, y, function) } }
+    else { c.follow_value(mut w, n.b) }
+}
+
+priv fn Checker.follow_class(mut c: Checker, mut w: Cycles, x: u64) {
+    let n = c.node(x)
+    if n.a != 0 { c.gather(mut w, n.a) }
+    for m in n.xs {
+        let item = c.node(m)
+        if item.kind == .Property {
+            c.demand_member(mut w, c.find_member(MemberOwner { class_: x, statics: has(item.fl, STATIC) }, item.s))
+            c.follow_value(mut w, item.b)
+        } else if item.kind == .Method { c.follow_function(mut w, item.a) }
+        else if item.kind == .StaticBlock { c.follow_statement(mut w, item.a, 0) }
+    }
+}

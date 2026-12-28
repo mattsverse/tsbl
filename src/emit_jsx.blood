@@ -1,0 +1,541 @@
+/// Turns JSX into calls, ported from upstream's `internal/transformers/jsxtransforms/jsx.go`.
+/// It runs on the erased tree, once it's known which imports stay.
+namespace tsbl.emit
+
+/// How one file's JSX is written, from the options and the file's pragmas.
+struct Jsx {
+    /// Whether to write calls at all.
+    on: bool = false
+    dev: bool = false
+    /// Merge attributes with `Object.assign` instead of an object spread.
+    assign: bool = false
+    /// The package that `createElement` and the runtime come from, or "" to call the factory.
+    base: str = ""
+    factory: Vec<str> = ["React", "createElement"]
+    fragment: Vec<str> = ["React", "Fragment"]
+    /// The names that `<a/>` and `<></>` keep imported.
+    name: str = "React"
+    fragment_name: str = "React"
+    /// The file's absolute path.
+    path: str = ""
+}
+fn Jsx.runtime(j: Jsx) -> str { if j.base.is_empty() { "" } else { "${j.base}/${if j.dev { "jsx-dev-runtime" } else { "jsx-runtime" }}" } }
+
+/// What the pass has collected so far.
+struct JsxPass {
+    plan: Jsx
+    script_imports: bool = false
+    references: Map<u32, u32> = Map.new()
+    /// The element being written is a child of another one, so its call starts on a new line.
+    in_child: bool = false
+    /// Modules that need an import, in the order they came up, with their import specifiers by imported name.
+    sources: Vec<str> = []
+    imports: Vec<Map<str, u32>> = []
+    /// The variable with the file's name.
+    file_name: str = ""
+    lines: Vec<u64>
+}
+
+fn is_automatic(mode: str) -> bool { mode == "react-jsx" || mode == "react-jsxdev" }
+
+/// Works out what `source` needs. It has to be the text of the file at `path`.
+fn jsx_plan(path: str, source: str, options: Options) -> Jsx {
+    let pragmas = jsx_pragmas(source)
+    let runtime = pragmas.lookup("jsxruntime") ?? ""
+    let from = pragmas.lookup("jsximportsource") ?? options.jsx_import_source
+    let j = Jsx {
+        on: options.jsx == "react" || is_automatic(options.jsx), dev: options.jsx == "react-jsxdev",
+        assign: options.jsx_assign, path: std.path.normalize(if path.starts_with("/") || options.cwd.is_empty() { path.clone() } else { std.path.join(options.cwd, path) }),
+    }
+    if runtime != "classic" && (is_automatic(options.jsx) || !from.is_empty() || runtime == "automatic") {
+        j.base = if from.is_empty() { "react" } else { from }
+    }
+    let space = if options.react_namespace.is_empty() { "React" } else { options.react_namespace.clone() }
+    // An invalid factory option still hides `reactNamespace`.
+    let general: Vec<str> = [space.clone(), "createElement"]
+    if !options.jsx_factory.is_empty() { general = entity_parts(options.jsx_factory) }
+    if general.is_empty() { general = ["React", "createElement"] }
+    let own = entity_parts(pragmas.lookup("jsx") ?? "")
+    j.factory = if own.is_empty() { general.clone() } else { move own }
+    j.name = j.factory[0].clone()
+    let fragment = entity_parts(pragmas.lookup("jsxfrag") ?? options.jsx_fragment_factory)
+    j.fragment_name = if fragment.is_empty() { general[0].clone() } else { fragment[0].clone() }
+    j.fragment = if fragment.is_empty() { [space, "Fragment"] } else { move fragment }
+    j
+}
+/// The names in `a.b.c`, or none if it's something else.
+fn entity_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = tsbl.scan.emit_next(s, tsbl.scan.EmitCursor {}, false)
+    while c.kind == .Identifier || c.kind.is_keyword() {
+        out.push(tsbl.scan.emit_token_text(s, c))
+        c = tsbl.scan.emit_next(s, c, false)
+        if c.kind == .Eof && c.errors == 0 { return out }
+        if c.kind != .Dot { break }
+        c = tsbl.scan.emit_next(s, c, false)
+    }
+    []
+}
+/// The JSX pragmas in the block comments at the top of the file, by lowercase name. The last of each counts.
+fn jsx_pragmas(source: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for c in comments_at(source, 0, false) {
+        if c.line { continue }
+        let comment: str = source[c.pos + 2..std.num.max(c.pos + 2, c.end - 2)].clone()
+        for line in comment.replace("\r", "\n").split("\n") {
+            // Only the first `@name` of a line can be a pragma.
+            let words: Vec<str> = []
+            for w in line.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+            for i in 0..words.len() {
+                let at = words[i].find("@") ?? words[i].len()
+                if at + 1 >= words[i].len() { continue }
+                let name = words[i][at + 1..].lower()
+                if name is "jsx" | "jsxfrag" | "jsximportsource" | "jsxruntime" && i + 1 < words.len() { out.insert(name, words[i + 1].clone()) }
+                break
+            }
+        }
+    }
+    out
+}
+/// Whether the program has the module that JSX calls come from. Then no factory has to be in scope.
+fn has_runtime(files: Vec<tsbl.modules.File>, at: u64, runtime: str, ambient: bool) -> bool {
+    if runtime.is_empty() { return false }
+    if ambient || files[at].links.contains(runtime) { return true }
+    for f in files {
+        if !f.path.contains(runtime) { continue }
+        for ext in [".ts", ".tsx", ".d.ts", ".js", "/index.d.ts", "/index.ts"] {
+            if f.path.ends_with("/$runtime$ext") || f.path == "$runtime$ext" { return true }
+        }
+    }
+    false
+}
+fn has_jsx(t: Tree, n: u32) -> bool {
+    if n == 0 { return false }
+    let x = t.at(n)
+    if x.kind is .JsxElement | .JsxSelfClosing | .JsxFragment { return true }
+    for part in [x.a, x.b, x.c, x.d, x.e] { if has_jsx(t, part) { return true } }
+    for l in [x.mods, x.params, x.list] { for item in t.items(l) { if has_jsx(t, item) { return true } } }
+    false
+}
+
+/// Replaces the file's JSX, and adds what the calls need at the top.
+fn Tx.lower_jsx(mut x: Tx, l: u32, plan: Jsx) {
+    let s = JsxPass { plan: plan.clone(), lines: line_starts(x.t.src) }
+    s.script_imports = x.js && x.cjs && !x.module && !plan.base.is_empty() && x.is_common_js()
+    for i in 0..x.t.count(l) {
+        let n = x.t.items(l)[i]
+        let r = x.lower_part(mut s, n)
+        if s.script_imports { x.bind_runtime_names(r, s.references) }
+        x.t.lists[l.to_u64()].nodes[i] = r
+    }
+    let added: Vec<u32> = []
+    // Upstream puts each one before the last.
+    for i in 0..s.sources.len() {
+        let k = s.sources.len() - 1 - i
+        let n = x.runtime_import(s.sources[k], s.imports[k])
+        if n != 0 { added.push(n) }
+    }
+    if !s.file_name.is_empty() {
+        let a = x.ident(s.file_name)
+        let c = x.text(plan.path)
+        let v = x.make(Node { kind: .VarDecl, a, c }, 0)
+        added.push(x.var_stmt([v], .KwConst, 0))
+    }
+    if added.is_empty() { return }
+    let old = x.t.items(l).to_vec()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < old.len() && x.is_directive(old[i]) { out.push(old[i]); i += 1 }
+    for n in added { out.push(n) }
+    for k in i..old.len() { out.push(old[k]) }
+    x.set_items(l, move out)
+    // Upstream's new list has no place in the source, so the file's first and last comments don't stand apart.
+    x.t.lists[l.to_u64()].pos = -1
+    x.t.lists[l.to_u64()].end = -1
+}
+/// The statement that loads `specs` from `source`, or 0 in a plain script, which can't.
+fn Tx.runtime_import(mut x: Tx, source: str, specs: Map<str, u32>) -> u32 {
+    let names = specs.keys()
+    names.sort()
+    let nodes: Vec<u32> = []
+    for name in names { nodes.push(specs.lookup(name) ?? 0) }
+    let from = x.text(source)
+    if x.module {
+        let list = x.make_list(nodes.clone())
+        let b = x.make(Node { kind: .NamedImports, list }, 0)
+        let a = x.make(Node { kind: .ImportClause, b }, 0)
+        let r = x.make(Node { kind: .ImportDecl, a, b: from }, 0)
+        for n in nodes { x.set_up(n, r) }
+        return r
+    }
+    if !x.js || !x.is_common_js() { return 0 }
+    let parts: Vec<u32> = []
+    for n in nodes {
+        let d = x.t.at(n).b
+        let a = x.ident(source_of(x.t, x.t.at(n).a))
+        let binding = x.make(Node { kind: .BindingElement, d, a }, 0)
+        if x.out.modules.lookup(n) is .Some(receiver) {
+            x.out.modules.insert(binding, receiver.clone())
+            x.set_up(n, binding)
+        }
+        parts.push(binding)
+    }
+    let list = x.make_list(move parts)
+    let a = x.make(Node { kind: .ObjectPattern, list }, 0)
+    let c = x.require_call(from)
+    let v = x.make(Node { kind: .VarDecl, a, c }, 0)
+    x.var_stmt([v], .KwConst, 0)
+}
+fn Tx.set_up(mut x: Tx, n: u32, up: u32) {
+    while x.up.len() <= n.to_u64() { x.up.push(0) }
+    x.up[n.to_u64()] = up
+}
+/// Whether a JavaScript file uses `require` or `exports`.
+fn Tx.is_common_js(x: Tx) -> bool {
+    for i in 1..x.scope_of.len() {
+        let n = x.t.nodes[i]
+        if n.kind == .Call {
+            let args = x.t.items(n.list)
+            if x.is_named(n.a, "require") && args.len() == 1 { return true }
+            if x.t.kind(n.a) == .PropAccess && x.is_named(x.t.at(n.a).a, "Object") && x.is_named(x.t.at(n.a).c, "defineProperty")
+                && args.len() == 3 && x.is_exports(args[0]) { return true }
+        }
+        if n.kind == .Binary && n.op == .Eq && x.t.kind(n.a) is .PropAccess | .ElemAccess
+            && (x.is_exports(n.a) || x.is_exports(x.t.at(n.a).a)) { return true }
+    }
+    false
+}
+fn Tx.is_named(x: Tx, n: u32, name: str) -> bool { x.t.kind(n) == .Identifier && name_of(x.t, n) == name }
+/// Whether it's `exports` or `module.exports`.
+fn Tx.is_exports(x: Tx, n: u32) -> bool {
+    x.is_named(n, "exports") || (x.t.kind(n) == .PropAccess && x.is_named(x.t.at(n).a, "module") && x.is_named(x.t.at(n).c, "exports"))
+}
+/// `name`, or `name_1` and so on if the file or a global already has it.
+fn Tx.free_name(mut x: Tx, name: str) -> str {
+    x.load_names()
+    if x.names.contains(name) || x.facts.globals.contains(name) { return x.unique(name) }
+    x.names.insert(name.clone())
+    name.clone()
+}
+/// A name from the JSX runtime, which the file then imports.
+fn Tx.implicit(mut x: Tx, mut s: JsxPass, name: str) -> u32 {
+    let source = if name == "createElement" { s.plan.base.clone() } else { s.plan.runtime() }
+    let at: u64 = 0
+    while at < s.sources.len() && s.sources[at] != source { at += 1 }
+    if at == s.sources.len() { s.sources.push(source); s.imports.push(Map.new()) }
+    let spec = s.imports[at].lookup(name) ?? 0
+    if spec == 0 {
+        let local = x.free_name("_$name")
+        let a = x.ident(local)
+        let b = x.ident(name)
+        spec = x.make(Node { kind: .ImportSpecifier, a, b }, 0)
+        s.imports[at].insert(name.clone(), spec)
+        x.syms.push(Symbol { name: local, flags: S_ALIAS, decl: spec, alias: spec, members: Map.new() })
+        let sym = (x.syms.len() - 1).to_u32()
+        // The specifier's own name leads to its symbol, for CommonJS modules.
+        if x.cjs && (x.module || s.script_imports) { x.refs.insert(a, sym) }
+    }
+    let own = x.t.at(spec).a
+    let r = x.ident(source_of(x.t, own))
+    if x.cjs && x.module { x.refs.insert(r, x.refs.lookup(own) ?? 0) }
+    if s.script_imports { s.references.insert(r, spec) }
+    r
+}
+
+/// A pragma can select the automatic runtime inside a CommonJS script.
+/// Its destructured require has no ImportDeclaration. Like tsc, use the
+/// specifier itself for the generated receiver, in printer traversal order.
+priv fn Tx.bind_runtime_names(mut x: Tx, n: u32, refs: Map<u32, u32>) {
+    if n == 0 { return }
+    if refs.lookup(n) is .Some(spec) {
+        if !x.out.modules.contains(spec) {
+            let name = x.next_temp_name()
+            x.out.modules.insert(spec, name)
+        }
+        x.refs.insert(n, x.refs.lookup(x.t.at(spec).a) ?? 0)
+        return
+    }
+    let node = x.t.at(n)
+    let parts = [node.a, node.b, node.c, node.d, node.e]
+    let lists = [node.mods, node.params, node.list]
+    let saved = x.temp_count
+    let scoped = node.kind == .ObjectLit
+    if scoped { x.temp_count = 0 }
+    for part in parts { x.bind_runtime_names(part, refs) }
+    for l in lists {
+        for item in x.t.items(l).to_vec() { x.bind_runtime_names(item, refs) }
+    }
+    if scoped { x.temp_count = saved }
+}
+
+/// Visits a part of something that isn't JSX.
+fn Tx.lower_part(mut x: Tx, mut s: JsxPass, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    if x.t.kind(n) is .JsxElement | .JsxSelfClosing | .JsxFragment { s.in_child = false }
+    x.lower(mut s, n)
+}
+fn Tx.lower_list(mut x: Tx, mut s: JsxPass, n: u32, l: u32) {
+    for i in 0..x.t.count(l) {
+        let old = x.t.items(l)[i]
+        let new = x.lower_part(mut s, old)
+        if new != old { x.keep_last(l); x.t.lists[l.to_u64()].nodes[i] = new }
+        x.note(n, old, new)
+    }
+}
+/// What to write for `n`, or 0 for a JSX child that means nothing.
+fn Tx.lower(mut x: Tx, mut s: JsxPass, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let i = n.to_u64()
+    let node = x.t.at(n)
+    let (a, b, c, d, e) = (node.a, node.b, node.c, node.d, node.e)
+    let (mods, params, list) = (node.mods, node.params, node.list)
+    match node.kind {
+        .NotEmitted => return n,
+        .JsxElement => return x.lower_element(mut s, n, a, list),
+        .JsxSelfClosing => return x.lower_element(mut s, n, n, 0),
+        .JsxFragment => return x.lower_fragment(mut s, n, list),
+        .JsxText => {
+            s.in_child = false
+            let codes = jsx_text(source_of(x.t, n))
+            return if codes.is_empty() { 0 } else { x.make(Node { kind: .String, text: quoted_codes(codes, '"') }, 0) }
+        }
+        .JsxExpr => {
+            s.in_child = false
+            let value = x.lower(mut s, b)
+            return if a == 0 { value } else { x.make(Node { kind: .Spread, a: value }, 0) }
+        }
+        _ => {}
+    }
+    if mods != 0 { x.lower_list(mut s, n, mods) }
+    if a != 0 { let r = x.lower_part(mut s, a); x.t.nodes[i].a = r; x.note(n, a, r) }
+    if params != 0 { x.lower_list(mut s, n, params) }
+    if b != 0 { let r = x.lower_part(mut s, b); x.t.nodes[i].b = r; x.note(n, b, r) }
+    if c != 0 { let r = x.lower_part(mut s, c); x.t.nodes[i].c = r; x.note(n, c, r) }
+    if d != 0 { let r = x.lower_part(mut s, d); x.t.nodes[i].d = r; x.note(n, d, r) }
+    if e != 0 { let r = x.lower_part(mut s, e); x.t.nodes[i].e = r; x.note(n, e, r) }
+    if list != 0 { x.lower_list(mut s, n, list) }
+    n
+}
+fn Tx.lower_child(mut x: Tx, mut s: JsxPass, n: u32) -> u32 {
+    let was = s.in_child
+    s.in_child = true
+    let r = x.lower(mut s, n)
+    s.in_child = was
+    r
+}
+
+fn Tx.is_key(x: Tx, attr: u32) -> bool { x.t.kind(attr) == .JsxAttribute && x.is_named(x.t.at(attr).a, "key") }
+/// `<a {...b} key="c"/>`: the runtime's functions take the key apart, so it couldn't override one in `b`.
+fn Tx.key_after_spread(x: Tx, attrs: [u32]) -> bool {
+    let spread = false
+    for n in attrs {
+        let from = x.t.at(n).a
+        if x.t.kind(n) == .JsxSpreadAttribute {
+            if x.t.kind(from) != .ObjectLit { spread = true }
+            else { for m in x.t.items(x.t.at(from).list) { if x.t.kind(m) == .SpreadAssign { spread = true } } }
+        } else if spread && x.is_key(n) { return true }
+    }
+    false
+}
+/// The children that count: not `{}`, and not the blank text between lines.
+fn Tx.real_children(x: Tx, list: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in x.t.items(list) {
+        let kind = x.t.kind(n)
+        if !(kind == .JsxExpr && x.t.at(n).b == 0) && !(kind == .JsxText && x.t.at(n).op == .JsxSpace) { out.push(n) }
+    }
+    out
+}
+fn Tx.lower_element(mut x: Tx, mut s: JsxPass, n: u32, open: u32, list: u32) -> u32 {
+    let attrs = x.t.items(x.t.at(x.t.at(open).b).list).to_vec()
+    let tag = x.tag_value(x.t.at(open).a)
+    if s.plan.base.is_empty() || x.key_after_spread(attrs) {
+        let props = if attrs.is_empty() { x.make(Node { kind: .KwNull }, 0) } else { x.attributes(mut s, attrs, 0) }
+        let callee = if s.plan.base.is_empty() { x.factory(s.plan.factory, n) } else { x.implicit(mut s, "createElement") }
+        return x.create(mut s, n, callee, [tag, props], list)
+    }
+    let children = x.children_prop(mut s, list)
+    let key: u32 = 0
+    let rest: Vec<u32> = []
+    for attr in attrs { if key == 0 && x.is_key(attr) { key = attr } else { rest.push(attr) } }
+    let props = if rest.is_empty() { x.object(if children == 0 { [] } else { [children] }) } else { x.attributes(mut s, rest, children) }
+    x.runtime_call(mut s, n, tag, props, key, list)
+}
+fn Tx.lower_fragment(mut x: Tx, mut s: JsxPass, n: u32, list: u32) -> u32 {
+    if s.plan.base.is_empty() {
+        let tag = x.factory(s.plan.fragment, n)
+        let callee = x.factory(s.plan.factory, n)
+        let props = x.make(Node { kind: .KwNull }, 0)
+        return x.create(mut s, n, callee, [tag, props], list)
+    }
+    let children = x.children_prop(mut s, list)
+    let props = x.object(if children == 0 { [] } else { [children] })
+    let tag = x.implicit(mut s, "Fragment")
+    x.runtime_call(mut s, n, tag, props, 0, list)
+}
+/// A call that takes the place of element `n`.
+fn Tx.jsx_call(mut x: Tx, s: JsxPass, n: u32, callee: u32, move args: Vec<u32>) -> u32 {
+    let list = x.make_list(move args)
+    let pos = start_of(x.t, n).to_i64()
+    let end = x.t.at(n).end
+    x.t.add(Node { kind: .Call, pos, end, a: callee, list, flags: FRESH | UPDATED | if s.in_child { NEW_LINE } else { 0 } })
+}
+/// `React.createElement(tag, props, ...children)`
+fn Tx.create(mut x: Tx, mut s: JsxPass, n: u32, callee: u32, move args: Vec<u32>, list: u32) -> u32 {
+    let children: Vec<u32> = []
+    for c in x.t.items(list).to_vec() {
+        let r = x.lower_child(mut s, c)
+        if r != 0 { children.push(r) }
+    }
+    for c in children {
+        if children.len() > 1 { x.t.flag(c, NEW_LINE) }
+        args.push(c)
+    }
+    x.jsx_call(s, n, callee, move args)
+}
+/// `_jsx(tag, props, key)`, with where it is in the source for the development runtime.
+fn Tx.runtime_call(mut x: Tx, mut s: JsxPass, n: u32, tag: u32, props: u32, key: u32, list: u32) -> u32 {
+    let children = x.real_children(list)
+    let many = children.len() > 1 || (children.len() == 1 && x.t.kind(children[0]) == .JsxExpr && x.t.at(children[0]).a != 0)
+    let args: Vec<u32> = [tag, props]
+    if key != 0 { args.push(x.attribute_value(mut s, x.t.at(key).b)) }
+    if s.plan.dev {
+        if key == 0 {
+            let zero = x.constant(number(0.0))
+            args.push(x.make(Node { kind: .Void, a: zero }, 0))
+        }
+        args.push(x.make(Node { kind: if many { .KwTrue } else { .KwFalse } }, 0))
+        args.push(x.place_of(mut s, start_of(x.t, n)))
+        args.push(x.make(Node { kind: .KwThis }, 0))
+    }
+    let callee = x.implicit(mut s, if s.plan.dev { "jsxDEV" } else if many { "jsxs" } else { "jsx" })
+    x.jsx_call(s, n, callee, move args)
+}
+/// `{ fileName: _jsxFileName, lineNumber: 1, columnNumber: 1 }`
+fn Tx.place_of(mut x: Tx, mut s: JsxPass, pos: u64) -> u32 {
+    if s.file_name.is_empty() { s.file_name = x.free_name("_jsxFileName") }
+    let lo: u64 = 0
+    let hi = s.lines.len()
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if s.lines[m] <= pos { lo = m } else { hi = m }
+    }
+    // Columns count UTF-16 units.
+    let column: u64 = 1
+    for c in tsbl.scan.code_points(x.t.src[s.lines[lo]..pos]) { column += if c >= 0x10000 { 2 } else { 1 } }
+    let name = x.ident(s.file_name)
+    let line = x.constant(number((lo + 1).to_f64()))
+    let at = x.constant(number(column.to_f64()))
+    let props: Vec<u32> = [x.prop("fileName", name), x.prop("lineNumber", line), x.prop("columnNumber", at)]
+    x.object(move props)
+}
+/// The entity `parts` as seen from element `n`.
+fn Tx.factory(mut x: Tx, parts: Vec<str>, n: u32) -> u32 {
+    let r = x.ident(parts[0])
+    let cur = x.cur
+    x.cur = x.scope_of[n.to_u64()]
+    let hit = x.lookup(parts[0], x.cur, false)
+    if hit.sym != 0 && (hit.local || x.flags(hit.sym) & S_MEMBER == 0) { r = x.qualify(r, hit) }
+    x.cur = cur
+    for i in 1..parts.len() { r = x.access(r, parts[i], 0) }
+    r
+}
+/// `"a"` for `<a>`, and the name itself for `<A>` and `<a.b>`.
+fn Tx.tag_value(mut x: Tx, n: u32) -> u32 {
+    if x.t.kind(n) == .JsxNamespacedName { return x.text(x.jsx_name_text(n)) }
+    if x.t.kind(n) != .Identifier { return n }
+    let name = x.jsx_name_text(n)
+    if name.is_empty() { return x.ident("") }
+    if name.contains("-") || (name.byte(0) >= 'a' && name.byte(0) <= 'z') { x.text(name) } else { n }
+}
+/// A JSX name as text. A private name is an error and stands for nothing.
+fn Tx.jsx_name_text(x: Tx, n: u32) -> str {
+    if x.t.kind(n) == .JsxNamespacedName { return "${x.jsx_name_text(x.t.at(n).a)}:${x.jsx_name_text(x.t.at(n).b)}" }
+    let name = name_of(x.t, n)
+    if name.starts_with("#") { "" } else { name }
+}
+/// `children: ...`, or 0 if there are none.
+fn Tx.children_prop(mut x: Tx, mut s: JsxPass, list: u32) -> u32 {
+    let children = x.real_children(list)
+    if children.len() == 1 && !(x.t.kind(children[0]) == .JsxExpr && x.t.at(children[0]).a != 0) {
+        let r = x.lower_child(mut s, children[0])
+        return if r == 0 { 0 } else { x.prop("children", r) }
+    }
+    let out: Vec<u32> = []
+    for c in children {
+        let r = x.lower_child(mut s, c)
+        if r == 0 { continue }
+        // The array stays on one line.
+        x.t.nodes[r.to_u64()].flags = x.t.at(r).flags & (0xFFFFFFFF ^ NEW_LINE) | APART
+        out.push(r)
+    }
+    if out.is_empty() { return 0 }
+    let l = x.make_list(move out)
+    let array = x.make(Node { kind: .ArrayLit, list: l }, 0)
+    x.prop("children", array)
+}
+/// The attributes as an object, ending with the `children` property if that's not 0.
+fn Tx.attributes(mut x: Tx, mut s: JsxPass, attrs: Vec<u32>, children: u32) -> u32 {
+    let parts: Vec<u32> = []
+    let props: Vec<u32> = []
+    for n in attrs {
+        let from = x.t.at(n).a
+        if x.t.kind(n) != .JsxSpreadAttribute {
+            let text = x.jsx_name_text(from)
+            let name = if text.is_empty() || text.contains("-") || text.contains(":") { x.text(text) } else { from }
+            let c = x.attribute_value(mut s, x.t.at(n).b)
+            props.push(x.make(Node { kind: .PropAssign, a: name, c }, 0))
+        } else if x.t.kind(from) == .ObjectLit && !x.has_proto(from) {
+            let first = true
+            for m in x.t.items(x.t.at(from).list).to_vec() {
+                if s.plan.assign && x.t.kind(m) == .SpreadAssign {
+                    x.end_part(mut parts, mut props)
+                    parts.push(x.lower_part(mut s, x.t.at(m).a))
+                    continue
+                }
+                let r = x.lower_part(mut s, m)
+                if first { x.t.flag(r, APART) }
+                first = false
+                props.push(r)
+            }
+        } else {
+            let value = x.lower(mut s, from)
+            if s.plan.assign { x.end_part(mut parts, mut props); parts.push(value) }
+            else { props.push(x.make(Node { kind: .SpreadAssign, a: value }, 0)) }
+        }
+    }
+    if children != 0 { props.push(children) }
+    if !s.plan.assign { return x.object(move props) }
+    x.end_part(mut parts, mut props)
+    // The target of the assignment has to be a new object.
+    if parts.len() > 0 && x.t.kind(parts[0]) != .ObjectLit { let all: Vec<u32> = [x.object([])]; for p in parts { all.push(p) }; parts = move all }
+    if parts.len() == 1 { return parts[0] }
+    let object = x.ident("Object")
+    let assign = x.access(object, "assign", 0)
+    x.call(assign, move parts)
+}
+fn Tx.end_part(mut x: Tx, mut parts: Vec<u32>, mut props: Vec<u32>) {
+    if props.is_empty() { return }
+    let own = std.mem.replace(mut props, [])
+    parts.push(x.object(move own))
+}
+fn Tx.has_proto(x: Tx, n: u32) -> bool {
+    for m in x.t.items(x.t.at(n).list) {
+        let a = x.t.at(m).a
+        if x.t.kind(m) == .PropAssign && x.t.kind(a) is .Identifier | .String && x.prop_name(a) == "__proto__" { return true }
+    }
+    false
+}
+fn Tx.attribute_value(mut x: Tx, mut s: JsxPass, n: u32) -> u32 {
+    let kind = x.t.kind(n)
+    if kind == .String {
+        let pos = x.t.at(n).pos
+        let end = x.t.at(n).end
+        let text = quoted_attribute(source_of(x.t, n))
+        return x.t.add(Node { kind: .String, pos, end, text, flags: FRESH })
+    }
+    if n == 0 || (kind == .JsxExpr && x.t.at(n).b == 0) { return x.make(Node { kind: .KwTrue }, 0) }
+    if kind == .JsxExpr { return x.lower(mut s, x.t.at(n).b) }
+    s.in_child = false
+    x.lower(mut s, n)
+}

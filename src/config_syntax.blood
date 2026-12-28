@@ -1,0 +1,148 @@
+/// Where a configuration file writes its options, and the diagnostics that point there. Ported from
+/// `verifyCompilerOptions` in `internal/compiler/program.go`.
+namespace tsbl.config
+
+/// Where a property of `compilerOptions` is, as byte offsets. `mapping` marks a pattern of `paths`,
+/// which has the offsets of its substitutions in `items`.
+priv struct Place { name: str, key: u64, value: u64, mapping: bool, items: Vec<u64> }
+
+/// The parts of a configuration file that diagnostics about options point at.
+pub struct Syntax {
+    pub path: str = ""
+    pub source: str = ""
+    /// The offset of the `compilerOptions` key.
+    section: Option<u64> = .None
+    places: Vec<Place> = []
+}
+
+/// Finds the options of a configuration file. Like the compiler, this reads the first object of a
+/// file that holds an array.
+pub fn syntax(path: str, source: str) -> Syntax {
+    let result = Syntax { path: path.clone(), source: source.clone() }
+    let tokens = tsbl.scan.scan(source)
+    let base: u64 = if !tokens.is_empty() && source[tokens[0].start..tokens[0].end] == "[" { 1 } else { 0 }
+    let depth: u64 = 0
+    let options = false
+    let paths = false
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let text = source[t.start..t.end]
+        if text == "{" || text == "[" { depth += 1; continue }
+        if text == "}" || text == "]" {
+            if depth > 0 { depth -= 1 }
+            if depth == base { break }
+            if depth == base + 1 { options = false }
+            if depth == base + 2 { paths = false }
+            continue
+        }
+        if paths && depth == base + 4 && t.kind == .String && !result.places.is_empty() {
+            let last = result.places.len() - 1
+            result.places[last].items.push(t.start)
+            continue
+        }
+        if i + 2 >= tokens.len() || source[tokens[i+1].start..tokens[i+1].end] != ":" { continue }
+        let name = json_string(text)
+        let at = tokens[i+2]
+        let opens = source[at.start..at.end] == "{"
+        if depth == base + 1 && name == "compilerOptions" && result.section.is_none() {
+            result.section = .Some(t.start)
+            options = opens
+        } else if options && depth == base + 2 {
+            paths = opens && name == "paths"
+            result.places.push(Place { name, key: t.start, value: at.start, mapping: false, items: [] })
+        } else if paths && depth == base + 3 {
+            result.places.push(Place { name, key: t.start, value: at.start, mapping: true, items: [] })
+        }
+    }
+    result
+}
+
+/// The offset of the key or the value of whichever option comes first, or else of `compilerOptions`.
+pub fn Syntax.locate(s: Syntax, on_key: bool, first: str, second: str) -> Option<u64> {
+    for place in s.places {
+        if place.mapping || place.name != first && place.name != second { continue }
+        return .Some(if on_key { place.key } else { place.value })
+    }
+    s.section
+}
+
+/// A problem with an option. Without `start`, it has no position in the configuration file.
+pub struct Finding { pub start: Option<u64>, pub code: u64, pub message: str }
+
+priv fn stars(text: str) -> u64 { text.split("*").len() - 1 }
+
+/// A relative path as an import would write it, with a leading `./` or `../`.
+pub fn dotted(path: str) -> str {
+    if path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") || path.starts_with("/") { path.clone() } else { "./$path" }
+}
+
+/// Checks the patterns and substitutions of `paths`.
+pub fn mapping_issues(s: Syntax, aliases: Map<str, Vec<str>>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for pattern in aliases.keys_view() {
+        let key = s.section
+        let value = s.section
+        let items: Vec<u64> = []
+        for place in s.places {
+            if !place.mapping || place.name != pattern { continue }
+            key = .Some(place.key)
+            value = .Some(place.value)
+            items = place.items.clone()
+            break
+        }
+        if stars(pattern) > 1 { out.push(Finding { start: key, code: 5061, message: "Pattern '$pattern' can have at most one '*' character." }) }
+        let targets = aliases.lookup(pattern) ?? []
+        if targets.is_empty() { out.push(Finding { start: value, code: 5066, message: "Substitutions for pattern '$pattern' shouldn't be an empty array." }) }
+        for i in 0..targets.len() {
+            let target = targets[i]
+            let start: Option<u64> = if i < items.len() { .Some(items[i]) } else { s.section }
+            if stars(target) > 1 {
+                out.push(Finding { start, code: 5062, message: "Substitution '$target' in pattern '$pattern' can have at most one '*' character." })
+            }
+            let slashed = std.text.join(target.split("\\"), "/")
+            let rooted = slashed.starts_with("/") || slashed.len() > 1 && slashed.byte(1) == ':' || slashed.contains("://")
+            if !rooted && dotted(slashed) != slashed {
+                out.push(Finding { start, code: 5090, message: "Non-relative paths are not allowed. Did you forget a leading './'?" })
+            } else if slashed.starts_with("//") || slashed.starts_with("/??/") && std.path.normalize(slashed).starts_with("/??/") {
+                out.push(Finding { start, code: 5116, message: "Network path '$target' is not supported." })
+            }
+        }
+    }
+    out
+}
+
+/// The reason for a root file that no configuration lists.
+pub const ROOT_FILE: str = "Root file specified for compilation"
+
+/// Why the project `config`, read from the file `name` in `base`, contains the root file `path`.
+pub fn reason(config: Project, name: str, base: str, path: str) -> str {
+    if config.files.any({ file => tsbl.modules.path_key(rooted(base, file), config.case_sensitive) == tsbl.modules.path_key(path, config.case_sensitive) }) { return "Part of 'files' list in tsconfig.json" }
+    if !config.defined.contains("include") && !config.defined.contains("files") { return "Matched by default include pattern '**/*'" }
+    let rel = std.path.relative(base, path)
+    for pattern in config.include {
+        if config.matches(pattern, rel) { return "Matched by include pattern '$pattern' in '$name'" }
+    }
+    ROOT_FILE.clone()
+}
+
+test "option diagnostics find keys, values and substitutions" {
+    let source = r#"{ /* a */ "compilerOptions": { "outDir": "x", "paths": { "a*": ["./a", "b"], "c": [] } } }"#
+    let s = syntax("tsconfig.json", source)
+    assert s.locate(true, "outDir", "") == .Some(source.find("\"outDir")?)
+    assert s.locate(false, "outDir", "") == .Some(source.find("\"x")?)
+    assert s.locate(true, "target", "") == .Some(source.find("\"compilerOptions")?)
+    let found = mapping_issues(s, parse(source)?.aliases)
+    assert found.len() == 2
+    assert found[0].code == 5090 && found[0].start == .Some(source.find("\"b")?)
+    assert found[1].code == 5066 && found[1].start == .Some(source.find("[]")?)
+    assert syntax("tsconfig.json", "[{}]").locate(true, "target", "").is_none()
+}
+
+test "include reasons quote the pattern that matches" {
+    let include = parse(r#"{"include":["src/*"]}"#)?
+    include.defined.insert("include")
+    assert reason(include, "p/tsconfig.json", "p", "p/src/a.ts") == "Matched by include pattern 'src/*' in 'p/tsconfig.json'"
+    assert reason(include, "p/tsconfig.json", "p", "p/b.ts") == ROOT_FILE
+    let files = parse(r#"{"files":["b.ts"]}"#)?
+    assert reason(files, "p/tsconfig.json", "p", "p/b.ts") == "Part of 'files' list in tsconfig.json"
+}

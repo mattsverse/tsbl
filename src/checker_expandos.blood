@@ -1,0 +1,458 @@
+namespace tsbl.checker
+
+// An assignment such as `F.name = value` declares a member of a function, and
+// in a JavaScript file of a class or empty object literal too. The binder looks
+// for `F` in the block and the function around the assignment, but no further
+// out. TypeScript files need a function declaration or a constant.
+
+/// Members share the set of unassigned variables. This keeps their keys apart from symbols.
+const MEMBER_SLOT: u64 = 1099511627776
+
+/// The innermost scopes around each token of a file, by node. Zero is the file.
+pub struct SyntaxScopes {
+    start: u64
+    blocks: Vec<u64>
+    functions: Vec<u64>
+    /// The block around each function.
+    outer: Map<u64, u64>
+}
+
+priv fn SyntaxScopes.block(s: SyntaxScopes, token: u64) -> u64 {
+    if token < s.start || token - s.start >= s.blocks.len() { 0 } else { s.blocks[token - s.start] }
+}
+
+pub fn SyntaxScopes.function(s: SyntaxScopes, token: u64) -> u64 {
+    if token < s.start || token - s.start >= s.functions.len() { 0 } else { s.functions[token - s.start] }
+}
+
+/// Nodes follow their children, so a reverse walk visits outer scopes first.
+pub fn Checker.syntax_scopes(c: Checker, first: u64, end: u64, start: u64, tokens: u64) -> SyntaxScopes {
+    let scopes = SyntaxScopes { start, blocks: Vec.filled(tokens, 0u64), functions: Vec.filled(tokens, 0u64), outer: Map.new() }
+    let bodies: Set<u64> = Set.new()
+    for x in first..end {
+        let n = c.n[x]
+        if n.kind == .Function && n.b != 0 { bodies.insert(n.b) }
+        if n.kind == .Namespace && n.a != 0 { bodies.insert(n.a) }
+    }
+    let x = end
+    while x > first {
+        x -= 1
+        let n = c.n[x]
+        if !(n.kind is .Function | .Namespace | .Block | .For | .ForOf | .Switch) || bodies.contains(x) { continue }
+        if n.t < start || n.t >= start + tokens { continue }
+        if n.kind == .Function { scopes.outer.insert(x, scopes.block(n.t)) }
+        for i in n.t - start..std.num.min(n.e, start + tokens) - start {
+            scopes.blocks[i] = x
+            if n.kind is .Function | .Namespace { scopes.functions[i] = x }
+        }
+    }
+    scopes
+}
+
+/// The name that an access gives, or nothing if it is computed or private.
+pub fn Checker.access_name(c: Checker, x: u64) -> str {
+    let n = c.n[x]
+    if n.kind == .PropertyAccess { return if n.s.starts_with("#") { "" } else { n.s.clone() } }
+    if n.kind != .ElementAccess { return "" }
+    let key = n.b
+    while c.n[key].kind == .Parenthesized { key = c.n[key].a }
+    if c.n[key].kind is .StringLiteral | .NumberLiteral { unquote(c.n[key].s) } else { "" }
+}
+
+/// Whether `x` is a name followed by accesses with known names.
+pub fn Checker.entity_name(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    n.kind == .Identifier || !c.access_name(x).is_empty() && c.entity_name(n.a)
+}
+
+/// `Object.defineProperty(target, "name", descriptor)`, which also declares a member.
+pub fn Checker.defines_property(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if n.kind != .Call || n.xs.len() != 3 { return false }
+    let callee = c.n[n.a]
+    if callee.kind != .PropertyAccess || callee.s != "defineProperty" { return false }
+    let object = c.n[callee.a]
+    object.kind == .Identifier && object.s == "Object" && (c.n[n.xs[1]].kind is .StringLiteral | .NumberLiteral) && c.entity_name(n.xs[0])
+}
+
+/// The object that a declaring assignment or call extends.
+priv fn Checker.member_target(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    if n.kind == .Call { n.xs[0] } else { c.n[n.a].a }
+}
+
+pub fn Checker.member_name(c: Checker, x: u64) -> str {
+    let n = c.n[x]
+    if n.kind == .Call { unquote(c.n[n.xs[1]].s) } else { c.access_name(n.a) }
+}
+
+/// Whether a value without a declared type gains the members assigned to it.
+priv fn Checker.expando_value(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    n.kind == .ObjectLiteral && n.xs.is_empty() || (n.kind is .Function | .Class)
+}
+
+/// The value that the declaration `x` gives a name, if it can gain members.
+priv fn Checker.expando_owner(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    if n.kind == .Class { return if c.js { x } else { 0 } }
+    if n.kind == .FunctionDeclaration { return n.a }
+    if !c.js { return if n.kind == .Variable && c.n[n.b].kind == .Function { n.b } else { 0 } }
+    if n.kind == .Call { return 0 }
+    // An annotation fixes the members of an object, but a function still gains some.
+    if n.kind == .Variable && n.a != 0 { return if c.n[n.b].kind == .Function { n.b } else { 0 } }
+    if (n.kind is .Variable | .Assignment) && c.expando_value(n.b) { n.b } else { 0 }
+}
+
+priv fn Checker.find_expando(c: Checker, x: u64, block: u64, function: u64, names: Map<str, u64>) -> u64 {
+    let n = c.n[x]
+    if n.kind == .Identifier {
+        let declaration = names.lookup("$block:${n.s}") ?? names.lookup("$function:${n.s}") ?? 0
+        return if declaration == 0 { 0 } else { c.expando_owner(declaration) }
+    }
+    if !c.js { return 0 }
+    let name = c.access_name(x)
+    if name.is_empty() { return 0 }
+    let owner = c.find_expando(n.a, block, function, names)
+    for member in c.expandos.lookup(owner) ?? [] {
+        if c.member_name(member) == name { return c.expando_owner(member) }
+    }
+    0
+}
+
+/// Find the assignments of a file that declare members of a value.
+pub fn Checker.bind_expandos(mut c: Checker, first: u64, end: u64, start: u64, tokens: u64, statements: Vec<u64>) {
+    let writes: Vec<u64> = []
+    for x in first..end {
+        let n = c.n[x]
+        if c.commonjs_exports.lookup(x) is .Some(name) {
+            if name == WHOLE && n.kind == .Assignment && c.n[n.b].kind == .Class && c.n[n.b].s.is_empty() { c.class_names.insert(n.b, "exports") }
+            continue
+        }
+        if c.js && c.defines_property(x) || n.kind == .Assignment && n.s == "=" && (c.n[n.a].kind is .PropertyAccess | .ElementAccess) && c.entity_name(c.n[n.a].a) {
+            writes.push(x)
+        }
+        // A class expression takes the name of the property that holds it.
+        if c.js && n.kind == .Assignment && n.s == "=" && c.n[n.b].kind == .Class && c.n[n.b].s.is_empty() {
+            let name = c.access_name(n.a)
+            if !name.is_empty() { c.class_names.insert(n.b, name) }
+        }
+    }
+    if writes.is_empty() { return }
+    // Members keep the order of the source, also within a chain of assignments.
+    writes.sort_by { a, b => std.Ord.cmp(c.n[a].t, c.n[b].t) }
+    let scopes = c.syntax_scopes(first, end, start, tokens)
+    let names: Map<str, u64> = Map.new()
+    let blocks: Vec<u64> = statements.clone()
+    for x in first..end {
+        if c.n[x].kind is .Block | .Case { for y in c.n[x].xs { blocks.push(y) } }
+        if c.n[x].kind == .For { blocks.push(c.n[x].a) }
+    }
+    for x in blocks {
+        let n = c.n[x]
+        if n.kind == .VariableStatement {
+            for d in n.xs {
+                let scope = if n.s == "var" { scopes.function(n.t) } else { scopes.block(n.t) }
+                let key = "$scope:${c.n[d].s}"
+                if !names.contains(key) { names.insert(key, if c.js || n.s == "const" { d } else { 0 }) }
+            }
+        } else if (n.kind is .Class | .FunctionDeclaration) && !n.s.is_empty() {
+            let scope = if n.kind == .Class { scopes.block(n.t) } else { scopes.outer.lookup(n.a) ?? 0 }
+            let key = "$scope:${n.s}"
+            if !names.contains(key) { names.insert(key, x) }
+        }
+    }
+    let annotations: Map<u64, u64> = Map.new()
+    for x in first..end { if c.n[x].kind == .Variable && c.n[x].a != 0 && c.n[x].b != 0 { annotations.insert(c.n[x].b, c.n[x].a) } }
+    for x in writes {
+        let owner = c.find_expando(c.member_target(x), scopes.block(c.n[x].t), scopes.function(c.n[x].t), names)
+        if owner == 0 { continue }
+        let name = c.member_name(x)
+        // A declared static member is not an expando, and neither is the prototype.
+        let annotation = annotations.lookup(owner) ?? 0
+        if c.n[owner].kind == .Class && (name == "prototype" || c.n[owner].xs.any({ m => has(c.n[m].fl, STATIC) && c.n[m].s == name })) { continue }
+        let members = c.expandos.lookup(owner) ?? []
+        members.push(x)
+        c.expandos.insert(owner, move members)
+        // The declared type of a variable also describes later assignments.
+        if annotation != 0 { c.expando_annotations.insert(owner, annotation) } else {
+            c.expando_writes.insert(x, owner)
+            if c.options.strict_nulls && c.n[x].kind == .Assignment && c.n[c.n[x].a].kind == .PropertyAccess {
+                let container = scopes.function(c.n[x].t)
+                c.bind_member_slot("$owner.$name", x * 2, if container == 0 { start } else { container })
+            }
+        }
+    }
+}
+
+/// Track whether a member declared by an assignment was assigned yet, in the
+/// function or file that has its first assignment.
+pub fn Checker.bind_member_slot(mut c: Checker, member: str, key: u64, container: u64) {
+    if c.member_slots.contains(member) { return }
+    let slot = MEMBER_SLOT + key
+    c.member_slots.insert(member.clone(), slot)
+    let slots = c.unassigned_members.lookup(container) ?? []
+    slots.push(slot)
+    c.unassigned_members.insert(container, move slots)
+}
+
+/// Members that assignments in `container` declare start out unassigned.
+pub fn Checker.enter_member_slots(mut c: Checker, container: u64) {
+    if !c.options.strict_nulls { return }
+    for slot in c.unassigned_members.lookup(container) ?? [] { c.unassigned.insert(slot) }
+}
+
+/// The function, class or object that a name stands for, if it has expandos.
+priv fn Checker.named_expando(c: Checker, x: u64) -> u64 {
+    if c.n[x].kind != .Identifier || c.expandos.len() == 0 { return 0 }
+    let owner = c.expando_owner(c.syms[c.find_val(c.n[x].s)].node)
+    if c.expandos.contains(owner) { owner } else { 0 }
+}
+
+/// Report a read of `member` ahead of the assignments that declare it.
+pub fn Checker.check_member_slot(mut c: Checker, member: str, n: Node, ty: u64) {
+    let .Some(slot) = c.member_slots.lookup(member) else { return }
+    if !c.unassigned.contains(slot) || c.type_context != 0 || ty == ANY || c.ok(UNDEF, ty) { return }
+    c.err(n.c, 2565, "Property '${n.s}' is used before being assigned.")
+}
+
+/// Check that the member which `n` reads was assigned on all paths.
+pub fn Checker.check_expando_read(mut c: Checker, n: Node, ty: u64) {
+    if c.unassigned.is_empty() || c.quiet > 0 { return }
+    let owner = c.named_expando(n.a)
+    if owner != 0 && c.merged_export(c.find_val(c.n[n.a].s), n.s) == 0 { c.check_member_slot("$owner.${n.s}", n, ty) }
+}
+
+/// The declaration in a namespace merged with the function `id` that exports
+/// `name`, or 0. An assignment to such a name declares nothing.
+pub fn Checker.merged_export(c: Checker, id: u64, name: str) -> u64 {
+    for body in c.function_namespaces.lookup(id) ?? [] {
+        for x in c.n[c.n[body].a].xs {
+            let item = c.n[x]
+            if !has(item.fl, EXPORTED) { continue }
+            if item.kind == .VariableStatement {
+                for d in item.xs { if c.n[d].s == name { return d } }
+            } else if (item.kind is .FunctionDeclaration | .Class | .Enum) && item.s == name { return x }
+        }
+    }
+    0
+}
+
+/// The type of `F.name` if a namespace that is not checked yet supplies it.
+pub fn Checker.merged_export_type(mut c: Checker, function: u64, name: str) -> Option<u64> {
+    if c.n[function].kind != .Identifier { return .None }
+    let declaration = c.merged_export(c.find_val(c.n[function].s), name)
+    if declaration == 0 { return .None }
+    let n = c.node(declaration)
+    if n.kind != .Variable || n.a != 0 || n.b == 0 { return .Some(ANY) }
+    let value = c.peek(n.b, 0)
+    .Some(c.mutable_value(n.b, value))
+}
+
+/// The type of a value that initializes a member that can change.
+pub fn Checker.mutable_value(mut c: Checker, x: u64, value: u64) -> u64 {
+    let n = c.n[x]
+    if n.kind == .ArrayLiteral && n.xs.is_empty() && c.options.strict_nulls { return c.arr(ANY) }
+    if c.widening(x) { c.widen(value) } else { value }
+}
+
+/// The type of the property that a descriptor defines.
+pub fn Checker.descriptor_type(mut c: Checker, descriptor: u64) -> u64 {
+    if c.prop(descriptor, "value") is .Some(value) { return value.ty }
+    if c.prop(descriptor, "get") is .Some(getter) {
+        return if c.is_k(getter.ty, .Function) { c.ty[getter.ty].ret } else { getter.ty }
+    }
+    if c.prop(descriptor, "set") is .Some(setter) {
+        if c.is_k(setter.ty, .Function) && !c.ty[setter.ty].ps.is_empty() { return c.ty[setter.ty].ps[0].ty }
+    }
+    ANY
+}
+
+/// Whether the property that a descriptor defines rejects writes: a value needs
+/// `writable`, and an accessor needs a setter.
+pub fn Checker.readonly_descriptor(mut c: Checker, descriptor: u64) -> bool {
+    let ty = c.peek(descriptor, 0)
+    if ty == ANY { return false }
+    if c.prop(ty, "value").is_none() { return c.prop(ty, "set").is_none() }
+    if c.prop(ty, "writable").is_none() { return true }
+    for x in c.n[descriptor].xs { if c.n[x].s == "writable" { return c.n[c.n[x].a].kind == .False } }
+    false
+}
+
+/// The annotation that a comment gives a declaring assignment, or 0.
+pub fn Checker.member_annotation(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    if n.kind != .Assignment { return 0 }
+    let value = c.n[n.b]
+    if value.kind == .As && has(value.fl, DECLARED) { value.b } else { 0 }
+}
+
+/// Combine the values of all declarations of one member. Initial assignments
+/// of undefined to an export are placeholders for the ones that follow.
+pub fn Checker.assigned_union(mut c: Checker, declarations: Vec<u64>, values: Vec<u64>, placeholders: bool) -> u64 {
+    for x in declarations {
+        let annotation = c.member_annotation(x)
+        if annotation != 0 { return c.resolve(annotation) }
+    }
+    let types: Vec<u64> = []
+    for i in 0..values.len() {
+        if placeholders && i == 0 && values.len() > 1 && values[i] == UNDEF { continue }
+        types.push(values[i])
+    }
+    let ty = c.inferred_union(types)
+    if types.is_empty() || c.parts(ty).all({ part => part == NULL || part == UNDEF }) { ANY } else { ty }
+}
+
+/// The type that the annotated variable of the value `owner` gives the member
+/// `name`, or 0. It is the context of the values assigned to the member.
+priv fn Checker.expando_context(mut c: Checker, owner: u64, name: str) -> u64 {
+    let .Some(annotation) = c.expando_annotations.lookup(owner) else { return 0 }
+    let ty = c.resolve(annotation)
+    if c.prop(ty, name) is .Some(member) { member.ty } else { 0 }
+}
+
+priv fn Checker.expando_member_type(mut c: Checker, declarations: Vec<u64>, hint: u64) -> u64 {
+    let values: Vec<u64> = []
+    for x in declarations {
+        if c.member_annotation(x) != 0 { values.push(ANY); continue }
+        let n = c.node(x)
+        if n.kind == .Call {
+            let descriptor = c.ex(n.xs[2], 0)
+            values.push(c.descriptor_type(descriptor))
+        } else {
+            let value = c.ex(n.b, hint)
+            values.push(if hint == 0 { c.mutable_value(n.b, value) } else { c.mutable(n.b, value, hint) })
+        }
+    }
+    c.assigned_union(declarations, values, false)
+}
+
+/// The members that assignments add to the value `owner`. They are inferred
+/// ahead of the assignments, so names bound later on are still `any`.
+pub fn Checker.expando_members(mut c: Checker, owner: u64, id: u64) -> Vec<Prop> {
+    let writes = c.expandos.lookup(owner) ?? []
+    let keys: Vec<str> = []
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let mark = c.nar.len()
+    let unassigned = c.unassigned.clone()
+    c.quiet += 1
+    // Nested values would otherwise be inferred again at every level.
+    let stop = c.open_expandos.contains(owner) || c.open_expandos.len() > 4
+    for x in writes {
+        let key = c.member_name(x)
+        if key.is_empty() {
+            let index = if stop { ANY } else { c.ex(c.n[c.n[x].a].b, 0) }
+            if c.is_k(index, .UniqueSymbol) { key = c.symbol_property(index) }
+            else if c.ty[index].kind is .StringLiteral | .NumberLiteral { key = c.ty[index].name.clone() }
+            else { continue }
+        }
+        if id != 0 && c.merged_export(id, key) != 0 { continue }
+        let group = groups.lookup(key) ?? []
+        if group.is_empty() { keys.push(key.clone()) }
+        group.push(x)
+        groups.insert(key, move group)
+    }
+    if !stop { c.open_expandos.push(owner) }
+    let result: Vec<Prop> = []
+    for key in keys {
+        let ty = if stop { ANY } else {
+            let hint = c.expando_context(owner, key)
+            c.expando_member_type(groups.lookup(key) ?? [], hint)
+        }
+        let readonly = !stop && (groups.lookup(key) ?? []).any({ x => c.n[x].kind == .Call && c.readonly_descriptor(c.n[x].xs[2]) })
+        result.push(Prop { name: key.clone(), ty, fl: if readonly { RO } else { 0 } })
+    }
+    if !stop { let _ = c.open_expandos.pop() ?? 0 }
+    c.quiet -= 1
+    c.unassigned = move unassigned
+    c.restore_narrow(mark)
+    result
+}
+
+/// Add the assigned members to the type of a function. `id` is the symbol of
+/// its declaration, or 0 for an expression.
+pub fn Checker.expando_function(mut c: Checker, function: u64, ty: u64, id: u64) -> u64 {
+    if !c.expandos.contains(function) { return ty }
+    let members = c.expando_members(function, id)
+    c.attach_exports(ty, members)
+}
+
+/// Record the assigned members of a class once its name is bound.
+pub fn Checker.expando_class(mut c: Checker, class_: u64) {
+    if !c.expandos.contains(class_) { return }
+    let members = c.expando_members(class_, 0)
+    c.class_expandos.insert(class_, move members)
+    c.forget_types()
+}
+
+/// Evaluate an assignment that declares a member. The member takes its type
+/// from the value, so the value has no contextual type and always fits.
+pub fn Checker.write_expando(mut c: Checker, x: u64, owner: u64) -> u64 {
+    let n = c.node(x)
+    let left = c.node(n.a)
+    let _ = c.ex(left.a, 0)
+    if left.kind == .ElementAccess { let _ = c.ex(left.b, 0) }
+    let declared: u64 = 0
+    let name = c.member_name(x)
+    for y in c.expandos.lookup(owner) ?? [] {
+        if declared == 0 && c.member_name(y) == name { declared = c.member_annotation(y) }
+    }
+    let expected = if declared == 0 { 0 } else { c.resolve(declared) }
+    // A sibling's annotation gives this value a type to fit, but no context.
+    let value = c.ex(n.b, 0)
+    if (c.expandos.lookup(owner) ?? []).any({ y => c.n[y].kind == .Call && c.member_name(y) == name && c.readonly_descriptor(c.n[y].xs[2]) }) {
+        c.err(if left.kind == .PropertyAccess { left.c } else { c.n[left.b].t }, 2540, "Cannot assign to '$name' because it is a read-only property.")
+        return value
+    }
+    if expected != 0 && c.member_annotation(x) == 0 { c.assignable(n.b, value, expected, left.t, false) }
+    if c.member_slots.lookup("$owner.$name") is .Some(slot) { c.unassigned.remove(slot) }
+    if !c.js && c.options.implicit_any && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() {
+        c.err(left.t, 7008, "Member '$name' implicitly has an 'any[]' type.")
+    }
+    let written = if expected != 0 { expected } else { c.mutable_value(n.b, value) }
+    // Object literals in one union know of each other's properties.
+    if expected == 0 && left.kind == .PropertyAccess && c.ty[written].object_literal && c.prop(c.peek(left.a, 0), name) is .Some(member) {
+        written = c.assignment_type(member.ty, written)
+    }
+    c.assigned(n.a, written)
+    value
+}
+
+/// A member whose values are all nullish or empty arrays has no known type.
+pub fn Checker.check_expando_types(mut c: Checker, groups: Vec<Vec<u64>>, placeholders: bool) {
+    for group in groups {
+        let empty = true
+        for i in 0..group.len() {
+            let x = group[i]
+            if c.member_annotation(x) != 0 || c.n[x].kind == .Call { empty = false; break }
+            let value = c.n[x].b
+            // An export takes the innermost value of a chain of assignments.
+            while placeholders && c.n[value].kind == .Assignment { value = c.n[value].b }
+            let rhs = c.n[value]
+            let bare = rhs.kind == .Undefined || rhs.kind == .Identifier && rhs.s == "undefined"
+            // A bare undefined assigned directly to an export is only a placeholder.
+            if bare && placeholders && value == c.n[x].b { empty = false; break }
+            let undefined = bare || rhs.kind == .Unary && rhs.s == "void"
+            if rhs.kind == .ArrayLiteral && rhs.xs.is_empty() && c.options.strict_nulls {
+                c.err(c.n[c.n[x].a].t, 7008, "Member '${c.member_name(x)}' implicitly has an 'any[]' type.")
+                empty = false
+            } else if rhs.kind != .Null && !undefined { empty = false }
+        }
+        if empty && !group.is_empty() {
+            c.err(c.n[c.n[group[0]].a].t, 7008, "Member '${c.member_name(group[0])}' implicitly has an 'any' type.")
+        }
+    }
+}
+
+/// The declaring assignments of each member, in the order of the file.
+pub fn Checker.expando_groups(c: Checker, writes: Vec<u64>) -> Vec<Vec<u64>> {
+    let ids: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for x in writes {
+        let name = c.member_name(x)
+        if name.is_empty() { continue }
+        if ids.lookup(name) is .Some(i) { groups[i].push(x) }
+        else { ids.insert(name, groups.len()); groups.push([x]) }
+    }
+    groups
+}

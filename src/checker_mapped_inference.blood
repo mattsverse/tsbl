@@ -1,0 +1,212 @@
+namespace tsbl.checker
+
+// Instantiation of generic mapped types, and inference back through them.
+
+/// Substitutes in a mapped type and lists its members once its keys are known.
+pub fn Checker.subst_mapped(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool) -> u64 {
+    let x = c.t(t)
+    let source = if all { c.subst_known(x.xs[0], m) } else { c.subst(x.xs[0], m, false) }
+    if c.homomorphic_part(source, x) is .Some(part) { return part }
+    if x.xs[0] != 0 && source == ANY { return ANY }
+    let plain = x.xs[1] == x.xs[3]
+    let keys = if x.xs.len() <= 4 { c.key_type(source) } else if all { c.subst_known(x.xs[4], m) } else { c.subst(x.xs[4], m, false) }
+    if keys == ANY { return ANY }
+    if x.alias != 0 { x.alias = c.subst(x.alias, m, all) }
+    if c.deferred(source) && x.xs.len() == 4 || c.parts(keys).any({ k => c.deferred(k) }) {
+        // Only the key stays bound. The template can name other parameters.
+        // It can share its name with an outer key, as in `Partial<Record<K, T>>`.
+        let outer = m.clone()
+        outer.remove(x.xs[1])
+        x.xs[0] = source
+        x.xs[2] = c.subst(x.xs[2], outer, false)
+        x.xs[3] = c.subst(x.xs[3], outer, false)
+        if x.xs.len() > 4 { x.xs[4] = keys }
+        return c.mk(move x)
+    }
+    let bindings = m.clone()
+    if plain && x.xs.len() == 4 && (c.ty[source].kind is .Array | .Tuple) {
+        let values: Vec<u64> = []
+        for key in c.sequence_keys(source) {
+            bindings.insert(x.xs[1], key)
+            values.push(c.subst(x.xs[2], bindings, all))
+        }
+        return c.mapped_sequence(source, x.sym, move values)
+    }
+    let names = c.member_keys(source, keys, !plain && x.xs.len() == 4)
+    if keys != NEVER && plain && !c.enumerable_keys(names) { return ANY }
+    let props: Vec<Prop> = []
+    for key in names {
+        if key == NEVER { continue }
+        bindings.insert(x.xs[1], key)
+        let value = c.subst(x.xs[2], bindings, all)
+        let mapped = if plain { key } else { c.subst(x.xs[3], bindings, all) }
+        let body = c.ty[x.xs[2]]
+        if body.kind == .Indexed && body.xs[0] == x.xs[0] && body.xs[1] == x.xs[1] {
+            value = c.copied_value(source, key, value)
+        }
+        c.mapped_property(mut props, source, key, mapped, value, x.sym)
+    }
+    if props.any({ p => p.name == "?" }) { return ANY }
+    c.mk(Ty { kind: .Object, ps: move props, alias: x.alias })
+}
+
+/// Substitutes in the source or keys of a mapped type, leaving out the parts of
+/// an intersection or union that depend on parameters without an inference.
+/// Those are `unknown`, which adds no members and no keys.
+pub fn Checker.subst_known(mut c: Checker, t: u64, m: Map<u64, u64>) -> u64 {
+    let x = c.t(t)
+    if x.kind != .Union && (x.kind != .Object || x.xs.is_empty() || c.scalar_intersection(t)) { return c.subst(t, m, true) }
+    let known: Vec<u64> = []
+    for part in x.xs {
+        let next = c.subst(part, m, true)
+        if next != ANY || part == ANY { known.push(next) }
+    }
+    if known.is_empty() { return ANY }
+    if x.kind == .Union { return c.union(known) }
+    if known.len() == 1 { return known[0] }
+    x.xs = move known
+    c.mk(move x)
+}
+
+/// Maps `{ [P in keyof T]: X }` over a primitive, which stays as it is, or over
+/// each constituent of a union.
+priv fn Checker.homomorphic_part(mut c: Checker, source: u64, x: Ty) -> Option<u64> {
+    if x.xs.len() > 4 || !c.is_k(x.xs[0], .TypeParameter) { return .None }
+    c.map_part(source, x)
+}
+priv fn Checker.map_part(mut c: Checker, source: u64, x: Ty) -> Option<u64> {
+    if c.unmapped(source) { return .Some(source) }
+    if !c.is_k(source, .Union) { return .None }
+    let results: Vec<u64> = []
+    for part in c.parts(source) {
+        if c.unmapped(part) { results.push(part); continue }
+        let bindings: Map<u64,u64> = Map.new()
+        bindings.insert(x.xs[0], part)
+        results.push(c.subst(c.mk(Ty { kind: .Mapped, sym: x.sym, xs: x.xs.clone() }), bindings, false))
+    }
+    .Some(c.union(results))
+}
+
+/// Whether a homomorphic mapped type leaves a type unchanged.
+pub fn Checker.unmapped(c: Checker, t: u64) -> bool {
+    t != ANY && t != UNKNOWN && t != OBJECT && (c.ty[t].kind is .Primitive | .StringLiteral | .NumberLiteral | .Enum | .EnumLiteral | .UniqueSymbol | .TemplateLiteral | .StringMapping)
+}
+
+/// Infers from the members of an argument to a mapped type parameter.
+pub fn Checker.infer_mapped(mut c: Checker, x: Ty, argument: u64, mut m: Map<u64, u64>) {
+    if x.xs[1] != x.xs[3] || !(c.ty[argument].kind is .Object | .Reference | .Tuple) { return }
+    for key in c.parts(c.mapped_keys(x)) {
+        if c.is_k(key, .Keys) || c.scalar_intersection(key) {
+            let source = x.xs[0]
+            // `keyof ({ x: X } & T)` infers to the lone `T`.
+            let naked = if c.is_k(source, .Object) { c.ty[source].xs.filter { part => c.is_k(part, .TypeParameter) } } else { [] }
+            if naked.len() == 1 { source = naked[0] }
+            if !c.is_k(source, .TypeParameter) || m.contains(source) { continue }
+            if c.reverse_mapped(x, source, argument) is .Some(inferred) { m.insert(source, inferred) }
+        } else if c.is_k(key, .TypeParameter) {
+            // `{ [P in K]: X }` infers the names for `K` and the values for `X`.
+            if !m.contains(key) { m.insert(key, c.key_type(argument)) }
+            c.infer(x.xs[2], c.member_union(argument, STR), mut m, 0)
+        }
+    }
+}
+
+/// The types of all properties that an index signature with this key covers.
+priv fn Checker.member_union(mut c: Checker, t: u64, key: u64) -> u64 {
+    let types: Vec<u64> = []
+    for p in c.members_of(t) {
+        if one_of(p.name, "() new ?") || key == NUM && !tsbl.numeric.numeric_name(p.name) { continue }
+        types.push(p.ty)
+    }
+    c.union(types)
+}
+
+/// Whether a parameter has to be instantiated before an argument can be
+/// compared with it, looking also at the properties of an options object.
+pub fn Checker.mentions_mapped(c: Checker, t: u64) -> bool {
+    if c.ty[t].kind is .Mapped | .Keys | .Indexed | .SignatureUtility | .TemplateLiteral { return true }
+    c.is_k(t, .Object) && (c.ty[t].xs.any({ x => c.is_k(x, .Mapped) }) || c.ty[t].ps.any({ p => c.is_k(p.ty, .Mapped) || c.is_k(p.ty, .Object) && c.ty[p.ty].xs.any({ x => c.is_k(x, .Mapped) }) }))
+}
+
+/// Whether an argument satisfies the constraint of each type parameter that an
+/// intersection such as `T & { [K in keyof T]: X }` names.
+pub fn Checker.fits_constraints(mut c: Checker, argument: u64, target: u64, m: Map<u64, u64>) -> bool {
+    if !c.is_k(target, .Object) { return true }
+    c.ty[target].xs.clone().all({ part => !c.is_k(part, .TypeParameter) || c.constraint_of(part) == 0 || c.ok(argument, c.subst(c.constraint_of(part), m, true)) })
+}
+
+/// Finds the `T` for which `{ [P in keyof T]: X<T[P]> }` gives the argument.
+pub fn Checker.reverse_mapped(mut c: Checker, x: Ty, source: u64, argument: u64) -> Option<u64> {
+    let shape = c.t(argument)
+    if shape.kind == .Tuple {
+        for i in 0..shape.xs.len() {
+            shape.xs[i] = c.reverse_value(x, source, shape.xs[i])
+        }
+        if shape.tuple_rest != 0 { shape.tuple_rest = c.reverse_value(x, source, shape.tuple_rest) }
+        return .Some(c.mk(move shape))
+    }
+    if shape.kind == .Array {
+        shape.xs[0] = c.reverse_value(x, source, shape.xs[0])
+        return .Some(c.mk(move shape))
+    }
+    let props: Vec<Prop> = []
+    for p in c.members_of(argument) {
+        if one_of(p.name, "() new ?") { return .None }
+        let field = p.clone()
+        field.ty = c.reverse_value(x, source, p.ty)
+        field.write_ty = 0
+        // A modifier that the mapped type adds says nothing about `T`.
+        if has(x.sym, OPT) && has(field.fl, OPT) { field.fl -= OPT }
+        if has(x.sym, RO) && has(field.fl, RO) { field.fl -= RO }
+        props.push(move field)
+    }
+    .Some(c.mk(Ty { kind: .Object, ps: move props }))
+}
+
+/// Infers `T[P]` from one value by giving `T` a single property to stand for it.
+priv fn Checker.reverse_value(mut c: Checker, x: Ty, source: u64, value: u64) -> u64 {
+    let probe = c.mk(Ty { kind: .TypeParameter, name: "T[P]" })
+    let name = c.lit(.StringLiteral, "P")
+    let bindings: Map<u64,u64> = Map.new()
+    bindings.insert(source, c.mk(Ty { kind: .Object, ps: [Prop { name: "P", ty: probe }] }))
+    bindings.insert(x.xs[1], name)
+    let template = c.subst(x.xs[2], bindings, false)
+    if template == ANY { return ANY }
+    // A property that waits for its context is not known yet.
+    if value == ANY || value == UNKNOWN { return ANY }
+    let inference = Inferences.start([probe])
+    c.collect(mut inference, value, template, DIRECT)
+    let slot = inference.slots[0]
+    if !slot.candidates.is_empty() { return c.reduced_union(slot.candidates) }
+    if slot.contra.is_empty() { UNKNOWN } else { c.meet(slot.contra) }
+}
+
+/// Infers from the object of a method call to a `this` parameter such as
+/// `this: Statics & { new(): Instance }`.
+pub fn Checker.infer_receiver(mut c: Checker, call: Node, this_ty: u64, mut m: Map<u64, u64>) {
+    let callee = c.node(call.a)
+    if callee.kind != .PropertyAccess { return }
+    let parts = if c.is_k(this_ty, .Object) { c.ty[this_ty].xs.clone() } else { c.parts(this_ty) }
+    // An optional call such as `value?.foo()` only runs on a present object.
+    let receiver = c.without(c.peek(callee.a, 0), [NULL, UNDEF])
+    if receiver == ANY { return }
+    for part in parts { if c.is_k(part, .TypeParameter) && !m.contains(part) { m.insert(part, receiver) } }
+}
+
+/// The type that a generic predicate such as `x is Extract<T, string>` tests
+/// for in one call.
+pub fn Checker.inferred_guard(mut c: Checker, call: Node, signature: Ty) -> u64 {
+    if c.call_guards.lookup(call.c) is .Some(guard) { return guard }
+    if !c.is_k(signature.guard, .SignatureUtility) || !call.ys.is_empty() { return signature.guard }
+    let bindings: Map<u64,u64> = Map.new()
+    let i = signature.guarded - 1
+    c.infer(signature.ps[i].ty, c.peek(call.xs[i], 0), mut bindings, 0)
+    c.subst(signature.guard, bindings, false)
+}
+
+/// Infers the interpolations of a template from the text they match.
+pub fn Checker.infer_template(mut c: Checker, target: u64, source: u64, mut m: Map<u64, u64>) {
+    for part in c.parts(source) {
+        for piece in c.inferred_pieces(part, target) { c.infer(piece.target, piece.source, mut m, piece.target) }
+    }
+}

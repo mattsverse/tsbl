@@ -1,0 +1,568 @@
+/// The source positions of the emitter's output, as TypeScript 7.1.2's `internal/printer` maps them.
+///
+/// `Printer` prints a file and records them in one pass. Most nodes map to the position they keep.
+/// `Tx.transform_mapped` finds the others by comparing the tree before and after the transform.
+namespace tsbl.emit
+
+/// Offset `out` of the output comes from offset `at` of the source. `indent` is the indentation that wasn't
+/// written yet, which upstream counts in the column.
+@derive(Copy)
+pub struct Mark {
+    pub out: u64
+    pub indent: u64
+    pub at: u64
+    /// Whether `at` is known. A mapping without it says that the output there has no source.
+    pub known: bool = true
+}
+
+/// What a node maps to: -1 for nothing. `quiet` turns off the mappings inside.
+@derive(Copy)
+struct Span { pos: i64, end: i64, quiet: bool = false }
+
+/// JavaScript, and where its parts come from, in the order they were printed.
+pub struct Mapped { pub text: str, pub marks: Vec<Mark> = [] }
+
+/// Prints like `print`, and records the mappings. `spans` is what `Tx.transform_mapped` returned.
+fn print_with_mappings(move t: Tree, root: u32, move spans: Map<u32, Span>, remove_comments: bool) -> Mapped {
+    let w = Printer.new(move t)
+    w.off = remove_comments
+    w.mapping = true
+    w.spans = move spans
+    w.source_file(root)
+    let Printer { out, marks, .. } = move w
+    Mapped { text: out.to_str() ?? "", marks: move marks }
+}
+
+/// Emits one file with its mappings.
+pub fn emit_mapped(path: str, source: str, cjs: bool) -> Mapped {
+    let Parsed { tree, root, module, .. } = parse_file(path, source)
+    let x = bind_file(move tree, root, module, is_js(path), Map.new())
+    x.cjs = cjs
+    x.publish_values()
+    let spans = x.transform_mapped(root, Jsx {})
+    let Tx { t, .. } = move x
+    print_with_mappings(move t, root, move spans, false)
+}
+
+/// Rewrites the file like `Tx.transform_with`, and returns the spans of the nodes that map to another place
+/// than the one they keep.
+fn Tx.transform_mapped(mut x: Tx, root: u32, jsx: Jsx) -> Map<u32, Span> {
+    let count = x.t.nodes.len().to_u32()
+    let before = Before.new(x, count, root)
+    x.transform_with(root, jsx)
+    spans_of(x, count, before)
+}
+
+fn Printer.mark(mut w: Printer, at: i64) {
+    if !w.mapping || at < 0 { return }
+    let indent = if w.line_start { w.ind * 4 } else { 0 }
+    w.marks.push(Mark { out: w.out.len(), indent, at: at.to_u64() })
+}
+fn Printer.span(w: Printer, n: u32) -> Span {
+    if w.spans.lookup(n) is .Some(s) { return s }
+    if w.t.kind(n) == .NotEmitted { return Span { pos: -1, end: -1 } }
+    Span { pos: w.t.at(n).pos, end: w.t.at(n).end }
+}
+fn Printer.mark_start(mut w: Printer, n: u32) {
+    let span = w.span(n)
+    w.mark(w.skip(span.pos))
+    // `Printer.exit` turns it on again.
+    if span.quiet { w.mapping = false }
+}
+fn Printer.mark_end(mut w: Printer, n: u32) { w.mark(w.span(n).end) }
+
+// Positions of generated code
+
+fn place_key(pos: i64, end: i64) -> i64 { pos * 0x100000000 + end }
+
+/// What the transform changes in place, read before it runs.
+struct Before {
+    /// The names of the parameter properties of every constructor.
+    fields: Map<u32, Vec<u32>>
+    /// The names of exported functions and classes.
+    exported: Vec<u32> = []
+    /// Exported functions, classes, enums and namespaces of the file, in order.
+    declared: Vec<u32> = []
+    /// Imports and exports that are the only statement of an `if` or a loop, by that statement.
+    embedded: Map<u32, u32>
+    /// The statements that aren't inside another one, and variable statements that aren't inside a
+    /// function, class or namespace.
+    top: Set<u32>
+}
+fn Before.new(x: Tx, count: u32, root: u32) -> Before {
+    let out = Before { fields: Map.new(), embedded: Map.new(), top: Set.new() }
+    for n in x.t.items(x.t.at(root).list) { out.top.insert(n) }
+    for n in x.t.items(x.t.at(root).list) {
+        if x.t.kind(n) is .FunctionDecl | .ClassDecl | .EnumDecl | .ModuleDecl && x.t.modified(n, .KwExport) { out.declared.push(n) }
+    }
+    // An exported variable is one inside `with` and other statements too.
+    let inside: Vec<u32> = x.t.items(x.t.at(root).list).to_vec()
+    let next: u64 = 0
+    while next < inside.len() {
+        let n = inside[next]
+        next += 1
+        let kind = x.t.kind(n)
+        if kind == .VariableStmt { out.top.insert(n) }
+        if kind is .If | .While | .With | .Do | .For | .ForIn | .ForOf | .Labeled | .Switch | .Try {
+            for s in [x.t.at(n).a, x.t.at(n).b, x.t.at(n).c, x.t.at(n).d] { if s != 0 { inside.push(s) } }
+        }
+        if kind is .Block | .CaseBlock | .CaseClause | .DefaultClause { for s in x.t.items(x.t.at(n).list) { inside.push(s) } }
+        if kind == .CatchClause { inside.push(x.t.at(n).b) }
+    }
+    for n in 1..count {
+        let kind = x.t.kind(n)
+        if kind == .Constructor {
+            let names: Vec<u32> = []
+            for q in x.t.items(x.t.at(n).params) { if x.is_field(q) && x.t.kind(x.t.at(q).a) == .Identifier { names.push(x.t.at(q).a) } }
+            if names.len() > 0 { out.fields.insert(n, move names) }
+        }
+        if kind is .FunctionDecl | .ClassDecl && out.top.contains(n) && x.t.at(n).a != 0 && x.t.modified(n, .KwExport) { out.exported.push(x.t.at(n).a) }
+        if kind is .If | .While | .With | .Do | .For | .ForIn | .ForOf | .Labeled {
+            for s in [x.t.at(n).a, x.t.at(n).b, x.t.at(n).c, x.t.at(n).d] {
+                if x.t.kind(s) is .ImportDecl | .ExportDecl { out.embedded.insert(n, s) }
+            }
+        }
+    }
+    out
+}
+
+struct Spans {
+    t: view Tree
+    /// The parsed declarations that the transform replaces, by position.
+    from: Map<i64, u32>
+    out: Map<u32, Span>
+    /// The enums and namespaces that are printed.
+    closed: Set<u32>
+    /// `exports.E` in the arguments of their functions.
+    merged: Vec<u32> = []
+}
+
+/// The spans of generated nodes that don't map to the place whose comments they print. `count` is
+/// how many nodes the parser made.
+fn spans_of(x: Tx, count: u32, before: Before) -> Map<u32, Span> {
+    let t: view Tree = x.t
+    let fields: view Map<u32, Vec<u32>> = before.fields
+    let s = Spans { t, from: Map.new(), out: Map.new(), closed: Set.new() }
+    for n in 1..count {
+        if t.kind(n) is .EnumDecl | .ModuleDecl | .VariableStmt | .ImportEquals | .ImportDecl | .ExportDecl | .ExportAssign | .ExportSpecifier { s.from.insert(place_key(t.at(n).pos, t.at(n).end), n) }
+    }
+    for n in 1..t.nodes.len().to_u32() {
+        let kind = t.kind(n)
+        if kind is .ClassDecl | .ClassExpr { s.class_fields(n, fields) }
+        else if kind == .Constructor {
+            let next: u64 = 0
+            if fields.lookup(n) is .Some(names) { s.assignments(t.at(n).c, names, mut next) }
+        }
+        if before.embedded.lookup(n) is .Some(from) {
+            for e in [t.at(n).a, t.at(n).b, t.at(n).c, t.at(n).d] { if t.kind(e) == .EmptyStmt { s.like(e, from) } }
+        }
+        if kind is .JsxAttribute | .JsxAttributes { s.missing_value(n) }
+        // A statement that already has a place doesn't stand for an export.
+        if n < count || !(kind is .VariableStmt | .ExprStmt) || x.out.places.contains(n) { continue }
+        let d = s.from.lookup(place_key(t.at(n).pos, t.at(n).end)) ?? 0
+        if d == 0 { continue }
+        let is_enum = t.kind(d) == .EnumDecl
+        if is_enum || t.kind(d) == .ModuleDecl { s.closure(n, d, is_enum) }
+        else if x.cjs && before.top.contains(d) { continue }
+        else if kind != .ExprStmt { continue }
+        else if t.kind(d) == .VariableStmt { s.destructured(n, d) }
+        else { s.assigned(t.at(n).a, t.at(d).a, t.at(d).pos, t.at(d).end) }
+    }
+    if x.cjs { s.commonjs(x, count, before) }
+    for (n, place) in x.out.places.entries() { s.out.insert(n, place) }
+    for l in 1..t.lists.len().to_u32() {
+        let items = t.items(l)
+        for i in 1..items.len() {
+            let n = items[i]
+            let k = i - 1
+            // The static fields of a class can be in between.
+            while k > 0 && t.kind(items[k]) == .ExprStmt && t.has(items[k], GENERATED) { k -= 1 }
+            let d = items[k]
+            if s.out.contains(n) || t.kind(n) != .ExprStmt || !t.has(n, GENERATED) || t.at(n).pos >= 0 || !(t.kind(d) is .FunctionDecl | .ClassDecl || x.out.replaced.contains(d)) { continue }
+            let e = t.at(n).a
+            if s.out.contains(e) || t.has(n, NEW_LINE) || t.kind(e) != .Binary || t.at(e).op != .Eq || !t.has(e, GENERATED) || t.kind(t.at(e).a) != .PropAccess { continue }
+            // `N.f = f;` after an exported function or class.
+            let of = x.out.replaced.lookup(d) ?? Replaced { name: t.at(d).a, pos: t.at(d).pos, end: t.at(d).end }
+            let name = of.name
+            if k != i - 1 && (name == 0 || name_of(t, name) != name_of(t, t.at(t.at(e).a).c)) { continue }
+            let end = of.end
+            s.set(n, -1, end)
+            if name == 0 || t.has(name, GENERATED) { s.set(e, of.pos, end) } else { s.assigned(e, name, t.at(name).pos, end) }
+        }
+    }
+    let Spans { out, .. } = move s
+    out
+}
+fn Spans.set(mut s: Spans, n: u32, pos: i64, end: i64) { s.out.insert(n, Span { pos, end }) }
+/// Gives `n` the place of `like`.
+fn Spans.like(mut s: Spans, n: u32, like: u32) {
+    if s.t.has(n, GENERATED) && !s.t.has(like, GENERATED) { s.set(n, s.t.at(like).pos, s.t.at(like).end) }
+}
+/// `name`, or `N.name`.
+fn Spans.named(mut s: Spans, n: u32, name: u32) {
+    s.like(n, name)
+    if s.t.kind(n) == .PropAccess { s.like(s.t.at(n).c, name) }
+}
+/// `N.name = value`
+fn Spans.assigned(mut s: Spans, e: u32, name: u32, pos: i64, end: i64) {
+    if s.t.kind(e) != .Binary { return }
+    s.set(e, pos, end)
+    s.named(s.t.at(e).a, name)
+}
+/// `this.x` and `x;`, for the parameter properties of the constructor.
+fn Spans.class_fields(mut s: Spans, n: u32, fields: Map<u32, Vec<u32>>) {
+    let items = s.t.items(s.t.at(n).list).to_vec()
+    for m in items {
+        if s.t.kind(m) != .Constructor { continue }
+        let names = fields.lookup(m) ?? []
+        // Legacy decorators can put a static block before them.
+        let from: u64 = if s.t.kind(items[0]) == .StaticBlock && s.t.at(items[0]).pos < 0 { 1 } else { 0 }
+        for i in 0..std.num.min(names.len(), items.len() - from) {
+            let field = items[from + i]
+            if s.t.kind(field) == .Property && s.t.has(field, GENERATED) { s.like(s.t.at(field).a, names[i]) }
+        }
+        return
+    }
+}
+fn Spans.assignments(mut s: Spans, body: u32, names: Vec<u32>, mut next: u64) {
+    for n in s.t.items(s.t.at(body).list).to_vec() {
+        if next >= names.len() { return }
+        if s.t.kind(n) == .Try { s.assignments(s.t.at(n).a, names, mut next); continue }
+        let e = s.t.at(n).a
+        if s.t.kind(n) != .ExprStmt || !s.t.has(n, GENERATED) || !s.t.has(n, NEW_LINE) || s.t.kind(e) != .Binary { continue }
+        s.like(s.t.at(e).c, names[next])
+        next += 1
+    }
+}
+/// `var E;` or `(function (E) { ... })(E || (E = {}));`, for the enum or namespace `d`.
+fn Spans.closure(mut s: Spans, n: u32, d: u32, is_enum: bool) {
+    let name = s.t.at(d).a
+    let a = s.t.at(n).a
+    s.closed.insert(d)
+    if s.t.kind(n) == .VariableStmt {
+        if is_enum {
+            s.set(n, -1, -1)
+            s.set(a, s.t.at(d).pos, s.t.at(d).end)
+        }
+        for v in s.t.items(s.t.at(a).list).to_vec() { s.like(s.t.at(v).a, name) }
+        return
+    }
+    if s.t.kind(a) != .Call { return }
+    let f = s.t.at(s.t.at(a).a).a
+    for q in s.t.items(s.t.at(f).params).to_vec() { s.like(s.t.at(q).a, name) }
+    for m in s.t.items(s.t.at(s.t.at(f).c).list).to_vec() {
+        if is_enum { s.member(s.t.at(m).a) }
+    }
+    for arg in s.t.items(s.t.at(a).list).to_vec() { s.names_in(arg, name) }
+}
+/// The names in `E = N.E || (N.E = {})`.
+fn Spans.names_in(mut s: Spans, n: u32, name: u32) {
+    if s.t.kind(n) == .Binary { s.names_in(s.t.at(n).a, name); s.names_in(s.t.at(n).c, name) }
+    else if s.is_exports(n) { s.merged.push(n) }
+    else if s.t.kind(n) != .ObjectLit { s.named(n, name) }
+}
+/// `E["A"]` has no mappings, not even in a computed name.
+fn Spans.member(mut s: Spans, e: u32) {
+    if s.t.kind(e) != .Binary { return }
+    let slot = s.t.at(e).a
+    if s.t.kind(s.t.at(slot).c) == .Binary && !s.t.has(slot, NO_NESTED) { slot = s.t.at(s.t.at(slot).c).a }
+    if s.t.has(slot, NO_NESTED) { s.out.insert(slot, Span { pos: -1, end: -1, quiet: true }) }
+}
+
+/// The assignments that replace exported variables with patterns, in the order `Tx.flatten` makes them.
+struct Parts { list: Vec<u32>, next: u64 = 0 }
+
+fn Spans.comma_parts(s: Spans, n: u32, mut out: Vec<u32>) {
+    if s.t.kind(n) == .Binary && s.t.at(n).op == .Comma && s.t.has(n, GENERATED) {
+        s.comma_parts(s.t.at(n).a, mut out)
+        out.push(s.t.at(n).c)
+    } else { out.push(n) }
+}
+fn Spans.destructured(mut s: Spans, n: u32, d: u32) {
+    let p = Parts { list: [] }
+    s.comma_parts(s.t.at(n).a, mut p.list)
+    for v in s.t.items(s.t.at(s.t.at(d).a).list).to_vec() {
+        if s.t.at(v).c == 0 { continue }
+        if s.t.kind(s.t.at(v).a) == .Identifier { p.next += 1; continue }
+        s.element(v, false, mut p)
+    }
+}
+/// A temporary variable's assignment, `_a = value`.
+fn Spans.temporary(mut s: Spans, mut p: Parts, like: u32) {
+    if p.next >= p.list.len() { return }
+    let e = p.list[p.next]
+    if s.t.kind(e) != .Binary || !s.t.has(e, GENERATED) { return }
+    s.set(e, s.t.at(like).pos, s.t.at(like).end)
+    s.rest_names(s.t.at(e).c, like)
+    p.next += 1
+}
+/// `__rest(value, [names])`, where the array maps to the pattern.
+fn Spans.rest_names(mut s: Spans, call: u32, pattern: u32) {
+    if s.t.kind(call) != .Call { return }
+    let f = s.t.at(call).a
+    // It can be `tslib_1.__rest`.
+    if source_of(s.t, if s.t.kind(f) == .PropAccess { s.t.at(f).c } else { f }) != "__rest" { return }
+    for arg in s.t.items(s.t.at(call).list).to_vec() { if s.t.kind(arg) == .ArrayLit { s.set(arg, s.t.at(pattern).pos, s.t.at(pattern).end) } }
+}
+fn Spans.element(mut s: Spans, n: u32, given: bool, mut p: Parts) {
+    let a = s.t.at(n).a
+    let c = s.t.at(n).c
+    let kind = s.t.kind(a)
+    let nested = kind is .ObjectPattern | .ArrayPattern
+    let held = !given && s.t.kind(c) == .Identifier
+    if held && p.next < p.list.len() {
+        // The value can have become `N.value`.
+        let value = s.t.at(p.list[p.next]).c
+        if s.t.kind(value) == .PropAccess && s.t.has(value, GENERATED) && s.t.at(value).pos == s.t.at(c).pos { held = false }
+    }
+    if c != 0 && given {
+        s.temporary(mut p, n)
+        let simple = s.t.kind(c) is .String | .NoSubst | .Number | .Identifier || s.t.kind(c).is_keyword()
+        if nested && !simple { s.temporary(mut p, n); held = true }
+    }
+    if !nested {
+        if p.next < p.list.len() { s.named(s.t.at(p.list[p.next]).a, a) }
+        p.next += 1
+        return
+    }
+    let items = s.t.items(s.t.at(a).list).to_vec()
+    let holes = true
+    for e in items { if !(s.t.kind(e) == .Omitted || s.t.at(e).a == 0) { holes = false } }
+    if (items.len() != 1 || (kind == .ArrayPattern && holes)) && !(held && items.len() != 0) { s.temporary(mut p, n) }
+    for e in items {
+        if s.t.at(e).a == 0 { continue }
+        let key = s.t.at(e).d
+        if s.t.kind(key) == .ComputedName { s.temporary(mut p, key) }
+        let from = p.next
+        s.element(e, true, mut p)
+        if s.t.at(e).b != 0 && kind == .ObjectPattern && from < p.list.len() { s.rest_names(s.t.at(p.list[from]).c, a) }
+    }
+}
+
+/// After `a=` without a value, upstream has already read the blanks before the next token.
+fn Spans.missing_value(mut s: Spans, n: u32) {
+    let last = n
+    if s.t.kind(n) == .JsxAttributes {
+        let count = s.t.count(s.t.at(n).list)
+        if count == 0 { return }
+        last = s.t.items(s.t.at(n).list)[count - 1]
+        // Something else was skipped after it.
+        if s.t.at(last).end != s.t.at(n).end { return }
+    }
+    if s.t.kind(last) != .JsxAttribute || s.t.at(last).b != 0 || s.t.at(s.t.at(last).a).end >= s.t.at(last).end { return }
+    let end = s.t.at(last).end.to_u64()
+    while true {
+        let blank = std.num.max(tsbl.scan.emit_space_at(s.t.src, end), tsbl.scan.emit_break_at(s.t.src, end))
+        if blank == 0 { break }
+        end += blank
+    }
+    s.set(n, s.t.at(n).pos, end.to_i64())
+}
+
+// CommonJS
+
+struct Common {
+    /// The new names in `export { a as b }`.
+    specs: Map<str, u32>
+}
+
+fn Spans.is_exports(s: Spans, n: u32) -> bool {
+    let a = s.t.at(n).a
+    s.t.kind(n) is .PropAccess | .ElemAccess && s.t.has(n, GENERATED) && s.t.kind(a) == .Identifier && s.t.has(a, GENERATED) && s.t.at(a).text == "exports"
+}
+/// The text of the last name in `exports.a`.
+fn Spans.export_text(s: Spans, n: u32) -> str {
+    let c = s.t.at(n).c
+    if s.t.kind(c) == .Identifier { name_of(s.t, c) } else { "" }
+}
+fn Spans.nothing(mut s: Spans, n: u32) { s.set(n, -1, -1) }
+
+/// The statements that stand for imports and exports.
+fn Spans.commonjs(mut s: Spans, x: Tx, count: u32, before: Before) {
+    let c = Common { specs: Map.new() }
+    for n in 1..count {
+        if s.t.kind(n) != .ExportSpecifier { continue }
+        let name = s.t.at(n).a
+        if s.t.kind(name) == .Identifier && !c.specs.contains(name_of(s.t, name)) { c.specs.insert(name_of(s.t, name), name) }
+    }
+    for name in before.exported { s.nothing(name) }
+    // `exports.E` has the first name that exports it, also when declarations merge.
+    let names: Map<str, u32> = Map.new()
+    for d in before.declared {
+        let name = s.t.at(d).a
+        // The variable of a class with decorators is what's exported, and its name has no place.
+        if s.t.kind(d) == .ClassExpr && s.t.at(d).a != 0 && !names.contains(name_of(s.t, name)) { names.insert(name_of(s.t, name), 0); continue }
+        let printed = if s.t.kind(d) is .FunctionDecl { s.t.at(d).c != 0 } else { s.t.kind(d) == .ClassDecl || s.closed.contains(d) }
+        if printed && s.t.kind(name) == .Identifier && !names.contains(name_of(s.t, name)) { names.insert(name_of(s.t, name), name) }
+    }
+    for n in std.mem.take(mut s.merged) {
+        let text = s.export_text(n)
+        let name = names.lookup(text) ?? c.specs.lookup(text) ?? 0
+        if name != 0 { s.like(s.t.at(n).c, name) }
+    }
+    for n in count..s.t.nodes.len().to_u32() {
+        if !s.t.has(n, GENERATED) { continue }
+        let kind = s.t.kind(n)
+        if kind == .Binary { s.updated(n) }
+        if kind == .PropAccess && s.t.at(n).pos >= 0 && s.is_exports(n) { s.like_place(s.t.at(n).c, n) }
+        if (kind != .ExprStmt && kind != .VariableStmt) || x.out.places.contains(n) { continue }
+        let a = s.t.at(n).a
+        let d = if s.t.at(n).pos >= 0 { s.from.lookup(place_key(s.t.at(n).pos, s.t.at(n).end)) ?? 0 } else { 0 }
+        if d != 0 { if before.top.contains(d) || s.t.kind(d) == .ExportSpecifier { s.linked(x, n, d) }; continue }
+        if kind != .ExprStmt { continue }
+        if s.t.has(n, NEW_LINE) { s.alias(x, a); continue }
+        if s.t.kind(a) != .Binary { continue }
+        let left = s.t.at(a).a
+        if s.is_exports(left) {
+            // `exports.a = exports.b = void 0;`
+            let e = a
+            while s.t.kind(e) == .Binary && s.is_exports(s.t.at(e).a) { e = s.t.at(e).c }
+            if s.t.kind(e) != .Void || !s.t.has(e, GENERATED) { continue }
+            e = a
+            while s.t.kind(e) == .Binary { s.nothing(s.t.at(s.t.at(e).a).c); e = s.t.at(e).c }
+        } else if x.out.equals != 0 && s.t.kind(left) == .PropAccess && s.t.has(left, GENERATED) && source_of(s.t, s.t.at(left).a) == "module" {
+            s.like(n, x.out.equals)
+        }
+    }
+    for n in count..s.t.nodes.len().to_u32() {
+        if s.t.at(n).pos >= 0 || !s.is_exports(n) || s.out.contains(s.t.at(n).c) { continue }
+        let name = c.specs.lookup(s.export_text(n)) ?? 0
+        if name != 0 { s.like(s.t.at(n).c, name) }
+    }
+}
+fn Spans.like_place(mut s: Spans, n: u32, like: u32) { if s.t.has(n, GENERATED) && !s.out.contains(n) { s.set(n, s.t.at(like).pos, s.t.at(like).end) } }
+/// The parts of `exports.b = (_a = a++, a), _a`, which all map to `a++`.
+fn Spans.updated(mut s: Spans, n: u32) {
+    if s.t.at(n).pos >= 0 {
+        // `exports.b = a = value` has the comments of the assignment but no place.
+        let e = n
+        while s.t.kind(e) == .Binary && s.t.has(e, GENERATED) && s.t.at(e).op == .Eq && s.is_exports(s.t.at(e).a) { e = s.t.at(e).c }
+        if e != n && s.t.kind(e) == .Binary && !s.t.has(e, GENERATED) && s.t.at(e).op.is_assign() { s.nothing(n) }
+        return
+    }
+    let e = n
+    while s.t.kind(e) == .Binary && s.t.has(e, GENERATED) && s.t.at(e).op is .Eq | .Comma {
+        let a = s.t.at(e).a
+        e = if s.t.at(e).op == .Comma { a } else if s.is_exports(a) || (s.t.kind(a) == .Identifier && s.t.has(a, GENERATED)) { s.t.at(e).c } else { return }
+    }
+    if s.t.kind(e) is .Prefix | .Postfix && s.t.at(e).op is .PlusPlus | .MinusMinus && !s.t.has(e, GENERATED) { s.like(n, e) }
+}
+/// `exports.b = a;` after the declaration of `a`, for `export { a as b }`.
+fn Spans.alias(mut s: Spans, x: Tx, e: u32) {
+    let value: u32 = 0
+    if s.t.kind(e) == .Binary { value = s.t.at(e).c }
+    else if s.t.kind(e) == .Call {
+        // The getter: `{ enumerable: true, get: function () { return value; } }`.
+        let args = s.t.items(s.t.at(e).list)
+        if args.len() != 3 { return }
+        let props = s.t.items(s.t.at(args[2]).list)
+        if props.len() != 2 { return }
+        let body = s.t.items(s.t.at(s.t.at(s.t.at(props[1]).c).c).list)
+        value = s.t.at(body[0]).a
+    }
+    if value == 0 || !(s.t.kind(value) is .PropAccess | .ElemAccess) || !s.t.has(value, GENERATED) { return }
+    let key = ""
+    if s.t.kind(e) == .Binary { key = if s.t.kind(s.t.at(s.t.at(e).a).c) == .Identifier { s.export_text(s.t.at(e).a) } else { x.prop_name(s.t.at(s.t.at(e).a).c) } }
+    else { let args = s.t.items(s.t.at(e).list); key = x.prop_name(args[1]) }
+    for (from, specs) in x.out.specs.entries() {
+        for spec in specs {
+            if x.prop_name(s.t.at(spec).a) != key { continue }
+            let id = x.lookup(from, 0, false).sym
+            if id == 0 || id & FOREIGN != 0 { return }
+            let sym = x.syms[id.to_u64()]
+            let d = if sym.alias != 0 { sym.alias } else { sym.decl }
+            let name = s.t.at(d).a
+            if s.t.kind(name) == .Identifier { s.like(value, name) }
+            return
+        }
+    }
+}
+/// The statement `n` that replaces import, export or variable statement `d`.
+fn Spans.linked(mut s: Spans, x: Tx, n: u32, d: u32) {
+    let a = s.t.at(n).a
+    match s.t.kind(d) {
+        .ImportDecl => {
+            s.nothing(s.t.at(d).b)
+            let names = s.t.at(s.t.at(d).a).b
+            if s.t.kind(n) != .VariableStmt || s.t.kind(names) != .NamespaceImport { return }
+            let name = s.t.at(names).a
+            for v in s.t.items(s.t.at(a).list).to_vec() {
+                if source_of(s.t, s.t.at(v).a) == source_of(s.t, name) { s.like(s.t.at(v).a, name) }
+            }
+        }
+        .ExportDecl => {
+            s.nothing(s.t.at(d).b)
+            if s.t.kind(s.t.at(d).a) == .NamespaceExport && s.t.kind(a) == .Binary { s.last_name(s.t.at(a).a, s.t.at(s.t.at(d).a).a) }
+        }
+        .ExportSpecifier => {
+            let args = s.t.items(s.t.at(a).list).to_vec()
+            if args.len() != 3 { return }
+            let props = s.t.items(s.t.at(args[2]).list).to_vec()
+            if props.len() != 2 { return }
+            let body = s.t.items(s.t.at(s.t.at(s.t.at(props[1]).c).c).list).to_vec()
+            s.like(s.t.at(s.t.at(body[0]).a).c, if s.t.at(d).b != 0 { s.t.at(d).b } else { s.t.at(d).a })
+        }
+        .ExportAssign => s.nothing(n),
+        .ImportEquals => {
+            // The specifier in `require("a")`, but not the `a` in `a.b`.
+            let external = s.t.kind(s.t.at(d).b) == .ExternalModuleRef
+            if external { s.nothing(s.t.at(s.t.at(d).b).a) }
+            if s.t.kind(a) != .Binary { return }
+            let target = s.t.at(a).a
+            if external { s.last_name(target, s.t.at(d).a) } else { s.named(target, s.t.at(d).a) }
+        }
+        .VariableStmt => {
+            let list = s.t.at(d).a
+            if s.t.kind(n) == .VariableStmt { s.like(a, list); return }
+            let parts: Vec<u32> = []
+            s.comma_parts(a, mut parts)
+            for e in parts { s.exported_variable(x, e, d) }
+        }
+        _ => {}
+    }
+}
+/// Maps only `name` in `exports.name`.
+fn Spans.last_name(mut s: Spans, n: u32, name: u32) { if s.t.kind(n) == .PropAccess { s.like(s.t.at(n).c, name) } }
+fn Spans.exported_variable(mut s: Spans, x: Tx, e: u32, d: u32) {
+    if s.t.kind(e) != .Binary { return }
+    let left = s.t.at(e).a
+    let vars = s.t.items(s.t.at(s.t.at(d).a).list).to_vec()
+    if s.is_exports(left) {
+        for v in vars {
+            let name = s.t.at(v).a
+            if s.t.kind(name) != .Identifier || name_of(s.t, name) != s.export_text(left) { continue }
+            s.named(left, name)
+            // `exports.f = f;` after a function or class that keeps its variable.
+            if s.t.kind(s.t.at(e).c) == .Identifier { s.like(s.t.at(e).c, name) }
+            return
+        }
+        return
+    }
+    let v = x.out.patterns.lookup(e) ?? 0
+    if v == 0 || !(s.t.kind(left) is .ObjectLit | .ArrayLit) { return }
+    s.like(e, v)
+    s.pattern(left, s.t.at(v).a)
+}
+/// The assignment pattern `n` made from the declared pattern `from`.
+fn Spans.pattern(mut s: Spans, n: u32, from: u32) {
+    s.like(n, from)
+    if !(s.t.kind(from) is .ObjectPattern | .ArrayPattern) { return }
+    let parts = s.t.items(s.t.at(n).list).to_vec()
+    let elements = s.t.items(s.t.at(from).list).to_vec()
+    for i in 0..std.num.min(parts.len(), elements.len()) {
+        let p = parts[i]
+        let e = elements[i]
+        let target = p
+        if s.t.kind(p) is .Spread | .SpreadAssign { s.like(p, e); target = s.t.at(p).a }
+        else if s.t.kind(p) == .PropAssign {
+            s.like(p, e)
+            if s.t.at(e).d == 0 { s.like(s.t.at(p).a, s.t.at(e).a) }
+            target = s.t.at(p).c
+        } else if s.t.kind(p) == .Omitted { s.like(p, e); continue }
+        if s.t.at(e).c != 0 && s.t.kind(target) == .Binary {
+            if s.t.kind(p) == .Binary { s.like(p, e) }
+            target = s.t.at(target).a
+        }
+        s.pattern(target, s.t.at(e).a)
+    }
+}

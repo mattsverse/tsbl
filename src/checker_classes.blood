@@ -1,0 +1,1076 @@
+namespace tsbl.checker
+
+priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
+    for m in n.xs {
+        let q = c.node(m)
+        let stat = q.kind == .StaticBlock
+        if !stat && (q.kind != .Method || q.s != "constructor") { continue }
+        let body = if stat { q.a } else { c.n[q.a].b }
+        if body == 0 { continue }
+        let old = c.push_scope(0)
+        let previous = c.this_ty
+        c.this_ty = if stat { ANY } else { me }
+        c.quiet += 1
+        if !stat {
+            for p in c.n[q.a].xs.clone() {
+                let param = c.node(p)
+                c.bind_names(param.c, .Parameter, c.resolve(param.a), 0)
+            }
+        }
+        let fields: Map<u64,u64> = Map.new()
+        c.field_writes(body, n, stat, mut fields)
+        for (field, ty) in fields.entries() { c.rcache.insert(field, c.widen(ty)) }
+        c.quiet -= 1
+        c.this_ty = previous
+        c.cur = old
+    }
+}
+
+/// A later write replaces the previous value along one path. Only
+/// alternatives reaching the same exit contribute to the inferred union.
+priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mut fields: Map<u64,u64>) {
+    let stmt = c.node(x)
+    if stmt.kind == .Block {
+        for child in stmt.xs { c.field_writes(child, owner, stat, mut fields) }
+        return
+    }
+    if stmt.kind == .If {
+        let yes = fields.clone()
+        c.field_writes(stmt.b, owner, stat, mut yes)
+        if stmt.c != 0 { c.field_writes(stmt.c, owner, stat, mut fields) }
+        for field in owner.xs {
+            if !yes.contains(field) && !fields.contains(field) { continue }
+            let a = yes.lookup(field) ?? UNDEF
+            let b = fields.lookup(field) ?? UNDEF
+            fields.insert(field, c.union([a,b]))
+        }
+        return
+    }
+    if stmt.kind != .ExpressionStatement { return }
+    let a = c.node(stmt.a)
+    if a.kind != .Assignment || a.s != "=" { return }
+    let lhs = c.node(a.a)
+    if !(lhs.kind is .PropertyAccess | .ElementAccess) || c.n[lhs.a].kind != .This { return }
+    let name = if lhs.kind == .PropertyAccess { lhs.s.clone() } else { unquote(c.n[lhs.b].s) }
+    for field in owner.xs {
+        let f = c.n[field]
+        if f.kind != .Property || f.s != name || has(f.fl, STATIC) != stat || f.a != 0 || f.b != 0 { continue }
+        fields.insert(field, c.peek(a.b, 0))
+    }
+}
+
+priv fn Checker.check_overrides(mut c: Checker, n: Node) {
+    let members: Vec<u64> = []
+    for m in n.xs {
+        let q = c.node(m)
+        if q.kind == .Method && q.s == "constructor" {
+            for p in c.n[q.a].xs { if has(c.n[p].fl, ACC) { members.push(p) } }
+        } else if q.kind is .Method | .Property { members.push(m) }
+    }
+    // A recursive base can depend on the class currently being checked.
+    // Reuse its shape for all override checks in this class.
+    let instances: Vec<Prop> = []
+    let statics: Vec<Prop> = []
+    let instance: u64 = 0
+    let constructor: u64 = 0
+    for m in members {
+        let q = c.node(m)
+        let explicit = has(q.fl, OVERRIDE)
+        if !explicit && (!c.options.no_implicit_override || n.a == 0) { continue }
+        let pos = if q.kind == .Parameter && !q.xs.is_empty() { q.xs[0] } else { q.t }
+        if q.s == "[]" {
+            q.s = c.bound_name(q)
+            if q.s == "[]" {
+                if explicit {
+                    if c.js { c.err(pos, 4128, "This member cannot have a JSDoc comment with an '@override' tag because its name is dynamic.") }
+                    else { c.err(pos, 4127, "This member cannot have an 'override' modifier because its name is dynamic.") }
+                }
+                continue
+            }
+        }
+        if n.a == 0 {
+            if c.js { c.err(pos, 4121, "This member cannot have a JSDoc comment with an '@override' tag because its containing class '${n.s}' does not extend another class.") }
+            else { c.err(pos, 4112, "This member cannot have an 'override' modifier because its containing class '${n.s}' does not extend another class.") }
+            continue
+        }
+        let stat = has(q.fl, STATIC)
+        if stat && constructor == 0 {
+            constructor = c.base_of(n, true)
+            statics = c.members_of(constructor)
+        }
+        if !stat && instance == 0 {
+            instance = c.base_of(n, false)
+            instances = c.members_of(instance)
+        }
+        let base = if stat { constructor } else { instance }
+        if base == ANY { continue }
+        let name = c.ty[base].name.clone()
+        // An index signature allows a lookup but does not declare a member
+        // that a derived class could override.
+        let field = if stat { statics.find({ p => p.name == q.s }) } else { instances.find({ p => p.name == q.s }) }
+        if field is .Some(p) {
+            if explicit || has(n.fl | q.fl, AMBIENT) { continue }
+            if has(p.fl, ABS) {
+                if has(q.fl, ABS) { c.err(pos, 4116, "This member must have an 'override' modifier because it overrides an abstract method that is declared in the base class '$name'.") }
+            } else if q.kind == .Parameter {
+                c.err(pos, 4115, "This parameter property must have an 'override' modifier because it overrides a member in base class '$name'.")
+            } else if c.js {
+                c.err(pos, 4119, "This member must have a JSDoc comment with an '@override' tag because it overrides a member in the base class '$name'.")
+            } else {
+                c.err(pos, 4114, "This member must have an 'override' modifier because it overrides a member in the base class '$name'.")
+            }
+        } else if explicit {
+            if stat && statics.any({ p => p.name == "?" }) || !stat && instances.any({ p => p.name == "?" }) { continue }
+            let alternative = c.suggest_member(base, q.s)
+            if c.js {
+                let message = "This member cannot have a JSDoc comment with an '@override' tag because it is not declared in the base class '$name'."
+                if alternative.is_empty() { c.err(pos, 4122, message) }
+                else { c.err(pos, 4123, "This member cannot have a JSDoc comment with an 'override' tag because it is not declared in the base class '$name'. Did you mean '$alternative'?") }
+                continue
+            }
+            let message = "This member cannot have an 'override' modifier because it is not declared in the base class '$name'."
+            if alternative.is_empty() { c.err(pos, 4113, message) }
+            else { c.err(pos, 4117, "$message Did you mean '$alternative'?") }
+        }
+    }
+}
+
+pub fn Checker.check_base(mut c: Checker, n: Node, me: u64, base: u64, implements: bool) {
+    if base == ANY || me == ANY || !(c.ty[base].kind is .Object | .Reference) { return }
+    let missing: Vec<str> = []
+    let visibility = ""
+    let given = c.members_of(me)
+    for p in c.members_of(base) {
+        if p.name == "[]" {
+            if c.index_failure(me, p) is .Some(why) {
+                let owner = c.show(me)
+                let parent = c.show(base)
+                if n.kind == .Interface { c.err(n.t, 2430, "Interface '$owner' incorrectly extends interface '$parent'.$why") }
+                else if implements { c.err(n.t, 2420, "Class '$owner' incorrectly implements interface '$parent'.$why") }
+                else { c.err(n.t, 2415, "Class '$owner' incorrectly extends base class '$parent'.$why") }
+            }
+            continue
+        }
+        if one_of(p.name, "? () new") || p.name.starts_with("#") { continue }
+        let .Some(q) = given.find({ m => m.name == p.name }) else {
+            if !has(p.fl, OPT) && implements { missing.push(p.name.clone()) }
+            continue
+        }
+        if !implements && n.kind == .Class && p.owner != 0 {
+            c.check_member_kind(n, p, base)
+        }
+        if (implements || n.kind == .Interface) && has(p.fl, PROT) && c.protected_conflict(q, p) {
+            let why = c.protected_detail(me, base, p)
+            if implements {
+                if visibility.is_empty() { visibility = why }
+            } else { c.err(n.t, 2430, "Interface '${c.show(me)}' incorrectly extends interface '${c.show(base)}'.\n  $why") }
+            continue
+        }
+        let private_conflict = n.kind == .Interface && q.owner != p.owner && has(q.fl | p.fl, PRIV)
+        if !private_conflict && c.ok(q.ty, p.ty) && (!has(q.fl, OPT) || has(p.fl, OPT)) {
+            if n.kind == .Class && q.owner != p.owner && (has(q.fl | p.fl, PRIV) || has(q.fl, PROT) && !has(p.fl, PROT)) {
+                let child = if q.owner == 0 { c.show(me) } else { c.syms[q.owner].name.clone() }
+                let parent = if p.owner == 0 { c.show(base) } else { c.syms[p.owner].name.clone() }
+                let name = c.display_key(p.name)
+                let why = if has(q.fl, PRIV) && has(p.fl, PRIV) { "Types have separate declarations of a private property '$name'." }
+                    else if has(p.fl, PRIV) { "Property '$name' is private in type '$parent' but not in type '$child'." }
+                    else if has(q.fl, PRIV) { "Property '$name' is private in type '$child' but not in type '$parent'." }
+                    else { "Property '$name' is protected in type '$child' but public in type '$parent'." }
+                if implements {
+                    if visibility.is_empty() { visibility = why }
+                } else { c.err(n.t, 2415, "Class '${c.show(me)}' incorrectly extends base class '${c.show(base)}'.\n  $why") }
+            }
+            continue
+        }
+        if n.kind == .Interface {
+            let why = c.relation_detail(me, base, "  ")
+            c.err(n.t, 2430, "Interface '${c.show(me)}' incorrectly extends interface '${c.show(base)}'.$why")
+            return
+        }
+        for m in n.xs {
+            let member = c.node(m)
+            if member.kind == .Method && member.s == "constructor" && !implements &&
+                c.n[member.a].xs.any({ id => has(c.n[id].fl, ACC) && c.n[id].s == p.name }) {
+                let why = c.relation_detail(me, base, "  ")
+                c.err(n.t, 2415, "Class '${c.show(me)}' incorrectly extends base class '${c.show(base)}'.$why")
+                break
+            }
+            if member.s == p.name && !has(member.fl, STATIC) {
+                let why = c.relation_detail(q.ty, p.ty, "    ")
+                let parent = base
+                if implements && c.is_k(base, .Object) && !c.ty[base].xs.is_empty() && c.ty[base].alias != 0 {
+                    let shape = c.t(base)
+                    shape.alias = 0
+                    parent = c.mk(move shape)
+                }
+                let source = c.member_display(q.ty, p.ty)
+                let target = c.member_display(p.ty, q.ty)
+                let missing = if c.is_k(q.ty, .Object) && c.is_k(p.ty, .Object) { c.missing_fields(q.ty, p.ty) } else { [] }
+                let detail = if !missing.is_empty() { missing_message(missing, source, target) } else { "Type '$source' is not assignable to type '$target'.$why" }
+                c.err(member.t, 2416, "Property '${c.written_member(member)}' in type '${c.show(me)}' is not assignable to the same property in base type '${c.show(parent)}'.\n  $detail")
+                break
+            }
+        }
+    }
+    if !missing.is_empty() || !visibility.is_empty() {
+        let a = c.show(me)
+        let b = c.show(base)
+        let inherited = if missing.is_empty() { 0 } else { c.sole_base(me) }
+        let source = if inherited == 0 { a.clone() } else { c.show(inherited) }
+        let why = if missing.is_empty() { visibility } else if missing.len() == 1 { "Property '${missing[0]}' is missing in type '$source' but required in type '$b'." } else { "Type '$source' is missing the following properties from type '$b': ${std.text.join(missing, ", ")}" }
+        if c.is_k(base, .Reference) && c.syms[c.ty[base].sym].kind == .Class {
+            c.err(n.t, 2720, "Class '$a' incorrectly implements class '$b'. Did you mean to extend '$b' and inherit its members as a subclass?\n  $why")
+        } else { c.err(n.t, 2420, "Class '$a' incorrectly implements interface '$b'.\n  $why") }
+    }
+}
+@derive(Copy)
+pub enum ClassSite { Declaration, Expression }
+
+priv fn Checker.missing_abstract(mut c: Checker, n: Node, me: u64, base: u64, site: ClassSite) {
+    let names: Vec<str> = []
+    let implemented: Set<str> = Set.new()
+    for decl in c.syms[c.ty[me].sym].decls.clone() {
+        if c.n[decl].kind != .Interface { continue }
+        for h in c.n[c.n[decl].b].xs.clone() {
+            for member in c.members_of(c.resolve(h)) {
+                if !has(member.fl, ABS) { implemented.insert(member.name.clone()) }
+            }
+        }
+    }
+    for p in c.members_of(me) {
+        if implemented.contains(p.name) { continue }
+        if has(p.fl, ABS) && p.owner != c.ty[me].sym && !names.contains(p.name) { names.push(p.name.clone()) }
+    }
+    if names.is_empty() { return }
+    let expression = site is .Expression
+    let token = if expression && n.t > 0 { n.t - 1 } else { n.t }
+    let parent = c.show(base)
+    let subject = if expression { "Non-abstract class expression" } else { "Non-abstract class '${c.show(me)}'" }
+    if names.len() == 1 {
+        let member = if expression { "'${names[0]}'" } else { names[0].clone() }
+        c.err(token, if expression { 2653 } else { 2515 }, "$subject does not implement inherited abstract member $member from class '$parent'.")
+        return
+    }
+    let more = names.len() > 5
+    let code: u64 = if expression { if more { 2650 } else { 2656 } } else if more { 2655 } else { 2654 }
+    let list: Vec<str> = []
+    for name in names {
+        if more && list.len() == 4 { break }
+        list.push("'$name'")
+    }
+    let suffix = if more { " and ${names.len()-4} more" } else { "" }
+    c.err(token, code, "$subject is missing implementations for the following members of '$parent': ${std.text.join(list, ", ")}$suffix.")
+}
+
+priv fn Checker.abstract_member(mut c: Checker, n: Node, q: Node) {
+    let token = q.t
+    while token > n.t && c.at(token) != "abstract" { token -= 1 }
+    if q.kind == .Method && q.s == "constructor" && !has(q.fl, STATIC) {
+        c.grammar_error(token, 1242, "'abstract' modifier can only appear on a class, method, or property declaration.")
+        return
+    }
+    if !has(n.fl, ABS) {
+        if q.kind == .Property { c.grammar_error(token, 1253, "Abstract properties can only appear within an abstract class.") }
+        else { c.grammar_error(token, 1244, "Abstract methods can only appear within an abstract class.") }
+    }
+    if q.kind == .Property && q.b != 0 {
+        c.err(q.t, 1267, "Property '${q.s}' cannot have an initializer because it is marked abstract.")
+    } else if q.kind == .Method && c.n[q.a].b != 0 {
+        if has(q.fl, GET | REST) { c.err(q.t, 1318, "An abstract accessor cannot have an implementation.") }
+        else { c.err(q.t, 1245, "Method '${q.s}' cannot have an implementation because it is marked abstract.") }
+    }
+}
+
+priv fn Checker.mixin_signature(c: Checker, ctor: u64) -> bool {
+    let sig = c.ty[ctor]
+    if sig.kind != .Function || !sig.xs.is_empty() || sig.ps.len() != 1 || !has(sig.ps[0].fl, REST) || has(sig.ps[0].fl, OPT) { return false }
+    let rest = sig.ps[0].ty
+    rest == ANY || c.is_k(rest, .Array) && c.ty[rest].xs[0] == ANY
+}
+
+pub fn Checker.class_check(mut c: Checker, x: u64, sym: u64, context: u64, site: ClassSite) {
+    let n = c.node(x)
+    let scope = c.enter_types(0)
+    let ot = c.this_ty
+    let oc = c.cls
+    let was_static = c.static_context
+    c.enclosing_classes.push(oc)
+    defer { c.static_context = was_static; let _ = c.enclosing_classes.pop() ?? 0 }
+    let old_init = c.initializing
+    let old_scope = c.init_scope
+    c.initializing = 0
+    defer { c.initializing = old_init; c.init_scope = old_scope }
+    c.cls = sym
+    c.bind_tparams(n.ys, [])
+    c.note_class(x, scope.parent)
+    c.check_variance(n, sym, 0)
+    let args: Vec<u64> = []
+    for y in n.ys { args.push(c.mk(Ty { kind: .TypeParameter, name: c.n[y].s.clone(), sym: y })) }
+    let me = if sym == 0 { ANY } else { c.mk(Ty { kind: .Reference, name: c.syms[sym].name.clone(), xs: args, sym }) }
+    if n.a != 0 {
+        let ambient = has(n.fl, AMBIENT) || c.ambient_scope
+        if ambient { c.type_context += 1 }
+        // The extends expression runs in the enclosing initializer.
+        if old_init != 0 && c.n[n.a].kind == .PropertyAccess {
+            c.cls = oc
+            c.initializing = old_init
+            c.check_field_read(c.node(n.a))
+            c.initializing = 0
+            c.cls = sym
+        }
+        let base = c.heritage_expression(n.a)
+        if ambient { c.type_context -= 1 }
+        if c.is_k(base, .TypeParameter) {
+            let constraint = c.base_constraint(base)
+            if c.prop(constraint, "new") is .Some(signature) && signature.name == "new" {
+                let token = if n.s.is_empty() && n.t > 0 { n.t - 1 } else { n.t }
+                let ctor = signature.ty
+                for member in n.xs {
+                    if c.n[member].kind == .Method && c.n[member].s == "constructor" { ctor = c.fn_type(c.n[member].a); break }
+                }
+                if !c.mixin_signature(ctor) {
+                    c.err(token, 2545, "A mixin class must have a constructor with a single rest parameter of type 'any[]'.")
+                } else if has(signature.fl, ABS) && !has(n.fl, ABS) {
+                    c.err(token, 2797, "A mixin class that extends from a type variable containing an abstract construct signature must also be declared 'abstract'.")
+                }
+            }
+        }
+        if c.is_k(base, .Constructor) {
+            c.record_base(sym, c.ty[base].sym)
+            c.check_base_defaults(n, c.ty[base].sym, c.n[n.b].ys.clone())
+        }
+        if c.n[n.a].kind != .Identifier && base != ANY {
+            c.base_expressions.insert(n.a, base)
+            c.forget_types()
+        }
+        if base == ANY {
+            c.any_bases.insert(n.a)
+            if sym != 0 && c.quiet == 0 && (c.n[n.a].kind is .Identifier | .PropertyAccess) {
+                c.pending_bases.push((sym, n.a))
+            }
+        }
+        if base == NULL && c.options.strict_nulls { c.n[x].fl = c.n[x].fl | NULL_BASE }
+    }
+    c.begin_index_queries(n, sym, false)
+    c.member_cycles(n.xs, n.s, false)
+    if c.options.implicit_any { c.field_cycles(n.xs) }
+    c.this_ty = me
+    c.check_keys(n.xs, if has(n.fl, AMBIENT) { "ambient" } else { "class" })
+    c.this_ty = ot
+    c.check_member_names(n.xs, 0)
+    c.check_overrides(n)
+    c.infer_fields(n, me)
+    if n.a != 0 && c.js { c.check_doc_extends(n); c.check_base_arguments(n) }
+    if me != ANY && n.a != 0 && !has(n.fl, ABS) {
+        c.missing_abstract(n, me, c.base_of(n, false), site)
+    }
+    c.check_implementations(n.xs, has(n.fl, AMBIENT))
+    let saved_locals = std.mem.replace(mut c.constructor_locals, Set.new())
+    defer { c.constructor_locals = move saved_locals }
+    let writes: Set<str> = Set.new()
+    for m in n.xs {
+        let q = c.node(m)
+        if q.kind == .Method && q.s == "constructor" && c.n[q.a].b != 0 {
+            if c.options.target < 2022 || !c.options.define_fields { c.collect_constructor_locals(q.a) }
+            writes = c.constructor_writes(c.n[q.a].b)
+        }
+    }
+    let enclosing = c.this_function
+    c.this_function = 0
+    defer { c.this_function = enclosing }
+    for m in n.xs {
+        let q = c.node(m)
+        if has(q.fl, ABS) && (q.kind is .Property | .Method) { c.abstract_member(n, q) }
+        c.static_context = has(q.fl, STATIC)
+        if q.kind == .Method && q.s == "constructor" && !c.static_context && c.at(q.t) == "constructor" {
+            if has(q.fl, GET | REST) { c.grammar_error(q.t, 1341, "Class constructor may not be an accessor.") }
+            else if has(c.n[q.a].fl, GEN) { c.grammar_error(q.t, 1368, "Class constructor may not be a generator.") }
+        }
+        c.this_ty = if c.static_context { ANY } else { me }
+        if q.kind == .StaticBlock {
+            c.initializing = m
+            c.init_scope = c.sc[c.cur].func
+            c.jump_stack.push(m)
+            c.st(q.a)
+            c.initializing = 0
+            let _ = c.jump_stack.pop() ?? 0
+        }
+        if q.kind == .Method { c.func_body(q.a, c.accessor_hint(n.xs, q, 0)) }
+        if q.kind == .IndexSignature { c.resolve(q.c); c.resolve(q.a) }
+        if q.kind != .Property { continue }
+        let t = if q.a != 0 && c.n[q.a].s == "this" && !c.static_context { me } else if q.a != 0 { c.resolve(q.a) } else { 0 }
+        if q.b != 0 {
+            if (has(n.fl | q.fl, AMBIENT) || c.ambient_scope) && !has(q.fl, DECORATED) {
+                c.ambient_initializer(q, has(q.fl, RO))
+            }
+            c.initializing = m
+            c.init_scope = c.sc[c.cur].func
+            c.jump_stack.push(m)
+            let hint = t
+            if t == 0 && context != 0 && c.static_context {
+                if c.prop(context, c.bound_name(q)) is .Some(expected) { hint = expected.ty }
+            }
+            let previous_cycle = std.mem.replace(mut c.circular_field, 0)
+            let v = c.ex(q.b, hint)
+            if c.circular_field == m && q.a == 0 {
+                v = ANY
+                if c.options.implicit_any {
+                    c.err(q.t, 7022, "'${q.s}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+                }
+            }
+            c.circular_field = previous_cycle
+            if c.static_context && has(q.fl, RO) && c.n[q.b].kind == .Call && c.symbol_factory(c.n[q.b].a) {
+                let name = if n.s.is_empty() { q.s.clone() } else { "${n.s}.${q.s}" }
+                v = c.mk(Ty { kind: .UniqueSymbol, name: "typeof $name", sym: q.t })
+            }
+            let _ = c.jump_stack.pop() ?? 0
+            c.initializing = 0
+            if t != 0 { c.assignable(q.b, v, t, q.t, false) }
+            else {
+                let inferred = if has(q.fl, RO) { v } else { c.contextual_widen(v, hint) }
+                if c.n[q.b].kind == .Identifier {
+                    let id = c.find_val(c.n[q.b].s)
+                    if id != 0 && c.syms[id].kind == .Const && c.n[c.syms[id].node].a != 0 { inferred = c.sym_type(id) }
+                }
+                c.rcache.insert(m, inferred)
+                if c.js && c.options.implicit_any && c.n[q.b].kind == .ArrayLiteral && c.n[q.b].xs.is_empty() {
+                    c.err(q.t, 7008, "Member '${q.s}' implicitly has an 'any[]' type.")
+                }
+            }
+        } else if t == 0 && c.options.implicit_any && q.s != "[]" {
+            if c.rcache.lookup(m) is .Some(inferred) {
+                if c.is_k(inferred, .Array) && c.ty[inferred].xs[0] == ANY {
+                    c.err(q.t, 7008, "Member '${q.s}' implicitly has an 'any[]' type.")
+                } else if inferred == NULL || inferred == UNDEF {
+                    c.err(q.t, 7008, "Member '${q.s}' implicitly has an 'any' type.")
+                }
+            }
+            if has(q.fl, JS_ASSIGNMENT) { continue }
+            let assigned = c.rcache.contains(m) || has(n.fl, AMBIENT) && (has(q.fl, PRIV) || q.s.starts_with("#"))
+            if writes.contains(c.bound_name(q)) { assigned = true }
+            if !assigned { c.err(q.t, 7008, "Member '${q.s}' implicitly has an 'any' type.") }
+        } else if t != 0 && t != ANY && t != UNKNOWN && !has(q.fl, OPT | STATIC | ABS | AMBIENT | DEFINITE) && !c.parts(t).contains(UNDEF) {
+            let set = writes.contains(c.bound_name(q))
+            if !set && c.options.strict_nulls && c.options.property_init && !has(n.fl, AMBIENT) && !one_of(c.kind(q.t), "string number") { c.err(q.t, 2564, "Property '${c.member_label(q)}' has no initializer and is not definitely assigned in the constructor.") }
+        }
+    }
+    if c.options.no_unused_locals && !has(n.fl, AMBIENT) {
+        for m in n.xs {
+            let member = c.node(m)
+            if member.kind == .Method && member.s == "constructor" {
+                for id in c.n[member.a].xs.clone() {
+                    let parameter = c.node(id)
+                    if has(parameter.fl, PRIV) && !c.used_parameter_properties.contains(id) {
+                        c.err(parameter.t, 6138, "Property '${parameter.s}' is declared but its value is never read.")
+                    }
+                }
+                continue
+            }
+            if c.used.contains(member.t) || has(member.fl, AMBIENT) { continue }
+            if has(member.fl, REST) && n.xs.any({ id => has(c.n[id].fl, GET) && c.n[id].s == member.s && has(c.n[id].fl, STATIC) == has(member.fl, STATIC) }) { continue }
+            if has(member.fl, PRIV) || member.s.starts_with("#") {
+                c.err(member.t, 6133, "'${c.member_label(member)}' is declared but its value is never read.")
+            }
+        }
+    }
+    c.static_context = false
+    // Inferred method and getter return types become available after
+    // their bodies have been checked, including for inherited contracts.
+    if n.a != 0 { c.check_base(n, me, c.base_of(n, false), false) }
+    for h in c.n[n.b].xs.clone() {
+        let target = c.resolve(h)
+        if !c.heritage_name(h, true) { continue }
+        if !c.valid_interface_base(target) {
+            c.err(c.n[h].t, 2422, "A class can only implement an object type or intersection of object types with statically known members.")
+        } else if c.is_k(target, .TypeParameter) {
+            let why = c.relation_detail(me, target, "  ")
+            c.err(n.t, 2420, "Class '${c.show(me)}' incorrectly implements interface '${c.show(target)}'.$why")
+        } else { c.check_base(n, me, target, true) }
+    }
+    if sym != 0 && c.n[n.a].kind == .Null && c.syms[sym].decls.any({ d => c.n[d].kind == .Interface && !c.n[c.n[d].b].xs.is_empty() }) {
+        c.err(n.t, 2417, "Class static side 'typeof ${n.s}' incorrectly extends base class static side 'null'.")
+    }
+    if sym != 0 && n.a != 0 && n.xs.any({ m => has(c.n[m].fl, STATIC) && c.n[m].kind != .StaticBlock }) {
+        c.check_static_base(n, sym, me)
+    }
+    if n.xs.any({ x => c.n[x].s == "[]" && c.n[x].kind != .IndexSignature }) {
+        c.dynamic_indexes(n.xs, false)
+        c.dynamic_indexes(n.xs, true)
+    }
+    // Index signatures constrain the inferred return types of methods too.
+    // Read them after the bodies have populated the return-type cache.
+    if n.xs.any({ x => c.n[x].kind == .IndexSignature }) {
+        c.member_types(n.xs, sym, false)
+        c.member_types(n.xs, sym, true)
+    }
+    if n.a != 0 { c.combined_indexes(n, me) }
+    c.this_ty = ot
+    c.cls = oc
+    c.leave_types(scope)
+}
+
+priv fn Checker.check_member_kind(mut c: Checker, derived: Node, base: Prop, parent_type: u64) {
+    let owner = c.node(c.syms[base.owner].node)
+    if owner.kind != .Class { return }
+    for id in owner.xs {
+        let parent = c.node(id)
+        if parent.s != base.name || has(parent.fl, STATIC | PRIV) || has(parent.fl, ABS) && parent.b == 0 { continue }
+        for item in derived.xs {
+            let child = c.node(item)
+            if child.kind == .Method && child.s == "constructor" && has(parent.fl, GET | REST | AUTO_ACCESSOR) {
+                for parameter in c.n[child.a].xs.clone() {
+                    let p = c.node(parameter)
+                    if p.s == base.name && has(p.fl, ACC) {
+                        c.err(p.t, 2610, "'${p.s}' is defined as an accessor in class '${c.show(parent_type)}', but is overridden here in '${derived.s}' as an instance property.")
+                        return
+                    }
+                }
+            }
+            if child.s != base.name || has(child.fl, STATIC | AMBIENT | JS_ASSIGNMENT) { continue }
+            if c.options.define_fields && child.kind == .Property && parent.kind == .Property && child.b == 0 &&
+                !has(derived.fl | child.fl, AMBIENT) && !has(parent.fl | child.fl, ABS | AUTO_ACCESSOR) && !c.ambient_scope {
+                let initialized = false
+                if c.options.strict_nulls && !has(child.fl, DEFINITE) && child.c == 0 {
+                    for ctor in derived.xs {
+                        if c.n[ctor].kind == .Method && c.n[ctor].s == "constructor" && c.constructor_writes(c.n[c.n[ctor].a].b).contains(child.s) { initialized = true }
+                    }
+                }
+                if !initialized {
+                    c.err(child.t, 2612, "Property '${c.written_member(parent)}' will overwrite the base property in '${c.show(parent_type)}'. If this is intentional, add an initializer. Otherwise, add a 'declare' modifier or remove the redundant declaration.")
+                }
+            }
+            if has(child.fl, DEFINITE) { continue }
+            let method = child.kind == .Method && !has(child.fl, GET | REST)
+            let base_method = parent.kind == .Method && !has(parent.fl, GET | REST)
+            if method && !base_method {
+                let accessor = has(parent.fl, GET | REST | AUTO_ACCESSOR)
+                let kind = if accessor { "accessor" } else { "property" }
+                c.err(child.t, if accessor { 2426 } else { 2425 }, "Class '${c.show(parent_type)}' defines instance member $kind '${child.s}', but extended class '${derived.s}' defines it as instance member function.")
+            } else if base_method && has(child.fl, GET | REST | AUTO_ACCESSOR) {
+                c.err(child.t, 2423, "Class '${c.show(parent_type)}' defines instance member function '${child.s}', but extended class '${derived.s}' defines it as instance member accessor.")
+            } else if child.kind == .Property && !has(child.fl, AUTO_ACCESSOR) && has(parent.fl, GET | REST | AUTO_ACCESSOR) {
+                c.err(child.t, 2610, "'${child.s}' is defined as an accessor in class '${c.show(parent_type)}', but is overridden here in '${derived.s}' as an instance property.")
+            } else if parent.kind == .Property && !has(parent.fl, AUTO_ACCESSOR) && has(child.fl, GET | REST | AUTO_ACCESSOR) {
+                c.err(child.t, 2611, "'${child.s}' is defined as a property in class '${c.show(parent_type)}', but is overridden here in '${derived.s}' as an accessor.")
+            }
+            return
+        }
+    }
+}
+
+pub fn Checker.check_field_read(mut c: Checker, access: Node) {
+    // A closing tag repeats the read of its opening tag.
+    if c.closing_tag || c.cls == 0 || c.initializing == 0 || c.sc[c.cur].func != c.init_scope { return }
+    let receiver = c.n[access.a]
+    let via_this = receiver.kind == .This
+    if !via_this {
+        if !c.static_context || receiver.kind != .Identifier { return }
+        let id = c.find_val(receiver.s)
+        if c.syms[id].node != c.syms[c.cls].node {
+            if id != 0 && c.quiet == 0 && c.syms[id].pos > access.c && c.syms[id].func == c.init_scope &&
+                (c.file_end == 0 || c.syms[id].pos < c.file_end) && (c.syms[id].kind is .Class | .Enum | .Namespace | .Let | .Const | .Var) {
+                c.pending_static_reads.push((id, access.c))
+            }
+            return
+        }
+    }
+    let cls = c.node(c.syms[c.cls].node)
+    let current = c.node(c.initializing)
+    for x in cls.xs {
+        let field = c.node(x)
+        if field.kind == .Method && field.s == "constructor" && c.options.define_fields && !has(current.fl, STATIC) {
+            for id in c.n[field.a].xs.clone() {
+                if has(c.n[id].fl, ACC) && c.n[id].s == access.s { c.err(access.c, 2729, "Property '${access.s}' is used before its initialization.") }
+            }
+        }
+        if field.kind != .Property || field.s != access.s || has(field.fl, STATIC) != has(current.fl, STATIC) { continue }
+        if has(field.fl, AMBIENT | OPT | JS_ASSIGNMENT) { continue }
+        // Earlier uninitialized instance properties are assigned by the
+        // constructor, after all field initializers have run.
+        let pending = via_this && current.kind == .Property && field.b == 0 && !has(field.fl, DEFINITE)
+        if field.t >= current.t || pending {
+            if pending && has(field.fl, STATIC) && field.t < current.t && c.static_field_set(cls, field, current.t) { continue }
+            if !c.options.define_fields && cls.a != 0 {
+                let base = c.base_of(cls, has(field.fl, STATIC))
+                if base != ANY && c.prop(base, field.s).is_some() { continue }
+            }
+            c.err(access.c, 2729, "Property '${field.s}' is used before its initialization.")
+            if x == c.initializing && field.a == 0 && c.options.implicit_any && c.n[field.b].kind != .PropertyAccess {
+                c.err(field.t, 7022, "'${field.s}' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+            }
+        }
+    }
+}
+
+priv struct InheritedField {
+    base: u64
+    field: Prop
+}
+
+/// Heritage clauses use names in expression position, even for interfaces.
+priv fn Checker.heritage_name(mut c: Checker, h: u64, implements: bool) -> bool {
+    let n = c.node(h)
+    if c.at(n.t) == "null" {
+        if implements { c.err(n.t, 2500, "A class can only implement an identifier/qualified-name with optional type arguments.") }
+        else { c.err(n.t, 2499, "An interface can only extend an identifier/qualified-name with optional type arguments.") }
+        return false
+    }
+    if n.kind != .TypeName { return true }
+    if one_of(n.s, "string number boolean any unknown never") {
+        if implements { c.err(n.t, 2864, "A class cannot implement a primitive type like '${n.s}'. It can only implement other named object types.") }
+        else { c.err(n.t, 2840, "An interface cannot extend a primitive type like '${n.s}'. It can only extend other named object types.") }
+        return false
+    }
+    if one_of(n.s, "object bigint symbol") && c.find_type(n.s) == 0 { c.missing_name(n.t, n.s, .Type, false); return false }
+    if n.s == "undefined" {
+        c.err(n.t, 2749, "'undefined' refers to a value, but is being used as a type here. Did you mean 'typeof undefined'?")
+        return false
+    }
+    true
+}
+
+/// A base must supply a fixed set of members. A constrained type parameter
+/// is checked against its constraint first and then against the derived type.
+priv fn Checker.valid_interface_base(mut c: Checker, base: u64) -> bool {
+    if base == ANY || base == OBJECT { return true }
+    if c.is_k(base, .TypeParameter) {
+        let bound = c.base_constraint(base)
+        return bound != 0 && !c.is_k(bound, .TypeParameter) && c.valid_interface_base(bound)
+    }
+    if c.is_k(base, .Object) {
+        for part in c.ty[base].xs.clone() { if !c.valid_interface_base(part) { return false } }
+        return true
+    }
+    c.ty[base].kind is .Reference | .Constructor | .EnumObject | .Library | .Array | .Tuple | .Function | .Overloads | .Recursive
+}
+
+/// Merged interfaces have one set of bases. A locally declared member can
+/// reconcile inherited declarations, otherwise their types must be identical.
+pub fn Checker.interface_bases(mut c: Checker, x: u64, me: u64) -> bool {
+    if me == ANY { return true }
+    let symbol = c.ty[me].sym
+    let declarations = c.syms[symbol].decls.clone()
+    let bases: Vec<u64> = []
+    let local: Set<str> = Set.new()
+    let first: u64 = 0
+    for d in declarations {
+        let decl = c.node(d)
+        if decl.kind == .Class {
+            if decl.a != 0 { bases.push(c.base_of(decl, false)) }
+            for m in decl.xs { if !has(c.n[m].fl, STATIC) { local.insert(c.n[m].s.clone()) } }
+            continue
+        }
+        if decl.kind != .Interface { continue }
+        if first == 0 { first = d }
+        let inherited = c.n[decl.b].xs.clone()
+        let early = inherited.len() > 1 || inherited.any({ base => c.syms[c.find_type(c.n[base].s)].kind == .Class })
+        c.begin_index_queries(decl, symbol, early)
+        if first != x {
+            for h in c.n[c.n[x].b].xs.clone() { c.resolve(h) }
+            return true
+        }
+        for h in c.n[decl.b].xs.clone() {
+            let base = if d == x { c.resolve(h) } else { c.with_args(c.syms[symbol].scope, decl.ys, c.ty[me].xs.clone(), h) }
+            let target = c.node(h)
+            if !c.heritage_name(h, false) { continue }
+            if c.circular_interface_argument(decl, target) { continue }
+            if !c.valid_interface_base(base) {
+                c.err(target.t, 2312, "An interface can only extend an object type or intersection of object types with statically known members.")
+                continue
+            }
+            if c.is_k(base, .Reference) {
+                c.record_base(symbol, c.ty[base].sym)
+                c.check_base_defaults(decl, c.ty[base].sym, target.xs)
+            }
+            bases.push(base)
+        }
+        for m in decl.xs { local.insert(c.n[m].s.clone()) }
+    }
+    let n = c.node(x)
+    if bases.len() > 1 {
+        let seen: Map<str,InheritedField> = Map.new()
+        let conflict = false
+        for base in bases {
+            for p in c.members_of(base) {
+                if one_of(p.name, "[] () new ?") || local.contains(p.name) { continue }
+                if seen.lookup(p.name) is .Some(previous) {
+                    let q = previous.field
+                    let mask = OPT | PRIV | PROT | RO
+                    if (p.fl & mask) == (q.fl & mask) && (!has(p.fl, PRIV | PROT) || p.owner == q.owner) && c.identical(p.ty, q.ty) { continue }
+                    let a = c.show(previous.base)
+                    let b = c.show(base)
+                    c.err(n.t, 2320, "Interface '${c.show(me)}' cannot simultaneously extend types '$a' and '$b'.\n  Named property '${c.display_key(p.name)}' of types '$a' and '$b' are not identical.")
+                    conflict = true
+                } else { seen.insert(p.name.clone(), InheritedField { base, field: p.clone() }) }
+            }
+        }
+        if conflict { return false }
+    }
+    for base in bases {
+        if c.is_k(base, .TypeParameter) {
+            let why = c.relation_detail(me, base, "  ")
+            c.err(n.t, 2884, "Interface '${c.show(me)}' cannot extend type parameter '${c.show(base)}'.$why")
+        } else { c.check_base(n, me, base, false) }
+    }
+    true
+}
+
+/// A chain of unannotated field aliases needs a concrete initializer
+/// somewhere along the path. Only the cycle itself gets diagnostics.
+priv fn Checker.field_cycles(mut c: Checker, members: Vec<u64>) {
+    let by_name: Map<str, u64> = Map.new()
+    let edges: Map<u64, str> = Map.new()
+    for x in members {
+        let field = c.node(x)
+        if field.kind != .Property || field.a != 0 || field.b == 0 { continue }
+        let value = c.node(field.b)
+        if !(value.kind is .PropertyAccess | .ElementAccess) || c.n[value.a].kind != .This { continue }
+        let key = if value.kind == .PropertyAccess { value.s.clone() }
+            else if c.n[value.b].kind == .StringLiteral { unquote(c.n[value.b].s) } else { continue }
+        let prefix = if has(field.fl, STATIC) { "static:" } else { "" }
+        let name = if c.n[field.c].kind == .StringLiteral { unquote(c.n[field.c].s) } else { field.s.clone() }
+        by_name.insert("$prefix$name", x)
+        edges.insert(x, "$prefix$key")
+    }
+    let visited: Set<u64> = Set.new()
+    for start in edges.keys() {
+        let path: Vec<u64> = []
+        let x = start
+        while visited.insert(x) {
+            path.push(x)
+            let key = edges.lookup(x) ?? ""
+            x = by_name.lookup(key) ?? 0
+            if x == 0 { break }
+        }
+        if x == 0 { continue }
+        let cycle = false
+        for y in path {
+            if y == x { cycle = true }
+            if !cycle { continue }
+            let field = c.node(y)
+            let name = if c.n[field.c].kind == .StringLiteral { "[${c.at(c.n[field.c].t)}]" } else { field.s.clone() }
+            c.err(field.t, 7022, "'$name' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
+        }
+    }
+}
+
+/// Only heritage edges participate in base cycles. Type arguments, including
+/// a default that mentions the derived type, do not introduce edges.
+priv fn Checker.record_base(mut c: Checker, derived: u64, base: u64) {
+    if derived == 0 || base == 0 || c.quiet != 0 { return }
+    let parents = c.inheritance.lookup(derived) ?? []
+    parents.push(base)
+    c.inheritance.insert(derived, move parents)
+}
+
+/// A forward reference can produce an error type before the class or
+/// its enclosing namespace has been checked. Recover just the heritage
+/// edge after binding, without evaluating the base expression again.
+priv fn Checker.link_pending_bases(mut c: Checker) {
+    let scope = c.cur
+    defer { c.cur = scope }
+    for (derived, expression) in std.mem.take(mut c.pending_bases) {
+        c.cur = c.syms[derived].scope
+        let root = expression
+        let path: Vec<u64> = []
+        while c.n[root].kind == .PropertyAccess {
+            path.push(root)
+            root = c.n[root].a
+        }
+        if c.n[root].kind != .Identifier { continue }
+        let base = c.find_val(c.n[root].s)
+        while !path.is_empty() {
+            let .Some(shared) = c.namespace_scopes.lookup(base) else { base = 0; break }
+            let key = path.pop() ?? 0
+            base = c.sc[shared].vals.lookup(c.n[key].s) ?? 0
+        }
+        if base == 0 || c.syms[base].kind != .Class { continue }
+        let constructor = c.syms[base].ty
+        if c.is_k(constructor, .Constructor) { c.record_base(derived, c.ty[constructor].sym) }
+        let token = c.n[expression].c
+        let pos = c.syms[base].pos
+        if expression != root && token < pos && !c.crosses_file(token, pos) &&
+            !has(c.n[c.syms[base].node].fl | c.n[c.syms[derived].node].fl, AMBIENT) &&
+            c.syms[base].func == c.syms[derived].func {
+            c.err(token, 2449, "Class '${c.syms[base].name}' used before its declaration.")
+        }
+    }
+}
+
+/// Find strongly connected components after all namespace and import links
+/// have been visited. Both passes use work lists so deep bases need no stack.
+pub fn Checker.report_inheritance_cycles(mut c: Checker) {
+    c.link_pending_bases()
+    let graph = std.mem.replace(mut c.inheritance, Map.new())
+    let reverse: Map<u64,Vec<u64>> = Map.new()
+    let order: Vec<u64> = []
+    let visited: Set<u64> = Set.new()
+    for root in graph.keys_view() {
+        let stack: Vec<u64> = [root]
+        while !stack.is_empty() {
+            let id = stack.pop() ?? 0
+            if id == 0 { order.push(stack.pop() ?? 0); continue }
+            if !visited.insert(id) { continue }
+            stack.push(id)
+            stack.push(0)
+            for parent in graph.lookup(id) ?? [] {
+                let children = reverse.lookup(parent) ?? []
+                children.push(id)
+                reverse.insert(parent, move children)
+                stack.push(parent)
+            }
+        }
+    }
+    while !order.is_empty() {
+        let root = order.pop() ?? 0
+        if !visited.contains(root) { continue }
+        let stack: Vec<u64> = [root]
+        let component: Vec<u64> = []
+        while !stack.is_empty() {
+            let id = stack.pop() ?? 0
+            if !visited.contains(id) { continue }
+            visited.remove(id)
+            component.push(id)
+            for child in reverse.lookup(id) ?? [] { stack.push(child) }
+        }
+        if component.len() == 1 && !(graph.lookup(root) ?? []).contains(root) { continue }
+        for id in component {
+            let symbol = c.syms[id].clone()
+            if symbol.kind == .Class {
+                c.err(symbol.pos, 2506, "'${symbol.name}' is referenced directly or indirectly in its own base expression.")
+            } else {
+                let args: Vec<str> = []
+                for p in c.n[symbol.node].ys { args.push(c.n[p].s.clone()) }
+                let name = if args.is_empty() { symbol.name.clone() } else { "${symbol.name}<${std.text.join(args, ", ")}>" }
+                c.err(symbol.pos, 2310, "Type '$name' recursively references itself as a base type.")
+            }
+        }
+    }
+}
+
+/// Collect writes once from the constructor syntax. A computed access
+/// uses the same symbol or constant key as the field declaration.
+priv fn Checker.constructor_writes(c: Checker, body: u64) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let todo: Vec<u64> = [body]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        let n = c.n[x]
+        if n.kind is .Function | .FunctionDeclaration | .Class { continue }
+        if n.kind == .Assignment && n.s == "=" {
+            let targets: Vec<u64> = [n.a]
+            while !targets.is_empty() {
+                let lhs = c.n[targets.pop() ?? 0]
+                match lhs.kind {
+                    .ArrayLiteral | .ObjectLiteral => for element in lhs.xs { targets.push(element) },
+                    .Parenthesized | .Assignment | .Spread | .PropertyAssignment => targets.push(lhs.a),
+                    .ElementAccess | .PropertyAccess => if c.n[lhs.a].kind == .This {
+                        let key = if lhs.kind == .PropertyAccess { lhs.s.clone() } else {
+                            c.bound_name(Node { kind: .Property, t: lhs.t, s: c.computed_name(lhs.b), c: lhs.b })
+                        }
+                        if key != "[]" { names.insert(key) }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for child in c.children(x) { if child != 0 { todo.push(child) } }
+    }
+    names
+}
+
+/// Downlevel instance initializers run in the constructor's lexical scope.
+/// Collect parameter patterns and declarations directly in its body.
+priv fn Checker.collect_constructor_locals(mut c: Checker, ctor: u64) {
+    let bindings: Vec<u64> = []
+    for p in c.n[ctor].xs { bindings.push(c.n[p].c) }
+    for statement in c.n[c.n[ctor].b].xs {
+        let item = c.n[statement]
+        if item.kind == .VariableStatement {
+            for variable in item.xs { bindings.push(variable) }
+        } else if item.kind is .Function | .Class | .Enum {
+            c.constructor_locals.insert(item.s.clone())
+        }
+    }
+    for id in c.bound_names(bindings) { c.constructor_locals.insert(c.n[id].s.clone()) }
+}
+
+priv fn Checker.static_field_set(c: Checker, cls: Node, field: Node, before: u64) -> bool {
+    for member in cls.xs {
+        let block = c.n[member]
+        if block.t >= before { break }
+        if block.kind != .StaticBlock || block.t < field.t { continue }
+        for statement in c.n[block.a].xs {
+            if c.n[statement].kind != .ExpressionStatement { continue }
+            let assignment = c.n[c.n[statement].a]
+            if assignment.kind != .Assignment || assignment.s != "=" { continue }
+            let target = c.n[assignment.a]
+            if target.kind != .PropertyAccess || target.s != field.s { continue }
+            let receiver = c.n[target.a]
+            if receiver.kind == .This || receiver.kind == .Identifier && receiver.s == cls.s { return true }
+        }
+    }
+    false
+}
+
+/// Constructors may change their parameter lists on derivation. Compare
+/// the statics as properties, without the construct signature or prototype.
+pub fn Checker.check_static_base(mut c: Checker, cls: Node, sym: u64, instance: u64) {
+    let base = c.base_of(cls, true)
+    if !c.is_k(base, .Constructor) || c.ty[base].sym == sym { return }
+    let members = c.members_of(base)
+    members.retain({ p => p.index_key == 0 && !one_of(p.name, "new prototype () ?") && !p.name.starts_with("#") })
+    if members.is_empty() { return }
+    let ctor = if c.is_k(c.syms[sym].ty, .Constructor) { c.syms[sym].ty }
+        else { c.mk(Ty { kind: .Constructor, sym, name: c.syms[sym].name.clone() }) }
+    let child = c.mk(Ty { kind: .Object, name: c.show(ctor), ps: c.members_of(ctor) })
+    let parent = c.mk(Ty { kind: .Object, name: c.show(base), ps: move members })
+    let detail = c.relation_detail(child, parent, "  ")
+    if !detail.is_empty() {
+        // TypeScript checks the static side only after the derived
+        // instance has satisfied the base instance contract.
+        if instance != 0 && !c.ok(instance, c.base_of(cls, false)) { return }
+        c.err(cls.t, 2417, "Class static side '${c.show(child)}' incorrectly extends base class static side '${c.show(base)}'.$detail")
+    }
+}
+
+/// A value with the same spelling as an interface wins in an extends
+/// expression. Only suggest implements when no value is in scope.
+priv fn Checker.heritage_expression(mut c: Checker, x: u64) -> u64 {
+    let n = c.node(x)
+    let root = x
+    let path: Vec<str> = []
+    while c.n[root].kind == .PropertyAccess {
+        path.push(c.n[root].s.clone())
+        root = c.n[root].a
+    }
+    if c.n[root].kind == .Identifier {
+        let name = c.n[root].s.clone()
+        let value = c.find_val(name)
+        let symbol = c.find_type(name)
+        while !path.is_empty() {
+            let .Some(scope) = c.namespace_scopes.lookup(value) else { symbol = 0; break }
+            let key = path.pop() ?? ""
+            name = "$name.$key"
+            value = c.sc[scope].vals.lookup(key) ?? 0
+            symbol = c.sc[scope].types.lookup(key) ?? 0
+        }
+        if value == 0 && symbol != 0 && !c.global_value(name) {
+            if c.syms[symbol].kind == .Interface {
+                c.err(n.t, 2689, "Cannot extend an interface '$name'. Did you mean 'implements'?")
+                return ANY
+            }
+            if c.syms[symbol].kind == .TypeParameter {
+                c.err(n.t, 2304, "Cannot find name '$name'.")
+                return ANY
+            }
+        }
+    }
+    let base = c.ex(x, 0)
+    if base != ANY && base != NULL && !c.js && (c.primitive_operand(base) || c.is_k(base, .Function) ||
+        c.is_k(base, .Object) && c.ty[base].xs.is_empty() && c.index_member(base, "new") is .None) {
+        c.err(n.t, 2507, "Type '${c.show(base)}' is not a constructor function type.")
+    }
+    base
+}
+
+/// Qualify same-named enums in a method comparison without changing
+/// the signature used by inference or by subsequent assignments.
+priv fn Checker.member_display(mut c: Checker, member: u64, other: u64) -> str {
+    if !c.is_k(member, .Function) || !c.is_k(other, .Function) { return c.show(member) }
+    let method = c.t(member)
+    let changed = false
+    for i in 0..std.num.min(method.ps.len(), c.ty[other].ps.len()) {
+        let a = method.ps[i].ty
+        let b = c.ty[other].ps[i].ty
+        if a == b || !c.is_k(a, .Enum) || !c.is_k(b, .Enum) || c.ty[a].name != c.ty[b].name { continue }
+        let ty = c.t(a)
+        ty.name = c.qualified_symbol(ty.sym)
+        method.ps[i].ty = c.mk(move ty)
+        changed = true
+    }
+    c.show(if changed { c.mk(move method) } else { member })
+}
+
+/// Passing the derived type itself is legal. Evaluating a default argument
+/// that needs its members would require the base to be complete already.
+priv fn Checker.check_base_defaults(mut c: Checker, derived: Node, base: u64, supplied: Vec<u64>) {
+    if base == 0 || supplied.is_empty() || derived.s.is_empty() { return }
+    let params = c.n[c.syms[base].node].ys.clone()
+    if supplied.len() >= params.len() { return }
+    for i in supplied.len()..params.len() {
+        let value = c.n[params[i]].b
+        if !(c.n[value].kind is .KeyOf | .IndexedAccessType) { continue }
+        let owner = c.n[value].a
+        if c.n[owner].kind != .TypeName { continue }
+        for j in 0..supplied.len() {
+            if c.n[params[j]].s != c.n[owner].s || c.n[supplied[j]].kind != .TypeName || c.n[supplied[j]].s != derived.s { continue }
+            c.base_type_cycle(derived)
+            return
+        }
+    }
+}
+
+priv fn Checker.base_type_cycle(mut c: Checker, derived: Node) {
+    let name = derived.s.clone()
+    if !derived.ys.is_empty() {
+        let args: Vec<str> = []
+        for p in derived.ys { args.push(c.n[p].s.clone()) }
+        name = "$name<${std.text.join(args, ", ")}>"
+    }
+    c.err(derived.t, 2310, "Type '$name' recursively references itself as a base type.")
+}
+
+priv fn Checker.projects_members(c: Checker, x: u64, name: str) -> bool {
+    if !(c.n[x].kind is .KeyOf | .IndexedAccessType) { return false }
+    let owner = c.n[x].a
+    c.n[owner].kind == .TypeName && c.n[owner].s == name
+}
+
+/// A base must know its own keys before inherited members can be merged.
+/// Only inspect the outer shape. A property whose value later reads the
+/// derived type is a valid recursive declaration.
+priv fn Checker.circular_interface_argument(mut c: Checker, derived: Node, base: Node) -> bool {
+    if base.kind != .TypeName || base.xs.is_empty() { return false }
+    let id = c.find_type(base.s)
+    for i in 0..base.xs.len() {
+        let arg = c.node(base.xs[i])
+        if c.projects_members(base.xs[i], derived.s) { c.base_type_cycle(derived); return true }
+        if arg.kind != .TypeName { continue }
+        if arg.s != derived.s {
+            let alias = c.find_type(arg.s)
+            if alias == 0 || c.syms[alias].kind != .TypeAlias { continue }
+            let decl = c.node(c.syms[alias].node)
+            if decl.ys.is_empty() && c.projects_members(decl.a, derived.s) {
+                c.err(decl.t, 2456, "Type alias '${decl.s}' circularly references itself.")
+                c.base_type_cycle(derived)
+                return true
+            }
+            for j in 0..arg.xs.len() {
+                if j < decl.ys.len() && c.n[arg.xs[j]].s == derived.s && c.projects_members(decl.a, c.n[decl.ys[j]].s) {
+                    c.base_type_cycle(derived)
+                    return true
+                }
+            }
+            continue
+        }
+        if id == 0 && one_of(base.s, "Partial Required Readonly") { c.base_type_cycle(derived); return true }
+        if id == 0 || c.syms[id].kind != .TypeAlias { continue }
+        let decl = c.node(c.syms[id].node)
+        if i >= decl.ys.len() { continue }
+        let shapes: Vec<u64> = if c.n[decl.a].kind == .IntersectionType { c.n[decl.a].xs.clone() } else { [decl.a] }
+        for shape in shapes {
+            if c.n[shape].kind != .MappedType || !c.projects_members(c.n[shape].a, c.n[decl.ys[i]].s) { continue }
+            c.err(c.n[c.n[shape].a].t, 2313, "Type parameter '${c.n[shape].s}' has a circular constraint.")
+            c.base_type_cycle(derived)
+            return true
+        }
+    }
+    false
+}
+
+/// Keep source spelling in override errors, including quotes and decimals.
+priv fn Checker.written_member(c: Checker, member: Node) -> str {
+    if one_of(c.kind(member.t), "string number") { return c.at(member.t) }
+    c.member_label(member)
+}

@@ -1,0 +1,595 @@
+/// How one file of a program names another one in an import. Ported from
+/// `internal/modulespecifiers/specifiers.go`, with the preferences that declaration files use.
+///
+/// A `Layout` holds everything that the search needs to know about the disk, so that it can run
+/// without the file system. All of its paths are absolute.
+namespace tsbl.modules
+
+// How a specifier may end, for a file `a/index.ts`: `a`, `a/index`, `a/index.js` or `a/index.ts`.
+const MINIMAL: u64 = 0
+const INDEX: u64 = 1
+const JS_ENDING: u64 = 2
+const TS_ENDING: u64 = 3
+
+/// An import of a file. `mode` is `import`, `require`, or empty if the format isn't known.
+pub struct Use { pub text: str, pub target: Option<u64>, pub mode: str = "" }
+
+/// A path that leads to a module. `output` marks the declarations of a referenced project.
+priv struct Way { path: str, output: bool = false }
+
+pub struct Layout {
+    pub cwd: str = "/"
+    pub node: bool = false
+    pub node16: bool = false
+    pub exports: bool = true
+    pub imports: bool = true
+    pub ts_extensions: bool = false
+    pub preserve_jsx: bool = false
+    pub conditions: Vec<str> = []
+    pub root_dirs: Vec<str> = []
+    pub aliases: Map<str, Vec<str>>
+    pub paths_dir: str = "/"
+    pub project: str = "/"
+    /// What stands for the root of the file system.
+    pub root: str = "/"
+    /// The directories for outputs, and the one whose structure they repeat.
+    pub out_dir: str = ""
+    pub declaration_dir: str = ""
+    pub source_dir: str = ""
+    /// The links to a directory, by its real path.
+    pub links: Map<str, Vec<str>>
+    /// The text of each package.json, by directory.
+    pub packages: Map<str, str>
+    /// Directories next to a file that `import` would prefer to their `index`.
+    pub shadowed: Set<str>
+    /// By file: its path, its format, what it imports, and the paths of equal copies of it.
+    pub paths: Vec<str> = []
+    pub formats: Vec<str> = []
+    pub uses: Vec<Vec<Use>> = []
+    pub copies: Map<u64, Vec<str>>
+    /// Files that are the output of a referenced project, with the source of each.
+    pub sources: Map<u64, str>
+    /// Rewrites the imports in the output. It is empty without `rewriteRelativeImportExtensions`.
+    pub mappers: tsbl.mappers.Registry = tsbl.mappers.Registry {}
+}
+
+pub fn new_layout() -> Layout {
+    Layout { aliases: Map.new(), links: Map.new(), packages: Map.new(), shadowed: Set.new(), copies: Map.new(), sources: Map.new() }
+}
+
+priv fn rooted(cwd: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }) }
+
+fn below(dir: str, path: str) -> bool { dir == "/" || path == dir || path.starts_with("$dir/") }
+
+/// The path from a directory to something below it.
+priv fn inside(dir: str, path: str) -> str {
+    if dir == "/" { path[1..path.len()].clone() } else if path == dir { "" } else { path[dir.len()+1..path.len()].clone() }
+}
+
+/// Finds which directories a link and the file behind it have in common, from the end. The rest of
+/// both paths is the link and the directory it leads to. Both are empty if only the file is linked.
+priv fn linked_directories(link: str, real: str) -> (str, str) {
+    let a = real.clone()
+    let b = link.clone()
+    let found = false
+    loop {
+        let up_a = std.path.parent(a) ?? "/"
+        let up_b = std.path.parent(b) ?? "/"
+        let stop = base_name(up_a) == "node_modules" || base_name(up_a).starts_with("@") || base_name(up_b) == "node_modules" || base_name(up_b).starts_with("@")
+        if a == "/" || b == "/" || up_a == a || up_b == b || stop || base_name(a) != base_name(b) { break }
+        a = up_a.clone()
+        b = up_b.clone()
+        found = true
+    }
+    if found { (a, b) } else { ("", "") }
+}
+
+fn Layout.add_link(mut l: Layout, link: str, real: str) {
+    let (dir, from) = linked_directories(link, real)
+    if dir.is_empty() || ignored(from) { return }
+    let list = l.links.lookup(dir) ?? []
+    if !list.contains(from) { list.push(from); l.links.insert(dir, list) }
+}
+
+/// Package managers and editors keep files there that nobody should name.
+priv fn ignored(path: str) -> bool { path.contains("/node_modules/.") || path.contains("/.git") || path.contains(".#") }
+
+priv fn separators(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '/' { n += 1 } }
+    n
+}
+
+/// Every path that leads to file `to`, the ones closest to file `from` first.
+priv fn Layout.ways(l: Layout, from: u64, to: u64) -> Vec<Way> {
+    let source = l.sources.lookup(to)
+    let main = source ?? l.paths[to].clone()
+    let targets: Vec<Way> = []
+    if source.is_some() { targets.push(Way { path: l.paths[to].clone(), output: true }) }
+    targets.push(Way { path: main.clone() })
+    for copy in l.copies.lookup(to) ?? [] { targets.push(Way { path: copy.clone() }) }
+    let filter = !targets.all({ w => ignored(w.path) })
+    let importer = l.sources.lookup(from) ?? l.paths[from].clone()
+    let left: Vec<Way> = []
+    let dir = std.path.parent(main) ?? "/"
+    loop {
+        if l.links.lookup(dir) is .Some(links) {
+            // A package doesn't import itself through a link.
+            if below(dir, importer) { break }
+            for w in targets {
+                if !below(dir, w.path) { continue }
+                for link in links { left.push(Way { path: child(link, inside(dir, w.path)), output: w.output }) }
+                filter = true
+            }
+        }
+        if dir == "/" { break }
+        dir = std.path.parent(dir) ?? "/"
+    }
+    for w in targets { if !(filter && ignored(w.path)) { left.push(w.clone()) } }
+    left.sort_by { a, b =>
+        if a.output != b.output { if a.output { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if separators(a.path) != separators(b.path) { std.Ord.cmp(separators(a.path), separators(b.path)) }
+        else { std.Ord.cmp(a.path, b.path) }
+    }
+    let out: Vec<Way> = []
+    let near = std.path.parent(importer) ?? "/"
+    loop {
+        let rest: Vec<Way> = []
+        for w in left { if below(near, w.path) { if !out.any({ o => o.path == w.path }) { out.push(w.clone()) } } else { rest.push(w.clone()) } }
+        left = move rest
+        if near == "/" { break }
+        near = std.path.parent(near) ?? "/"
+    }
+    out
+}
+
+/// The specifier by which file `from` can import file `to`. `mode` asks for one that `import` or
+/// `require` finds. If empty, the format of `from` decides. A result with `/node_modules/` in it
+/// means that no portable specifier exists.
+pub fn Layout.specifier(l: Layout, from: u64, to: u64, mode: str) -> str {
+    let wanted = if mode.is_empty() { l.formats[from].clone() } else { mode.clone() }
+    for use in l.uses[from] {
+        if use.target != .Some(to) || use.mode != wanted && !use.mode.is_empty() && !wanted.is_empty() { continue }
+        return use.text.clone()
+    }
+    let ways = l.ways(from, to)
+    let packaged = ways.any({ w => in_node_modules(w.path) })
+    let mapped = ""
+    let output = ""
+    let package = ""
+    let near = ""
+    for w in ways {
+        let own = in_node_modules(w.path)
+        let name = if own { l.package_specifier(from, w, wanted) } else { "" }
+        if !name.is_empty() {
+            if w.output { return if package.is_empty() { name } else { package } }
+            if package.is_empty() { package = name.clone() }
+        }
+        let local = l.local_specifier(from, w.path, wanted, w.output || !name.is_empty())
+        if local.is_empty() { continue }
+        if w.output { if output.is_empty() { output = local } }
+        else if !relative_name(local) && !local.starts_with("/") && !local.contains("/node_modules/") { if mapped.is_empty() { mapped = local } }
+        // Without a name for a package, only the path through node_modules shows that it isn't portable.
+        else if (relative_name(local) || local.starts_with("/") || local.contains("/node_modules/")) && (!packaged || own) { if near.is_empty() { near = local } }
+    }
+    for found in [mapped, output, package] { if !found.is_empty() { return found.clone() } }
+    near
+}
+
+/// The import `name` of file `from`, as the output has it.
+pub fn Layout.published(l: Layout, from: u64, name: str) -> str { l.mappers.rewrite_from(l.paths[from], name) ?? name.clone() }
+
+priv fn Layout.uses_extensions(l: Layout, from: u64) -> bool {
+    for use in l.uses[from] {
+        if !relative_name(use.text) || no_short_form(use.text) { continue }
+        let ext = known_extension(use.text)
+        return !ext.is_empty() && ext != ".json"
+    }
+    false
+}
+
+/// `.mts`, `.cts` and their kin can't be left out of a specifier.
+priv fn no_short_form(path: str) -> bool {
+    for ext in [".mts", ".cts", ".mjs", ".cjs"] { if path.ends_with(ext) { return true } }
+    false
+}
+
+/// The ending that the relative imports of a file suggest, where `.ts` is allowed.
+priv fn Layout.usual_ending(l: Layout, from: u64, mode: str) -> u64 {
+    let js = false
+    for use in l.uses[from] {
+        if !relative_name(use.text) || l.node && mode == "require" || no_short_form(use.text) { continue }
+        let ext = known_extension(use.text)
+        if ext.contains("ts") { return TS_ENDING }
+        if ext.contains("js") && ext != ".json" { js = true }
+    }
+    if js { JS_ENDING } else { MINIMAL }
+}
+
+/// The endings to try, the preferred one first. `wanted` is the mode of the import, and `syntax` is
+/// empty where it is not known how the specifier will be used.
+priv fn Layout.endings(l: Layout, from: u64, wanted: str, syntax: str) -> Vec<u64> {
+    let mode = if syntax.is_empty() { l.formats[from].clone() } else { syntax.clone() }
+    let ts = l.ts_extensions || declaration(l.paths[from])
+    if mode == "import" && l.node { return if ts { [TS_ENDING, JS_ENDING] } else { [JS_ENDING] } }
+    let best = if wanted == "import" {
+        if l.ts_extensions && l.usual_ending(from, mode) != JS_ENDING { TS_ENDING } else { JS_ENDING }
+    } else if l.ts_extensions { l.usual_ending(from, mode) }
+    else if l.uses_extensions(from) { JS_ENDING } else { MINIMAL }
+    if best == JS_ENDING { return if ts { [JS_ENDING, TS_ENDING, MINIMAL, INDEX] } else { [JS_ENDING, MINIMAL, INDEX] } }
+    if best == TS_ENDING { return [TS_ENDING, MINIMAL, JS_ENDING, INDEX] }
+    if ts { [MINIMAL, INDEX, TS_ENDING, JS_ENDING] } else { [MINIMAL, INDEX, JS_ENDING] }
+}
+
+/// The extension of the JavaScript that a file stands for.
+priv fn Layout.script_extension(l: Layout, path: str) -> str {
+    let ext = known_extension(path)
+    if ext == ".tsx" { return if l.preserve_jsx { ".jsx" } else { ".js" } }
+    if ext == ".ts" || ext == ".d.ts" { return ".js" }
+    if ext == ".mts" || ext == ".d.mts" { return ".mjs" }
+    if ext == ".cts" || ext == ".d.cts" { return ".cjs" }
+    ext
+}
+
+/// Gives the specifier `path` of `file` one of the endings.
+priv fn Layout.ending(l: Layout, path: str, file: str, endings: Vec<u64>) -> str {
+    let ext = known_extension(path)
+    if ext == "" || ext == ".json" || ext == ".mjs" || ext == ".cjs" { return path.clone() }
+    let stem = path[0..path.len()-ext.len()].clone()
+    let js = endings.find_index({ e => e == JS_ENDING }) ?? 99
+    let ts = endings.find_index({ e => e == TS_ENDING }) ?? 99
+    if (ext == ".mts" || ext == ".cts") && ts < js { return path.clone() }
+    if ext.len() > 3 && ext.contains("ts") && ext != ".d.ts" && ext != ".tsx" { return "$stem${l.script_extension(path)}" }
+    if ext == ".ts" && base_name(path).contains(".d.") {
+        // `a.d.json.ts` describes `a.json`.
+        let name = base_name(stem)
+        let parts = name.split(".")
+        let at = name.find(".d.") ?? 0
+        return "${stem[0..stem.len()-name.len()]}${name[0..at]}.${parts[parts.len()-1]}"
+    }
+    let first = endings[0]
+    if first == JS_ENDING { return "$stem${l.script_extension(path)}" }
+    if first == INDEX { return stem }
+    if first == TS_ENDING {
+        // A declaration file can only be imported by its own extension as a type.
+        if !declaration(path) { return path.clone() }
+        let short = endings.find_index({ e => e == MINIMAL || e == INDEX }) ?? 99
+        return if short < js { stem } else { "$stem${l.script_extension(path)}" }
+    }
+    if !stem.ends_with("/index") || l.shadowed.contains(std.path.parent(file) ?? "/") { return stem }
+    stem[0..stem.len()-6].clone()
+}
+
+/// The path from a directory, as a specifier.
+priv fn relative_specifier(dir: str, path: str) -> str {
+    let near = std.path.relative(dir, path)
+    if relative_name(near) { near } else { "./$near" }
+}
+
+/// The closest directory from `dir` upward that has a package.json, or an empty path.
+priv fn Layout.package_above(l: Layout, from: str) -> str {
+    let dir = from.clone()
+    loop {
+        if l.packages.contains(dir) { return dir }
+        if dir == "/" { return "" }
+        dir = std.path.parent(dir) ?? "/"
+    }
+}
+
+/// A relative specifier, or one that `imports` or `paths` offers when it leads out of the project
+/// or the package.
+priv fn Layout.local_specifier(l: Layout, from: u64, path: str, mode: str, mapped_only: bool) -> str {
+    if mapped_only && l.aliases.is_empty() { return "" }
+    let importer = l.sources.lookup(from) ?? l.paths[from].clone()
+    let dir = std.path.parent(importer) ?? "/"
+    let endings = l.endings(from, mode, mode)
+    let near = ""
+    for target_root in l.root_dirs {
+        if !below(target_root, path) { continue }
+        for source_root in l.root_dirs {
+            if !below(source_root, dir) { continue }
+            let one = relative_specifier("/${inside(source_root, dir)}", "/${inside(target_root, path)}")
+            if near.is_empty() || separators(one) < separators(near) { near = one }
+        }
+    }
+    if near.is_empty() { near = relative_specifier(dir, path) }
+    near = l.ending(near, path, endings)
+    if l.aliases.is_empty() && !l.imports { return near }
+    let other = if mapped_only { "" } else { l.imports_specifier(dir, path, mode, endings) }
+    if other.is_empty() && !l.aliases.is_empty() { other = l.mapped(std.path.relative(l.paths_dir, path), path, l.aliases, endings, l.paths_dir) }
+    if mapped_only { return other }
+    if other.is_empty() || relative_name(other) { return near }
+    if below(l.project, dir) != below(l.project, path) { return other }
+    if l.package_above(std.path.parent(path) ?? "/") != l.package_above(dir) { other } else { near }
+}
+
+/// Finds a key of `paths` or `typesVersions` that leads to `file`. `path` is relative to `base`.
+priv fn Layout.mapped(l: Layout, path: str, file: str, table: Map<str, Vec<str>>, endings: Vec<u64>, base: str) -> str {
+    for key in table.keys_view() {
+        for written in table.lookup(key) ?? [] {
+            let pattern = std.path.relative(base, rooted(base, written))
+            let parts = pattern.split("*")
+            let candidates: Vec<str> = []
+            for e in endings { candidates.push(l.ending(path, file, [e])) }
+            if !known_extension(pattern).is_empty() { candidates.push(path.clone()) }
+            for one in candidates {
+                if parts.len() == 1 { if one == pattern { return key.clone() }; continue }
+                let tail = std.text.join(parts.slice(1, parts.len()), "*")
+                if one.len() < parts[0].len() + tail.len() || !one.starts_with(parts[0]) || !one.ends_with(tail) { continue }
+                let star = one[parts[0].len()..one.len()-tail.len()].clone()
+                if !relative_name(star) { return fill(key, star) }
+            }
+        }
+    }
+    ""
+}
+
+/// Puts `text` in the place of the first star of a pattern.
+priv fn fill(pattern: str, text: str) -> str {
+    let at = pattern.find("*") ?? pattern.len()
+    if at == pattern.len() { return pattern.clone() }
+    "${pattern[0..at]}$text${pattern[at+1..pattern.len()]}"
+}
+
+priv fn Layout.imports_specifier(l: Layout, dir: str, path: str, mode: str, endings: Vec<u64>) -> str {
+    if !l.imports { return "" }
+    let scope = l.package_above(dir)
+    if scope.is_empty() { return "" }
+    let .Some(table) = std.json.Cursor.new(l.packages.lookup(scope) ?? "").get_field("imports") ?? .None else { return "" }
+    if !((table.kind() ?? std.json.Kind.Null) is .Object) { return "" }
+    let ts = (endings.find_index({ e => e == TS_ENDING }) ?? 99) < (endings.find_index({ e => e == JS_ENDING }) ?? 99)
+    while (table.next_field() ?? .None) is .Some(field) {
+        let key = std.text.from_utf8_lossy(field.key_raw)
+        if key == "#" || key == "#/" || !key.starts_with("#") || l.node16 && key.starts_with("#/") { continue }
+        let found = l.from_target(path, Entry { scope: scope.clone(), key: key.clone(), name: key.clone() }, field.value, mode, true, ts)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+/// The JavaScript and the declarations that the project makes from a source, or empty paths.
+priv fn Layout.outputs(l: Layout, path: str) -> (str, str) {
+    if declaration(path) || l.source_dir.is_empty() || !below(l.source_dir, path) { return ("", "") }
+    let place = inside(l.source_dir, path)
+    let js = child(if l.out_dir.is_empty() { l.source_dir } else { l.out_dir }, place)
+    let types = child(if !l.declaration_dir.is_empty() { l.declaration_dir } else if !l.out_dir.is_empty() { l.out_dir } else { l.source_dir }, place)
+    let ext = known_extension(js)
+    ("${js[0..js.len()-ext.len()]}${l.script_extension(js)}", declaration_path(types))
+}
+
+/// Whether a path that file `from` has in a `reference` comment leads to a file of the program.
+pub fn Layout.has_reference(l: Layout, from: u64, written: str) -> bool {
+    let to = if written.starts_with("/") { child(l.root, written[1..written.len()].clone()) } else { child(std.path.parent(l.paths[from]) ?? "/", written) }
+    l.paths.any({ p => p == to || p.starts_with(to) && extension(to).is_empty() })
+}
+
+/// How the declarations of file `from` refer to a path that the file has in a `reference` comment.
+/// Declarations can end up in another directory, and sources turn into declarations themselves.
+pub fn Layout.reference(l: Layout, from: u64, written: str) -> str {
+    let importer = l.paths[from]
+    let to = if written.starts_with("/") { child(l.root, written[1..written.len()].clone()) } else { child(std.path.parent(importer) ?? "/", written) }
+    let (_, here) = l.outputs(importer)
+    let (_, there) = l.outputs(to)
+    if there.is_empty() && !declaration(to) && !extension(to).is_empty() { there = declaration_path(to) }
+    std.path.relative(std.path.parent(if here.is_empty() { importer.clone() } else { here }) ?? "/", if there.is_empty() { to } else { there })
+}
+
+/// An entry of `exports` or `imports` in the package at `scope`. `name` is what importers write for
+/// it, with the star or the directory that `key` has.
+priv struct Entry { scope: str, key: str, name: str }
+
+/// Whether `target`, a value of `entry`, leads to `file`. Returns the entry's name with its star or
+/// its directory filled in.
+priv fn Layout.from_target(l: Layout, file: str, entry: Entry, target: std.json.Cursor, mode: str, imports: bool, ts: bool) -> str {
+    match target.kind() ?? std.json.Kind.Null {
+        .Array => {
+            let items = target
+            while (items.next_elem() ?? .None) is .Some(item) {
+                let found = l.from_target(file, entry, item, mode, imports, ts)
+                if !found.is_empty() { return found }
+            }
+            return ""
+        }
+        .Object => {
+            let fields = target
+            while (fields.next_field() ?? .None) is .Some(field) {
+                if !l.condition(std.text.from_utf8_lossy(field.key_raw), mode) { continue }
+                let found = l.from_target(file, entry, field.value, mode, imports, ts)
+                if !found.is_empty() { return found }
+            }
+            return ""
+        }
+        .Str => {}
+        _ => { return "" }
+    }
+    let written = target.as_str() ?? ""
+    let ext = known_extension(file)
+    let typescript = ext.contains("ts")
+    let script = if typescript { "${file[0..file.len()-ext.len()]}${l.script_extension(file)}" } else { "" }
+    let (js, types) = if imports { l.outputs(file) } else { ("", "") }
+    let as_ts = ts && typescript && !declaration(file)
+    let forms: Vec<str> = if as_ts { [file.clone(), script.clone(), js.clone()] } else { [script.clone(), file.clone(), js.clone()] }
+    let place = child(entry.scope, written)
+    if entry.key.ends_with("/") {
+        for form in forms { if !form.is_empty() && below(place, form) { return child(child(entry.name, if form == js { "" } else { written }), inside(place, form)) } }
+        if !types.is_empty() && below(place, types) { return as_script(child(entry.name, inside(place, types))) }
+        return ""
+    }
+    if !entry.key.contains("*") {
+        if written.ends_with("/") { return "" }
+        for form in [script.clone(), file.clone(), js.clone(), types.clone()] { if !form.is_empty() && form == place { return entry.name.clone() } }
+        return ""
+    }
+    let at = place.find("*") ?? place.len()
+    let head = place[0..at].clone()
+    let tail = if at < place.len() { place[at+1..place.len()].clone() } else { "" }
+    forms.push(types.clone())
+    for form in forms {
+        if form.is_empty() || form.len() < head.len() + tail.len() || !form.starts_with(head) || !form.ends_with(tail) { continue }
+        let made = fill(entry.name, form[head.len()..form.len()-tail.len()].clone())
+        return if form == types { as_script(made) } else { made }
+    }
+    ""
+}
+
+/// Names the JavaScript next to a declaration file.
+priv fn as_script(path: str) -> str {
+    for pair in [(".d.ts", ".js"), (".d.mts", ".mjs"), (".d.cts", ".cjs")] {
+        let (from, to) = pair
+        if path.ends_with(from) { return "${path[0..path.len()-from.len()]}$to" }
+    }
+    path.clone()
+}
+
+priv fn Layout.condition(l: Layout, key: str, mode: str) -> bool {
+    let own = if mode == "import" || mode.is_empty() && !l.node { "import" } else { "require" }
+    if key == "default" || key == "types" || key == own || key == "node" && l.node || l.conditions.contains(key) { return true }
+    key.starts_with("types@") && in_range(key[6..key.len()])
+}
+
+/// The name of the package whose declarations `@types/name` holds.
+priv fn typed_name(name: str) -> str {
+    if !name.starts_with("@types/") { return name.clone() }
+    let plain = name[7..name.len()].clone()
+    let at = plain.find("__") ?? plain.len()
+    if at == plain.len() { plain } else { "@${plain[0..at]}/${plain[at+2..plain.len()]}" }
+}
+
+/// What came of looking for a file in one directory of a package.
+priv enum Attempt {
+    /// The directory's own name leads to the file.
+    Directory
+    Exported(str)
+    /// `exports` leaves the file out.
+    Blocked
+    /// The path to continue with.
+    File(str)
+}
+
+/// The specifier for a file in node_modules, or "" if `from` can't reach it.
+priv fn Layout.package_specifier(l: Layout, from: u64, way: Way, wanted: str) -> str {
+    let path = way.path.clone()
+    let top = path.find("/node_modules/") ?? path.len()
+    let importer = l.sources.lookup(from) ?? l.paths[from].clone()
+    if top == path.len() || !below(if top == 0 { "/" } else { path[0..top] }, std.path.parent(importer) ?? "/") { return "" }
+    let modules = path[0..top+13].clone()
+    let endings = l.endings(from, wanted, "")
+    // The innermost package holds the file.
+    let last = top
+    loop { let next = path.find_from("/node_modules/", last + 1) ?? path.len(); if next == path.len() { break }; last = next }
+    let tail = path[last+14..path.len()].clone()
+    let parts = tail.split("/")
+    let own: u64 = if parts[0].starts_with("@") { 2 } else { 1 }
+    if parts.len() <= own { return typed_name(inside(modules, l.ending(path, path, endings))) }
+    let root = "${path[0..last+14]}${std.text.join(parts.slice(0, own), "/")}"
+    let dir = root.clone()
+    let file = ""
+    let i = own
+    loop {
+        match l.attempt(Spot { dir: dir.clone(), root: root.clone(), name: inside(modules, dir) }, path, wanted, endings) {
+            .Directory => { return typed_name(inside(modules, dir)) }
+            .Exported(name) => { return name }
+            .Blocked => { return "" }
+            .File(found) => { if file.is_empty() { file = found } }
+        }
+        if i + 1 >= parts.len() { break }
+        dir = "$dir/${parts[i]}"
+        i += 1
+    }
+    if way.output { return "" }
+    typed_name(inside(modules, l.ending(file, file, endings)))
+}
+
+/// A directory of the package at `root` that may hold a file's package.json. `name` leads to it.
+priv struct Spot { dir: str, root: str, name: str }
+
+priv fn Layout.attempt(l: Layout, spot: Spot, path: str, wanted: str, endings: Vec<u64>) -> Attempt {
+    let dir = spot.dir.clone()
+    let json = l.packages.lookup(dir) ?? ""
+    if json.is_empty() {
+        let rest = inside(spot.root, path)
+        let index = rest == "index.d.ts" || rest == "index.js" || rest == "index.ts" || rest == "index.tsx"
+        return if index { .Directory } else { .File(path.clone()) }
+    }
+    if l.exports {
+        if (std.json.Cursor.new(json).get_field("exports") ?? .None) is .Some(exports) {
+            let mode = wanted.clone()
+            if path.ends_with(".cts") || path.ends_with(".cjs") { mode = "require" }
+            if path.ends_with(".mts") || path.ends_with(".mjs") { mode = "import" }
+            let found = l.exported(path, dir, typed_name(spot.name), exports, mode)
+            return if found.is_empty() { .Blocked } else { .Exported(found) }
+        }
+    }
+    let file = path.clone()
+    let versions = version_paths(json)
+    let hidden = false
+    if !versions.is_empty() {
+        let found = l.mapped(inside(dir, path), path, versions, endings, dir)
+        if found.is_empty() { hidden = true } else { file = child(dir, found) }
+    }
+    let main = "index.js"
+    for key in ["main", "types", "typings"] { if (std.json.Cursor.new(json).opt_str(key) ?? .None) is .Some(value) { main = value } }
+    if main.is_empty() || hidden && !substitutions(versions, main).is_empty() { return .File(file) }
+    let entry = child(dir, main)
+    if !main.ends_with("/") && without_extension(entry) == without_extension(file) { return .Directory }
+    if string_field(json, "type") != "module" && !no_short_form(file) && directory(file) == entry && without_extension(base_name(file)) == "index" { return .Directory }
+    .File(file)
+}
+
+fn without_extension(path: str) -> str { path[0..path.len()-known_extension(path).len()].clone() }
+
+priv fn Layout.exported(l: Layout, file: str, dir: str, name: str, exports: std.json.Cursor, mode: str) -> str {
+    if (exports.kind() ?? std.json.Kind.Null) is .Object {
+        let fields = exports
+        let dots = true
+        while (fields.next_field() ?? .None) is .Some(field) { if !std.text.from_utf8_lossy(field.key_raw).starts_with(".") { dots = false } }
+        if dots {
+            let fields = exports
+            while (fields.next_field() ?? .None) is .Some(field) {
+                let key = std.text.from_utf8_lossy(field.key_raw)
+                let found = l.from_target(file, Entry { scope: dir.clone(), key: key.clone(), name: child(name, key) }, field.value, mode, false, false)
+                if !found.is_empty() { return found }
+            }
+            return ""
+        }
+    }
+    l.from_target(file, Entry { scope: dir.clone(), key: "", name: name.clone() }, exports, mode, false, false)
+}
+
+test "a package offers the subpath that its exports lead to" {
+    let l = new_layout()
+    l.node = true
+    l.paths = ["/src/a.ts", "/node_modules/p/dist/b.d.ts", "/node_modules/p/lib/c.d.ts", "/node_modules/q/index.d.ts", "/other/node_modules/r/index.d.ts"]
+    l.formats = ["import", "import", "import", "require", "require"]
+    l.uses = [[], [], [], [], []]
+    l.packages.insert("/node_modules/p", "{\"exports\":{\"./x/*\":{\"types\":\"./dist/*.d.ts\"}}}")
+    assert l.specifier(0, 1, "") == "p/x/b"
+    assert l.specifier(0, 2, "") == "../node_modules/p/lib/c.js"
+    assert l.specifier(0, 3, "") == "q"
+    assert l.specifier(0, 4, "") == "../other/node_modules/r/index.js"
+}
+
+test "a linked package is named through its link" {
+    let l = new_layout()
+    l.paths = ["/app/a.ts", "/lib/dist/b.d.ts", "/lib/dist/c.d.ts"]
+    l.formats = ["", "", ""]
+    l.uses = [[], [], []]
+    l.packages.insert("/app/node_modules/lib", "{\"types\":\"dist/b.d.ts\"}")
+    l.add_link("/app/node_modules/lib/dist/b.d.ts", "/lib/dist/b.d.ts")
+    assert l.specifier(0, 1, "") == "lib"
+    assert l.specifier(0, 2, "") == "lib/dist/c"
+    assert l.specifier(1, 2, "") == "./c"
+}
+
+test "paths are used across projects and packages only" {
+    let l = new_layout()
+    l.project = "/app"
+    l.paths_dir = "/app"
+    l.aliases.insert("@lib/*", ["../lib/*"])
+    l.aliases.insert("@app/*", ["./*"])
+    l.paths = ["/app/a.ts", "/app/b.ts", "/lib/c/index.ts"]
+    l.formats = ["", "", ""]
+    l.uses = [[], [], []]
+    assert l.specifier(0, 1, "") == "./b"
+    assert l.specifier(0, 2, "") == "@lib/c"
+}

@@ -1,0 +1,390 @@
+/// Writes `experimentalDecorators` as calls of `__decorate`, ported from upstream's `tstransforms/legacydecorators.go`.
+/// It runs before the other passes of `Tx.downlevel`, on the erased tree. `emit_metadata.blood` adds decorators to it.
+namespace tsbl.emit
+
+const H_DECORATE: u32 = 524288
+const H_METADATA: u32 = 1048576
+const H_PARAM: u32 = 2097152
+
+struct Legacy {
+    /// By class with decorators: the variable that stands for its name inside, because a decorator can replace it.
+    aliases: Map<u32, str>
+    /// The classes around the current place that have one.
+    open: Vec<u32> = []
+    /// By a made name of a class that goes into it: the name in the declaration, which a variable in its place maps to.
+    names: Map<u32, u32>
+}
+
+/// The decorator of parameter number `index`.
+@derive(Copy)
+struct ParamDecorator { index: u64, node: u32 }
+
+/// What to call `__decorate` with for a class or a member. Read before the visit takes the decorators off.
+struct Decoration {
+    member: u32
+    of_class: bool = false
+    decorators: Vec<u32>
+    params: Vec<ParamDecorator>
+    place: Extent
+}
+
+fn Tx.rewrite_legacy(mut x: Tx, mut s: Down, l: u32) {
+    // Members and parameters that this pass changes map to another place, so `UPDATED` has to be about this pass only.
+    let changed: Vec<u32> = []
+    for n in 1..x.t.nodes.len().to_u32() { if x.forget_change(n) { changed.push(n) } }
+    x.down_list(mut s, 0, l)
+    x.declare_temps(mut s, l)
+    for n in changed { x.t.flag(n, UPDATED) }
+}
+
+// Finding decorators
+
+fn Tx.first_constructor(x: Tx, n: u32) -> u32 {
+    for m in x.t.items(x.t.at(n).list) { if x.t.kind(m) == .Constructor && !x.bodyless(m) { return m } }
+    0
+}
+fn Tx.is_this_param(x: Tx, q: u32) -> bool { x.t.kind(x.t.at(q).a) == .Identifier && source_of(x.t, x.t.at(q).a) == "this" }
+fn Tx.params_decorated(x: Tx, m: u32) -> bool {
+    for q in x.t.items(x.t.at(m).params) { if !x.is_this_param(q) && x.decorated(q) { return true } }
+    false
+}
+/// Whether member `m` of a class declaration or one of its parameters has decorators that count.
+fn Tx.has_legacy_decorators(x: Tx, m: u32) -> bool {
+    let kind = x.t.kind(m)
+    if !(kind is .Property | .Method | .Constructor | .GetAccessor | .SetAccessor) || kind != .Property && x.bodyless(m) { return false }
+    if kind != .Constructor && x.decorated(m) && !x.is_private(m) { return true }
+    kind is .Method | .Constructor | .SetAccessor && x.params_decorated(m)
+}
+/// Whether decorators can replace class `n`.
+fn Tx.is_legacy_class(x: Tx, n: u32) -> bool {
+    if x.decorated(n) { return true }
+    let built = x.first_constructor(n)
+    built != 0 && x.params_decorated(built)
+}
+/// A getter or setter and its other half, in the order of the source, or 0 for what's missing.
+@derive(Copy)
+struct Halves { first: u32, second: u32, get: u32, set: u32 }
+
+fn Tx.halves_of(x: Tx, class: u32, m: u32) -> Halves {
+    let a = x.t.at(m).a
+    let other: u32 = 0
+    // Only the checker could match other computed names.
+    let dynamic = x.t.kind(a) == .ComputedName && !(x.t.kind(x.t.at(a).a) is .String | .NoSubst | .Number)
+    if !dynamic {
+        let name = x.prop_name(a)
+        for k in x.t.items(x.t.at(class).list) {
+            if other != 0 || !(x.t.kind(k) is .GetAccessor | .SetAccessor) || x.t.kind(k) == x.t.kind(m) || x.is_static(k) != x.is_static(m) { continue }
+            if x.prop_name(x.t.at(k).a) == name { other = k }
+        }
+    }
+    let leads = other == 0 || x.t.at(other).pos > x.t.at(m).pos
+    let gets = x.t.kind(m) == .GetAccessor
+    Halves { first: if leads { m } else { other }, second: if leads { other } else { m }, get: if gets { m } else { other }, set: if gets { other } else { m } }
+}
+/// The half whose decorators are for both, or 0.
+fn Tx.decorated_half(x: Tx, h: Halves) -> u32 { if x.decorated(h.first) { h.first } else if h.second != 0 && x.decorated(h.second) { h.second } else { 0 } }
+
+fn Tx.param_decorators(x: Tx, m: u32) -> Vec<ParamDecorator> {
+    let out: Vec<ParamDecorator> = []
+    let index: u64 = 0
+    for q in x.t.items(x.t.at(m).params) {
+        if x.is_this_param(q) { continue }
+        for node in x.decorator_nodes(q) { out.push(ParamDecorator { index, node }) }
+        index += 1
+    }
+    out
+}
+/// What decorates member `m` of `class`.
+fn Tx.decoration_of(x: Tx, class: u32, m: u32) -> Decoration {
+    let out = Decoration { member: m, of_class: x.is_static(m), decorators: [], params: [], place: x.past_modifiers(m) }
+    match x.t.kind(m) {
+        .Property => out.decorators = x.decorator_nodes(m),
+        .Method => { out.decorators = x.decorator_nodes(m); out.params = x.param_decorators(m) }
+        .GetAccessor | .SetAccessor => {
+            let both = x.halves_of(class, m)
+            if x.decorated_half(both) == m {
+                out.decorators = x.decorator_nodes(m)
+                if both.set != 0 { out.params = x.param_decorators(both.set) }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+/// The place of a class, member or parameter without its modifiers.
+fn Tx.past_modifiers(x: Tx, n: u32) -> Extent {
+    let node = x.t.at(n)
+    if node.kind is .Property | .Method { return Extent { pos: x.name_place(node.a).pos, end: node.end } }
+    let mods = x.t.items(node.mods)
+    if !mods.is_empty() && x.t.at(mods[mods.len() - 1]).end >= 0 { return Extent { pos: x.t.at(mods[mods.len() - 1]).end, end: node.end } }
+    let pos = node.pos
+    for m in mods { if x.t.kind(m) == .Decorator { pos = if x.t.at(m).end >= 0 { x.t.at(m).end } else { node.pos } } }
+    Extent { pos, end: node.end }
+}
+/// Whether `n` uses a private name, which only code inside of the class can.
+fn Tx.uses_private(x: Tx, n: u32) -> bool {
+    if n == 0 { return false }
+    let node = x.t.at(n)
+    if node.kind is .PropAccess && x.t.kind(node.c) == .PrivateIdentifier || node.kind == .Binary && x.t.kind(node.a) == .PrivateIdentifier { return true }
+    for part in [node.a, node.b, node.c, node.d, node.e] { if x.uses_private(part) { return true } }
+    for l in [node.mods, node.params, node.list] { for item in x.t.items(l) { if x.uses_private(item) { return true } } }
+    false
+}
+
+// Visiting
+
+fn Tx.legacy(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    match x.t.kind(n) {
+        .NotEmitted => return n,
+        .Identifier => return x.legacy_name(s, n),
+        .PropAccess => { x.down_a(mut s, n); return n }
+        .ClassDecl => return x.legacy_class(mut s, n),
+        .ClassExpr => {
+            // They have never supported decorators.
+            x.drop_decorators(n)
+            if x.t.at(n).params != 0 { x.down_list(mut s, n, x.t.at(n).params) }
+            x.legacy_members(mut s, n)
+            return n
+        }
+        .Method | .GetAccessor | .SetAccessor | .Property | .Constructor => { x.legacy_member(mut s, n); return n }
+        .FunctionDecl | .FunctionExpr | .ArrowFn => { x.down_function(mut s, n); return n }
+        .Param => { x.legacy_param(mut s, n); return n }
+        _ => {}
+    }
+    x.down_children(mut s, n)
+    n
+}
+/// The variable for a class, inside of it.
+fn Tx.legacy_name(mut x: Tx, s: Down, n: u32) -> u32 {
+    if s.legacy.open.is_empty() { return n }
+    let class = x.class_of(n)
+    if class == 0 || !s.legacy.open.contains(class) { return n }
+    x.ident(s.legacy.aliases.lookup(class) ?? "")
+}
+fn Tx.legacy_members(mut x: Tx, mut s: Down, n: u32) {
+    let l = x.t.at(n).list
+    let old = x.t.items(l).to_vec()
+    let out: Vec<u32> = []
+    for m in old {
+        if x.ambient_parts.contains(m) { continue }
+        let r = x.down(mut s, m)
+        x.note(n, m, r)
+        out.push(r)
+    }
+    if out.len() != old.len() { x.t.flag(n, UPDATED) }
+    x.set_items(l, move out)
+}
+/// Visits a member, whose body shares the variables of the code around it as in upstream.
+fn Tx.legacy_member(mut x: Tx, mut s: Down, m: u32) {
+    let place = x.past_modifiers(m)
+    let own = x.decorated(m)
+    x.drop_decorators(m)
+    let a = x.t.at(m).a
+    if x.t.kind(a) == .ComputedName {
+        let old = x.t.at(a).a
+        let e = x.down(mut s, old)
+        if own && !x.is_constant(x.skip_erased(e)) {
+            let key = key_of(mut s, a)
+            x.declare_var(mut s, key)
+            e = x.assign(key, e)
+        }
+        x.t.nodes[a.to_u64()].a = e
+        x.note(a, old, e)
+        x.note(m, a, a)
+    }
+    if x.t.at(m).params != 0 { x.down_list(mut s, m, x.t.at(m).params) }
+    x.down_c(mut s, m)
+    if x.t.kind(m) != .Constructor { x.move_past(m, place, false) }
+}
+fn Tx.legacy_param(mut x: Tx, mut s: Down, q: u32) {
+    let place = x.past_modifiers(q)
+    x.drop_decorators(q)
+    x.down_children(mut s, q)
+    if x.t.has(q, UPDATED) && x.t.at(q).pos >= 0 {
+        let a = x.t.at(q).a
+        x.place(q, place.pos, place.end)
+        x.place(a, x.t.at(a).pos, -1)
+    }
+}
+
+// Classes
+
+fn Tx.legacy_class(mut x: Tx, mut s: Down, n: u32) -> u32 {
+    let parts: Vec<Decoration> = []
+    let private = false
+    for of_class in [false, true] {
+        for m in x.t.items(x.t.at(n).list) {
+            if x.is_static(m) != of_class || !x.has_legacy_decorators(m) { continue }
+            let part = x.decoration_of(n, m)
+            for d in part.decorators { if x.uses_private(x.t.at(d).a) { private = true } }
+            for d in part.params { if x.uses_private(x.t.at(d.node).a) { private = true } }
+            if x.t.kind(m) != .Constructor { parts.push(move part) }
+        }
+    }
+    if !x.is_legacy_class(n) {
+        // The name isn't a use of the class.
+        if x.t.at(n).params != 0 { x.down_list(mut s, n, x.t.at(n).params) }
+        x.legacy_members(mut s, n)
+        let after = x.decorate_parts(mut s, n, parts, private)
+        if private { x.keep_inside(n, std.mem.replace(mut after, [])) }
+        s.fields.after = move after
+        return n
+    }
+    x.replace_class(mut s, n, parts, private)
+}
+/// Puts the statements for the members into a static block, where they can use private names.
+fn Tx.keep_inside(mut x: Tx, n: u32, move statements: Vec<u32>) {
+    let l = x.t.at(n).list
+    let members = x.t.items(l).to_vec()
+    members.push(x.static_block_of(move statements, MULTILINE))
+    x.set_items(l, move members)
+    // Upstream makes a list without a place.
+    x.t.lists[l.to_u64()].pos = -1
+    x.t.lists[l.to_u64()].end = -1
+    x.t.flag(n, UPDATED)
+}
+/// `@dec class C {}` becomes `let C = class C {}; C = __decorate([dec], C);`.
+fn Tx.replace_class(mut x: Tx, mut s: Down, n: u32, parts: Vec<Decoration>, private: bool) -> u32 {
+    let a = x.t.at(n).a
+    let made = a == 0 || x.t.has(a, GENERATED)
+    let text = if a == 0 { x.unique("default") } else { name_of(x.t, a) }
+    let (pos, end) = (x.t.at(n).pos, x.t.at(n).end)
+    let place = x.past_modifiers(n)
+    let exported = x.t.modified(n, .KwExport)
+    let default = exported && x.t.modified(n, .KwDefault)
+    let built = x.first_constructor(n)
+    let own = Decoration { member: 0, decorators: x.decorator_nodes(n), params: if built != 0 { x.param_decorators(built) } else { [] }, place }
+    let alias = ""
+    let refers = false
+    for m in x.t.items(x.t.at(n).list) { if !made && x.finds_class(m, n) { refers = true } }
+    if refers {
+        alias = mint_counted(mut s, text)
+        x.declare_var(mut s, alias)
+        s.legacy.aliases.insert(n, alias.clone())
+        s.legacy.open.push(n)
+    }
+    if x.t.at(n).params != 0 { x.down_list(mut s, n, x.t.at(n).params) }
+    x.legacy_members(mut s, n)
+    let after = x.decorate_parts(mut s, n, parts, private)
+    if private { x.keep_inside(n, std.mem.replace(mut after, [])) }
+    // Decorators of the class itself run outside of it.
+    if refers { let _ = s.legacy.open.pop() ?? 0 }
+    let args = x.decorator_calls(mut s, own)
+
+    let list = x.t.at(n).list
+    let first = refers && x.target >= 2022 && x.t.items(list).any({ m => x.is_static_code(m) })
+    if first {
+        let this = x.this_node()
+        let set = x.assign(alias, this)
+        let body = x.expr_stmt(set, 0)
+        x.set_items(list, prepend(x.static_block_of([body], 0), x.t.items(list).to_vec()))
+    }
+    let kept: Vec<u32> = []
+    for m in x.t.items(x.t.at(n).mods) { if !(x.t.kind(m) is .Decorator | .KwExport | .KwDefault) { kept.push(m) } }
+    // The node stays the class that names in it stand for.
+    let i = n.to_u64()
+    x.t.nodes[i].kind = .ClassExpr
+    x.t.nodes[i].mods = if kept.is_empty() { 0 } else { x.make_list(move kept) }
+    x.t.nodes[i].pos = place.pos
+    // The keyword of another kind of node has no comments.
+    x.t.flag(n, UPDATED | FRESH)
+    if made { x.t.nodes[i].a = 0 }
+    // An exported class has no place for its name in CommonJS code, but this one isn't exported anymore.
+    else { x.place_like(a, a) }
+    s.fields.stands.insert(n, Stand { name: text.clone() })
+    let value = if refers && !first { x.assign(alias, n) } else { n }
+    let name = x.class_name(n, a, text)
+    if made { s.fields.given.insert(name, "default") }
+    let v = x.make(Node { kind: .VarDecl, a: name, c: value }, 0)
+    let r = x.var_stmt([v], .KwLet, 0)
+    x.t.nodes[r.to_u64()].pos = pos
+    x.t.nodes[r.to_u64()].end = end
+    x.place(r, place.pos, place.end)
+    x.out.replaced.insert(r, Replaced { name: a, pos, end })
+
+    let call = x.decorate_call(move args, [x.class_name(n, a, text)])
+    if refers { call = x.assign(alias, call) }
+    let target = x.class_name(n, a, text)
+    if x.sym_of[i] != 0 { x.refs.insert(target, x.sym_of[i]) }
+    let e = x.binary(target, .Eq, call, 0)
+    x.place(e, place.pos, place.end)
+    after.push(x.expr_stmt(e, 0))
+    if default {
+        let again = x.class_name(n, a, text)
+        after.push(x.make(Node { kind: .ExportAssign, a: again }, 0))
+    } else if exported {
+        let again = x.ident(text)
+        let spec = x.make(Node { kind: .ExportSpecifier, a: again }, 0)
+        let specs = x.make_list([spec])
+        let names = x.make(Node { kind: .NamedExports, list: specs }, 0)
+        after.push(x.make(Node { kind: .ExportDecl, a: names }, 0))
+    }
+    s.fields.after = move after
+    r
+}
+/// The name of class `n`, which `a` declares unless it's 0 or made.
+fn Tx.class_name(mut x: Tx, n: u32, a: u32, text: str) -> u32 {
+    if a == 0 || x.t.has(a, GENERATED) { x.ident(text) } else { x.local_name(a) }
+}
+
+// Calls
+
+/// The statements that decorate the members of class `n`. They go into the class if one is `private`.
+fn Tx.decorate_parts(mut x: Tx, mut s: Down, n: u32, parts: Vec<Decoration>, private: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in parts {
+        let list = x.decorator_calls(mut s, part)
+        if list.is_empty() { continue }
+        let m = part.member
+        let a = x.t.at(n).a
+        let target = x.ident(if a == 0 { x.unique("default") } else { name_of(x.t, a) })
+        // Inside of the class, it's a use like any other.
+        if private && x.sym_of[n.to_u64()] != 0 { x.refs.insert(target, x.sym_of[n.to_u64()]); s.legacy.names.insert(target, a) }
+        if !part.of_class { target = x.access(target, "prototype", 0) }
+        let key = x.part_label(mut s, m)
+        // `__decorate` reads the descriptor of the others. A field has none.
+        let descriptor = if x.t.kind(m) == .Property && !x.is_accessor(m) { x.nothing() } else { x.null_node() }
+        let call = x.decorate_call(move list, [target, key, descriptor])
+        x.place(call, part.place.pos, part.place.end)
+        out.push(x.expr_stmt(call, 0))
+    }
+    out
+}
+/// The name of member `m` as a value.
+fn Tx.part_label(mut x: Tx, mut s: Down, m: u32) -> u32 {
+    let a = x.t.at(m).a
+    match x.t.kind(a) {
+        .PrivateIdentifier => x.ident(""),
+        .Identifier => x.text(name_of(x.t, a)),
+        .ComputedName => {
+            let e = x.t.at(a).a
+            if x.ambient_parts.contains(m) { e } else if x.is_constant(e) { x.copy_of(e) } else { x.ident(key_of(mut s, a)) }
+        }
+        _ => { let r = x.copy_of(a); x.place(r, -1, -1); r }
+    }
+}
+fn Tx.decorate_call(mut x: Tx, move decorators: Vec<u32>, rest: Vec<u32>) -> u32 {
+    let list = x.array(move decorators)
+    x.t.flag(list, MULTILINE)
+    x.helper(H_DECORATE, "__decorate", prepend(list, rest))
+}
+/// The decorators of a declaration, those of its parameters, and what `emit_metadata.blood` knows about it.
+fn Tx.decorator_calls(mut x: Tx, mut s: Down, of: Decoration) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for d in of.decorators { if !x.metadata.contains(d) { out.push(x.down(mut s, x.t.at(d).a)) } }
+    for d in of.params {
+        let e = x.t.at(d.node).a
+        let (pos, end) = (x.t.at(e).pos, x.t.at(e).end)
+        let value = x.down(mut s, e)
+        let index = x.constant(number(d.index.to_f64()))
+        let call = x.helper(H_PARAM, "__param", [index, value])
+        x.place(call, pos, end)
+        // Has the comments around the decorator, and doesn't print them.
+        x.t.nodes[call.to_u64()].pos = pos
+        x.t.nodes[call.to_u64()].end = end
+        x.t.flag(call, FRESH | NO_LEADING | NO_TRAILING)
+        out.push(call)
+    }
+    for d in of.decorators { if x.metadata.contains(d) { out.push(x.down(mut s, x.t.at(d).a)) } }
+    out
+}

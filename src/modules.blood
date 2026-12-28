@@ -1,0 +1,1082 @@
+namespace tsbl.modules
+
+pub struct File {
+    /// For a mapped file, this ends in the extension of the virtual text: `a.vue.ts`.
+    pub path: str
+    pub text: str
+    pub tokens: Vec<tsbl.scan.Token>
+    pub helper_library: Option<u64> = .None
+    pub links: Map<str, u64>
+    pub untyped: Map<str, str>
+    pub offset: u64
+    pub esm: bool = false
+    /// Whether its extension or package makes it an ES module, whatever `module` says.
+    pub import_format: bool = false
+    pub root: bool
+    /// Problems with imports and references that only the loader can see, ordered by position.
+    pub issues: Vec<Issue> = []
+    /// Specifiers that mean something else than `links` says. Ordered by position.
+    pub overrides: Vec<Override> = []
+    /// Where the text comes from, if a content mapper wrote it.
+    pub mapped: Option<Mapped> = .None
+    /// The library files that its `lib` references name.
+    pub library: Vec<str> = []
+    /// The library file that this one stands in for, with `libReplacement`.
+    pub replaces: str = ""
+}
+
+/// The file that a content mapper turned into the text of a `File`.
+pub struct Mapped {
+    pub path: str
+    pub text: str
+    /// What names the mapper.
+    pub mapper: str
+    /// The registered extension that `path` ends in.
+    pub extension: str
+    pub segments: Vec<tsbl.mappers.Segment> = []
+    pub directives: Vec<tsbl.mappers.Directive> = []
+    pub reports: Vec<tsbl.mappers.Report> = []
+    pub source: str = ""
+    pub failure: Option<tsbl.mappers.Failure> = .None
+    /// Whether the mapper gave no output, so that the text is empty.
+    pub stub: bool = false
+    /// Whether this is one of the outputs that a mapper adds to the main one.
+    pub extra: bool = false
+}
+
+/// The path of a file as diagnostics print it.
+pub fn File.name(file: File) -> str { if file.mapped is .Some(m) { m.path.clone() } else { file.path.clone() } }
+
+/// Whether a content mapper added the file to another one, so that it is not on the disk.
+pub fn File.extra(file: File) -> bool { if file.mapped is .Some(m) { m.extra } else { false } }
+
+/// A file that needs a content mapper before the program is complete.
+pub struct Unmapped { pub path: str, pub mapper: u64 }
+
+/// One specifier can resolve differently for `import` and `require`. `links` holds the first
+/// result for a specifier, and an override holds any other one.
+@derive(Copy)
+pub struct Override { pub start: u64, pub target: Option<u64> }
+
+/// The index of the file that `spec` refers to at byte offset `start` of `file`.
+pub fn File.target(file: File, spec: str, start: u64) -> Option<u64> {
+    for o in file.overrides { if o.start == start { return o.target } }
+    file.links.lookup(spec)
+}
+
+/// A diagnostic from loading. Positions are byte offsets in the file that reports it.
+pub struct Issue {
+    pub start: u64
+    pub code: u64
+    pub message: str
+    /// Has no position in a file.
+    pub global: bool = false
+}
+
+pub fn javascript(path: str) -> bool {
+    path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".cjs") || path.ends_with(".mjs")
+}
+
+priv fn absolute_path(root: str, spec: str) -> str {
+    let normal = std.path.normalize(spec)
+    if root.is_empty() { return normal }
+    std.path.join(root, normal[1..normal.len()].clone())
+}
+
+/// The options of a referenced project that decide what imports in its files lead to.
+pub struct Scope {
+    pub aliases: Map<str, Vec<str>>
+    pub paths_dir: str
+    pub suffixes: Vec<str> = []
+    pub conditions: Vec<str> = []
+    pub root_dirs: Vec<str> = []
+    pub preserve_symlinks: bool = false
+    pub mappers: tsbl.mappers.Registry = tsbl.mappers.Registry {}
+}
+
+/// The referenced projects, and which one each of their sources and declarations belongs to, by `path_key`.
+pub struct Scopes { pub projects: Vec<Scope> = [], pub owners: Map<str, u64> = Map.new() }
+
+/// The resolution of imports in the files of each referenced project.
+fn Resolution.scoped(o: Resolution) -> Vec<Resolution> {
+    let out: Vec<Resolution> = []
+    for s in o.scopes.projects {
+        // Its own mappers decide, but the sources to look for are those of the whole program.
+        let mappers = s.mappers.clone()
+        mappers.sources = o.mappers.sources.clone()
+        mappers.foreign = o.mappers.foreign.clone()
+        for e in o.mappers.own { if !mappers.foreign.contains(e) { mappers.foreign.push(e.clone()) } }
+        out.push(Resolution {
+            aliases: s.aliases.clone(), paths_dir: s.paths_dir.clone(), suffixes: s.suffixes.clone(), conditions: s.conditions.clone(),
+            root_dirs: s.root_dirs.clone(), preserve_symlinks: s.preserve_symlinks, mappers, transforms: Map.new(), scopes: Scopes {}, ..o.clone()
+        })
+    }
+    out
+}
+
+pub struct Resolution {
+    pub redirects: Map<str, str> = Map.new()
+    pub scopes: Scopes = Scopes {}
+    /// The library files that the options select, if `libReplacement` lets packages stand in for them.
+    pub library: Option<Vec<str>> = .None
+    pub root: str
+    /// Whether `node16` or `nodenext` resolution applies. Otherwise it is `bundler`.
+    pub node: bool
+    /// Whether `module` is `node16` or a later Node.js mode, where package.json decides the format.
+    pub node_module: bool = false
+    /// Whether names that differ only in case are different files.
+    pub case_sensitive: bool = true
+    /// `forceConsistentCasingInFileNames`, which rejects other spellings of a loaded file.
+    pub consistent_casing: bool = true
+    /// Why the program has each root file, by `path_key`.
+    pub reasons: Map<str, str> = Map.new()
+    pub allow_js: bool
+    pub aliases: Map<str, Vec<str>>
+    pub paths_dir: str
+    pub json: bool = false
+    pub import_helpers: bool = false
+    pub emit: tsbl.emit.Options = tsbl.emit.Options {}
+    pub no_resolve: bool
+    /// `node16` resolution, which rejects `#/` specifiers.
+    pub node16: bool = false
+    /// Whether `module` is `commonjs`, so that imports use the `require` condition.
+    pub commonjs: bool = false
+    /// Whether `jsx` is set. Imports of `.tsx` files are errors without it.
+    pub jsx: bool = true
+    pub arbitrary_extensions: bool = false
+    pub preserve_symlinks: bool = false
+    /// `deduplicatePackages`, which loads one copy of each version of a package.
+    pub deduplicate: bool = true
+    /// `maxNodeModuleJsDepth`, for JavaScript in node_modules under `allowJs`.
+    pub js_depth: u64 = 0
+    /// `resolvePackageJsonExports` and `resolvePackageJsonImports`.
+    pub exports: bool = true
+    pub imports: bool = true
+    /// `moduleSuffixes`, `customConditions`, `rootDirs`, `typeRoots` and `types`.
+    pub suffixes: Vec<str> = []
+    pub conditions: Vec<str> = []
+    pub root_dirs: Vec<str> = []
+    pub type_roots: Vec<str> = []
+    pub types: Vec<str> = []
+    /// The directories that let a package import itself through its own output. `source_dir` is
+    /// `rootDir`, and `config_dir` holds the configuration file.
+    pub out_dir: str = ""
+    pub declaration_dir: str = ""
+    pub source_dir: str = ""
+    pub config_dir: str = ""
+    /// These decide which files report imports, and what the messages suggest.
+    pub check_js: bool = false
+    pub skip_lib_check: bool = false
+    pub skip_default_lib_check: bool = false
+    pub implicit_any: bool = false
+    pub preserve_jsx: bool = false
+    pub allow_ts_extensions: bool = false
+    pub side_effects: bool = true
+    /// `jsx` is `react-jsx` or `react-jsxdev`, where JSX makes a file a module.
+    pub jsx_runtime: bool = false
+    /// `moduleDetection` is `force`.
+    pub force_modules: bool = false
+    /// `module` is `node16` or `node18`, where `require` cannot load an ES module.
+    pub sync_commonjs: bool = false
+    /// Whether the caller prints `File.issues`. Otherwise a file that an import only misses by its
+    /// extension joins the program, so that the checker can suggest it.
+    pub reads_issues: bool = false
+    pub mappers: tsbl.mappers.Registry = tsbl.mappers.Registry {}
+    /// What the mappers made of files, by `path_key`.
+    pub transforms: Map<str, tsbl.mappers.Transform> = Map.new()
+    pub emit_declarations: bool = false
+    /// Whether the caller needs a `Layout`, to name modules in declaration files.
+    pub names: bool = false
+}
+
+/// Keep literal attribute pairs for resolution before the checker has
+/// bound the ambient module bodies. Attribute order is insignificant.
+priv fn literal_attributes(file: File, spec: u64) -> Vec<(str,str)> {
+    let pairs: Vec<(str,str)> = []
+    let i = spec + 1
+    if token_at(file, i) == "," && token_at(file, i+1) == "{" && token_at(file, i+3) == ":" { i += 2 }
+    if token_at(file, i) != "with" && token_at(file, i) != "assert" { return pairs }
+    if token_at(file, i+1) == ":" { i += 1 }
+    if token_at(file, i+1) != "{" { return pairs }
+    i += 2
+    while i+2 < file.tokens.len() && token_at(file, i+1) == ":" && file.tokens[i+2].kind == .String {
+        let key = token_at(file, i)
+        let value = token_at(file, i+2)
+        if file.tokens[i].kind == .String && key.len() >= 2 { key = key[1..key.len()-1].clone() }
+        if value.len() >= 2 && key != "resolution-mode" && token_at(file, i+3) != "|" { pairs.push((key, value[1..value.len()-1].clone())) }
+        if token_at(file, i+3) != "," && token_at(file, i+3) != ";" { break }
+        i += 4
+    }
+    pairs
+}
+
+/// The value of a `resolution-mode` attribute that follows the specifier at `i`.
+priv fn resolution_mode(file: File, i: u64) -> Mode {
+    let j = i + 1
+    while j < i + 8 && j + 2 < file.tokens.len() {
+        let text = token_at(file, j)
+        if text == ";" || text == ")" { return .Default }
+        if text == "\"resolution-mode\"" || text == "'resolution-mode'" {
+            let value = token_at(file, j + 2)
+            if token_at(file, j + 1) != ":" || value.len() < 2 || value.byte(value.len()-1) != value.byte(0) { return .Default }
+            return mode_named(value[1..value.len()-1])
+        }
+        j += 1
+    }
+    .Default
+}
+
+priv fn mode_named(name: str) -> Mode { if name == "import" { .Import } else if name == "require" { .Require } else { .Default } }
+
+/// The kind of statement that has its `from` at `i`.
+priv fn statement(file: File, i: u64) -> Role {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let text = token_at(file, j)
+        if text == ";" { break }
+        if text != "import" && text != "export" { continue }
+        let word = token_at(file, j + 1)
+        let next = token_at(file, j + 2)
+        // `import type from "a"` imports a binding named `type`.
+        let modified = next != "," && (next != "from" || token_at(file, j + 3) == "from")
+        if text == "export" {
+            if word != "type" || !modified { return .Export }
+            return if next == "*" && token_at(file, j + 3) == "from" { .StarOnlyType } else { .ExportOnlyType }
+        }
+        return if word == "type" && modified { .ImportOnlyType } else if word == "source" && modified { .Source } else { .Import }
+    }
+    .Import
+}
+
+/// Whether the `from` at `i` ends `export defer * as a`, which is not an export.
+priv fn deferred_export(file: File, i: u64) -> bool {
+    i >= 5 && token_at(file, i - 5) == "export" && token_at(file, i - 4) == "defer" && token_at(file, i - 3) == "*"
+}
+
+/// Whether `import(` at `i` is a type rather than a call.
+priv fn import_type(file: File, i: u64) -> bool {
+    if declaration(file.path) { return true }
+    if i == 0 { return false }
+    let prev = token_at(file, i - 1)
+    for word in ["typeof", ":", "|", "&", "<", "keyof", "extends", "as"] { if prev == word { return true } }
+    prev == "=" && i >= 3 && token_at(file, i - 3) == "type"
+}
+
+/// The `resolution-mode` attribute on the rest of a comment's line.
+priv fn comment_mode(text: str, from: u64) -> Mode {
+    let line = text.find_from("\n", from) ?? text.len()
+    let at = text.find_from("resolution-mode", from) ?? line
+    if at >= line { return .Default }
+    let rest = text[at+15..line]
+    if rest.contains("\"import\"") || rest.contains("'import'") { return .Import }
+    if rest.contains("\"require\"") || rest.contains("'require'") { .Require } else { .Default }
+}
+
+priv fn open_brace(text: str, before: u64) -> bool {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '{' { return true }
+        if text.byte(i) == '}' { return false }
+    }
+    false
+}
+
+/// Finds the import types and import tags in the comments between two tokens of a JavaScript file.
+priv fn comment_specifiers(text: str, from: u64, to: u64, mut out: Vec<Specifier>) {
+    let gap = text[from..to]
+    if !gap.contains("/**") || !gap.contains("import") { return }
+    let at: u64 = 0
+    while at < gap.len() {
+        let call = gap.find_from("import(", at) ?? gap.len()
+        let tag = gap.find_from("@import ", at) ?? gap.len()
+        let quote = call + 7
+        if tag < call {
+            let line = gap.find_from("*/", tag) ?? gap.len()
+            let source = gap.find_from("from", tag) ?? gap.len()
+            quote = source + 4
+            while quote < line && gap.byte(quote) == ' ' { quote += 1 }
+            if quote >= line { at = tag + 8; continue }
+        }
+        if quote >= gap.len() { return }
+        at = quote
+        let mark = gap.byte(quote)
+        if mark != '"' && mark != '\'' { continue }
+        let end = quote + 1
+        while end < gap.len() && gap.byte(end) != mark && gap.byte(end) != '\n' { end += 1 }
+        // Outside braces an import type is only prose.
+        let braced = tag < call || open_brace(gap, quote) && (call == 0 || gap.byte(call-1) != '@')
+        if end < gap.len() && gap.byte(end) == mark && end > quote + 1 && braced {
+            let role: Role = if tag < call { .Tag } else { .ImportType }
+            let requirements: Vec<(str,str)> = []
+            let stop = gap.find_from("*/", end) ?? gap.len()
+            if gap[end..stop].contains("with") {
+                let fragment = gap[quote..stop].clone()
+                let tokens = tsbl.scan.scan(fragment)
+                let comment = File { path: "", text: move fragment, tokens: move tokens, offset: 0, links: Map.new(), untyped: Map.new(), root: false }
+                requirements = literal_attributes(comment, 0)
+            }
+            out.push(Specifier { text: gap[quote+1..end].clone(), start: from + quote, role, attributes: !requirements.is_empty(), requirements: move requirements, mode: comment_mode(gap, end) })
+        }
+        at = end
+    }
+}
+
+/// What an open brace belongs to. An `import` works in an ambient module, and only its own clause
+/// can be open around it without that being an error.
+@derive(Copy, Eq)
+priv enum Brace { Clause, Ambient, Namespace, Function, Block }
+
+priv fn brace(file: File, i: u64, external: bool, nested: bool) -> Brace {
+    if i == 0 { return .Block }
+    let before = token_at(file, i - 1)
+    if before == "import" || before == "export" || before == "type" && i >= 2 && (token_at(file, i - 2) == "import" || token_at(file, i - 2) == "export") { return .Clause }
+    if before == ")" || before == "=>" { return .Function }
+    if i < 2 { return .Block }
+    let ambient = file.tokens[i-1].kind == .String && token_at(file, i - 2) == "module" || before == "global" && token_at(file, i - 2) == "declare"
+    if ambient { return if external || nested { .Block } else { .Ambient } }
+    let start = i - 1
+    while start >= 2 && token_at(file, start - 1) == "." { start -= 2 }
+    if start >= 1 && (token_at(file, start - 1) == "namespace" || token_at(file, start - 1) == "module") { .Namespace } else { .Block }
+}
+
+/// Whether anything after the import whose specifier is at `i` uses a name that it declares.
+priv fn alias_used(file: File, i: u64) -> bool {
+    let start = i
+    while start > 0 && token_at(file, start) != "import" {
+        if token_at(file, start) == "export" { return false }
+        start -= 1
+    }
+    let names: Set<str> = Set.new()
+    for j in start+1..i {
+        let name = token_at(file, j)
+        if file.tokens[j].kind == .Identifier && name != "from" && name != "require" && name != "as" && token_at(file, j + 1) != "as" { names.insert(name.clone()) }
+    }
+    let depth: u64 = 0
+    for j in i+1..file.tokens.len() {
+        let mark = token_at(file, j)
+        if mark == "{" { depth += 1 }
+        if mark == "}" { if depth == 0 { break }; depth -= 1 }
+        if names.contains(mark) && token_at(file, j - 1) != "." { return true }
+    }
+    false
+}
+
+/// Lists the module specifiers of a file. `external` tells whether the file is a module, where
+/// `declare module "name"` augments a module and cannot import one.
+/// Invalid type arguments on import() do not prevent module resolution.
+priv fn typed_import_call(file: File, close: u64) -> bool {
+    let depth: u64 = 0
+    let pos = close
+    while pos > 0 {
+        let text = token_at(file, pos)
+        if text == ">" || text == ">>" || text == ">>>" { depth += text.len() }
+        else if text == "<" || text == "<<" {
+            if depth < text.len() { return false }
+            depth -= text.len()
+            if depth == 0 { return token_at(file, pos-1) == "import" && (pos < 2 || token_at(file, pos-2) != ".") }
+        }
+        pos -= 1
+    }
+    false
+}
+
+priv fn specifiers(file: File, external: bool) -> Vec<Specifier> {
+    let out: Vec<Specifier> = []
+    let script = javascript(file.path)
+    let comments = script && file.text.contains("/**")
+    let last: u64 = 0
+    // Only the source file and an ambient external module can contain
+    // external imports. Dynamic imports and require calls are expressions.
+    let braces: Vec<Brace> = []
+    for i in 0..file.tokens.len() {
+        let token = file.tokens[i]
+        if token.end - token.start == 1 {
+            let mark = file.text.byte(token.start)
+            if mark == '{' { braces.push(brace(file, i, external, !braces.is_empty())) }
+            if mark == '}' && !braces.is_empty() { braces.truncate(braces.len() - 1) }
+        }
+        if comments { comment_specifiers(file.text, last, token.start, mut out); last = token.end }
+        if i == 0 || token.kind != .String || token.end - token.start < 2 { continue }
+        let prev = file.tokens[i-1]
+        let keyword = file.text[prev.start..prev.end]
+        let role: Role = .Import
+        if keyword == "from" {
+            if deferred_export(file, i - 1) { continue }
+            role = statement(file, i - 1)
+        }
+        else if keyword == "import" { role = .SideEffect }
+        else if keyword == "module" && braces.is_empty() && i >= 2 && token_at(file, i-2) == "declare" { role = .Augmentation }
+        else if keyword == "(" && i >= 2 {
+            // A specifier can also be only the first part of an expression.
+            let after = token_at(file, i + 1)
+            if after != ")" && after != "," { continue }
+            let head = token_at(file, i - 2)
+            let before = if i >= 3 { token_at(file, i - 3) } else { "" }
+            if head == "import" && before != "." { role = if import_type(file, i - 2) { .ImportType } else { .Call } }
+            else if head.starts_with(">") && typed_import_call(file, i-2) { role = .Call }
+            else if head == "defer" && before == "." && i >= 4 && token_at(file, i - 4) == "import" { role = .Call }
+            else if head == "require" && before != "." {
+                // Outside JavaScript only `import a = require("a")` loads a module.
+                let word = if i >= 5 && before == "=" { token_at(file, i - 5) } else { "" }
+                if word == "import" { role = .Equals }
+                else if word == "type" { role = .EqualsOnlyType }
+                else if script { role = .Require }
+                else { continue }
+            } else { continue }
+        } else { continue }
+        if role != .Call && role != .ImportType && role != .Require && !braces.is_empty() {
+            let inner = braces[braces.len()-1]
+            if inner == .Clause { continue }
+            if inner != .Ambient {
+                // An error about the namespace replaces the lookup, unless something needs the module.
+                if role == .SideEffect || braces.contains(.Function) || inner == .Block && braces.contains(.Namespace) || inner == .Namespace && !alias_used(file, i) { continue }
+                role = .Misplaced
+            }
+        }
+        let typed = role == .ImportOnlyType || role == .ExportOnlyType || role == .StarOnlyType || role == .ImportType
+        let attributes = (token_at(file, i + 1) == "with" || token_at(file, i + 1) == "assert") && token_at(file, i + 2) == "{" && token_at(file, i + 3) != "}"
+        out.push(Specifier { text: file.text[token.start+1..token.end-1].clone(), start: token.start, role, attributes, requirements: literal_attributes(file, i), mode: if typed { resolution_mode(file, i) } else { .Default } })
+    }
+    if comments { comment_specifiers(file.text, last, file.text.len(), mut out) }
+    out
+}
+
+priv struct Reference { kind: str, value: str, start: u64, mode: str }
+
+/// The value of `name="value"` in a directive that spans `from..to`, with its position.
+priv fn attribute(text: str, name: str, from: u64, to: u64) -> Option<Reference> {
+    let at = from
+    while at < to {
+        let i = text.find_from(name, at) ?? to
+        if i >= to { return .None }
+        at = i + name.len()
+        if text.byte(i-1) != ' ' && text.byte(i-1) != '\t' { continue }
+        let j = at
+        while j < to && (text.byte(j) == ' ' || text.byte(j) == '=') { j += 1 }
+        if j >= to || text.byte(j) != '"' && text.byte(j) != '\'' { continue }
+        let end = j + 1
+        while end < to && text.byte(end) != text.byte(j) { end += 1 }
+        if end < to { return .Some(Reference { kind: name.clone(), value: text[j+1..end].clone(), start: j + 1, mode: "" }) }
+    }
+    .None
+}
+
+/// The `types`, `path` and `lib` references in the comments before the first token.
+priv fn references(file: File) -> Vec<Reference> {
+    let end = if file.tokens.is_empty() { file.text.len() } else { file.tokens[0].start }
+    let refs: Vec<Reference> = []
+    let at: u64 = 0
+    while at + 1 < end {
+        if file.text.byte(at) == '/' && file.text.byte(at + 1) == '*' {
+            at = (file.text.find_from("*/", at + 2) ?? end) + 2
+            continue
+        }
+        if file.text.byte(at) != '/' || file.text.byte(at + 1) != '/' { at += 1; continue }
+        let stop = std.num.min(file.text.find_from("\n", at) ?? end, end)
+        let line = file.text[at..stop].trim()
+        if line.starts_with("///") && line[3..line.len()].trim().starts_with("<reference") {
+            if attribute(file.text, "types", at, stop) is .Some(found) {
+                if attribute(file.text, "resolution-mode", at, stop) is .Some(mode) { found.mode = mode.value.clone() }
+                refs.push(found)
+            } else if attribute(file.text, "lib", at, stop) is .Some(found) { refs.push(found) }
+            else if attribute(file.text, "path", at, stop) is .Some(found) { refs.push(found) }
+        }
+        at = stop
+    }
+    refs
+}
+
+/// The format that package.json or the extension gives a file: `import`, `require` or neither.
+priv fn Resolver.format(mut r: Resolver, o: Resolution, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.ends_with(".mts") || path.ends_with(".mjs") { return "import" }
+    if path.ends_with(".cts") || path.ends_with(".cjs") { return "require" }
+    if !o.node && !in_node_modules(path) { return "" }
+    let scope = r.scope(o, directory(path))?
+    let kind = if scope.is_empty() { "" } else { string_field(r.package(scope)?, "type") }
+    if kind == "module" { "import" } else if kind == "commonjs" || o.node && o.node_module { "require" } else { "" }
+}
+
+priv fn imports(o: Resolution, format: str, spec: Specifier) -> bool {
+    if spec.mode != .Default { return spec.mode == .Import }
+    if spec.role == .Equals || spec.role == .EqualsOnlyType || spec.role == .Require { return false }
+    if spec.role == .Call && o.node { return true }
+    if format.is_empty() { !o.commonjs } else { format == "import" }
+}
+
+/// The files of a program. Each one has a stable index, in the order it was first reached.
+priv struct Queue {
+    paths: Vec<str> = []
+    /// The absolute paths.
+    full: Vec<str> = []
+    /// How many imports into node_modules lead to each file.
+    depths: Vec<u64> = []
+    ids: Map<str, u64>
+    /// The absolute paths with case ignored, on a case-sensitive disk.
+    folded: Set<str>
+    /// Whether two names of loaded files differ only in case.
+    mixed: bool = false
+    /// Why files are in the program, except for imports.
+    inclusions: Vec<Inclusion> = []
+    /// The first file loaded from each published package version.
+    packages: Map<str, u64>
+    /// Other copies of a loaded file, which are not loaded.
+    copies: Map<u64, Vec<str>>
+    /// Outputs that stand for their source, by file.
+    sources: Map<u64, str>
+    /// The files that a content mapper adds to a mapped one, as that file and the number of the output.
+    extra: Map<u64, (u64, u64)>
+}
+
+priv fn Queue.push(mut q: Queue, r: Resolver, o: Resolution, path: str, depth: u64) -> u64 {
+    let full = r.absolute(path)
+    if o.case_sensitive && !q.folded.insert(fold_case(full)) { q.mixed = true }
+    q.ids.insert(path_key(full, o.case_sensitive), q.paths.len())
+    q.paths.push(path.clone())
+    q.full.push(move full)
+    q.depths.push(depth)
+    q.paths.len() - 1
+}
+
+/// The loaded file at `path`, in any spelling that means the same file.
+priv fn Queue.find(q: Queue, r: Resolver, o: Resolution, path: str) -> Option<u64> { q.ids.lookup(path_key(r.absolute(path), o.case_sensitive)) }
+
+priv fn Queue.add(mut q: Queue, mut r: Resolver, o: Resolution, path: str, depth: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = r.absolute(path)
+    if o.redirects.lookup(path_key(full, o.case_sensitive)) is .Some(output) {
+        if q.find(r, o, output) is .Some(id) { return id }
+        if is_file(output) {
+            q.sources.insert(q.paths.len(), full.clone())
+            return q.push(r, o, output, depth)
+        }
+    }
+    if q.find(r, o, path) is .Some(id) {
+        if q.full[id] != full { q.mixed = true }
+        return id
+    }
+    let package = if o.deduplicate && in_node_modules(path) { r.package_id(path)? } else { "" }
+    if !package.is_empty() {
+        if q.packages.lookup(package) is .Some(id) {
+            let list = q.copies.lookup(id) ?? []
+            if !list.contains(full) { list.push(full); q.copies.insert(id, list) }
+            return id
+        }
+        q.packages.insert(move package, q.paths.len())
+    }
+    q.push(r, o, path, depth)
+}
+
+/// Adds the file at `path` for a reason other than an import.
+priv fn Queue.include(mut q: Queue, mut r: Resolver, o: Resolution, path: str, depth: u64, from: u64, reach: Reach, name: str, start: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = q.add(mut r, o, path, depth)?
+    q.inclusions.push(Inclusion { from, target, path: r.absolute(path), reach, name: name.clone(), start })
+    target
+}
+
+/// Lists the extensions that the program reads, as diagnostics do.
+pub fn supported_extensions(allow_js: bool, mappers: tsbl.mappers.Registry) -> str {
+    let out = if allow_js { "'.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'" }
+        else { "'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'" }
+    let text = out.clone()
+    for extension in mappers.own { text.push(", '$extension'") }
+    text
+}
+
+pub fn unclaimed_message(path: str) -> str { "File '$path' has a registered content mapper extension but does not match any content mapper's 'include'." }
+
+/// Finds the file that a `path` reference names, or the diagnostic to report instead.
+priv fn Resolver.path_reference(mut r: Resolver, o: Resolution, file: File, ref: Reference) -> Result<str, Issue>
+    needs { std.sys.Fs } {
+    let supported = supported_extensions(o.allow_js, o.mappers)
+    let name = ref.value
+    let slashed = std.text.join(name.split("\\"), "/")
+    if slashed.starts_with("//") || slashed.starts_with("/??/") {
+        return .Err(Issue { start: ref.start, code: 5116, message: "Network path '$slashed' is not supported." })
+    }
+    let path = if slashed.len() > 2 && slashed.byte(1) == ':' && slashed.byte(2) == '/' { child(o.root, slashed) }
+        else if slashed.starts_with("/") { absolute_path(o.root, slashed) } else { child(directory(file.path), slashed) }
+    if !base_name(path).contains(".") {
+        for ext in [".ts", ".tsx", ".d.ts"] { if is_file("$path$ext") { return .Ok("$path$ext") } }
+        return .Err(Issue { start: ref.start, code: 6231, message: "Could not resolve the path '$slashed' with the extensions: $supported." })
+    }
+    if javascript(path) && !o.allow_js {
+        return .Err(Issue { start: ref.start, code: 6504, message: "File '$slashed' is a JavaScript file. Did you mean to enable the 'allowJs' option?" })
+    }
+    let full = r.absolute(path)
+    if o.mappers.unclaimed(full) && is_file(path) { return .Err(Issue { start: ref.start, code: 18140, message: unclaimed_message(full) }) }
+    if !javascript(path) && extension(path).is_empty() && !(o.json && path.ends_with(".json")) && o.mappers.claim(full).is_none() {
+        return .Err(Issue { start: ref.start, code: 6054, message: "File '$slashed' has an unsupported extension. The only supported extensions are $supported." })
+    }
+    if !is_file(path) { return .Err(Issue { start: ref.start, code: 6053, message: "File '$slashed' not found." }) }
+    if path_key(r.absolute(path), o.case_sensitive) == path_key(r.absolute(file.path), o.case_sensitive) {
+        return .Err(Issue { start: ref.start, code: 1006, message: "A file cannot have a reference to itself." })
+    }
+    .Ok(path)
+}
+
+/// Resolves an import, adds the file it leads to, and notes what the diagnostics need. `home` has the
+/// options of the project that the file belongs to.
+priv fn Resolver.follow(mut r: Resolver, o: Resolution, home: Resolution, mut queue: Queue, mut use: Import, mut file: File, depth: u64, mut typed: Set<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = use.spec.text.clone()
+    let dir = directory(file.path)
+    let result = if name.is_empty() { miss() } else { r.module(home, name, dir, use.esm)? }
+    let target = result.path.clone()
+    use.ts_ending = result.ts_ending
+    use.mapped = result.mapped
+    use.unclaimed = result.unclaimed.clone()
+    if target.is_empty() && !o.redirects.is_empty() && relative_name(name) && declaration(file.path) {
+        let path = child(dir, name)
+        let candidate = if declaration(path) { path.clone() }
+            else if known_extension(path).is_empty() { "$path.d.ts" }
+            else { declaration_path(path) }
+        target = o.redirects.lookup(path_key(candidate, o.case_sensitive)) ?? ""
+    }
+    if target.is_empty() {
+        if o.reads_issues || !o.node || !use.esm || !relative_name(name) || base_name(name).contains(".") { return }
+        for ext in [".ts", ".tsx", ".d.ts"] {
+            let path = "${child(dir, name)}$ext"
+            if is_file(path) { let _ = queue.add(mut r, o, path, depth)?; return }
+        }
+        return
+    }
+    use.found = target.clone()
+    let key = path_key(r.absolute(target), o.case_sensitive)
+    if result.mapped && o.mappers.sources.contains(key) {
+        let output = o.redirects.lookup(key) ?? ""
+        if queue.find(r, o, output).is_none() && !is_file(output) {
+            use.rejected = .Some(Issue { start: use.spec.start, code: 6305, message: "Output file '$output' has not been built from source file '$target'." })
+            return
+        }
+    }
+    let named = in_node_modules(target) && !relative_name(name)
+    if named && declaration(target) {
+        let package = r.package_name(target)?
+        if !package.is_empty() { typed.insert(move package) }
+    }
+    let rejected = "Module '$name' was resolved to '$target', but"
+    if (target.ends_with(".tsx") || target.ends_with(".jsx")) && !o.jsx {
+        use.rejected = .Some(Issue { start: use.spec.start, code: 6142, message: "$rejected '--jsx' is not set." })
+        return
+    }
+    // `a.json` can resolve to `a.d.json.ts`. A target that package.json names in full is fine.
+    let last = base_name(target)
+    let middle = if last.contains(".d.") { last[(last.find(".d.") ?? 0)+2..std.num.max(last.len(), 3)-3].clone() } else { "" }
+    if !middle.is_empty() && target.ends_with(".ts") && name.ends_with(middle) && !o.arbitrary_extensions && !declaration(file.path) {
+        use.rejected = .Some(Issue { start: use.spec.start, code: 6263, message: "$rejected '--allowArbitraryExtensions' is not set." })
+        return
+    }
+    let below = depth + (if in_node_modules(target) { 1 } else { 0 })
+    let loaded = queue.find(r, o, target).is_some()
+    if !loaded && javascript(target) && (!o.allow_js || in_node_modules(target) && below > o.js_depth) {
+        file.untyped.insert(name.clone(), target.clone())
+        if named { use.package = r.package_name(target)? }
+        if !use.package.is_empty() && use.esm && o.exports { use.hidden = r.hidden_types(home, name, dir)? }
+        use.path = target
+        return
+    }
+    if loaded || !o.no_resolve { use.target = .Some(queue.add(mut r, o, target, below)?) }
+}
+
+/// The files of a program and, if `Resolution.names` is set, what decides how they name each other.
+pub struct Program {
+    pub files: Vec<File>
+    pub layout: Layout
+    /// The files whose text is missing from `Resolution.transforms`.
+    pub unmapped: Vec<Unmapped> = []
+}
+
+/// Loads `paths` and everything they refer to, breadth first. Each file is followed by one unused
+/// offset, so that its end cannot be mistaken for the start of the next.
+pub fn load(paths: Vec<str>, options: Resolution) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    load_program(paths, options)?.files
+}
+
+/// Describes the disk around loaded files. Fills all of a layout but the files' formats and imports.
+priv fn Resolver.layout(mut r: Resolver, o: Resolution, queue: Queue) -> Layout needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l = new_layout()
+    l.cwd = r.cwd.clone()
+    l.node = o.node
+    l.node16 = o.node16
+    l.exports = o.exports
+    l.imports = o.imports
+    l.ts_extensions = o.allow_ts_extensions
+    l.preserve_jsx = o.preserve_jsx
+    if o.emit.rewrite_extensions { l.mappers = o.mappers.clone() }
+    l.conditions = o.conditions.clone()
+    l.aliases = o.aliases.clone()
+    let top = if o.root.is_empty() { r.cwd.clone() } else { r.absolute(o.root) }
+    l.root = top.clone()
+    l.paths_dir = if o.paths_dir.is_empty() { top.clone() } else { r.absolute(o.paths_dir) }
+    l.project = if o.config_dir.is_empty() { top.clone() } else { r.absolute(o.config_dir) }
+    for dir in o.root_dirs { l.root_dirs.push(r.absolute(dir)) }
+    if !o.out_dir.is_empty() { l.out_dir = r.absolute(o.out_dir) }
+    if !o.declaration_dir.is_empty() { l.declaration_dir = r.absolute(o.declaration_dir) }
+    if !o.source_dir.is_empty() { l.source_dir = r.absolute(o.source_dir) } else if !o.config_dir.is_empty() { l.source_dir = l.project.clone() }
+    else {
+        for path in queue.paths {
+            if declaration(path) || in_node_modules(path) || path.ends_with(".json") { continue }
+            let dir = directory(r.absolute(path))
+            if l.source_dir.is_empty() { l.source_dir = dir.clone() }
+            while !below(l.source_dir, dir) { l.source_dir = directory(l.source_dir) }
+        }
+    }
+    l.copies = queue.copies.clone()
+    l.sources = queue.sources.clone()
+    r.dependency_links(o, queue)?
+    for (link, real) in r.linked { l.add_link(link, real) }
+    let seen: Set<str> = Set.new()
+    let dirs: Vec<str> = []
+    for path in queue.paths {
+        let full = r.absolute(path)
+        dirs.push(directory(full))
+        if without_extension(base_name(full)) == "index" {
+            let dir = directory(full)
+            for ext in [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".d.mts", ".mjs", ".cts", ".d.cts", ".cjs", ".json", ".node"] {
+                if is_file("$dir$ext") { l.shadowed.insert(dir.clone()); break }
+            }
+        }
+        l.paths.push(full)
+    }
+    for list in l.copies.values_view() { for path in list { dirs.push(directory(path)) } }
+    // The same package.json files are found through a link.
+    for (link, real) in r.linked { dirs.push(directory(link)); dirs.push(directory(real)) }
+    for from in dirs {
+        let dir = from.clone()
+        while seen.insert(dir.clone()) {
+            let json = r.package(dir)?
+            if !json.is_empty() { l.packages.insert(dir.clone(), json) }
+            if dir == "/" { break }
+            dir = directory(dir)
+        }
+    }
+    l
+}
+
+/// Notes the links to what the packages of the program depend on, even if no file imports it.
+priv fn Resolver.dependency_links(mut r: Resolver, o: Resolution, queue: Queue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen: Set<str> = Set.new()
+    for path in queue.paths {
+        if declaration(path) || in_node_modules(path) || !seen.insert(directory(path)) { continue }
+        let scope = r.scope(o, directory(path))?
+        if scope.is_empty() || !seen.insert("$scope/package.json") { continue }
+        let json = r.package(scope)?
+        for table in ["dependencies", "peerDependencies", "optionalDependencies"] {
+            let .Some(names) = std.json.Cursor.new(json).get_field(table) ?? .None else { continue }
+            if !((names.kind() ?? std.json.Kind.Null) is .Object) { continue }
+            while (names.next_field() ?? .None) is .Some(field) {
+                let name = std.text.from_utf8_lossy(field.key_raw)
+                if name.is_empty() || relative_name(name) || name.starts_with("/") { continue }
+                let found = r.package_directory(o, scope, name)
+                if !found.is_empty() { let _ = r.real_path(o, child(found, "package.json"))? }
+            }
+        }
+    }
+}
+
+/// The closest node_modules directory that holds a package or its types, or an empty path.
+priv fn Resolver.package_directory(mut r: Resolver, o: Resolution, from: str, name: str) -> str needs { std.sys.Fs } {
+    let dir = from.clone()
+    loop {
+        for part in [name.clone(), "@types/${mangle(name)}"] {
+            let path = child(dir, "node_modules/$part")
+            if r.is_dir(path) { return path }
+        }
+        let .Some(parent) = r.up(o, dir) else { return "" }
+        dir = parent.clone()
+    }
+}
+
+/// Adds the packages that stand in for library files. A file with a package does not lead to the
+/// files that it refers to, but the package can refer to library files itself.
+priv fn Resolver.replace_library(mut r: Resolver, o: Resolution, library: Vec<str>, dir: str, mut queue: Queue, mut settled: Set<str>, mut replaced: Map<u64, str>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo = library.clone()
+    let next: u64 = 0
+    while next < todo.len() {
+        let name = todo[next].clone()
+        next += 1
+        if name.is_empty() || !settled.insert(name.clone()) { continue }
+        let path = r.module(o, tsbl.libindex.replacement_package(name), dir, false)?.path
+        if path.is_empty() || javascript(path) {
+            for other in tsbl.libindex.library_references(name).split(" ") { todo.push(other.clone()) }
+        } else { replaced.insert(queue.add(mut r, o, path, 0)?, name) }
+    }
+}
+
+/// Loads a program as `load` does.
+pub fn load_program(paths: Vec<str>, options: Resolution) -> Program needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = new_resolver()?
+    let scoped = options.scoped()
+    let queue = Queue { ids: Map.new(), folded: Set.new(), packages: Map.new(), copies: Map.new(), sources: Map.new(), extra: Map.new() }
+    for path in paths {
+        let full = r.absolute(path)
+        let known = queue.find(r, options, path)
+        if known is .Some(id) { if queue.full[id] == full { continue }; queue.mixed = true }
+        let target = known ?? queue.push(r, options, path, 0)
+        let name = options.reasons.lookup(path_key(full, options.case_sensitive)) ?? tsbl.config.ROOT_FILE
+        queue.inclusions.push(Inclusion { target, path: move full, reach: .Root, name })
+    }
+    let roots = queue.paths.len()
+    let program: Vec<Issue> = []
+    let project = if options.config_dir.is_empty() { "." } else { options.config_dir.clone() }
+    for name in r.automatic_types(options)? {
+        let found = r.type_reference(options, name, project, if options.node { .Require } else { .Import }, true)?
+        if !found.is_empty() { let _ = queue.include(mut r, options, found, 0, 0, .Automatic, name, 0)?; continue }
+        let why = if options.types.contains(name) { "Entry point of type library '$name' specified in compilerOptions" } else { "Entry point for implicit type library '$name'" }
+        program.push(Issue { start: 0, code: 2688, message: "Cannot find type definition file for '$name'.\n  The file is in the program because:\n    $why", global: true })
+    }
+    let replaced: Map<u64, str> = Map.new()
+    let settled: Set<str> = Set.new()
+    if options.library is .Some(library) { r.replace_library(options, library, project, mut queue, mut settled, mut replaced)? }
+    let files: Vec<File> = []
+    let traits: Vec<Traits> = []
+    let uses: Vec<Import> = []
+    let typed: Set<str> = Set.new()
+    let modules = Declared { names: Set.new(), patterns: [] }
+    let unmapped: Vec<Unmapped> = []
+    let offset: u64 = 0
+    while files.len() < queue.paths.len() {
+        let id = files.len()
+        let path = queue.paths[id].clone()
+        let output = mapped_output(options, queue, id, mut unmapped)?
+        let mapped: Option<Mapped> = .None
+        let text = ""
+        if output is .Some(made) { path = "${made.mapped.path}${made.ending}"; text = made.text.clone(); mapped = .Some(made.mapped.clone()) }
+        else { text = read_source(path)? }
+        let tokens = tsbl.syntax.tokens(text, path)
+        let file = File { path, text, tokens: move tokens, offset, links: Map.new(), untyped: Map.new(), root: id < roots, mapped, replaces: replaced.lookup(id) ?? "" }
+        let format = r.format(options, file.path)?
+        file.esm = options.node && format == "import"
+        file.import_format = format == "import"
+        let dir = directory(file.path)
+        let depth = queue.depths[files.len()]
+        let about = Traits { external: external(options, file, format), format: format.clone(), quiet: unchecked(options, file) }
+        let local_modules: Set<str> = Set.new()
+        let nesting: u64 = 0
+        for i in 1..file.tokens.len() {
+            if about.external { break }
+            // A module inside another one only augments a module.
+            if file.tokens[i].kind != .String {
+                let mark = token_at(file, i)
+                if mark == "{" { nesting += 1 } else if mark == "}" && nesting > 0 { nesting -= 1 }
+                continue
+            }
+            if nesting > 0 || token_at(file, i - 1) != "module" { continue }
+            let quoted = token_at(file, i)
+            if quoted.len() < 2 || quoted.byte(quoted.len()-1) != quoted.byte(0) { continue }
+            let name = quoted[1..quoted.len()-1].clone()
+            if name.contains("*") {
+                if name.split("*").len() > 2 { if !about.quiet { file.issues.push(Issue { start: file.tokens[i].start, code: 5061, message: "Pattern '$name' can have at most one '*' character." }) } }
+                else { modules.patterns.push(ModulePattern { name: name.clone(), attributes: literal_attributes(file, i) }) }
+            } else { modules.names.insert(name.clone()); local_modules.insert(name.clone()) }
+        }
+        // `skipLibCheck` also silences the references of declaration files.
+        let muted = options.skip_lib_check && declaration(file.path) || options.skip_default_lib_check && !file.replaces.is_empty()
+        for ref in references(file) {
+            if ref.kind == "lib" {
+                let library = tsbl.libindex.named_library(ref.value)
+                if library.is_empty() { continue }
+                file.library.push(library.clone())
+                if options.library.is_some() { r.replace_library(options, [library], project, mut queue, mut settled, mut replaced)? }
+                continue
+            }
+            if options.no_resolve { continue }
+            if ref.kind == "path" {
+                match r.path_reference(options, file, ref) {
+                    .Ok(target) => { let _ = queue.include(mut r, options, target, depth, files.len(), .Path, ref.value, ref.start)? }
+                    .Err(issue) => if !muted { file.issues.push(issue) }
+                }
+                continue
+            }
+            let import = if ref.mode.is_empty() { if format.is_empty() { !options.node } else { format == "import" } } else { ref.mode == "import" }
+            let target = r.type_reference(options, ref.value, dir, if import { .Import } else { .Require }, false)?
+            if target.is_empty() {
+                if !muted { file.issues.push(Issue { start: ref.start, code: 2688, message: "Cannot find type definition file for '${ref.value}'." }) }
+            } else { let _ = queue.include(mut r, options, target, depth, files.len(), .Types, ref.value, ref.start)? }
+        }
+        if options.import_helpers && about.external && !declaration(file.path) {
+            let path = r.module(options, "tslib", dir, format == "import" || format.is_empty() && !options.commonjs)?.path
+            if !path.is_empty() && (!options.no_resolve || queue.find(r, options, path).is_some()) {
+                if !javascript(path) { file.helper_library = .Some(queue.include(mut r, options, path, depth + 1, files.len(), .Helpers, "tslib", 0)?) }
+                else { file.untyped.insert("tslib", path.clone()) }
+            }
+        }
+        let runtime = if declaration(file.path) { "" } else { tsbl.emit.jsx_runtime(file.path, file.text, options.emit) }
+        if !runtime.is_empty() && !options.no_resolve {
+            let path = r.module(options, runtime, dir, format == "import" || format.is_empty() && !options.commonjs)?.path
+            if !path.is_empty() && !javascript(path) { file.links.insert(runtime.clone(), queue.include(mut r, options, path, depth + 1, files.len(), .Runtime, runtime, 0)?) }
+        }
+        let owner = options.scopes.owners.lookup(path_key(queue.full[id], options.case_sensitive))
+        r.project = if owner is .Some(i) { i + 1 } else { 0 }
+        let home: view Resolution = if owner is .Some(i) { scoped[i] } else { options }
+        for spec in specifiers(file, about.external) {
+            if spec.role == .Augmentation && !about.external { continue }
+            // A declaration can import its own ambient module. Resolving the
+            // real package first would leak its global augmentations.
+            if local_modules.contains(spec.text) && !relative_name(spec.text) { continue }
+            let use = Import { file: files.len(), spec: spec.clone(), esm: imports(options, format, spec) }
+            if spec.role != .Misplaced { r.follow(options, home, mut queue, mut use, mut file, depth, mut typed)? }
+            uses.push(move use)
+        }
+        r.project = 0
+        if options.transforms.lookup(path_key(queue.full[id], options.case_sensitive)) is .Some(made) {
+            for i in 0..made.extra.len() {
+                queue.extra.insert(queue.paths.len(), (id, i))
+                let _ = queue.push(r, options, "${queue.paths[id]}.$i${made.extra[i].extension}", depth)
+            }
+        }
+        traits.push(move about)
+        offset += file.text.len() + 1
+        files.push(move file)
+    }
+    if queue.mixed { for issue in r.casing_issues(options, mut queue, mut files, uses, traits)? { program.push(issue.clone()) } }
+    let layout = if options.names { r.layout(options, queue)? } else { new_layout() }
+    if options.names {
+        for i in 0..files.len() {
+            let format = traits[i].format.clone()
+            // Only imports that a compiler option adds are linked so far.
+            let list: Vec<Use> = []
+            for text in files[i].links.keys_view() { list.push(Use { text: text.clone(), target: files[i].links.lookup(text), mode: format.clone() }) }
+            layout.uses.push(move list)
+            layout.formats.push(move format)
+        }
+        for use in uses {
+            if use.spec.role == .Augmentation || use.spec.role == .Misplaced { continue }
+            let known = !layout.formats[use.file].is_empty() || use.spec.mode != .Default || !imports(options, "import", use.spec)
+            layout.uses[use.file].push(Use { text: use.spec.text.clone(), target: use.target, mode: if !known { "" } else if use.esm { "import" } else { "require" } })
+        }
+    }
+    let hints: Vec<Import> = []
+    for use in mut uses {
+        if modules.exact(use.spec.text) { use.target = .None; continue }
+        if use.spec.role == .Augmentation {
+            // Ambient code may augment a module that does not exist, but never an untyped one.
+            let reported = !use.path.is_empty() || !declaration(files[use.file].path)
+            if use.target.is_none() && !traits[use.file].quiet && reported && !modules.pattern(use.spec) {
+                let name = use.spec.text
+                let issue = if use.path.is_empty() {
+                    Issue { start: use.spec.start, code: 2664, message: "Invalid module name in augmentation, module '$name' cannot be found." }
+                } else {
+                    Issue { start: use.spec.start, code: 2665, message: "Invalid module name in augmentation. Module '$name' resolves to an untyped module at '${use.path}', which cannot be augmented." }
+                }
+                files[use.file].issues.push(issue)
+            }
+            continue
+        }
+        if !traits[use.file].quiet && (!use.target.is_none() || !use.rejected.is_none()) {
+            if ending_issue(options, r, use, files) is .Some(issue) { files[use.file].issues.push(issue) }
+        }
+        let found: Option<Issue> = .None
+        if use.target is .Some(id) {
+            if !traits[id].external {
+                if use.spec.role != .SideEffect && !(use.spec.attributes && modules.pattern(use.spec)) {
+                    // Only an override says so, because a checker that does not read issues does better with the link.
+                    hints.push(use.clone())
+                    use.target = .None
+                    found = .Some(Issue { start: use.spec.start, code: 2306, message: "File '${use.found}' is not a module." })
+                }
+            }
+            if traits[id].external {
+                let format = traits[use.file].format.clone()
+                if options.sync_commonjs && files[id].esm && !files[id].path.ends_with(".json") && (format != "import" || use.spec.role == .Equals || use.spec.role == .EqualsOnlyType) {
+                    found = r.sync_issue(options, use, files[use.file], format)?
+                }
+            }
+        } else if modules.pattern(use.spec) || use.spec.role == .Source { continue }
+        else if !use.rejected.is_none() { found = use.rejected.clone() }
+        else if use.path.is_empty() { found = .Some(missing_issue(options, files[use.file], use)) }
+        else if options.implicit_any && use.spec.role != .SideEffect { found = .Some(untyped_issue(use, typed)) }
+        if traits[use.file].quiet || use.spec.role == .SideEffect && !options.side_effects { continue }
+        if found is .Some(issue) {
+            // A checker that does not read issues suggests the extension if there is a link.
+            if issue.code == 2835 {
+                let stem = child(directory(files[use.file].path), use.spec.text)
+                for ext in [".ts", ".tsx", ".d.ts"] {
+                    if queue.find(r, options, "$stem$ext") is .Some(id) { hints.push(Import { target: .Some(id), ..use.clone() }); break }
+                }
+            }
+            files[use.file].issues.push(issue)
+        }
+    }
+    let linked = uses.clone()
+    for hint in hints { linked.push(hint.clone()) }
+    for use in linked {
+        if use.target is .Some(id) {
+            if !files[use.file].links.contains(use.spec.text) { files[use.file].links.insert(use.spec.text.clone(), id) }
+        }
+    }
+    for use in uses {
+        if use.target != files[use.file].links.lookup(use.spec.text) {
+            files[use.file].overrides.push(Override { start: use.spec.start, target: use.target })
+        }
+    }
+    if !files.is_empty() {
+        for issue in program { files[0].issues.push(issue.clone()) }
+        for issue in r.issues { files[0].issues.push(issue.clone()) }
+    }
+    for file in mut files { file.issues.sort_by { a, b => std.Ord.cmp(a.start, b.start) } }
+    Program { files, layout, unmapped }
+}
+
+/// The virtual text that stands for a file. `ending` is the extension that it adds to the path.
+priv struct Made { text: str, ending: str, mapped: Mapped }
+
+/// What a content mapper made of file `id` of the queue, or none if no mapper takes it.
+priv fn mapped_output(o: Resolution, queue: Queue, id: u64, mut unmapped: Vec<Unmapped>) -> Option<Made> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (owner, number) = queue.extra.lookup(id) ?? (id, std.u64.MAX)
+    let key = path_key(queue.full[owner], o.case_sensitive)
+    let claim = o.mappers.claim(queue.full[owner])
+    let .Some(taken) = claim else { return .None }
+    let mapper = o.mappers.mappers[taken.mapper]
+    let mapped = Mapped { path: queue.paths[owner].clone(), text: read_source(queue.paths[owner])?, mapper: mapper.identity(), extension: taken.extension.clone() }
+    let .Some(made) = o.transforms.lookup(key) else {
+        unmapped.push(Unmapped { path: queue.paths[owner].clone(), mapper: taken.mapper })
+        mapped.stub = true
+        return .Some(Made { text: "", ending: ".ts", mapped })
+    }
+    let extra = number != std.u64.MAX
+    let output = if extra { made.extra[number].clone() } else { made.output.clone() }
+    mapped.segments = output.segments
+    mapped.directives = output.directives
+    mapped.source = made.source.clone()
+    mapped.extra = extra
+    mapped.stub = made.failed
+    if !extra { mapped.failure = made.failure.clone(); mapped.reports = made.reports.clone() }
+    .Some(Made { text: output.text.clone(), ending: if extra { ".$number${output.extension}" } else { output.extension.clone() }, mapped })
+}
+
+pub fn read_source(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() >= 2 && ((bytes[0] == 255 && bytes[1] == 254) || (bytes[0] == 254 && bytes[1] == 255)) {
+        let le = bytes[0] == 255
+        let units: Vec<u16> = []
+        let i: u64 = 2
+        while i + 1 < bytes.len() {
+            let a = bytes[i].to_u16()
+            let b = bytes[i+1].to_u16()
+            units.push(if le { a | (b << 8) } else { (a << 8) | b })
+            i += 2
+        }
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.starts_with("\u{feff}") { return text[3..text.len()].clone() }
+    text
+}
+
+pub fn extension(path: str) -> str {
+    for suffix in [".tsx", ".mts", ".cts", ".ts"] { if path.ends_with(suffix) { return suffix.clone() } }
+    ""
+}
+
+pub fn declaration_path(path: str) -> str {
+    let parts = path.split(".")
+    let suffix = parts[parts.len()-1]
+    let stem = if parts.len() > 1 { path[0..path.len()-suffix.len()-1].clone() } else { path.clone() }
+    if suffix == "mts" || suffix == "mjs" { return "$stem.d.mts" }
+    if suffix == "cts" || suffix == "cjs" { return "$stem.d.cts" }
+    "$stem.d.ts"
+}

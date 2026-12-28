@@ -1,0 +1,417 @@
+namespace tsbl.checker
+
+// ---------------------------------------------------------------- variance
+//
+// Two instantiations of one generic declaration are related by their type
+// arguments, in the direction in which the declaration uses each parameter.
+// That direction is measured once per declaration, by comparing the structure
+// of instantiations whose arguments have a known relation.
+//
+// Declarations can refer to each other in a circle. The result then depends on
+// where the measurement starts, so it starts again from the declaration that
+// comes first in the program.
+
+/// The relation of a marker argument to another did not decide the comparison
+/// alone. A failure by an unreliable variance needs the structure to confirm it,
+/// and an unmeasurable one says nothing about arguments that differ.
+const UNRELIABLE: u64 = 1
+const UNMEASURABLE: u64 = 2
+
+/// How deep measurements can nest before the structure has to do.
+const MEASUREMENTS: u64 = 32
+
+/// How instantiations of a declaration relate if one argument does: along with
+/// it, against it, either way, both ways at once, or whatever it is.
+@derive(Copy)
+priv struct Variance {
+    covariant: bool
+    contravariant: bool
+    independent: bool = false
+    reliability: u64 = 0
+}
+
+/// What is known of a declaration. It has no variances while they are measured.
+priv struct Measured {
+    variances: Vec<Variance>
+    /// The state of the import links if an unlinked name took part, or 0.
+    links: u64 = 0
+}
+
+/// Type parameters that no program declares. `narrow` extends `wide`.
+@derive(Copy)
+priv struct Markers {
+    wide: u64
+    narrow: u64
+    other: u64
+}
+
+/// The state of the relation around a measurement, which starts one of its own.
+priv struct Suspended {
+    relations: Map<Relation, Answer>
+    relation_path: Vec<Relation> = []
+    tentative: Vec<Relation> = []
+    comparing: u64
+    comparable: bool
+    depth: u64
+    reliability: u64
+}
+
+/// Two instantiations of the declaration `sym`.
+priv struct Instances {
+    sym: u64
+    source: Vec<u64>
+    target: Vec<u64>
+}
+
+/// The arguments that keep two instantiations apart, in the direction that failed.
+@derive(Copy)
+priv struct UnrelatedArgument {
+    source: u64
+    target: u64
+    /// Whether some parameter is invariant, so that the members explain more.
+    invariant: bool
+}
+
+/// Relates two instantiations of one declaration by their arguments. Gives
+/// nothing if only the structure can tell.
+pub fn Checker.instances_fit(mut c: Checker, s: u64, t: u64) -> Option<bool> {
+    let .Some(pair) = c.instances(s, t) else { return .None }
+    let .Some(variances) = c.variances_of(pair.sym) else { return .None }
+    if variances.is_empty() {
+        // Measure only the uses outside of recursive instantiations.
+        c.provisional += 1
+        return .Some(true)
+    }
+    if c.first_unrelated(pair, variances) is .None { return .Some(true) }
+    if structure_decides(variances) || c.discards_result(pair, variances) { return .None }
+    .Some(false)
+}
+
+/// The arguments to blame for `s` not fitting `t`, unless only the structure can
+/// tell. The caller knows that the types are unrelated.
+pub fn Checker.unrelated_argument(mut c: Checker, s: u64, t: u64) -> Option<UnrelatedArgument> {
+    let .Some(pair) = c.instances(s, t) else { return .None }
+    let .Some(variances) = c.variances_of(pair.sym) else { return .None }
+    if structure_decides(variances) { return .None }
+    let .Some(found) = c.first_unrelated(pair, variances) else { return .None }
+    let invariant = !c.discards_result(pair, variances) && variances.any({ v => !v.covariant && !v.contravariant })
+    .Some(UnrelatedArgument { source: found.source, target: found.target, invariant })
+}
+
+/// Whether a type parameter of a declaration only occurs where values go in.
+pub fn Checker.contravariant(mut c: Checker, sym: u64, i: u64) -> bool {
+    let .Some(variances) = c.variances_of(sym) else { return false }
+    i < variances.len() && variances[i].contravariant && !variances[i].covariant
+}
+
+priv fn structure_decides(variances: Vec<Variance>) -> bool { variances.any({ v => v.reliability != 0 }) }
+
+/// A function that returns `void` accepts any result, which `void` as an
+/// argument does not say.
+priv fn Checker.discards_result(c: Checker, pair: Instances, variances: Vec<Variance>) -> bool {
+    for i in 0..variances.len() {
+        if variances[i].covariant && !variances[i].contravariant && pair.target[i] == VOID { return true }
+    }
+    false
+}
+
+priv fn Checker.first_unrelated(mut c: Checker, pair: Instances, variances: Vec<Variance>) -> Option<Relation> {
+    for i in 0..variances.len() {
+        let v = variances[i]
+        let s = pair.source[i]
+        let t = pair.target[i]
+        if v.independent || s == t { continue }
+        if has(v.reliability, UNMEASURABLE) {
+            if !c.identical(s, t) { return .Some(Relation { source: s, target: t }) }
+            continue
+        }
+        if has(v.reliability, UNRELIABLE) { c.taint(s, UNRELIABLE) }
+        if v.contravariant && c.ok(t, s) { continue }
+        if v.contravariant && !v.covariant { return .Some(Relation { source: t, target: s }) }
+        if !c.ok(s, t) { return .Some(Relation { source: s, target: t }) }
+        if !v.covariant && !c.ok(t, s) { return .Some(Relation { source: t, target: s }) }
+    }
+    .None
+}
+
+/// The declaration that both types instantiate, if they do not stand for its
+/// measurement. Members of an enclosing generic function are left alone.
+priv fn Checker.instances(mut c: Checker, s: u64, t: u64) -> Option<Instances> {
+    let a = s
+    let b = t
+    let direct = c.is_k(s, .Reference) && c.is_k(t, .Reference) || c.is_k(s, .ConditionalAlias) && c.is_k(t, .ConditionalAlias)
+    // A recursive object alias can appear as an unexpanded reference on
+    // either side. Both forms carry the same declaration and arguments.
+    if direct && c.is_k(s, .Reference) && c.is_k(c.ty[s].alias, .Tuple) && c.is_k(c.ty[t].alias, .Tuple) &&
+        c.ty[c.ty[s].alias].sym == c.ty[c.ty[t].alias].sym && !c.ty[c.ty[s].alias].xs.is_empty() {
+        a = c.ty[s].alias
+        b = c.ty[t].alias
+    } else if c.is_k(s, .Reference) && c.is_k(t, .Object) && c.syms[c.ty[s].sym].kind == .TypeAlias {
+        b = c.ty[t].alias
+        if !c.is_k(b, .Tuple) { return .None }
+    } else if c.is_k(t, .Reference) && c.is_k(s, .Object) && c.syms[c.ty[t].sym].kind == .TypeAlias {
+        a = c.ty[s].alias
+        if !c.is_k(a, .Tuple) { return .None }
+    } else if !direct {
+        if !(c.ty[s].kind is .Function | .Conditional) && !(c.is_k(s, .Object) && c.ty[s].xs.is_empty()) { return .None }
+        a = c.ty[s].alias
+        b = c.ty[t].alias
+        if a == 0 || b == 0 || !c.is_k(a, .Tuple) || !c.is_k(b, .Tuple) { return .None }
+    }
+    let sym = c.ty[a].sym
+    if sym == 0 || sym != c.ty[b].sym || c.ty[a].xs.is_empty() { return .None }
+    if c.ty[a].captures != c.ty[b].captures || c.ty[a].omitted != 0 || c.ty[b].omitted != 0 { return .None }
+    let params = c.n[c.syms[sym].node].ys.clone()
+    let source = c.ty[a].xs.clone()
+    let target = c.ty[b].xs.clone()
+    if source.len() != params.len() || target.len() != params.len() { return .None }
+    if c.measures(params, source) || c.measures(params, target) { return .None }
+    .Some(Instances { sym, source, target })
+}
+
+/// Whether an instantiation was made to measure its declaration. Before that,
+/// the same arguments reach it from another declaration that is being measured,
+/// and count as any others do.
+priv fn Checker.measures(mut c: Checker, params: Vec<u64>, args: Vec<u64>) -> bool {
+    let at = for i in 0..args.len() {
+        if c.is_marker(args[i]) { break i }
+    } else { return false }
+    if !c.marked.contains(Relation { source: params[at], target: args[at] }) { return false }
+    for i in 0..args.len() {
+        if i != at && args[i] != c.type_key(params[i]) { return false }
+    }
+    true
+}
+
+pub fn Checker.is_marker(c: Checker, t: u64) -> bool {
+    (c.markers is .Some(m) && (t == m.wide || t == m.narrow || t == m.other)) || (c.check_markers is .Some(pair) && (t == pair.source || t == pair.target))
+}
+
+priv fn Checker.marker_types(mut c: Checker) -> Markers {
+    if c.markers is .Some(known) { return known }
+    let made: Vec<u64> = []
+    for name in ["wide", "narrow", "other"] {
+        let node = c.add(Node { kind: .TypeParameter, s: name.clone() })
+        made.push(c.type_key(node))
+    }
+    let markers = Markers { wide: made[0], narrow: made[1], other: made[2] }
+    c.set_bound(c.ty[markers.narrow].sym, markers.wide)
+    c.markers = .Some(markers)
+    markers
+}
+
+/// The variance of each type parameter of a declaration. It is empty while they
+/// are being measured, and absent while they depend on something unfinished.
+priv fn Checker.variances_of(mut c: Checker, sym: u64) -> Option<Vec<Variance>> {
+    if c.known_variances(sym) is .Some(known) { return .Some(known) }
+    if c.postponed_variances.lookup(sym) is .Some(stops) {
+        if stops.any({ stop => c.level_of(stop) != 0 }) { return .None }
+        c.postponed_variances.remove(sym)
+    }
+    let start = for i in 0..c.variance_stack.len() {
+        if c.variance_stack[i] == sym { break i }
+    } else {
+        if c.measurements >= MEASUREMENTS { return .None }
+        c.measure(sym)
+        return c.known_variances(sym)
+    }
+    let first = start
+    for i in start+1..c.variance_stack.len() {
+        if c.declared_before(c.variance_stack[i], c.variance_stack[first]) { first = i }
+    }
+    if first > start {
+        let stack = std.mem.replace(mut c.variance_stack, [])
+        let _ = c.variances_of(stack[first])
+        c.variance_stack = move stack
+    }
+    if c.known_variances(sym) is .Some(known) { return .Some(known) }
+    c.variances.insert(sym, Measured { variances: [] })
+    .Some([])
+}
+
+priv fn Checker.known_variances(c: Checker, sym: u64) -> Option<Vec<Variance>> {
+    let .Some(known) = c.variances.get_view(sym) else { return .None }
+    if known.links != 0 && known.links != c.links { return .None }
+    .Some(known.variances.clone())
+}
+
+priv fn Checker.declared_before(c: Checker, a: u64, b: u64) -> bool {
+    c.n[c.syms[a].node].t < c.n[c.syms[b].node].t
+}
+
+/// Measures a declaration and stores the result, unless measuring it again from
+/// elsewhere in a circle already has.
+priv fn Checker.measure(mut c: Checker, sym: u64) {
+    let params = c.n[c.syms[sym].node].ys.clone()
+    let markers = c.marker_types()
+    let outer = c.begin()
+    let state = c.suspend_relation()
+    let position = c.variance_stack.len()
+    c.variance_stack.push(sym)
+    let results: Vec<Variance> = []
+    for i in 0..params.len() {
+        // An alias that only renames a reference has no variance of its own.
+        let reference_alias = c.syms[sym].kind == .TypeAlias && c.n[c.n[c.syms[sym].node].a].kind == .TypeName
+        if !reference_alias && c.merged_variance(sym, i) is .Some(declared) { results.push(declared); continue }
+        c.reliability = 0
+        let wide = c.marked_instance(sym, params, i, markers.wide)
+        let narrow = c.marked_instance(sym, params, i, markers.narrow)
+        let covariant = c.ok(narrow, wide)
+        let contravariant = c.ok(wide, narrow)
+        let independent = covariant && contravariant && c.ok(c.marked_instance(sym, params, i, markers.other), wide)
+        if c.measured(sym) { break }
+        results.push(Variance { covariant, contravariant, independent, reliability: c.reliability })
+    }
+    c.variance_stack.truncate(position)
+    c.resume_relation(move state)
+    // A type outside that is still being resolved can change the result.
+    let stops: Vec<u64> = []
+    if c.lowest < outer.level {
+        for i in outer.stops..c.stops.len() {
+            let level = c.level_of(c.stops[i])
+            if level != 0 && level < outer.level { stops.push(c.stops[i]) }
+        }
+    }
+    let links: u64 = if c.unlinked != outer.unlinked { c.links } else { 0 }
+    c.finish(outer)
+    if !c.measured(sym) {
+        if stops.is_empty() { c.variances.insert(sym, Measured { variances: move results, links }) }
+        else {
+            c.variances.remove(sym)
+            c.postponed_variances.insert(sym, move stops)
+        }
+    }
+    // The result is final, so the comparison that needed it depends on nothing here.
+    c.provisional = outer.provisional
+    c.unlinked = outer.unlinked
+    c.limited = outer.limited
+    c.deepest = outer.deepest
+    c.lowest = outer.lowest
+    c.stops.truncate(outer.stops)
+    c.entered.truncate(outer.entered)
+}
+
+priv fn Checker.measured(c: Checker, sym: u64) -> bool {
+    if c.known_variances(sym) is .Some(known) { !known.is_empty() } else { false }
+}
+
+/// Sets the comparison in progress aside. Its assumptions and its depth must
+/// not affect a measurement, which serves every later comparison.
+priv fn Checker.suspend_relation(mut c: Checker) -> Suspended {
+    let state = Suspended {
+        relations: std.mem.replace(mut c.relations, Map.new()),
+        relation_path: std.mem.replace(mut c.relation_path, []),
+        tentative: std.mem.replace(mut c.tentative, []),
+        comparing: c.comparing, comparable: c.comparable, depth: c.depth, reliability: c.reliability,
+    }
+    c.comparing = 0
+    c.comparable = false
+    c.depth = 0
+    c.quiet += 1
+    c.measurements += 1
+    state
+}
+
+priv fn Checker.resume_relation(mut c: Checker, move state: Suspended) {
+    c.comparing = state.comparing
+    c.comparable = state.comparable
+    c.depth = state.depth
+    c.reliability = state.reliability
+    c.relations = move state.relations
+    c.relation_path = move state.relation_path
+    c.tentative = move state.tentative
+    c.quiet -= 1
+    c.measurements -= 1
+}
+
+priv fn Checker.marked_instance(mut c: Checker, sym: u64, params: Vec<u64>, i: u64, marker: u64) -> u64 {
+    let args: Vec<u64> = []
+    for param in params { args.push(c.type_key(param)) }
+    args[i] = marker
+    c.marked.insert(Relation { source: params[i], target: marker })
+    let symbol = c.syms[sym].clone()
+    if symbol.kind != .TypeAlias { return c.mk(Ty { kind: .Reference, name: symbol.name, sym, xs: move args }) }
+    let body = c.alias_part(sym, args, c.n[symbol.node].a)
+    c.named_alias(body, symbol.name, args, sym)
+}
+
+/// The variance that `in` and `out` before a type parameter declare.
+priv fn Checker.declared_variance(c: Checker, param: u64) -> Option<Variance> {
+    let input = false
+    let output = false
+    let token = c.n[param].t
+    while token > 0 && one_of(c.at(token - 1), "const in out") {
+        token -= 1
+        if c.at(token) == "in" { input = true }
+        if c.at(token) == "out" { output = true }
+    }
+    if !input && !output { return .None }
+    .Some(Variance { covariant: output && !input, contravariant: input && !output })
+}
+
+/// Records that the comparison around used a marker inside of `t` in a way that
+/// its variance does not express.
+pub fn Checker.taint(mut c: Checker, t: u64, reliability: u64) {
+    if c.variance_stack.is_empty() || has(c.reliability, reliability) { return }
+    let seen: Set<u64> = Set.new()
+    if c.mentions_marker(t, mut seen) { c.reliability = c.reliability | reliability }
+}
+
+priv fn Checker.mentions_marker(c: Checker, t: u64, mut seen: Set<u64>) -> bool {
+    if t == 0 || c.fixed[t] || !seen.insert(t) { return false }
+    if c.is_marker(t) { return true }
+    let x = c.ty[t]
+    // The `xs` of a function are the declarations of its type parameters.
+    if x.kind != .Function { for part in x.xs { if c.mentions_marker(part, mut seen) { return true } } }
+    for p in x.ps { if c.mentions_marker(p.ty, mut seen) { return true } }
+    c.mentions_marker(x.ret, mut seen) || c.mentions_marker(x.tuple_rest, mut seen)
+}
+
+/// Test the promised direction structurally. Comparing the declared variances
+/// themselves would accept every annotation, including an unsound one.
+pub fn Checker.check_variance(mut c: Checker, n: Node, sym: u64, body: u64) {
+    if sym == 0 || c.quiet != 0 || c.n[c.syms[sym].node].ys.len() != n.ys.len() { return }
+    for i in 0..n.ys.len() {
+        let p = n.ys[i]
+        let .Some(direction) = c.merged_variance(sym, i) else { continue }
+        let token = c.n[p].t
+        while token > 0 && one_of(c.at(token-1), "in out") { token -= 1 }
+        if n.kind == .TypeAlias && !(c.ty[body].kind is .Object | .Function | .Constructor | .Mapped) {
+            c.err(token, 2637, "Variance annotations are only supported in type aliases for object, function, constructor, and mapped types.")
+            continue
+        }
+        if !direction.covariant && !direction.contravariant { continue }
+        let state = c.suspend_relation()
+        let name = c.n[p].s.clone()
+        let wide = c.type_key(c.add(Node { kind: .TypeParameter, s: "super-$name" }))
+        let narrow = c.type_key(c.add(Node { kind: .TypeParameter, s: "sub-$name" }))
+        c.set_bound(c.ty[narrow].sym, wide)
+        c.check_markers = .Some(Relation { source: narrow, target: wide })
+        let params = c.n[c.syms[sym].node].ys.clone()
+        let a = c.marked_instance(sym, params, i, if direction.covariant { narrow } else { wide })
+        let b = c.marked_instance(sym, params, i, if direction.covariant { wide } else { narrow })
+        let message = ""
+        if !c.ok(a, b) {
+            let why = c.relation_detail(a, b, "  ")
+            message = "Type '${c.show(a)}' is not assignable to type '${c.show(b)}' as implied by variance annotation.$why"
+        }
+        c.check_markers = .None
+        c.resume_relation(move state)
+        if !message.is_empty() { c.err(token, 2636, message) }
+    }
+}
+
+/// Merged declarations share one parameter. Each contributes its own
+/// modifiers, so separate input and output promises imply invariance.
+priv fn Checker.merged_variance(c: Checker, sym: u64, i: u64) -> Option<Variance> {
+    let result = c.declared_variance(c.n[c.syms[sym].node].ys[i])
+    if c.syms[sym].kind != .Interface { return result }
+    for x in c.syms[sym].decls {
+        if i >= c.n[x].ys.len() { continue }
+        let .Some(v) = c.declared_variance(c.n[x].ys[i]) else { continue }
+        if result is .Some(prior) {
+            result = .Some(Variance { covariant: prior.covariant && v.covariant, contravariant: prior.contravariant && v.contravariant })
+        } else { result = .Some(v) }
+    }
+    result
+}
