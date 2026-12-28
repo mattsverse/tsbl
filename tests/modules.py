@@ -1,0 +1,777 @@
+"""Check module resolution end to end with small projects on disk: python3 tests/modules.py [binary]"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import json, os, re, subprocess, sys, tempfile
+
+exe = Path(sys.argv[1] if len(sys.argv) > 1 else '.cache/tsbl').resolve()
+NODE = ['--module', 'nodenext']
+BUNDLER = ['--module', 'esnext', '--moduleResolution', 'bundler']
+CASES = []
+
+
+def case(name, files, args, expected=(), *, links=(), cwd='.', roots=('main.ts',), emits=None, prints=(), status=None):
+    """`expected` lists the diagnostics as `file(line,column): TScode`, or `TScode` without a file.
+    `prints` lists parts of the output, where $PWD stands for the working directory.
+"""
+    CASES.append(dict(name=name, files=files, args=args, expected=sorted(expected), links=links, cwd=cwd, roots=roots, emits=emits, prints=prints, status=status if status is not None else (2 if expected else 0)))
+
+
+def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **fields})
+
+
+def number(name='value'): return f'export declare const {name}: number;\n'
+
+
+case('invalid dynamic type arguments still resolve the module', {
+    'main.ts': 'import<>("./other");\nimport<Promise<any>>("./missing");',
+}, BUNDLER, ['main.ts(1,1): TS1326', 'main.ts(1,10): TS2307',
+             'main.ts(2,1): TS1326', 'main.ts(2,22): TS2307'])
+
+case('JSON namespace imports respect the importing module format', {
+    'data.json': '{"name":"example","default":42}',
+    'a.cts': 'import * as ns from "./data.json"; const s: string = ns.default.name; ns.name;',
+    'a.mts': 'import * as ns from "./data.json" with { type: "json" }; const s: string = ns.default.name;\nns.name;',
+}, NODE + ['--resolveJsonModule'], ['a.mts(2,4): TS2339'], roots=('a.cts', 'a.mts'))
+
+case('an ESM re-export keeps the CommonJS module around its own default', {
+    'a.cts': 'export default function f() {}',
+    'main.mts': 'export {default as f} from "./a.cjs"; import * as self from "./main.mjs";\nself.f(); self.f.default();',
+}, NODE, ['main.mts(2,6): TS2349'], roots=('main.mts',))
+
+case('an imported interface leaves the global constructor available', {
+    'types.ts': 'export interface Date { year: number }',
+    'main.ts': 'import {Date} from "./types"; function f(x: Date){return new Date(x.year, 0)}',
+}, BUNDLER + ['--isolatedModules'], ['main.ts(1,9): TS2866'])
+
+case('an augmentation sees its own name for an export-assignment namespace', {
+    'node_modules/foo/index.d.ts': 'export = M; declare namespace M { interface Point {x:number} class A {a:number} }',
+    'augment.d.ts': 'import * as Alias from "foo"; declare module "foo" {interface A {point():Alias.Point}}',
+    'main.ts': 'import * as f from "foo";\nconst s:string=new f.A().point().x;',
+}, ['--module', 'commonjs'], ['main.ts(2,7): TS2322'], roots=('main.ts', 'augment.d.ts'))
+
+case('type stars are visible in type positions but absent from namespace values', {
+    'values.ts': 'export class A {} export class B {}',
+    'index.ts': 'export type * from "./values"; export {B} from "./values";',
+    'main.ts': 'import * as ns from "./index";\nlet a: ns.A = new ns.A();\nnew ns.B();',
+}, BUNDLER, ['main.ts(2,22): TS2339'])
+
+case('a second star cannot silently replace an unrelated binding', {
+    'one.ts': 'export class A {}',
+    'two.ts': 'export class A {}',
+    'main.ts': 'export type * from "./one";\nexport * from "./two";',
+}, BUNDLER, ['main.ts(2,1): TS2308'])
+
+case('two star paths to one value preserve the value', {
+    'one.ts': 'export class A {}',
+    'two.ts': 'export type * from "./one"; export * from "./one";',
+    'main.ts': 'import {A} from "./two"; new A();',
+}, BUNDLER)
+
+case('an unresolved named re-export cycle reports each alias', {
+    'a.ts': 'export type { A } from "./main";',
+    'main.ts': 'export type { A } from "./a";',
+}, BUNDLER, ['a.ts(1,15): TS2303', 'main.ts(1,15): TS2303'])
+
+case('type imports can supply ambient bases and abstract property names', {
+    'a.ts': 'export class A {} export const key = Symbol();',
+    'main.ts': 'import type {A, key} from "./a";\ndeclare class B extends A {}\n'
+               'abstract class C { abstract [key]():void }\nclass D extends A {}',
+}, BUNDLER, ['main.ts(4,17): TS1361'])
+
+case('specifier lookahead separates type modifiers and names', {
+    'a.ts': 'export const type = 0; export const as = 1;',
+    'main.ts': 'import {type as as, type as as alias} from "./a";\nas; alias;',
+}, BUNDLER, ['main.ts(2,5): TS1361'])
+
+case('an augmentation extends the original callable behind a re-export', {
+    'core.ts': 'export interface Expect { (n:number):string }',
+    'index.ts': 'import { Expect } from "./core"; export { Expect }; export declare const expect:Expect;',
+    'main.ts': 'import {expect} from "./index";\ndeclare module "./index" { interface Expect { extra():number } }\n'
+               'const a:number=expect(1);\nconst b:string=expect.extra();',
+}, BUNDLER, ['main.ts(3,7): TS2322', 'main.ts(4,7): TS2322'])
+
+case('import aliases conflict only in spaces declared by their targets', {
+    'lib.ts': 'export type T=number;export const n=1',
+    'local.ts': 'import {T} from "./lib";\nconst T=1;\nexport default T;',
+    'dup.ts': 'import {T} from "./lib";\ntype T=string;\nexport default T;',
+    'name.ts': 'import {n as name} from "./lib";\nconst name=1;',
+    'ok.ts': 'import type {T} from "./lib";\nconst T:T=1;\nexport default T;',
+}, [*BUNDLER, '--isolatedModules'], [
+    'local.ts(1,9): TS2865', 'dup.ts(1,9): TS2440', 'dup.ts(3,16): TS1292', 'name.ts(1,9): TS2440',
+], roots=('local.ts', 'dup.ts', 'name.ts', 'ok.ts'))
+
+case('invalid type import resolution mode points to the attribute value', {
+    'lib.ts': 'export type T=number;',
+    'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
+}, BUNDLER, ['main.ts(1,54): TS1453'])
+
+case('Node20 require resolves the explicit module.exports binding', {
+    'main.cts': 'import C = require("./api.mjs");\nconst x: string = new C().id;',
+    'api.mts': 'export default class Default {} class C { id = 1 } export { C as "module.exports" };',
+}, ['--module', 'node20'], ['main.cts(2,7): TS2322'], roots=('main.cts',))
+
+case('Node20 require cannot construct a type-only module.exports binding', {
+    'main.cts': 'import C = require("./api.mjs");\nnew C();',
+    'api.mts': 'export default class C {} export type { C as "module.exports" };',
+}, ['--module', 'node20'], ['main.cts(2,5): TS1362'], roots=('main.cts',))
+
+case('a constructor re-export retains its value alongside a type namespace', {
+    'main.ts': 'import { Factory } from "./api";\nconst x: string = new Factory().id;',
+    'api.ts': 'export { Route as Factory } from "./route"; export declare namespace Factory { type Schema = number }',
+    'route.ts': 'export class Route { id = 1 }',
+}, BUNDLER, ['main.ts(2,7): TS2322'])
+
+case('a referenced package reopens a global namespace before source checking', {
+    'base.d.ts': 'declare namespace Runtime { interface Settings {} }',
+    'extra.d.ts': 'declare module "library" { global { namespace Runtime { type Platform = "web" | "node"; } } }',
+    'types.d.ts': '/// <reference path="./extra.d.ts" />',
+    'main.ts': 'const ok: Runtime.Platform = "node";\nconst bad: Runtime.Platform = 42;',
+}, [*BUNDLER, '--skipLibCheck'], ['main.ts(2,7): TS2322'], roots=('base.d.ts', 'main.ts', 'types.d.ts'))
+
+
+case('a cycle preserves the imported constraint of a generic function', {
+    'values.d.ts': 'import type * as S from "./schema.js"; export type Scalar = string | number; export type Example = S.Box<string>;',
+    'schema.d.ts': 'import * as V from "./values.js"; export interface Box<T> { value: T } export declare function box<T extends V.Scalar>(x:T): Box<T>;',
+    'main.ts': 'import * as S from "./schema.js";\nconst x = S.box("a");\nconst ok: "a" = x.value;\nconst bad: "b" = x.value;\nS.box({});',
+}, [*BUNDLER, '--skipLibCheck'], ['main.ts(4,7): TS2322', 'main.ts(5,7): TS2345'])
+
+
+case('namespace and default imports share the exported expression', {
+    'values.ts': 'export default { count: 42 };',
+    'main.ts': "import v, * as ns from './values';\nconst a: string = ns.default.count;\nconst b: boolean = v.count;",
+}, BUNDLER, ['main.ts(2,7): TS2322', 'main.ts(3,7): TS2322'])
+case('anonymous default declarations keep their signatures', {
+    'f.ts': 'export default function(x: number) { return x; }',
+    'c.ts': 'export default class { field = 1; }',
+    'main.ts': "import f from './f'; import C from './c';\nf('a');\nconst s: string = new C().field;",
+}, BUNDLER, ['main.ts(2,3): TS2345', 'main.ts(3,7): TS2322'])
+case('default identifier re-exports a type', {
+    'c.ts': 'interface Item { field: string } export default Item;',
+    'main.ts': "import Item from './c';\nconst v: Item = {field: 1};",
+}, BUNDLER, ['main.ts(2,18): TS2322'])
+case('export lists distinguish global and unknown names', {
+    'main.ts': 'export {string, X, undefined};export type {number}',
+}, BUNDLER, ['main.ts(1,9): TS2661', 'main.ts(1,17): TS2304', 'main.ts(1,20): TS2661', 'main.ts(1,44): TS2661'])
+case('an augmentation cannot re-export an enclosing type', {
+    'main.ts': 'type Y=string;export {};declare global {export {Y as Z};}',
+}, BUNDLER, ['main.ts(1,41): TS2666'])
+case('local exports may precede the declaration', {
+    'main.ts': 'export {x}; const x = 1;',
+}, BUNDLER)
+case('nested destructuring exports local names', {
+    'values.ts': 'export const { key: renamed, inner: [first,, third] } = {key: 1, inner: [2,3,4]};',
+    'main.ts': "import {renamed, first, third} from './values'; void [renamed,first,third];",
+}, BUNDLER)
+case('renamed destructuring does not export the original property', {
+    'values.ts': 'export const { key: renamed } = {key: 1};',
+    'main.ts': "import {key} from './values';",
+}, BUNDLER, ['main.ts(1,9): TS2305'])
+
+
+# A `string` annotation on a `number` proves which declaration an import found: TS2322 means `number`.
+USE = "import { value } from 'pkg';\nconst check: string = value;\n"
+FOUND = 'main.ts(2,7): TS2322'
+MISSING = 'main.ts(1,23): TS2307'
+
+for name, exports, expected in [
+    ('the first matching condition wins', {'types': './good.d.ts', 'import': './bad.d.ts'}, [FOUND]),
+    ('conditions apply in the order written', {'import': './bad.d.ts', 'types': './good.d.ts'}, []),
+    ('unknown conditions are skipped', {'deno': './bad.d.ts', 'default': './good.d.ts'}, [FOUND]),
+    ('conditions nest', {'node': {'browser': './bad.d.ts', 'import': './good.d.ts'}}, [FOUND]),
+    ('a nested miss falls through', {'node': {'browser': './bad.d.ts'}, 'default': './good.d.ts'}, [FOUND]),
+    ('null ends the search', {'import': None, 'default': './good.d.ts'}, [MISSING]),
+    ('an array uses its first usable target', ['not-relative', './good.d.ts'], [FOUND]),
+    ('a target cannot leave the package', '../outside.d.ts', [MISSING]),
+    ('types@ ranges match the version', {'types@>=99': './bad.d.ts', 'types@>=5': './good.d.ts', 'types': './bad.d.ts'}, [FOUND]),
+]:
+    case(name, {'package.json': '{"type":"module"}', 'main.ts': USE, 'node_modules/outside.d.ts': number(),
+                'node_modules/pkg/package.json': package(exports={'.': exports}),
+                'node_modules/pkg/good.d.ts': number(), 'node_modules/pkg/bad.d.ts': 'export declare const value: string;\n'}, NODE, expected)
+
+SUBPATHS = {'./*': './any/*.d.ts', './deep/*': './deep/*.d.ts', './deep/secret/*': None, './exact': './exact.d.ts', './*.css': './styles/*.d.ts'}
+case('subpath patterns prefer the longest prefix', {
+    'package.json': '{"type":"module"}',
+    'main.ts': "import { a } from 'pkg/a';\nimport { b } from 'pkg/deep/b';\nimport { c } from 'pkg/exact';\nimport { d } from 'pkg/deep/secret/d';\n"
+               "import { e } from 'pkg/x/e.css';\nimport { f } from 'pkg/any/a.d.ts';\nconst all: string = a + b + c + e;\n",
+    'node_modules/pkg/package.json': package(exports=SUBPATHS),
+    'node_modules/pkg/any/a.d.ts': number('a'), 'node_modules/pkg/deep/b.d.ts': number('b'), 'node_modules/pkg/exact.d.ts': number('c'),
+    'node_modules/pkg/deep/secret/d.d.ts': number('d'), 'node_modules/pkg/styles/x/e.d.ts': number('e'),
+}, NODE, ['main.ts(4,19): TS2307', 'main.ts(6,19): TS2307', 'main.ts(7,7): TS2322'])
+
+case('package imports resolve files, patterns and packages', {
+    'package.json': json.dumps({'type': 'module', 'imports': {'#own': './lib/own.js', '#lib/*': './lib/*.js', '#dep': 'pkg', '#no': None}}),
+    'lib/own.ts': 'export const own = 1;\n', 'lib/other.ts': 'export const other = 1;\n',
+    'main.ts': "import { own } from '#own';\nimport { other } from '#lib/other';\nimport { value } from '#dep';\nimport { no } from '#no';\nconst all: string = own + other + value;\n",
+    'node_modules/pkg/package.json': package(types='index.d.ts'), 'node_modules/pkg/index.d.ts': number(),
+}, NODE, ['main.ts(4,20): TS2307', 'main.ts(5,7): TS2322'])
+
+case('a package can import itself through exports', {
+    'package.json': json.dumps({'name': 'self', 'type': 'module', 'exports': {'./lib': './lib.js'}}),
+    'lib.ts': 'export const value = 1;\n', 'main.ts': "import { value } from 'self/lib';\nconst check: string = value;\nimport 'self/other';\n",
+}, NODE, ['main.ts(2,7): TS2322', 'main.ts(3,8): TS2882'])
+
+case('written extensions stand for sources and declarations', {
+    'package.json': '{"type":"module"}', 'a.ts': 'export const a = 1;\n', 'b.mts': 'export const b = 1;\n', 'c.cts': 'export const c = 1;\n',
+    'd.d.ts': number('d'), 'd.js': 'export const d = 1;\n',
+    'main.ts': "import { a } from './a.js';\nimport { b } from './b.mjs';\nimport { c } from './c.cjs';\nimport { d } from './d.js';\nimport { e } from './a.mjs';\nconst all: string = a + b + c + d;\n",
+}, NODE, ['main.ts(5,19): TS2307', 'main.ts(6,7): TS2322'])
+
+for name, files, args, expected in [
+    ('directories resolve without an ES module', {'dir/index.ts': 'export const value = 1;\n'}, BUNDLER, ['main.ts(2,7): TS2322']),
+    ('directories read package.json', {'dir/package.json': '{"types":"./lib/entry.d.ts"}', 'dir/lib/entry.d.ts': number()}, BUNDLER, ['main.ts(2,7): TS2322']),
+    ('ES modules do not look up directories', {'package.json': '{"type":"module"}', 'dir/index.ts': 'export const value = 1;\n'}, NODE, ['main.ts(1,23): TS2834']),
+    ('ES modules need an extension', {'package.json': '{"type":"module"}', 'dir.ts': 'export const value = 1;\n'}, NODE, ['main.ts(1,23): TS2835']),
+    ('CommonJS modules need no extension', {'dir.ts': 'export const value = 1;\n'}, NODE, ['main.ts(2,7): TS2322']),
+    ('a file wins over a directory', {'dir.ts': 'export const value = 1;\n', 'dir/index.ts': "export const value = '';\n"}, BUNDLER, ['main.ts(2,7): TS2322']),
+]:
+    case(name, {'main.ts': USE.replace("'pkg'", "'./dir'"), **files}, args, expected)
+
+for name, manifest, files, expected in [
+    ('typings and main name declarations', {'typings': 'a.d.ts', 'main': 'b.js'}, {'a.d.ts': number()}, [FOUND]),
+    ('main maps to a declaration', {'main': 'lib/b.js'}, {'lib/b.d.ts': number()}, [FOUND]),
+    ('a bad main falls back to index', {'main': 'missing.js'}, {'index.d.ts': number()}, [FOUND]),
+    ('typesVersions redirects the entry', {'types': 'index.d.ts', 'typesVersions': {'<4': {'*': ['old/*']}, '>=4': {'*': ['new/*']}}},
+     {'index.d.ts': 'export declare const value: string;\n', 'new/index.d.ts': number(), 'old/index.d.ts': 'export {};\n'}, [FOUND]),
+]:
+    case(name, {'main.ts': USE, 'node_modules/pkg/package.json': package(**manifest),
+                **{'node_modules/pkg/' + path: text for path, text in files.items()}}, BUNDLER, expected)
+
+case('a malformed package.json is ignored', {'main.ts': USE, 'node_modules/pkg/package.json': '{ "types": ', 'node_modules/pkg/index.d.ts': number()}, BUNDLER, [FOUND])
+case('@types supplies missing declarations', {
+    'main.ts': USE + "import { scoped } from '@org/lib';\nconst other: string = scoped;\n", 'node_modules/pkg/index.js': '',
+    'node_modules/@types/pkg/index.d.ts': number(), 'node_modules/@types/org__lib/index.d.ts': number('scoped'),
+}, BUNDLER, [FOUND, 'main.ts(4,7): TS2322'])
+case('the search climbs above the working directory', {'node_modules/pkg/index.d.ts': number(), 'a/b/main.ts': USE}, BUNDLER, [FOUND], cwd='a/b')
+
+LINKED = {'store/pkg/package.json': package(types='index.d.ts'), 'store/pkg/index.d.ts': "import { Shape } from 'dep';\nexport declare const value: Shape;\n",
+          'store/node_modules/dep/index.d.ts': 'export type Shape = number;\n'}
+case('a linked package resolves its own dependencies', {**LINKED, 'app/main.ts': USE}, BUNDLER, [FOUND],
+     links=[('app/node_modules/pkg', 'store/pkg')], cwd='app')
+case('two links to one package share its types', {
+    'store/pkg/index.d.ts': 'export declare class Box { private secret: number; }\nexport declare const box: Box;\n',
+    'main.ts': "import { Box } from 'one';\nimport { box } from 'two';\nconst same: Box = box;\n",
+}, BUNDLER, [], links=[('node_modules/one', 'store/pkg'), ('node_modules/two', 'store/pkg')])
+
+# `.` and `..` name the root file in another way. A second copy would emit the same output twice (TS5056).
+DOTS = {'index.ts': "import { sub } from './sub';\nexport const root = 1;\nexport const again = sub;\n",
+        'peer.ts': "import { root } from '.';\nimport { root as slash } from './';\nimport { root as long } from './sub/../index';\nexport const sum: number = root + slash + long;\n",
+        'sub/index.ts': "import { root } from '..';\nimport { root as slash } from '../';\nimport { again } from '../sub/..';\nexport const sub: number = root + slash;\nexport type A = typeof again;\n"}
+for roots in [('./index.ts', 'peer.ts'), ('index.ts', './peer.ts', './sub/../sub/index.ts'), ('$PWD/index.ts', 'peer.ts')]:
+    case(f'dots reach the root file: {" ".join(roots)}', DOTS, [*BUNDLER, '--outDir', 'out'], roots=roots,
+         emits=['out/index.js', 'out/peer.js', 'out/sub/index.js'])
+
+# These need options that only the wired CLI passes on, or diagnostics that only the loader knows.
+case('customConditions select a target', {'main.ts': USE, 'node_modules/pkg/package.json': package(exports={'.': {'source': './good.d.ts', 'default': './bad.d.ts'}}),
+     'node_modules/pkg/good.d.ts': number(), 'node_modules/pkg/bad.d.ts': 'export {};\n'}, [*BUNDLER, '--customConditions', 'source'], [FOUND])
+case('moduleSuffixes choose a file', {'main.ts': USE.replace("'pkg'", "'./dir'"), 'dir.ios.ts': 'export const value = 1;\n', 'dir.ts': 'export {};\n'},
+     [*BUNDLER, '--moduleSuffixes', '.ios,'], ['main.ts(2,7): TS2322'])
+case('rootDirs merge directories', {'src/main.ts': USE.replace("'pkg'", "'./made'"), 'generated/made.ts': 'export const value = 1;\n'},
+     [*BUNDLER, '--rootDirs', 'src,generated'], ['src/main.ts(2,7): TS2322'], roots=('src/main.ts',))
+case('resolution-mode picks each target', {
+    'main.ts': "import type { value } from 'pkg' with { 'resolution-mode': 'require' };\nimport type { value as other } from 'pkg' with { 'resolution-mode': 'import' };\n"
+               'const a: typeof value = 1;\nconst b: typeof other = 1;\n',
+    'node_modules/pkg/package.json': package(exports={'import': './esm.d.mts', 'require': './cjs.d.cts'}),
+    'node_modules/pkg/esm.d.mts': 'export declare const value: string;\n', 'node_modules/pkg/cjs.d.cts': number(),
+}, NODE, ['main.ts(4,7): TS2322'])
+case('dynamic imports and import types report missing modules', {
+    'main.ts': "declare module 'known';\ntype A = import('./gone').A;\nimport('./gone');\nimport('known');\nimport('./go' + 'ne');\n",
+}, BUNDLER, ['main.ts(2,17): TS2307', 'main.ts(3,8): TS2307'])
+case('a script is not a module', {'main.ts': "import { a } from './script';\nimport './script';\n", 'script.ts': 'const a = 1;\n'}, BUNDLER, ['main.ts(1,19): TS2306'])
+case('patterns declare modules', {'main.ts': "import text from './a.txt';\n", 'types.d.ts': "declare module '*.txt' { const text: string; export default text; }\n"},
+     BUNDLER, [], roots=('main.ts', 'types.d.ts'))
+case('unresolved references are reported', {
+    'main.ts': '/* /// <reference path="commented.ts" /> */\n/// <reference path="gone.ts" />\n/// <reference types="nothing" />\n/// <reference path="//server/share.ts" />\nexport {};\n',
+}, BUNDLER, ['main.ts(2,22): TS6053', 'main.ts(3,23): TS2688', 'main.ts(4,22): TS5116'])
+
+
+case('augmentations add callable exports before import checking', {
+    'base.ts': 'export {};\n',
+    'extra.ts': 'export {}; declare module "./base" { function added(n: number): void; }\n',
+    'main.ts': 'import { added } from "./base"; added("oops");\n',
+}, BUNDLER, ['main.ts(1,39): TS2345'], roots=('main.ts','extra.ts'))
+case('an export assignment reopens its merged namespace', {
+    'base.ts': 'class Base {} namespace Base { export const original = 1; } export = Base;',
+    'main.ts': """import Base = require('./base');
+declare module './base' { interface T { n: number } let added: string; }
+Base.added = 'ok';
+let item: Base.T = {n: 1};
+const invalid: number = Base.added;
+const valid: number = Base.original;""",
+}, ['--module', 'commonjs'], ['main.ts(5,7): TS2322'])
+case('a plain exported function has no namespace', {
+    'base.ts': 'function f() {} export = f;',
+    'main.ts': """import f = require('./base');
+declare module './base' { interface T {} }
+let item: f.T;""",
+}, ['--module', 'commonjs'], ['main.ts(2,16): TS2671', 'main.ts(3,11): TS2503'])
+case('namespace re-exports do not bind the public name locally', {
+    'values.ts': 'export const id = 1;',
+    'barrel.ts': 'export * as values from "./values";\nvalues.id;',
+    'main.ts': 'import { values } from "./barrel"; const x: number = values.id;',
+}, BUNDLER, ['barrel.ts(2,1): TS2304'])
+case('local names and namespace re-exports are independent', {
+    'values.ts': 'export const id = 1;',
+    'barrel.ts': 'const values = "text"; export * as values from "./values"; const s: string = values;',
+    'main.ts': 'import { values } from "./barrel"; const x: number = values.id;',
+}, BUNDLER)
+case('namespace re-exports preserve renamed types and hide private names', {
+    'values.ts': 'interface Internal { id: number } export type { Internal as Public }; export const id = 1;',
+    'barrel.ts': 'export * as values from "./values";',
+    'main.ts': """import {values} from './barrel';
+const a: values.Public = {id: 'bad'};
+const b: string = values.id;
+type C = values.Internal;""",
+}, BUNDLER, ['main.ts(2,27): TS2322', 'main.ts(3,7): TS2322', 'main.ts(4,17): TS2694'])
+case('node esm default import wraps a commonjs default export', {
+    'c.cts': 'export default {n: 1};',
+    'main.mts': """import c from './c.cjs';
+const a: number = c.default.n;
+const b: string = c.default.n;""",
+}, NODE, ['main.mts(3,7): TS2322'], roots=('main.mts',))
+case('unresolved augmentation', {'main.ts': 'export {}; declare module "missing" { interface X {} }\n'}, BUNDLER, ['main.ts(1,27): TS2664'])
+
+
+umd = {
+    'foo.d.ts': 'export as namespace Foo; export interface Item {n:number} export function fn(): number;',
+    'main.ts': 'export {}; let item: Foo.Item; const n: number = Foo.fn();',
+}
+case('UMD references in modules allow types but reject values', umd, BUNDLER,
+     ['main.ts(1,50): TS2686'], roots=('main.ts', 'foo.d.ts'))
+case('UMD value access enabled for a module', umd, [*BUNDLER, '--allowUmdGlobalAccess'],
+     roots=('main.ts', 'foo.d.ts'))
+case('UMD class export assignment supplies type and constructor', {
+    'foo.d.ts': 'declare class C {n:number} export = C; export as namespace Foo;',
+    'main.ts': 'let x: Foo = new Foo(); const s: string = x.n;',
+}, ['--module', 'commonjs'], ['main.ts(1,31): TS2322'], roots=('main.ts', 'foo.d.ts'))
+case('circular export assignment aliases', {
+    'main.ts': 'import self = require("./b"); export = self;',
+    'b.ts': 'import self = require("./main"); export = self;',
+}, ['--module', 'commonjs'], ['main.ts(1,1): TS2303', 'main.ts(1,31): TS2303', 'b.ts(1,1): TS2303', 'b.ts(1,34): TS2303'])
+
+
+case('an inferred computed key needs a value name in the declaration', {
+    'type.ts': 'export namespace Foo {export const sym = Symbol();} export type T = { x?: { [Foo.sym]: 0 } };',
+    'main.ts': 'import { type T } from "./type";\nexport const foo = { ...({} as T) };',
+}, [*BUNDLER, '--declaration'], ['main.ts(2,14): TS4023'])
+case('enum keys can be written as literals without an import', {
+    'type.ts': 'export enum Key { A="a" } export type T = { x?: { [Key.A]: 0 } };',
+    'main.ts': 'import { type T } from "./type";\nexport const foo = { ...({} as T) };',
+}, [*BUNDLER, '--declaration'])
+case('empty attribute declarations merge without exposing default export locals', {
+    'lib.d.ts': 'declare module "*.foo" { const v:number; export default v; export const a:1; }\n'
+                'declare module "*.foo" with {} { const hidden:1; export const b:2; }',
+    'main.ts': 'import x, * as ns from "x.foo" with {};\n'
+               'const a:1=ns.a;\nconst b:2=ns.b;\nconst c:string=x;\nns.v;\nns.hidden;\n'
+               'import {v} from "x.foo";',
+}, ['--module', 'preserve'], ['main.ts(4,7): TS2322', 'main.ts(5,4): TS2339', 'main.ts(7,9): TS2614'],
+     roots=('lib.d.ts', 'main.ts'), prints=['typeof import("*.foo")', 'Did you mean to use \'import v from "*.foo"\' instead?'])
+
+
+case('ambient namespace imports see the types used in later overloads', {
+    'defs.d.ts': """
+declare module "early" { import * as S from "node:second"; export const early: typeof S; }
+declare module "first" { export interface Opt {mode?: string} export class Entry { name: string } }
+declare module "node:first" { export * from "first" }
+declare module "second" {
+    import {Opt, Entry} from "node:first";
+    export function f(x: Opt & {entries?: false}): string[];
+    export function f(x: Opt & {entries: true}): Entry[];
+}
+declare module "node:second" { export * from "second" }
+""",
+    'main.ts': 'import * as S from "node:second";\n'
+               'const name: string = S.f({entries:true})[0].name;\n'
+               'const wrong: number = S.f({entries:true})[0].name;\n',
+}, BUNDLER + ['--skipLibCheck'], ['main.ts(3,7): TS2322'], roots=('defs.d.ts', 'main.ts'))
+
+case('ambient signatures wait for re-exported namespace types', {
+    'defs.d.ts': """
+declare module "early" { import * as S from "node:second"; export const early: typeof S; }
+declare module "first" { class Base {} namespace Base { export interface Opt {mode?: string} } export = Base; }
+declare module "node:first" { import base = require("first"); export = base; }
+declare module "second" {
+    import {Opt} from "node:first";
+    export function f(x: Opt & {entries?: false}): string[];
+    export function f(x: Opt & {entries: true}): number[];
+}
+declare module "node:second" { export * from "second" }
+""",
+    'main.ts': 'import * as S from "node:second";\n'
+               'const correct: number = S.f({entries:true})[0];\n'
+               'const wrong: string = S.f({entries:true})[0];\n',
+}, BUNDLER + ['--skipLibCheck'], ['main.ts(3,7): TS2322'], roots=('defs.d.ts', 'main.ts'))
+
+case('a self namespace export resolves signatures after later imports', {
+    'lib.d.ts': 'export * as Lib from "./lib.js"; export interface Box<T> {value:T}',
+    'client.d.ts': 'export * as Client from "./client.js"; import {Lib} from "./lib.js"; export declare const make:()=>Lib.Box<string>;',
+    'main.ts': 'import { Client,make } from "./client.js";\n'
+               'const a:number=Client.make().value;\n'
+               'const b:number=make().value;\n',
+}, BUNDLER + ['--skipLibCheck'], ['main.ts(2,7): TS2322', 'main.ts(3,7): TS2322'])
+
+case('inline import types follow type stars and keep local arguments', {
+    'base.d.ts': 'export interface Box<T> {value:T}',
+    'lib.d.ts': 'export type * from "./base.js";',
+    'main.ts': 'interface Local {id: string}\n'
+               'declare const x: import("./lib.js").Box<Local>;\n'
+               'const wrong:number=x.value.id;\n',
+}, BUNDLER + ['--skipLibCheck'], ['main.ts(3,7): TS2322'])
+
+case('bare import types require an exported type meaning', {
+    'values.ts': 'export const x = 1;',
+    'factory.ts': 'function f() {} export = f;',
+    'instance.ts': 'class A {} export = A;',
+    'main.ts': 'type V = import("./values");\n'
+               'type F = import("./factory");\n'
+               'type A = import("./instance");\n'
+               'type M = typeof import("./values");\n',
+}, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(1,10): TS1340', 'main.ts(2,10): TS1340'])
+
+case('an assigned value resolves its annotation after namespace merging', {
+    'lib.d.ts': 'export = errors; declare const errors: errors.Named; '
+                'declare namespace errors { type Named = { [K in "NotFound"]: number } }',
+    'main.ts': 'import errors = require("./lib");\n'
+               'import { NotFound } from "./lib";\n'
+               'const a:string=NotFound;\n'
+               'const b:string=errors.NotFound;\n',
+}, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(3,7): TS2322', 'main.ts(4,7): TS2322'])
+
+case('named imports from an assigned namespace retain both meanings', {
+    'lib.d.ts': 'export = Api; declare namespace Api { export type Pair<T>={a:T,b:T}; '
+                'export interface Config { key:string } export const id:number; }',
+    'main.ts': 'import {Pair, Config as Options, id} from "./lib";\n'
+               'const a:Pair<number>={a:1,b:"wrong"};\n'
+               'const b:Options={key:1};\n'
+               'const c:string=id;\n',
+}, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(2,27): TS2322', 'main.ts(3,18): TS2322', 'main.ts(4,7): TS2322'])
+
+case('inline namespace and value queries visit the referenced module first', {
+    'lib.ts': 'export namespace N { export interface I {x:number}; export const name="a" } export const x=1;',
+    'main.ts': 'const a:import("./lib").N.I={x:"x"};\n'
+               'const b:typeof import("./lib").x=2;\n'
+               'const c:typeof import("./lib").N.name=42;\n'
+               'type D=import("./lib").N.Q;\n',
+}, BUNDLER, ['main.ts(1,30): TS2322', 'main.ts(2,7): TS2322', 'main.ts(3,7): TS2322', 'main.ts(4,26): TS2694'])
+
+case('bare inline namespace queries supply destructured exports', {
+    'sdk.ts': 'export class Agent { static create(){ return new Agent() } id=1 }',
+    'wrapper.ts': 'declare function load():any; export const {Agent}=load() as typeof import("./sdk");',
+    'main.ts': 'import {Agent} from "./wrapper";\nconst x:string=Agent.create().id;\n',
+}, BUNDLER, ['main.ts(2,7): TS2322'])
+
+case('type-only namespaces do not contribute properties to module values', {
+    'lib.ts': 'export namespace Types { export interface I {} } export const x=1;',
+    'main.ts': 'const shim:typeof import("./lib")={x:1};',
+}, BUNDLER, [])
+
+case('an ambient export assignment must name a declaration', {
+    'main.ts': 'declare module "M" { export = A; }',
+}, BUNDLER, ['main.ts(1,31): TS2304'])
+
+
+for order in [('main.ts', 'lib.d.ts'), ('lib.d.ts', 'main.ts')]:
+    case(f'inline queries use ambient types and values with {order[0]} first', {
+        'lib.d.ts': 'declare module "lib" { export interface Box<T> {value:T} export const create:<T>(v:T)=>Box<T> }',
+        'main.ts': 'declare const factory:typeof import("lib").create;\n'
+                   'declare const box:import("lib").Box<number>;\n'
+                   'const a:string=box.value;\nconst b:number=factory("hi").value;',
+    }, [*BUNDLER, '--skipLibCheck'], ['main.ts(3,7): TS2322', 'main.ts(4,7): TS2322'], roots=order)
+
+    case(f'ambient callable namespace is complete with {order[0]} first', {
+        'main.ts': 'import check from "check"; check.ok("yes"); check.ok(1); check.hidden;',
+        'lib.d.ts': 'declare module "check" { function check(x: unknown): void; const hidden: unique symbol; namespace check { function ok(x: string): void; } export = check; }',
+    }, [*BUNDLER, '--skipLibCheck'], ['main.ts(1,54): TS2345', 'main.ts(1,64): TS2339'], roots=order)
+
+
+case('Node namespace default wraps the whole CommonJS module', {
+    'a.cts': 'export const a: number = 1; export default "text";',
+    'main.mts': 'import d from "./a.cjs"; import * as ns from "./a.cjs"; const x:number=ns.default.a; const y:string=ns.default.default; const z:number=d.a;',
+}, NODE, roots=('main.mts',))
+
+
+case('attribute requirements separate exports and reject unmatched imports', {
+    'types.d.ts': 'declare module "*.asset" with { type: "css" } {export const css:"css"}\n'
+                  'declare module "*.asset" with { type: "text" } {export const text:"text"}',
+    'main.ts': 'import * as css from "./style.asset" with {type:"css"};\n'
+               'import * as text from "./style.asset" with {type:"text"};\n'
+               'import * as other from "./style.asset" with {type:"json"};\n'
+               'const a:"css"=css.css; const b:"text"=text.text;\n'
+               'css.text; text.css;',
+}, ['--module', 'preserve'], ['main.ts(3,24): TS2307', 'main.ts(5,5): TS2339', 'main.ts(5,16): TS2339'],
+     roots=('types.d.ts', 'main.ts'), prints=['typeof import("*.asset", { with: { type: "css" } })'])
+
+
+case('ambient namespace imports expose both values and types', {
+    'lib.d.ts': 'declare module "sample" { export const id: number; export type Key = string; }',
+    'main.ts': 'import * as ns from "sample"; const x:string=ns.id; ns.extra; const y:ns.Key = false;',
+}, BUNDLER, ['main.ts(1,37): TS2322', 'main.ts(1,56): TS2339', 'main.ts(1,69): TS2322'], roots=('main.ts', 'lib.d.ts'))
+
+
+case('require aliases preserve ambient class identity and constructor values', {
+    'lib.d.ts': 'declare module "left" {class Foo {private n: number; id: number}}\n'
+                'declare module "right" {class Foo {private n: number; id: string}}',
+    'main.ts': 'import l = require("left");\nimport r = require("right");\n'
+               'var x:l.Foo;\nvar x:r.Foo;\ndeclare const y:r.Foo;\n'
+               'const a:never=y.id;\nconst b:never=r.Foo;',
+}, NODE, ['main.ts(4,5): TS2403', 'main.ts(6,7): TS2322', 'main.ts(7,7): TS2322'],
+     roots=('lib.d.ts', 'main.ts'), prints=["Type 'string'", "Type 'typeof Foo'"])
+
+
+case('namespace wraps an assigned function but require preserves callability', {
+    'foo.d.ts': 'declare function foo(): void; declare namespace foo {} export = foo;',
+    'main.ts': 'import * as ns from "./foo";\nimport fn = require("./foo");\n'
+               'fn(); ns.default();\nns();\nns.default = () => {};',
+}, NODE, ['main.ts(4,1): TS2349', 'main.ts(5,4): TS2540'],
+     prints=["Type '{ default: () => void; }' has no call signatures."])
+
+
+case('an augmented method resolves imports in the declaring file', {
+    'a.ts': 'export class A {}',
+    'b.ts': 'export class B { n!: number }',
+    'main.ts': 'import {A} from "./a";\nimport {B} from "./b";\n'
+               'declare module "./a" { interface A { foo(): B; } }\n'
+               'A.prototype.foo = function () { return undefined; }\n'
+               'const s: string = new A().foo().n;',
+}, ['--module', 'preserve', '--strict'], ['main.ts(4,1): TS2322', 'main.ts(5,7): TS2322'],
+     prints=["Type 'undefined' is not assignable to type 'B'.", "Type 'number' is not assignable to type 'string'."])
+
+
+case('an augmentation of one wildcard module leaves other matches unchanged', {
+    'lib.d.ts': 'declare module "*.foo" { let everywhere:string; }',
+    'main.ts': 'import {everywhere, onlyInA} from "a.foo";\n'
+               'declare module "a.foo" { let onlyInA:number; }\n'
+               'const a:never=everywhere;\nconst b:never=onlyInA;',
+    'other.ts': 'import {everywhere, onlyInA} from "b.foo";\nconst a:never=everywhere;',
+}, ['--module', 'commonjs'], ['main.ts(3,7): TS2322', 'main.ts(4,7): TS2322',
+    'other.ts(1,21): TS2305', 'other.ts(2,7): TS2322'], roots=('lib.d.ts', 'main.ts', 'other.ts'),
+    prints=["Type 'string'", "Type 'number'", '''Module '"*.foo"' has no exported member'''])
+
+
+case('cyclic ambient star exports carry both values and types', {
+    'lib.d.ts': 'declare module "a" {export * from "b";} declare module "b" { export * from "a"; export const id: number; export type Key = string; }',
+    'main.ts': 'import * as ns from "a"; const x:number=ns.id; const y:ns.Key = "ok"; ns.extra;',
+}, [*BUNDLER, '--skipLibCheck'], ['main.ts(1,74): TS2339'], roots=('main.ts', 'lib.d.ts'))
+
+
+case('specifiers with a TypeScript extension need an option', {
+    'a.ts': 'export const a = 1;',
+    'b.d.ts': number(),
+    'main.ts': 'import { a } from "./a.ts";\nimport "./a.ts";\nimport type { a as t } from "./a.ts";\nimport { value } from "./b.d.ts";\n',
+}, BUNDLER, ['main.ts(1,19): TS5097', 'main.ts(4,23): TS2846'])
+
+
+case('only relative TypeScript specifiers can be rewritten', {
+    'package.json': '{"name":"pkg","type":"module","imports":{"#lib/*":"./*"}}',
+    'a.ts': 'export const a = 1;',
+    'dir.ts/index.ts': 'export const b = 1;',
+    'main.ts': 'import { a } from "#lib/a.ts";\nimport { b } from "./dir.ts";\nimport { a as c } from "./a.ts";\n',
+}, [*BUNDLER, '--rewriteRelativeImportExtensions'], ['main.ts(1,19): TS2877', 'main.ts(2,19): TS2876'])
+case('type imports are unsafe to rewrite too, except those that no output can contain', {
+    'b.ts/index.ts': 'export interface B {}\n',
+    'main.ts': "import type { B } from './b.ts';\nexport type { B as C } from './b.ts';\nexport type * as D from './b.ts';\n"
+               "export type * from './b.ts';\nexport type E = import('./b.ts').B | B;\n",
+}, [*BUNDLER, '--rewriteRelativeImportExtensions'], ['main.ts(1,24): TS2876', 'main.ts(2,29): TS2876', 'main.ts(3,25): TS2876'])
+case('the emitted helper for computed imports has to be in tslib', {
+    'node_modules/tslib/package.json': package(name='tslib', types='tslib.d.ts'), 'node_modules/tslib/tslib.d.ts': 'export declare function __awaiter(): void;\n',
+    'main.ts': "export const load = (path: string) => import(path);\nexport const fixed = () => import('./main.ts');\n",
+}, [*BUNDLER, '--rewriteRelativeImportExtensions', '--importHelpers'], ['main.ts(1,39): TS2343'])
+
+
+case('imports in blocks and augmentations never resolve', {
+    'a.ts': 'export interface A {}',
+    'b.ts': 'export interface B {}',
+    'main.ts': 'import { A } from "./a";\ndeclare module "./a" {\n    import { B } from "./b";\n    interface A { b: B }\n}\nexport type C = A;\n',
+}, BUNDLER, ['main.ts(3,5): TS2667', 'main.ts(3,23): TS2307'])
+
+
+case('an unused import in a namespace only reports the namespace', {
+    'a.ts': 'export const a = 1;',
+    'main.ts': 'export namespace N {\n    import x = require("./a");\n}\nexport namespace M {\n    import x = require("./a");\n    export const y = x.a;\n}\n',
+}, ['--module', 'commonjs'], ['main.ts(2,24): TS1147', 'main.ts(5,24): TS1147', 'main.ts(5,24): TS2307'])
+
+
+case('missing exports suggest what the module has', {
+    'a.ts': 'const hidden = 1, inner = 2;\nexport const assertNever = hidden;\nexport { inner as outer };\n',
+    'b.ts': 'const b = 1;\nexport default b;\n',
+    'main.ts': 'import { assertNevar } from "./a";\nimport { hidden } from "./a";\nimport { inner } from "./a";\nimport { b } from "./b";\nexport { default } from "./a";\n',
+}, BUNDLER, ['main.ts(1,10): TS2724', 'main.ts(2,10): TS2459', 'main.ts(3,10): TS2460', 'main.ts(4,10): TS2614', 'main.ts(5,10): TS2305'])
+
+
+case('deferred imports bind a namespace', {
+    'a.ts': 'export const a = 1;\nexport default 2;\n',
+    'main.ts': 'import defer * as ns from "./a";\nimport defer { a } from "./a";\nimport defer b from "./a";\nimport defer from "./a";\nexport const x: string = ns.a;\n',
+}, BUNDLER, ['main.ts(2,8): TS18059', 'main.ts(3,8): TS18058', 'main.ts(5,14): TS2322'])
+
+
+case('paths are checked where the project writes them', {
+    'tsconfig.json': '{"compilerOptions": {"module": "esnext", "paths": {\n"a": ["a"],\n"b": [],\n"*c*": ["./c"],\n"d": ["./*/*"]}},\n"files": ["main.ts"]}',
+    'main.ts': 'export {};',
+}, ['-p', '.'], ['./tsconfig.json(2,7): TS5090', './tsconfig.json(3,6): TS5066', './tsconfig.json(4,1): TS5061', './tsconfig.json(5,7): TS5062'], roots=())
+
+
+case('an inferred output layout is an error', {
+    'tsconfig.json': '{"compilerOptions": {"module": "esnext",\n"outDir": "out"}, "files": ["src/main.ts"]}',
+    'src/main.ts': 'export {};',
+}, ['-p', '.'], ['./tsconfig.json(2,1): TS5011'], roots=(), emits=['out/src/main.js'])
+
+
+case('source files belong under the root directory', {
+    'tsconfig.json': '{"compilerOptions": {"module": "esnext", "rootDir": "src", "outDir": "out"}, "files": ["src/main.ts"]}',
+    'src/main.ts': 'import "../lib/a";\n',
+    'lib/a.ts': 'export {};',
+}, ['-p', '.'], ['src/main.ts(1,8): TS6059'], roots=())
+
+
+case('conflicting options do not hide other errors', {
+    'main.ts': 'import "./missing.js";\nexport const x: string = 1;\n',
+}, ['--module', 'esnext', '--moduleResolution', 'nodenext'], ['TS5110', 'main.ts(1,8): TS2882', 'main.ts(2,14): TS2322'])
+
+
+ANY_CASE = ['--useCaseSensitiveFileNames', 'false']
+SPELLINGS = """import * as xs1 from "fp-ts/lib/Struct";
+import * as xs2 from "fp-ts/lib/struct";
+import * as xs3 from "./Struct";
+import * as xs4 from "./struct";"""
+STRUCT = {'node_modules/fp-ts/lib/struct.d.ts': 'export function foo(): void', 'src/struct.d.ts': SPELLINGS}
+
+
+# Scenarios and messages of testdata/baselines/reference/tsc/forceConsistentCasingInFileNames upstream.
+case('files included from several places with different casing', {
+    **STRUCT, 'src/anotherFile.ts': SPELLINGS, 'src/oneMore.ts': SPELLINGS, 'tsconfig.json': '{}',
+}, [*ANY_CASE, '-p', '.'], [
+    'src/Struct.d.ts(2,22): TS1149', 'src/Struct.d.ts(4,22): TS1149', 'src/anotherFile.ts(2,22): TS1149', 'src/anotherFile.ts(3,22): TS1261',
+    'src/anotherFile.ts(4,22): TS1149', 'src/oneMore.ts(2,22): TS1149', 'src/oneMore.ts(4,22): TS1149',
+], roots=(), prints=["""src/anotherFile.ts(3,22): error TS1261: Already included file name '$PWD/src/Struct.d.ts' differs from file name '$PWD/src/struct.d.ts' only in casing.
+  The file is in the program because:
+    Imported via "./Struct" from file '$PWD/src/anotherFile.ts'
+    Imported via "./Struct" from file '$PWD/src/Struct.d.ts'
+    Imported via "./struct" from file '$PWD/src/Struct.d.ts'
+    Imported via "./struct" from file '$PWD/src/anotherFile.ts'
+    Imported via "./Struct" from file '$PWD/src/oneMore.ts'
+    Imported via "./struct" from file '$PWD/src/oneMore.ts'
+    Matched by default include pattern '**/*'
+"""])
+case('a root file that imports itself in another case', STRUCT, ANY_CASE,
+     ['src/struct.d.ts(2,22): TS1149', 'src/struct.d.ts(3,22): TS1149'], roots=('src/struct.d.ts',),
+     prints=["File name '$PWD/src/Struct.d.ts' differs from already included file name '$PWD/src/struct.d.ts' only in casing."])
+case('a path reference in another case', {
+    'src/c.ts': '/// <reference path="./D.ts"/>', 'src/d.ts': 'declare class c { }', 'tsconfig.json': '{ }',
+}, [*ANY_CASE, '-p', '.'], ['src/c.ts(1,22): TS1261'], roots=(), prints=["    Referenced via './D.ts' from file '$PWD/src/c.ts'\n    Matched by default include pattern '**/*'\n"])
+case('a type reference in the right case', {
+    'src/file2.d.ts': '/// <reference types="./fileOne.d.ts"/>\ndeclare const y: c;', 'src/fileOne.d.ts': 'declare class c { }', 'tsconfig.json': '{ }',
+}, [*ANY_CASE, '-p', '.'], roots=())
+
+
+CASING = {'main.ts': 'import "./Lib/a";\nimport "./lib/A";', 'lib/a.ts': 'export {};'}
+case('inconsistent casing is allowed on request', CASING, [*BUNDLER, *ANY_CASE, '--forceConsistentCasingInFileNames', 'false'])
+case('a directive excuses inconsistent casing', {**CASING, 'main.ts': 'import "./Lib/a";\n// @ts-ignore\nimport "./lib/A";'}, [*BUNDLER, *ANY_CASE])
+case('names must match on a case-sensitive file system', CASING, [*BUNDLER, '--useCaseSensitiveFileNames', 'true'],
+     ['main.ts(1,8): TS2882', 'main.ts(2,8): TS2882'])
+case('patterns and lists of files ignore case', {
+    'tsconfig.json': '{"compilerOptions": {"module": "esnext"}, "include": ["src/*.TS"], "files": ["src/a.ts", "SRC/A.ts"], "exclude": ["SRC/Skip.ts"]}',
+    'src/a.ts': 'export {};', 'src/b.ts': 'const x: string = 1; export {};', 'src/skip.ts': 'const x: string = 1; export {};',
+}, [*ANY_CASE, '-p', '.'], ['src/b.ts(1,7): TS2322'], roots=())
+
+
+case('lists in a configuration must be arrays', {
+    'tsconfig.json': '{"files": "main.ts",\n"exclude": 1, "include": null}', 'main.ts': 'export {};',
+}, ['-p', '.'], ['./tsconfig.json(1,11): TS5024', './tsconfig.json(2,12): TS5024'], roots=())
+case('an ambient module pattern has one asterisk', {
+    'main.ts': 'declare module "a*b*c" {}',
+}, BUNDLER, ['main.ts(1,16): TS5061'])
+case('files on two drives have no common directory', {
+    'A:/a.ts': 'export {};', 'B:/b.ts': 'export {};',
+}, [*BUNDLER, '--virtualRoot', '.', '--outDir', 'out'], ['TS5009'], roots=('A:/a.ts', 'B:/b.ts'))
+case('composite cannot be enabled on the CLI', {'main.ts': 'export {};'}, ['--composite'], ['TS6230'], status=1)
+case('composite can be cleared on the CLI', {'main.ts': 'export {};'}, ['--composite', 'null'])
+case('composite can be disabled on the CLI', {'main.ts': 'export {};'}, ['--composite', 'false'])
+case('composite projects declare and build incrementally', {
+    'tsconfig.json': '{"compilerOptions": {"composite": true,\n"declaration": false, "incremental": false}, "files": ["main.ts"]}', 'main.ts': 'export {};',
+}, ['-p', '.'], ['./tsconfig.json(2,1): TS6304', './tsconfig.json(2,1): TS6379'], roots=())
+case('incremental needs a place for its state', {'main.ts': 'export {};'}, [*BUNDLER, '--incremental'], ['TS5074'])
+case('incremental has a place for its state', {'main.ts': 'export {};'}, [*BUNDLER, '--incremental', '--tsBuildInfoFile', 'x.tsbuildinfo'])
+case('isolated modules keep constant enums', {'main.ts': 'export {};'}, [*BUNDLER, '--isolatedModules', '--preserveConstEnums', 'false'], ['TS5091'])
+
+
+case('a lib reference adds its library file and everything that it refers to', {
+    'main.ts': '/// <reference lib="dom" />\nlet e: HTMLElement; new Map(); WScript;',
+}, ['--lib', 'es5'], ['main.ts(2,32): TS2304'])
+
+case('a lib reference in a package counts for the whole program', {
+    'main.ts': 'export const buffer = new SharedArrayBuffer(1);',
+    'node_modules/@types/runtime/index.d.ts': '/// <reference lib="ES2017.SharedMemory" />',
+}, ['--lib', 'es2015', '--types', 'runtime'])
+
+case('noLib ignores lib references', {
+    'main.ts': '/// <reference lib="es2015" />\nlet m: Map<string, string>;',
+}, ['--noLib'], ['TS2318'] * 10 + ['main.ts(2,8): TS2583'])
+
+for skip in ('true', 'false'):
+    case(f'skipDefaultLibCheck={skip} affects only the library replacement', {
+        'node_modules/@typescript/lib-dom/index.d.ts': 'interface Replacement { x: Missing; }',
+        'main.ts': 'let a: Replacement;',
+        'user.d.ts': 'interface Ordinary { x: Missing; }',
+    }, ['--lib', 'es2016,dom', '--libReplacement', '--skipDefaultLibCheck', skip],
+         ['user.d.ts(1,25): TS2304'] + ([] if skip == 'true' else ['node_modules/@typescript/lib-dom/index.d.ts(1,28): TS2304']),
+         roots=('main.ts', 'user.d.ts'))
+
+case('libReplacement puts a package in the place of a library file', {
+    'main.ts': '/// <reference lib="es2015.symbol.wellknown" />\nlet a: Mine; let b: Other; document;',
+    'node_modules/@typescript/lib-dom/index.d.ts': 'interface Mine {}',
+    'node_modules/@typescript/lib-es2015/symbol-wellknown.d.ts': 'interface Other {}',
+}, ['--lib', 'es2016,dom', '--libReplacement'], ['main.ts(2,28): TS2584'])
+
+case('without libReplacement the package is not read', {
+    'main.ts': 'let a: Mine; document;', 'node_modules/@typescript/lib-dom/index.d.ts': 'interface Mine {}',
+}, ['--lib', 'es2016,dom'], ['main.ts(1,8): TS2304'])
+
+case('lib options accept aliases and ignore case', {'main.ts': 'let values: Set<number>;'},
+     ['--lib', 'ES7, DOM'])
+
+case('lib command line rejects internal filenames', {'main.ts': 'let n: number = "x";'},
+     ['--lib', 'lib.es5.d.ts'], ['TS6046'], status=1, prints=["'es5', 'es6', 'es2015', 'es7'"])
+
+case('lib config errors point at invalid names and preserve valid libraries', {
+    'main.ts': 'let values: Set<number>;',
+    'tsconfig.json': '{"compilerOptions":{"lib":["esnext","bad","DOM","lib.es5.d.ts"]}}',
+}, ['-p', 'tsconfig.json'], ['tsconfig.json(1,37): TS6046', 'tsconfig.json(1,49): TS6046'], roots=())
+
+def check(test):
+    with tempfile.TemporaryDirectory(prefix='tsbl-modules-') as work:
+        work = Path(work).resolve()
+        for path, text in test['files'].items():
+            path = work/path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        for link, target in test['links']:
+            link = work/link
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(os.path.relpath(work/target, link.parent))
+        cwd = work/test['cwd']
+        roots = [root.replace('$PWD', str(cwd)) for root in test['roots']]
+        emit = [] if test['emits'] else ['--noEmit']
+        proc = subprocess.run([exe, *emit, *test['args'], *roots], cwd=cwd, capture_output=True, text=True, timeout=10)
+        found = []
+        for line in (proc.stdout + proc.stderr).splitlines():
+            match = re.match(r'(?:(.*\(\d+,\d+\)): )?error (TS\d+):', line)
+            if match: found.append(f'{match[1]}: {match[2]}' if match[1] else match[2])
+        assert sorted(found) == test['expected'], f'expected {test["expected"]}\n{proc.stdout}{proc.stderr}'
+        for part in test['prints']: assert part.replace('$PWD', str(cwd)) in proc.stdout + proc.stderr, f'expected {part}\n{proc.stdout}{proc.stderr}'
+        assert proc.returncode == test['status'], f'exit status {proc.returncode}\n{proc.stdout}{proc.stderr}'
+        if test['emits']:
+            outputs = sorted(str(path.relative_to(work)) for path in work.rglob('*.js'))
+            assert outputs == test['emits'], outputs
+    return 'passed'
+
+
+def attempt(test):
+    try: return check(test), ''
+    except (AssertionError, subprocess.TimeoutExpired) as error: return 'FAILED', str(error)
+
+
+with ThreadPoolExecutor(int(os.environ.get('JOBS', 4))) as pool: results = list(pool.map(attempt, CASES))
+for test, (status, detail) in zip(CASES, results):
+    if status == 'FAILED': print(f'FAILED {test["name"]}\n{detail}')
+counts = {status: sum(result[0] == status for result in results) for status in ('passed', 'FAILED')}
+print(', '.join(f'{count} {status.lower()}' for status, count in counts.items()))
+sys.exit(1 if counts['FAILED'] else 0)

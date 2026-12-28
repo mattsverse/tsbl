@@ -1,0 +1,60 @@
+# TSBL
+
+TSBL is an experimental [Blood](https://blood-lang.org/) implementation of part of the [TypeScript 7.1.2 compiler](https://github.com/microsoft/TypeScript/tree/v7.1.2). It runs natively and does not invoke TypeScript or Node to compile files.
+
+The scanner produces UTF-8 byte spans. The syntax pass parses TypeScript, JavaScript, JSX and regular expressions. The project loader reads JSONC configuration files, follows configuration inheritance, resolves path aliases, imports, built project references and reference directives, and supports a subset of package entry points. The checker binds names across files, infers types and checks a subset of structural compatibility and control flow. It reads JSON modules, merges ambient package declarations and supports JSDoc parameter, return, template, typedef, callback, overload and import tags in JavaScript. A separate parser emits modern JavaScript, including transforms for enums, namespaces and parameter properties. It follows `--verbatimModuleSyntax`, `--isolatedModules` and `--preserveConstEnums` when it drops imports and writes const enums. The CommonJS transform handles static imports, re-exports and exported declarations. The checker distinguishes type-only imports and re-exports under `--isolatedModules` and `--verbatimModuleSyntax`. It checks where decorators are allowed and how they are called, for both standard decorators and `--experimentalDecorators`. With `--emitDecoratorMetadata`, it also finds out what the types of decorated classes stand for at run time.
+
+**Compatibility is incomplete.** Project loading, module resolution, generic inference and standard library coverage remain partial. Declaration output and source maps are partial. `--declarationMap` tracks JSDoc types and CommonJS exports. Some inferred types, template defaults and syntax errors still produce different declarations or mappings. A file whose inferred types can't be named from outside the project reports TS2883 and gets no declarations. Project references can use existing declarations, but TSBL does not orchestrate a build or implement incremental compilation. Comment removal currently applies to JavaScript. JSX emission supports the classic, automatic and development runtimes. Targets before ESNext are partial: class fields, private names, static blocks, `accessor`, logical assignments, optional chains, `??`, `**`, `catch` without a variable, object rest and spread, `async` functions, async generators, `for await`, `using`, `await using`, numeric separators and standard decorators are rewritten. The legacy decorators of `experimentalDecorators` are rewritten for every target, with the type metadata of `emitDecoratorMetadata`. JSX factory, runtime and expression checks are partial. The CommonJS transform uses symbol references for live imports, but full module interoperation remains incomplete. Unsupported types can become `any`. The emitter can generate incorrect JavaScript. Use a disposable output directory or `--stdout` when evaluating it.
+
+## Build and run
+
+Tested with Blood 0.0.25. Default output goes next to each source file and can overwrite an existing output.
+
+```sh
+mkdir -p .cache
+blood load .
+blood test
+blood check
+blood lint
+blood build --release -o .cache/tsbl
+.cache/tsbl --noEmit -p tsconfig.json
+.cache/tsbl --noEmit example.ts
+.cache/tsbl --stdout example.ts
+.cache/tsbl --declaration --emitDeclarationOnly --outDir .cache/types example.ts
+.cache/tsbl --declaration --declarationMap --outDir .cache/types example.ts
+.cache/tsbl --sourceMap --inlineSources --outDir .cache/js example.ts
+.cache/tsbl example.ts
+```
+
+Project content mappers can run external programs. TSBL requires the explicit `--runExternalCode` command-line flag to start them. Enable this only for projects and mapper commands you trust.
+
+## Verification
+
+The CLI tests use Node to execute emitted programs, including a CommonJS dependency graph. The emitter differential tests use the exact npm release as a reference. The broader probe requires the pinned source checkout.
+
+```sh
+python3 tests/cli.py
+python3 tests/modules.py
+python3 tests/mappers.py
+npm install --prefix .cache/reference --ignore-scripts typescript@7.1.2
+git clone --depth 1 --branch v7.1.2 https://github.com/microsoft/TypeScript.git .cache/upstream
+python3 tests/emit.py
+python3 tests/commonjs.py
+python3 tests/isolated.py
+python3 tests/interop.py
+python3 tests/downlevel.py
+python3 tests/jsx_emit.py
+python3 tests/declarations.py
+python3 tests/declaration_maps.py .cache/tsbl
+python3 tests/sourcemaps.py
+python3 tests/upstream_test.py
+python3 tests/upstream.py --jobs 8
+```
+
+The diagnostic runner materializes virtual projects and runs each active compiler and conformance configuration in its own process. It compares the file, line, UTF-16 column, category, code and message chain against the reference baselines. It writes one JSON record per fixture to `.cache/diagnostics.jsonl` and exits nonzero while any active configuration differs. The log identifies ignored options, skipped configurations, and harness and execution failures. An exact match can include two empty diagnostic lists.
+
+This comparison excludes span lengths, related information, types, symbols, maps and traces. JavaScript emission, declaration output and source maps have separate comparisons. The default source map comparison uses the reference JavaScript to isolate the mapping algorithm. Use `python3 tests/sourcemaps.py --emitted .cache/tsbl` to exercise maps with TSBL output. Upstream Go unit tests invoke internal Go APIs and do not test the Blood executable. Even the official TypeScript CLI can differ from the internal harness, especially when syntax and semantic diagnostics occur together.
+
+See the [Boat project checks](bench/projects/report.html) and [methodology](bench/projects/README.md) for T3 Code, Vitest and eight other projects. The [earlier size-ranked sweep](bench/README.md) measures explicit source files with import resolution disabled. TypeScript license and notices for the scanner, parser, spelling suggestions, emitters, standard library and identifier tables are in [third_party/typescript](third_party/typescript).
+
+Regenerate the library name index with `python3 scripts/lib_index.py` after cloning the pinned upstream sources and installing the pinned npm release in `.cache/reference`. This index includes DOM and Web Worker interface shapes, the reference graph of the library files, the global names that each file declares and the files that add built-in methods. It does not encode every member signature. `python3 scripts/lib_metadata.py` records how decorator metadata writes each library type. The Unicode case expansion table is generated with `python3 scripts/case_expansions.py` using Unicode 17.0.0.
