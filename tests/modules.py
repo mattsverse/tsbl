@@ -561,6 +561,14 @@ case('require aliases preserve ambient class identity and constructor values', {
      roots=('lib.d.ts', 'main.ts'), prints=["Type 'string'", "Type 'typeof Foo'"])
 
 
+case('namespace imports are values and qualifiers, not standalone types', {
+    'a.ts': 'export interface Item {} export const x = 1;',
+    'main.ts': 'import * as A from "./a";\nimport B = require("./a");\n'
+               'let a: A; let b: B;\nlet value: typeof A = B; let item: A.Item = {};',
+}, ['--target', 'es2015', '--module', 'commonjs'], [
+    'main.ts(3,8): TS2709', 'main.ts(3,18): TS2709',
+])
+
 case('an invalid phased import leaves following identifier references intact', {
     'a.ts': 'export const x = 1;',
     'main.ts': 'import defer type * as ns1 from "./a";',
