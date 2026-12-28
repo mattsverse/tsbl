@@ -22,6 +22,15 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+for module_kind in ('module', 'commonjs'):
+    case(f'bundler default imports from a {module_kind} package', {
+        'main.ts': 'import x from "pkg";\nx.toString();\nconst y=await import("pkg");\ny.default;',
+        'node_modules/pkg/package.json': package(type=module_kind),
+        'node_modules/pkg/index.d.ts': 'export function toString():string;',
+    }, [*BUNDLER, '--target', 'esnext'],
+        ['main.ts(1,8): TS1192', 'main.ts(4,3): TS2339'] if module_kind == 'module' else [])
+
+
 for target, errors in [
     ('es2015', [(13, 1503), (24, 1503), (32, 1501), (33, 1501), (34, 1501), (50, 18062)]),
     ('es2018', [(32, 1501), (34, 1501), (50, 18062)]),
