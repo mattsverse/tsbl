@@ -232,6 +232,28 @@ def built_in_names(out):
 with (root/'src/lib_index.blood').open('a') as out:
     built_in_names(out)
 
+# Missing-member diagnostics enumerate merged interface declarations in library order.
+def interface_requirements(out):
+    groups = defaultdict(list)
+    paths = [lib / 'lib.es5.d.ts', *sorted(lib.glob('lib.es*.d.ts'))]
+    for path in dict.fromkeys(paths):
+        file = path.name[4:-5]
+        for owner, body in re.findall(r'^interface (Array|ReadonlyArray|String|Number|Function)\b[^\n{]*\{\n(.*?)^\}', global_source(file), re.M | re.S):
+            names = re.findall(r'^    (?:readonly )?(\w+|\[Symbol\.\w+\])[:(<]', body, re.M)
+            if names:
+                groups[owner].append((file, ' '.join(dict.fromkeys(names))))
+    print('\n/// Required properties in declaration order, grouped by standard library file.', file=out)
+    print('pub fn interface_requirements(owner: str) -> Vec<(str, str)> {\n    match owner {', file=out)
+    for owner, groups_for_owner in sorted(groups.items()):
+        print(f'        "{owner}" => [', file=out)
+        for file, names in groups_for_owner:
+            print(f'            ("{file}", "{names}"),', file=out)
+        print('        ],', file=out)
+    print('        _ => [],\n    }\n}', file=out)
+
+with (root/'src/lib_index.blood').open('a') as out:
+    interface_requirements(out)
+
 # Compile monomorphic primitive signatures directly to Blood. Keep overloaded
 # and generic methods in the checker, where type argument inference is available.
 def primitive_methods(out):
