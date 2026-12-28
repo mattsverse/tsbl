@@ -41,6 +41,15 @@ case('skipLibCheck omits the library side of a conflict', {
     'main.ts': 'var parseInt;',
 }, ['--skipLibCheck'], ['main.ts(1,5): TS2300'])
 
+case('an array assignment contextualizes numeric properties through its rest element', {
+    'main.ts': 'let a:string,b:boolean[];\n[a,...b]={0:"",1:true};',
+}, [], ['main.ts(2,1): TS2488'], prints=['{ 0: string; 1: true; }'])
+
+case('iterator default return and next types are retained', {
+    'main.ts': 'declare let a: Iterator<number>, b: IteratorObject<string>;\nlet n:never;\nn=a; n=b;',
+}, [], ['main.ts(3,1): TS2322', 'main.ts(3,6): TS2322'],
+    prints=['Iterator<number, any, any>', 'IteratorObject<string, unknown, unknown>'])
+
 case('script variables conflict with core functions and incompatible constructor declarations', {
     'main.ts': 'var Promise;\nvar Array: number;\nvar Object: ObjectConstructor;\nvar Date: any;\nvar parseInt;',
 }, ['--skipDefaultLibCheck'], ['main.ts(1,5): TS2403', 'main.ts(2,5): TS2403',
