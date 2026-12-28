@@ -825,6 +825,20 @@ case('type imports are unsafe to rewrite too, except those that no output can co
     'main.ts': "import type { B } from './b.ts';\nexport type { B as C } from './b.ts';\nexport type * as D from './b.ts';\n"
                "export type * from './b.ts';\nexport type E = import('./b.ts').B | B;\n",
 }, [*BUNDLER, '--rewriteRelativeImportExtensions'], ['main.ts(1,24): TS2876', 'main.ts(2,29): TS2876', 'main.ts(3,25): TS2876'])
+case('decorator metadata requires its own tslib export', {
+    'node_modules/tslib/index.d.ts': 'export declare function __decorate(...args:any[]):any;',
+    'main.ts': '''declare function dec(...args:any[]):any;
+@dec export class A {}''',
+}, ['--target', 'es2015', '--module', 'commonjs', '--importHelpers', '--experimentalDecorators', '--emitDecoratorMetadata'],
+     ['main.ts(2,1): TS2343'], prints=['__metadata'])
+case('private destructuring destinations require only a setter helper', {
+    'node_modules/tslib/index.d.ts': 'export {};',
+    'main.ts': '''export class Example {
+  #foo=1;
+  update(x:{a:number}){ ({a:this.#foo}=x); }
+}''',
+}, ['--target', 'es2015', '--module', 'commonjs', '--importHelpers'],
+     ['main.ts(3,29): TS2343'], prints=['__classPrivateFieldSet'])
 case('the emitted helper for computed imports has to be in tslib', {
     'node_modules/tslib/package.json': package(name='tslib', types='tslib.d.ts'), 'node_modules/tslib/tslib.d.ts': 'export declare function __awaiter(): void;\n',
     'main.ts': "export const load = (path: string) => import(path);\nexport const fixed = () => import('./main.ts');\n",
