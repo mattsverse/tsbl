@@ -22,6 +22,16 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('JavaScript defaults widen empty arrays even with strict null checks', {
+    'main.js': 'function f(a = null, b = undefined, c = []) {}',
+}, ['--checkJs', '--noImplicitAny', '--strictNullChecks'], ['main.js(1,37): TS7006'], roots=('main.js',))
+
+case('non-strict null defaults report implicit any at the binding or field', {
+    'main.ts': 'function f(a = null, b = undefined, c = [], d = { x: null }) {}',
+}, ['--noImplicitAny', '--strictNullChecks', 'false'], [
+    'main.ts(1,12): TS7006', 'main.ts(1,22): TS7006', 'main.ts(1,37): TS7006', 'main.ts(1,51): TS7018',
+])
+
 case('an alias collision across namespaces points to the local binding in each file', {
     'a.ts': 'namespace Base { export interface T{} }\nnamespace N {export import V = Base.T}',
     'b.ts': 'namespace N {export type V = string}',
