@@ -324,6 +324,10 @@ case('default exports distinguish cyclic values, deferred reads and aliases', {
 }, BUNDLER, ['a.ts(1,22): TS7022', 'c.ts(1,8): TS2303', 'c.ts(1,22): TS2303'],
     roots=('a.ts', 'b.ts', 'c.ts'))
 
+case('class member recovery resumes at a new declaration', {
+    'main.ts': 'class C {\nclass D {}\nclass F {\nenum E {}',
+}, BUNDLER, ['main.ts(2,1): TS1068', 'main.ts(4,1): TS1068'])
+
 case('nonempty object after a heritage comma still needs a class body', {
     'main.ts': 'class A{}class C extends A, { x=1 }\n',
 }, [], ['main.ts(2,1): TS1005'])
