@@ -741,6 +741,11 @@ case('namespace imports are values and qualifiers, not standalone types', {
     'main.ts(3,8): TS2709', 'main.ts(3,18): TS2709',
 ])
 
+case('invalid surrogate escapes do not create punctuation imports', {
+    'a.ts': 'export const a=1;',
+    'main.ts': r'import {a as \uD800\uDEA7} from "./a";',
+}, [*BUNDLER, '--noWrite'], ['main.ts(1,14): TS1127', 'main.ts(1,15): TS2305',
+                           'main.ts(1,20): TS1127', 'main.ts(1,21): TS2305'], status=1)
 case('an invalid phased import leaves following identifier references intact', {
     'a.ts': 'export const x = 1;',
     'main.ts': 'import defer type * as ns1 from "./a";',
