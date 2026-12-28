@@ -25,6 +25,9 @@ with tempfile.TemporaryDirectory() as work:
     run('--noEmit','--noEmitOnError','main.ts',expected=2)
     assert 'error TS2322:' in failure.stderr, failure.stderr
     assert out.read_text()==streamed
+    src.write_text('declare let a:{b?:{c:string}}|undefined; type C=typeof a.b.c;')
+    ordered=run('--noEmit','main.ts',expected=2).stderr
+    assert re.findall(r'error TS(\d+):',ordered)==['18048','2532'], ordered
     src.write_text('/*😀*/ let x = ;')
     failure=run('--noEmit','main.ts',expected=2)
     assert 'main.ts(1,16): error TS1109:' in failure.stderr, failure.stderr
