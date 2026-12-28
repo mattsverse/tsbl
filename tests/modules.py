@@ -22,6 +22,18 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('an interface alone can merge with a global class', {
+    'main.ts': 'class Promise<T>{}',
+}, ['--target', 'es2015', '--lib', 'es5', '--skipLibCheck'])
+
+case('a global class conflicts with a library constructor', {
+    'main.ts': 'class Promise<T>{}',
+}, ['--target', 'es2015', '--lib', 'es2015', '--skipLibCheck'], ['main.ts(1,7): TS2300'])
+
+case('a module class can shadow the library constructor', {
+    'main.ts': 'export class Promise<T>{}',
+}, ['--target', 'es2015', '--lib', 'es2015', '--skipLibCheck'])
+
 case('private members from separate default exports identify both modules', {
     'a.ts': 'export default class X {private x=1}',
     'b.ts': 'export default class X {private x=1}',
