@@ -473,6 +473,11 @@ let item: Base.T = {n: 1};
 const invalid: number = Base.added;
 const valid: number = Base.original;""",
 }, ['--module', 'commonjs'], ['main.ts(5,7): TS2322'])
+case('renamed imports and exported values have conflicting visibility', {
+    'a.ts': 'export const a=1;',
+    'main.ts': '''import {a as X} from "./a";
+export const X=1;''',
+}, BUNDLER, ['main.ts(1,9): TS2440', 'main.ts(1,14): TS2395', 'main.ts(2,14): TS2395'])
 case('an imported class needs a merged namespace to qualify a type', {
     'db.ts': 'export default class db {} export class Linked {} export namespace Linked { export interface Data {a:string} }',
     'main.ts': """import Db, {Linked} from "./db";
