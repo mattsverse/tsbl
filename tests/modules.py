@@ -294,6 +294,11 @@ case('invalid class and module names recover without declaring those names', {
 }, ['--noWrite'], ['main.ts(1,7): TS1005', 'main.ts(2,1): TS2304',
     'main.ts(2,9): TS2591', 'main.ts(2,16): TS1443'], status=1)
 
+case('declaration syntax allows await bindings and quoted exports', {
+    'main.d.ts': 'declare const await:any; declare class C extends await {} export { C as "a" };',
+    'other.ts': 'const x=1; export {x as "a"};',
+}, ['--module', 'es2015'], ['other.ts(1,25): TS18057'], roots=('main.d.ts', 'other.ts'))
+
 for module in ('es2015', 'es2020', 'es2022'):
     case(f'quoted import and export names in {module}', {
         'main.ts': 'const x=1; export {x as "a"};\nimport {"a" as y} from "./main";\n'
