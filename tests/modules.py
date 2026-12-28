@@ -1095,6 +1095,12 @@ case('lib config errors point at invalid names and preserve valid libraries', {
     'tsconfig.json': '{"compilerOptions":{"lib":["esnext","bad","DOM","lib.es5.d.ts"]}}',
 }, ['-p', 'tsconfig.json'], ['tsconfig.json(1,37): TS6046', 'tsconfig.json(1,49): TS6046'], roots=())
 
+case('import.meta exposes host members and narrowed global extensions', {
+    'main.ts': 'export {}; declare global { interface ImportMeta {foo?:()=>void} }\n'
+               'if(import.meta.foo) import.meta.foo();\nconst api: ImportMeta = import.meta;\n'
+               'const url:string=api.url;\nimport.meta.missing;\nimport.meta=import.meta;',
+}, BUNDLER, ['main.ts(5,13): TS2339', 'main.ts(6,1): TS2364'])
+
 def check(test):
     with tempfile.TemporaryDirectory(prefix='tsbl-modules-') as work:
         work = Path(work).resolve()
