@@ -280,6 +280,11 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+case('missing parameter retains its place in an overload', {
+    'main.ts': 'function f(`hello`);\nfunction f(x: string);\nfunction f(x:string){return x;}',
+}, ['--noWrite'], ['main.ts(1,10): TS7010', 'main.ts(1,12): TS1003',
+    'main.ts(1,12): TS7006', 'main.ts(2,10): TS7010'], status=1)
+
 case('invalid class and module names recover without declaring those names', {
     'main.ts': 'class void {}\ndeclare module `M` {}\n',
 }, ['--noWrite'], ['main.ts(1,7): TS1005', 'main.ts(2,1): TS2304',
