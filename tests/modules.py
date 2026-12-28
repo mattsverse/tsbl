@@ -33,6 +33,14 @@ for target, errors in [
         'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
     }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
 
+case('a conflicting global function reports its original library declaration', {
+    'main.ts': 'var parseInt;',
+}, [], ['lib.es5.d.ts(39,18): TS2300', 'main.ts(1,5): TS2300'])
+
+case('skipLibCheck omits the library side of a conflict', {
+    'main.ts': 'var parseInt;',
+}, ['--skipLibCheck'], ['main.ts(1,5): TS2300'])
+
 case('script variables conflict with core functions and incompatible constructor declarations', {
     'main.ts': 'var Promise;\nvar Array: number;\nvar Object: ObjectConstructor;\nvar Date: any;\nvar parseInt;',
 }, ['--skipDefaultLibCheck'], ['main.ts(1,5): TS2403', 'main.ts(2,5): TS2403',

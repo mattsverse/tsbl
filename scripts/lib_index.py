@@ -91,6 +91,19 @@ with (root/'src/lib_index.blood').open('w') as out:
         print(f'        "{symbol}" => "{ty}",', file=out)
     print('        _ => "",\n    }\n}', file=out)
 
+    locations = defaultdict(list)
+    for file in order:
+        text = (lib / f'lib.{file}.d.ts').read_text()
+        for match in re.finditer(r'^(?:declare )?function (\w+)', text, re.M):
+            start = match.start(1)
+            line = text.count('\n', 0, start) + 1
+            column = start - text.rfind('\n', 0, start)
+            locations[match[1]].append(f'("{file}", {line}, {column})')
+    print('\n/// Declaration sites for duplicate global function diagnostics.\npub fn function_sites(name: str) -> Vec<(str, u64, u64)> {\n    match name {', file=out)
+    for symbol, sites in sorted(locations.items()):
+        print(f'        "{symbol}" => [{", ".join(sites)}],', file=out)
+    print('        _ => [],\n    }\n}', file=out)
+
     functions = sorted({symbol for file in order for symbol in
                         re.findall(r'^(?:declare )?function (\w+)', global_source(file), re.M)})
     print(f'\n/// Global functions can merge with ambient classes.\npub fn library_function(name: str) -> bool {{\n    match name {{', file=out)
