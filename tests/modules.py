@@ -707,6 +707,12 @@ case('attribute requirements separate exports and reject unmatched imports', {
      roots=('types.d.ts', 'main.ts'), prints=['typeof import("*.asset", { with: { type: "css" } })'])
 
 
+case('named exports from shorthand modules propagate through barrels', {
+    'decls.d.ts': 'declare module "legacy";',
+    'adapter.ts': 'export {run as execute} from "legacy";',
+    'barrel.ts': 'export * from "./adapter";',
+    'main.ts': 'import {execute} from "./barrel"; execute(1);',
+}, BUNDLER, roots=('decls.d.ts', 'main.ts'))
 case('ambient namespace imports expose both values and types', {
     'lib.d.ts': 'declare module "sample" { export const id: number; export type Key = string; }',
     'main.ts': 'import * as ns from "sample"; const x:string=ns.id; ns.extra; const y:ns.Key = false;',
