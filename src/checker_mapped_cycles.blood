@@ -1,0 +1,620 @@
+namespace tsbl.checker
+
+// A mapped type finds the type of a property only when something reads it. The
+// checker expands mapped types at once instead, and a read that comes back to
+// an unfinished declaration is `any` there. This pass finds the reads that need
+// their own result. It asks for types in the order that TypeScript does and
+// keeps the same stack of unfinished properties: finding one on the stack makes
+// it and everything above it circular. Object literals, functions and the
+// templates of mapped types wait until they are read, so they end a path. So
+// does anything that is not certain.
+
+/// The type of one property: that of a mapped type for `key`, or the annotated
+/// one of the member `node`. `args` tells instantiations of `node` apart.
+@derive(Eq, Hash)
+priv struct PropertyType {
+    node: u64
+    args: Vec<u64>
+    key: str = ""
+}
+
+priv struct OpenProperty {
+    property: PropertyType
+    circular: bool = false
+}
+
+/// Where a member is declared, and the type parameters around it.
+priv struct MemberSite {
+    member: u64
+    scope: u64
+    ys: Vec<u64>
+    args: Vec<u64>
+    /// Whether each instantiation of its owner has members of its own.
+    instantiated: bool
+}
+
+/// The tokens of one file.
+@derive(Copy)
+pub struct TypeSpan {
+    start: u64
+    end: u64
+    plain: bool = false
+    /// Whether output for this file drops the imports that it does not use.
+    elides: bool = false
+}
+
+@derive(Copy)
+priv struct TypeSite {
+    token: u64
+    symbol: u64
+    declaration: u64
+}
+
+priv struct MappedCycles {
+    open: Vec<OpenProperty> = []
+    finished: Set<PropertyType> = Set.new()
+    /// The mapped types, without a key, that a property of theirs came back to.
+    reentered: Set<PropertyType> = Set.new()
+    /// Finished applications of aliases, and unfinished aliases without parameters.
+    applied: Set<Application> = Set.new()
+    aliases: Set<u64> = Set.new()
+    /// Whether finding each alias can read a property of a mapped type.
+    projecting: Map<u64, bool> = Map.new()
+    /// The type arguments around the current type.
+    args: Vec<u64> = []
+    /// Whether the current type is part of an alias, where lists wait.
+    direct: bool = false
+    /// The token that errors about mapped types point at.
+    site: u64 = 0
+    depth: u64 = 0
+    steps: u64 = 0
+}
+
+const MAPPED_CYCLE_DEPTH: u64 = 60
+const MAPPED_CYCLE_STEPS: u64 = 20000
+
+/// Begins a property, or marks the cycle if it is already unfinished.
+priv fn MappedCycles.enter(mut w: MappedCycles, property: PropertyType) -> bool {
+    let i = w.open.len()
+    while i > 0 {
+        i -= 1
+        // What lies below a property with a known type no longer depends on it.
+        if w.finished.contains(w.open[i].property) { break }
+        if w.open[i].property == property {
+            for j in i..w.open.len() { w.open[j].circular = true }
+            return false
+        }
+    }
+    w.open.push(OpenProperty { property: property.clone() })
+    true
+}
+
+/// Ends the innermost property and tells whether it was circular.
+priv fn MappedCycles.leave(mut w: MappedCycles) -> bool {
+    let last = w.open.len() - 1
+    let circular = w.open[last].circular
+    w.finished.insert(w.open[last].property.clone())
+    w.open.truncate(last)
+    circular
+}
+
+pub fn Checker.report_unit_mapped_cycles(mut c: Checker, units: Vec<Unit>, first: u64) {
+    let files: Vec<TypeSpan> = []
+    let order: Vec<u64> = if first < units.len() { [first] } else { [] }
+    for i in 0..units.len() { if i != first { order.push(i) } }
+    for i in order {
+        if units[i].skip { continue }
+        let end = if i + 1 < units.len() { c.file_boundaries[i + 1] } else { c.tok.len() }
+        let elides = !js_path(units[i].path) && !tsbl.modules.declaration(units[i].path)
+        files.push(TypeSpan { start: c.file_boundaries[i], end, plain: units[i].plain, elides })
+    }
+    if c.options.check_order is .Reverse | .TypesFirst { files.reverse() }
+    c.report_mapped_cycles(files)
+}
+
+// Source sites are sorted once. Files can be visited in any order.
+priv fn first_site(sites: Vec<TypeSite>, token: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = sites.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if sites[mid].token < token { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Reports the properties of mapped types, and the members that they read,
+/// whose types depend on themselves.
+pub fn Checker.report_mapped_cycles(mut c: Checker, files: Vec<TypeSpan>) {
+    if !c.projects_mapped_types() { return }
+    let sites = c.type_sites()
+    let w = MappedCycles {}
+    let plain = c.plain
+    let scope = c.cur
+    c.quiet += 1
+    if c.options.emits_first && !c.options.isolated && !c.options.verbatim {
+        let reads = c.elision_reads(sites)
+        for file in files {
+            if !file.elides { continue }
+            c.plain = file.plain
+            for i in first_site(reads, file.start)..first_site(reads, file.end) {
+                let read = reads[i]
+                let declaration = c.n[read.declaration].a
+                c.cur = c.syms[read.symbol].scope
+                w.site = read.token
+                w.steps = 0
+                c.need(mut w, declaration)
+            }
+        }
+    }
+    for file in files {
+        c.plain = file.plain
+        for i in first_site(sites, file.start)..first_site(sites, file.end) {
+            c.visit_declaration(mut w, sites[i])
+        }
+    }
+    c.quiet -= 1
+    c.cur = scope
+    c.plain = plain
+}
+
+/// Whether the program has an indexed access to a mapped type at all.
+priv fn Checker.projects_mapped_types(c: Checker) -> bool {
+    let names: Set<str> = Set.new()
+    for n in c.n { if n.kind == .TypeAlias && c.n[n.a].kind == .MappedType { names.insert(n.s.clone()) } }
+    c.n.any({ n => n.kind == .IndexedAccessType && (c.n[n.a].kind == .MappedType || c.n[n.a].kind == .TypeName && names.contains(c.n[n.a].s)) })
+}
+
+/// The declarations that contain types, in source order.
+priv fn Checker.type_sites(c: Checker) -> Vec<TypeSite> {
+    let sites: Vec<TypeSite> = []
+    let seen: Set<u64> = Set.new()
+    for id in 1..c.syms.len() {
+        let s = c.syms[id]
+        if !(s.kind is .TypeAlias | .Interface | .Class | .Var | .Let | .Const | .Parameter | .Function) { continue }
+        let decls: Vec<u64> = if s.decls.is_empty() { [s.node] } else { s.decls.clone() }
+        for d in decls {
+            if d == 0 || !(c.n[d].kind is .TypeAlias | .Interface | .Class | .Variable | .Parameter | .FunctionDeclaration) { continue }
+            if seen.insert(d) { sites.push(TypeSite { token: c.n[d].t, symbol: id, declaration: d }) }
+        }
+    }
+    sites.sort_by { a, b => std.Ord.cmp(a.token, b.token) }
+    sites
+}
+
+/// Dropping unused imports asks for the type of each name that a property is
+/// read from. Output comes first where the upstream harness compares errors.
+priv fn Checker.elision_reads(c: Checker, sites: Vec<TypeSite>) -> Vec<TypeSite> {
+    let declared: Map<u64, TypeSite> = Map.new()
+    for site in sites {
+        if (c.n[site.declaration].kind is .Variable | .Parameter) && c.n[site.declaration].a != 0 { declared.insert(c.syms[site.symbol].pos, site) }
+    }
+    let reads: Vec<TypeSite> = []
+    for n in c.n {
+        if n.kind != .PropertyAccess || c.n[n.a].kind != .Identifier { continue }
+        let token = c.n[n.a].t
+        let .Some(site) = declared.lookup(c.dependencies.names.lookup(token) ?? 0) else { continue }
+        reads.push(TypeSite { token, ..site })
+    }
+    reads.sort_by { a, b => std.Ord.cmp(a.token, b.token) }
+    reads
+}
+
+// ---------------------------------------------------------------- declarations
+
+priv fn Checker.visit_declaration(mut c: Checker, mut w: MappedCycles, site: TypeSite) {
+    let n = c.node(site.declaration)
+    c.cur = c.syms[site.symbol].scope
+    w.steps = 0
+    if n.kind is .Variable | .Parameter { c.visit_type(mut w, n.a); return }
+    let f = if n.kind == .FunctionDeclaration { c.node(n.a) } else { Node {} }
+    let ys = if n.kind == .FunctionDeclaration { f.ys.clone() } else { n.ys.clone() }
+    let mark = c.enter_types(0)
+    let own = c.bind_own(ys)
+    let args = std.mem.replace(mut w.args, own)
+    if n.kind == .TypeAlias {
+        w.direct = true
+        c.visit_type(mut w, n.a)
+        w.direct = false
+    } else if n.kind == .FunctionDeclaration { c.visit_signature(mut w, f) }
+    else {
+        let heritage = c.node(n.b)
+        for x in heritage.xs { c.visit_type(mut w, x) }
+        for x in heritage.ys { c.visit_type(mut w, x) }
+        c.visit_members(mut w, n.xs)
+    }
+    w.args = args
+    c.leave_types(mark)
+}
+
+/// Lets the type parameters of a declaration stand for themselves.
+priv fn Checker.bind_own(mut c: Checker, ys: Vec<u64>) -> Vec<u64> {
+    let own = [c.type_key(y) for y in ys]
+    if !ys.is_empty() { c.bind_tparams(ys, own) }
+    own
+}
+
+priv fn Checker.visit_signature(mut c: Checker, mut w: MappedCycles, f: Node) {
+    for p in f.xs { c.visit_type(mut w, c.n[p].a) }
+    c.visit_type(mut w, f.a)
+}
+
+priv fn Checker.visit_members(mut c: Checker, mut w: MappedCycles, members: Vec<u64>) {
+    let direct = std.mem.replace(mut w.direct, false)
+    for x in members {
+        let member = c.node(x)
+        if member.kind is .Property | .IndexSignature { c.visit_type(mut w, member.a) }
+        else if member.kind == .Method { c.visit_function_type(mut w, c.node(member.a)) }
+    }
+    w.direct = direct
+}
+
+priv fn Checker.visit_function_type(mut c: Checker, mut w: MappedCycles, f: Node) {
+    let direct = std.mem.replace(mut w.direct, false)
+    let mark = c.enter_types(0)
+    c.bind_own(f.ys)
+    c.visit_signature(mut w, f)
+    c.leave_types(mark)
+    w.direct = direct
+}
+
+/// Checks the types inside of a type before the type itself, so that an error
+/// points at the innermost one that needs the property.
+priv fn Checker.visit_type(mut c: Checker, mut w: MappedCycles, x: u64) {
+    if x == 0 { return }
+    let n = c.node(x)
+    match n.kind {
+        .TypeName | .UnionType | .IntersectionType | .TupleType => {
+            for item in n.xs { c.visit_type(mut w, item) }
+            for item in n.ys { c.visit_type(mut w, item) }
+        },
+        .ArrayType | .ReadonlyType | .KeyOf => c.visit_type(mut w, n.a),
+        .IndexedAccessType => { c.visit_type(mut w, n.a); c.visit_type(mut w, n.b) },
+        .ConditionalType => {
+            c.visit_type(mut w, n.a)
+            // The names that `infer` declares are not in scope here.
+            if !c.infers(n.b) { for part in [n.b, n.c, n.xs[0]] { c.visit_type(mut w, part) } }
+        },
+        .MappedType => {
+            c.visit_type(mut w, n.a)
+            let direct = std.mem.replace(mut w.direct, false)
+            let mark = c.enter_types(0)
+            c.declare_type(n.s, .TypeParameter, n.a, c.mk(Ty { kind: .TypeParameter, name: n.s.clone(), sym: n.a }))
+            c.visit_type(mut w, n.c)
+            c.visit_type(mut w, n.b)
+            c.leave_types(mark)
+            w.direct = direct
+        },
+        .ObjectType => { c.visit_members(mut w, n.xs); return },
+        .Function => { c.visit_function_type(mut w, n); return },
+        _ => return,
+    }
+    w.site = n.t
+    c.need(mut w, x)
+}
+
+/// Whether a type has an `infer` declaration.
+priv fn Checker.infers(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if n.kind == .InferType { return true }
+    for i in n.t..n.e { if c.at(i) == "infer" { return true } }
+    false
+}
+
+// ---------------------------------------------------------------- needs
+
+/// Finds what a type needs before it exists itself.
+priv fn Checker.need(mut c: Checker, mut w: MappedCycles, x: u64) {
+    if x == 0 || w.depth > MAPPED_CYCLE_DEPTH || w.steps > MAPPED_CYCLE_STEPS { return }
+    w.depth += 1
+    w.steps += 1
+    let n = c.node(x)
+    match n.kind {
+        .TypeName => c.need_name(mut w, n),
+        .UnionType | .IntersectionType => for item in n.xs { c.need(mut w, item) },
+        .TupleType => if !w.direct {
+            for item in n.xs { c.need(mut w, item) }
+            for item in n.ys { c.need(mut w, item) }
+        },
+        .ArrayType => if !w.direct { c.need(mut w, n.a) },
+        .ReadonlyType | .KeyOf => c.need(mut w, n.a),
+        // Only the keys: the template waits until a property is read.
+        .MappedType => c.need(mut w, n.a),
+        .IndexedAccessType => {
+            c.need(mut w, n.a)
+            c.need(mut w, n.b)
+            c.need_access(mut w, n)
+        },
+        .ConditionalType => c.need_condition(mut w, n),
+        _ => {},
+    }
+    w.depth -= 1
+}
+
+priv fn Checker.need_name(mut c: Checker, mut w: MappedCycles, n: Node) {
+    let id = c.find_type(n.s)
+    if id == 0 || c.syms[id].kind != .TypeAlias {
+        // The arguments of a class or an interface wait inside of an alias.
+        if !w.direct { for item in n.xs { c.need(mut w, item) } }
+        return
+    }
+    for item in n.xs { c.need(mut w, item) }
+    let declaration = c.node(c.syms[id].node)
+    if n.xs.len() != declaration.ys.len() || !c.projects(mut w, id) { return }
+    let args = [c.resolve(item) for item in n.xs]
+    // An alias with arguments can come back to itself through a property. One
+    // without them is reported as a circular alias.
+    let application = Application { symbol: id, args: args.clone(), depth: ANY_DEPTH }
+    if w.applied.contains(application) || args.is_empty() && !w.aliases.insert(id) { return }
+    let direct = std.mem.replace(mut w.direct, true)
+    c.need_within(mut w, c.syms[id].scope, declaration.ys, args, declaration.a)
+    w.direct = direct
+    if args.is_empty() { w.aliases.remove(id) }
+    let _ = w.applied.insert(move application)
+}
+
+/// Whether finding an alias can read a property of another type. Most cannot,
+/// and then their arguments need not be resolved.
+priv fn Checker.projects(mut c: Checker, mut w: MappedCycles, id: u64) -> bool {
+    if w.projecting.lookup(id) is .Some(known) { return known }
+    let visiting: Set<u64> = Set.new()
+    let result = c.alias_projects(id, mut visiting)
+    w.projecting.insert(id, result)
+    result
+}
+
+priv fn Checker.alias_projects(mut c: Checker, id: u64, mut visiting: Set<u64>) -> bool {
+    if !visiting.insert(id) { return false }
+    let old = c.cur
+    c.cur = c.syms[id].scope
+    let result = c.type_projects(c.n[c.syms[id].node].a, mut visiting)
+    c.cur = old
+    result
+}
+
+priv fn Checker.type_projects(mut c: Checker, x: u64, mut visiting: Set<u64>) -> bool {
+    let n = c.node(x)
+    if n.kind == .TypeName {
+        let id = c.find_type(n.s)
+        if id != 0 && c.syms[id].kind == .TypeAlias && c.alias_projects(id, mut visiting) { return true }
+    }
+    if n.kind == .IndexedAccessType { return true }
+    let parts: Vec<u64> = match n.kind {
+        .TypeName | .UnionType | .IntersectionType | .TupleType => n.xs.clone(),
+        .ArrayType | .ReadonlyType | .KeyOf | .MappedType => [n.a],
+        .ConditionalType => [n.a, n.b, n.c, n.xs[0]],
+        _ => [],
+    }
+    for part in n.ys { if n.kind == .TupleType { parts.push(part) } }
+    for part in parts { if c.type_projects(part, mut visiting) { return true } }
+    false
+}
+
+/// Finds what `x` needs where `ys` stand for `args`.
+priv fn Checker.need_within(mut c: Checker, mut w: MappedCycles, scope: u64, ys: Vec<u64>, args: Vec<u64>, x: u64) {
+    let old = c.cur
+    c.cur = scope
+    let mark = c.enter_types(0)
+    if !ys.is_empty() { c.bind_tparams(ys, args) }
+    let outer = std.mem.replace(mut w.args, args.clone())
+    c.need(mut w, x)
+    w.args = outer
+    c.leave_types(mark)
+    c.cur = old
+}
+
+/// A condition on a type parameter goes through the members of a union.
+priv fn Checker.need_condition(mut c: Checker, mut w: MappedCycles, n: Node) {
+    let subject = c.node(n.a)
+    let id = if subject.kind == .TypeName { c.find_type(subject.s) } else { 0 }
+    if id == 0 || c.syms[id].kind != .TypeParameter { c.need_branch(mut w, n); return }
+    let checked = c.resolve(n.a)
+    if checked == NEVER { return }
+    if !c.is_k(checked, .Union) { c.need_branch(mut w, n); return }
+    let parameter = c.syms[id].node
+    for part in c.parts(checked) {
+        let mark = c.enter_types(0)
+        c.declare_type(subject.s, .TypeParameter, parameter, part)
+        w.args.push(part)
+        c.need_branch(mut w, n)
+        w.args.truncate(w.args.len() - 1)
+        c.leave_types(mark)
+    }
+}
+
+/// Both sides of a condition are found first. The branch follows from them only
+/// if they are known.
+priv fn Checker.need_branch(mut c: Checker, mut w: MappedCycles, n: Node) {
+    c.need(mut w, n.a)
+    if c.infers(n.b) { return }
+    c.need(mut w, n.b)
+    let checked = c.resolve(n.a)
+    let against = c.resolve(n.b)
+    if checked == ANY || checked == NEVER || c.is_k(checked, .Union) || c.generic(checked) { return }
+    if against == NEVER || c.is_k(against, .Union) || c.generic(against) { return }
+    // An `any` that the checker could not find is not one that was written.
+    if against == ANY && !c.any_keyword(n.b) { return }
+    c.need(mut w, if c.ok(checked, against) { n.c } else { n.xs[0] })
+}
+
+/// The alias of a mapped type that a type names, or 0.
+priv fn Checker.mapped_alias(c: Checker, x: u64) -> u64 {
+    if c.n[x].kind != .TypeName { return 0 }
+    let id = c.find_type(c.n[x].s)
+    if id != 0 && c.syms[id].kind == .TypeAlias && c.n[c.n[c.syms[id].node].a].kind == .MappedType { id } else { 0 }
+}
+
+priv fn Checker.need_access(mut c: Checker, mut w: MappedCycles, n: Node) {
+    let keys = c.parts(c.resolve(n.b))
+    if c.n[n.a].kind == .MappedType { c.need_properties(mut w, n.a, keys, ""); return }
+    let id = c.mapped_alias(n.a)
+    if id != 0 {
+        let reference = c.node(n.a)
+        let declaration = c.node(c.syms[id].node)
+        if reference.xs.len() != declaration.ys.len() { return }
+        let args = [c.resolve(item) for item in reference.xs]
+        let names = std.text.join([c.show(arg) for arg in args], ", ")
+        let shown = if args.is_empty() { reference.s.clone() } else { "${reference.s}<$names>" }
+        let old = c.cur
+        c.cur = c.syms[id].scope
+        let mark = c.enter_types(0)
+        if !args.is_empty() { c.bind_tparams(declaration.ys, args) }
+        let outer = std.mem.replace(mut w.args, move args)
+        c.need_properties(mut w, declaration.a, keys, shown)
+        w.args = outer
+        c.leave_types(mark)
+        c.cur = old
+        return
+    }
+    let object = c.resolve(n.a)
+    for part in c.parts(object) {
+        for key in keys {
+            if c.ty[key].kind is .StringLiteral | .NumberLiteral { c.need_member(mut w, part, c.ty[key].name.clone()) }
+        }
+    }
+}
+
+/// Reads properties of the mapped type `x`, whose alias prints as `shown`.
+priv fn Checker.need_properties(mut c: Checker, mut w: MappedCycles, x: u64, keys: Vec<u64>, shown: str) {
+    let n = c.node(x)
+    // An `as` clause has to be evaluated to know the names.
+    if n.c != 0 || n.b == 0 { return }
+    let source = if c.n[n.a].kind == .KeyOf { c.resolve(c.n[n.a].a) } else { 0 }
+    if source != 0 && !(c.ty[source].kind is .Object | .Reference) { return }
+    let domain = if source != 0 { c.key_type(source) } else { c.resolve(n.a) }
+    let present = c.parts(domain)
+    if source == 0 { source = c.modifiers_source(n.a, domain) }
+    let whole = PropertyType { node: x, args: w.args.clone() }
+    for key in keys {
+        if !(c.ty[key].kind is .StringLiteral | .NumberLiteral) || !present.contains(key) { continue }
+        let property = PropertyType { key: c.ty[key].name.clone(), ..whole.clone() }
+        if w.finished.contains(property) { continue }
+        if !w.enter(property) { w.reentered.insert(whole.clone()); continue }
+        let direct = std.mem.replace(mut w.direct, false)
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, n.a, key)
+        // The key is one more argument to the types inside of the template.
+        w.args.push(key)
+        c.need(mut w, n.b)
+        w.args.truncate(w.args.len() - 1)
+        c.leave_types(mark)
+        w.direct = direct
+        if !w.leave() { continue }
+        let name = if c.member_site(source, property.key, 0) is .Some(site) { c.written_name(site.member) } else { c.display_key(property.key) }
+        // TypeScript lists the members unless reading one of them failed.
+        let text = if !shown.is_empty() { "" } else if w.reentered.contains(whole) { c.show_mapped(n) } else { c.show_expanded(n, present, key) }
+        c.mapped_error(w.site, 2615, "Type of property '$name' circularly references itself in mapped type '$shown$text'.")
+    }
+}
+
+priv fn Checker.need_member(mut c: Checker, mut w: MappedCycles, owner: u64, key: str) {
+    let .Some(site) = c.member_site(owner, key, 0) else { return }
+    let member = c.node(site.member)
+    let annotation = if member.kind == .Property { member.a } else { c.n[member.a].a }
+    let property = PropertyType { node: site.member, args: if site.instantiated { site.args.clone() } else { [] } }
+    if annotation == 0 || w.finished.contains(property) { return }
+    // The unfinished entry reports the cycle when it ends.
+    if !w.enter(property) { return }
+    let direct = std.mem.replace(mut w.direct, false)
+    c.need_within(mut w, site.scope, site.ys, site.args, annotation)
+    w.direct = direct
+    if w.leave() {
+        c.mapped_error(member.t, 2502, "'${c.written_name(site.member)}' is referenced directly or indirectly in its own type annotation.")
+    }
+}
+
+// ---------------------------------------------------------------- members
+
+/// The declaration of a property or a getter, also if a base declares it.
+priv fn Checker.member_site(mut c: Checker, owner: u64, key: str, depth: u64) -> Option<MemberSite> {
+    if owner == 0 || depth > 20 || c.ty[owner].omitted != 0 { return .None }
+    let t = c.t(owner)
+    if t.kind == .Reference && t.sym != 0 && (c.syms[t.sym].kind is .Interface | .Class) { return c.declared_site(t.sym, key, depth) }
+    // The members of an object type that an alias names belong to the alias.
+    let id = if t.kind == .Reference { t.sym } else if t.kind == .Object && t.alias != 0 { c.ty[t.alias].sym } else { 0 }
+    if id == 0 || c.syms[id].kind != .TypeAlias { return .None }
+    let args = if t.kind == .Reference { t.xs.clone() } else { c.ty[t.alias].xs.clone() }
+    let declaration = c.node(c.syms[id].node)
+    if c.n[declaration.a].kind != .ObjectType || args.len() != declaration.ys.len() { return .None }
+    let member = c.keyed_declaration(c.n[declaration.a].xs.clone(), key)
+    if member == 0 { return .None }
+    .Some(MemberSite { member, scope: c.syms[id].scope, ys: declaration.ys.clone(), args, instantiated: true })
+}
+
+priv fn Checker.declared_site(mut c: Checker, id: u64, key: str, depth: u64) -> Option<MemberSite> {
+    if depth > 20 { return .None }
+    let decls = c.syms[id].decls.clone()
+    for d in decls {
+        let member = c.keyed_declaration(c.n[d].xs.clone(), key)
+        if member == 0 { continue }
+        let ys = c.n[d].ys.clone()
+        // Every instantiation gets its members from the declared ones.
+        return .Some(MemberSite { member, scope: c.syms[id].scope, args: [c.type_key(y) for y in ys], ys, instantiated: false })
+    }
+    for d in decls {
+        let n = c.node(d)
+        let bases: Vec<u64> = if n.kind == .Class { [n.a] } else { c.n[n.b].xs.clone() }
+        for base in bases {
+            if !(c.n[base].kind is .TypeName | .Identifier) { continue }
+            let old = c.cur
+            c.cur = c.syms[id].scope
+            let parent = c.find_type(c.n[base].s)
+            c.cur = old
+            if parent == 0 || !(c.syms[parent].kind is .Interface | .Class) { continue }
+            if c.declared_site(parent, key, depth + 1) is .Some(site) { return .Some(site) }
+        }
+    }
+    .None
+}
+
+/// The property or getter with this name among members, or 0.
+priv fn Checker.keyed_declaration(c: Checker, members: Vec<u64>, key: str) -> u64 {
+    for x in members {
+        let member = c.n[x]
+        if has(member.fl, STATIC) || !(member.kind == .Property || member.kind == .Method && has(member.fl, GET)) { continue }
+        if c.bound_name(member) == key { return x }
+    }
+    0
+}
+
+/// The name of a member as its declaration spells it.
+priv fn Checker.written_name(c: Checker, x: u64) -> str {
+    let member = c.n[x]
+    if one_of(c.kind(member.t), "string number") { c.at(member.t) } else { c.member_label(member) }
+}
+
+// ---------------------------------------------------------------- messages
+
+priv fn Checker.mapped_error(mut c: Checker, token: u64, code: u64, message: str) {
+    let quiet = std.mem.replace(mut c.quiet, 0)
+    c.err(token, code, message)
+    c.quiet = quiet
+}
+
+/// Prints a mapped type as it is declared, with the arguments in scope.
+priv fn Checker.show_mapped(mut c: Checker, n: Node) -> str {
+    let source = if c.n[n.a].kind == .KeyOf { c.resolve(c.n[n.a].a) } else { 0 }
+    let keys = if source == 0 { c.resolve(n.a) } else { 0 }
+    let mark = c.enter_types(0)
+    let key = c.mk(Ty { kind: .TypeParameter, name: n.s.clone(), sym: n.a })
+    c.declare_type(n.s, .TypeParameter, n.a, key)
+    let value = c.resolve(n.b)
+    c.leave_types(mark)
+    let xs: Vec<u64> = [source, key, value, key]
+    if source == 0 { xs.push(keys) }
+    c.show(c.mk(Ty { kind: .Mapped, sym: n.fl, xs: move xs }))
+}
+
+/// Prints the members of a mapped type, of which `circular` has no type.
+priv fn Checker.show_expanded(mut c: Checker, n: Node, keys: Vec<u64>, circular: u64) -> str {
+    let props: Vec<Prop> = []
+    let source = if c.n[n.a].kind == .KeyOf { c.resolve(c.n[n.a].a) } else { 0 }
+    for key in keys {
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, n.a, key)
+        let value = if key == circular { ANY } else { c.resolve(n.b) }
+        c.leave_types(mark)
+        c.mapped_property(mut props, source, key, key, value, n.fl)
+    }
+    c.show(c.mk(Ty { kind: .Object, ps: move props }))
+}
