@@ -569,14 +569,35 @@ priv fn Checker.weak_error(mut c: Checker, s: u64, t: u64) -> Option<Mismatch> {
     .Some(Mismatch { code: 2559, message: "Type $reason" })
 }
 
+/// Explicit properties on object literals and merged functions shadow
+/// methods that ordinarily come from Object.prototype or Function.prototype.
+priv fn Checker.prototype_conflict(mut c: Checker, source: u64, target: u64) -> Option<(Prop, u64)> {
+    let owner = c.ty[target].name.clone()
+    let fields = if c.ty[source].statics != 0 { c.ty[source].statics } else { source }
+    if !(c.ty[fields].kind is .Object | .Reference | .Constructor) { return .None }
+    for key in ["toString", "valueOf", "apply"] {
+        if key == "apply" && owner != "Function" { continue }
+        let .Some(field) = c.prop(fields, key) else { continue }
+        if field.index_key != 0 { continue }
+        let expected = if key == "apply" {
+            c.mk(Ty { kind: .Function, this_ty: target, ps: [
+                Prop { name: "thisArg", ty: ANY }, Prop { name: "argArray", ty: ANY, fl: OPT }
+            ], ret: ANY })
+        } else {
+            let result = if key == "toString" { STR } else { c.mk(Ty { kind: .Library, name: "Object" }) }
+            c.mk(Ty { kind: .Function, ret: result })
+        }
+        if !c.ok(field.ty, expected) { return .Some((field, expected)) }
+    }
+    .None
+}
+
 priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bool) -> bool {
     if (b.kind is .Keys | .Indexed | .Mapped) || b.kind == .SignatureUtility && one_of(b.name, "Awaited Exclude Extract NonNullable") { return false }
     if a.readonly && !b.readonly && (b.kind is .Array | .Tuple) { return false }
-    if b.kind == .Library && b.name == "Object" {
-        if c.prop(s, "toString") is .Some(p) && p.index_key == 0 {
-            return c.ok(p.ty, c.mk(Ty { kind: .Function, ret: STR }))
-        }
-        return true
+    if b.kind == .Library && one_of(b.name, "Object Function") {
+        if c.prototype_conflict(s, t).is_some() { return false }
+        if b.name == "Object" { return true }
     }
     if b.kind == .Library && unboxed(b.name) != 0 {
         if a.kind == .Library && a.name == b.name { return true }
@@ -998,9 +1019,8 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
     }
     if c.is_k(t, .Library) || c.is_k(t, .Reference) && c.ty[t].name == "Boolean" && c.sc[0].types.lookup("Boolean") == .Some(c.ty[t].sym) {
         let name = c.ty[t].name.clone()
-        if name == "Object" && c.prop(s, "toString") is .Some(p) {
-            let expected = c.mk(Ty { kind: .Function, ret: STR })
-            return "\n${pad}Types of property 'toString' are incompatible.\n${pad}  Type '${c.show(p.ty)}' is not assignable to type '${c.show(expected)}'.${c.relation_detail(p.ty, expected, "${pad}    ")}"
+        if one_of(name, "Object Function") && c.prototype_conflict(s, t) is .Some((field, expected)) {
+            return "\n${pad}Types of property '${field.name}' are incompatible.\n${pad}  Type '${c.show(field.ty)}' is not assignable to type '${c.show(expected)}'.${c.relation_detail(field.ty, expected, "${pad}    ")}"
         }
         if name == "Boolean" && (c.ty[s].kind is .Object | .Reference) && c.prop(s, "valueOf") is .None {
             return "\n${pad}The types returned by 'valueOf()' are incompatible between these types.\n${pad}  Type 'Object' is not assignable to type 'boolean'."
@@ -1678,6 +1698,13 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
         return c.explain(s, c.set_like(c.ty[t].xs[0]), arg)
     }
     let object_source = c.ty[s].kind is .Object | .Reference
+    if !arg && object_source && c.is_k(t, .Library) && b == "Function" && c.prototype_conflict(s, t).is_none() {
+        let missing = c.builtin_requirements(t).filter { name => c.prop(s, name).is_none() }
+        if !missing.is_empty() {
+            let code: u64 = if missing.len() == 1 { 2741 } else if missing.len() < 6 { 2739 } else { 2740 }
+            return Mismatch { code, message: missing_message(missing, a, b) }
+        }
+    }
     let structural = (c.ty[t].kind is .Object | .Reference) && (object_source || (c.ty[s].kind is .Array | .Tuple | .Constructor) || c.is_k(s, .Function) && (c.ty[s].statics != 0 || c.members_of(t).any({ p => p.name == "()" })))
     let arguments = c.is_k(s, .Library) && c.ty[s].name == "IArguments"
     if structural || object_source && (c.array_like(t) || c.template_strings(t)) || (object_source || arguments) && c.is_k(t, .Array) {
@@ -1763,6 +1790,16 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
     if n.kind == .Parenthesized {
         c.assignable(n.a, s, t, tok, arg)
         return
+    }
+    if n.kind == .ObjectLiteral && c.is_k(t, .Library) && one_of(c.ty[t].name, "Object Function") &&
+        c.prototype_conflict(s, t) is .Some((field, expected)) {
+        for id in n.xs {
+            let item = c.node(id)
+            if item.kind == .PropertyAssignment && item.s == field.name {
+                c.mismatch(item.t, field.ty, expected, false)
+                return
+            }
+        }
     }
     // A concise arrow has one expression to blame for a bad return.
     // Keep the diagnostic on the function if its parameters also conflict.
