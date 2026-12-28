@@ -138,6 +138,9 @@ def feature_table(out):
         for namespace, body in re.findall(r'^(?:declare )?namespace (\w+) \{\n(.*?)^\}', source, re.M | re.S):
             for key in re.findall(r'^    (?:function|var|const|class|interface) (\w+)', body, re.M):
                 provided[namespace, key].add(piece)
+            for owner, members in re.findall(r'^    interface (\w+)[^\n{]*\{\n(.*?)^    \}', body, re.M | re.S):
+                for key in re.findall(r'^        (?:readonly )?(\w+)[?:(<]', members, re.M):
+                    provided[owner, key].add(piece)
         for owner, body in re.findall(r'^interface (\w+)[^\n{]*\{\n(.*?)^\}', source, re.M | re.S):
             for key in re.findall(r'^    (?:(?:readonly|get|set) )?(\w+)[?:(<]', body, re.M):
                 provided[owner, key].add(piece)

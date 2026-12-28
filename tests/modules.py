@@ -33,6 +33,14 @@ for target, errors in [
         'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
     }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
 
+case('Intl methods and symbol keys follow the selected library edition', {
+    'main.ts': 'const a=new Intl.DateTimeFormat().formatToParts(); const b=Symbol.matchAll; const c=Symbol.dispose;',
+}, ['--lib', 'es2015'], ['main.ts(1,35): TS2550', 'main.ts(1,67): TS2550', 'main.ts(1,92): TS2550'])
+
+case('individual Intl and Symbol fragments supply newer members', {
+    'main.ts': 'new Intl.DateTimeFormat().formatToParts(); Symbol.matchAll;',
+}, ['--lib', 'es2015,es2017.intl,es2020.symbol.wellknown'])
+
 case('function names require the ES2015 core declarations', {
     'main.ts': 'class C{}; C.name;function f(){};f.name;',
 }, ['--lib', 'es5'], ['main.ts(1,14): TS2339', 'main.ts(1,36): TS2339'])
