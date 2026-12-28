@@ -174,7 +174,7 @@ fn Checker.stands(mut c: Checker, alias: u64, sym: u64) -> bool {
     false
 }
 /// The module that `import x = require()` loads, if it has an `export =` next to other exports.
-fn Checker.module_beside(c: Checker, s: u64) -> u64 {
+fn Checker.module_beside(mut c: Checker, s: u64) -> u64 {
     let nd = c.symbols[s].declarations[0]
     if c.kind(nd) != .ImportEq || c.nodes[nd].first != 0 { return 0 }
     let m = c.module_at(nd, c.nodes[nd].second)
@@ -214,8 +214,12 @@ fn Checker.link(mut c: Checker) {
         }
         f += 1
     }
-    for key in c.modules.ambient_modules.keys_view().to_vec() {
-        let sym = c.modules.ambient_modules.lookup(key) ?? 0
+    let ambient: Vec<NamedSymbol> = []
+    for key in c.modules.ambient_modules.keys_view() { ambient.push(NamedSymbol { name: key.clone(), symbol: c.modules.ambient_modules.lookup(key) ?? 0 }) }
+    for p in c.modules.patterns { if p.attributes != 0 { ambient.push(NamedSymbol { name: p.name.clone(), symbol: p.symbol }) } }
+    for module in ambient {
+        let key = module.name.clone()
+        let sym = module.symbol
         for d in c.symbols[sym].declarations.clone() {
             let f = c.unit_of(d)
             let xs = c.nodes[d].items.clone()
@@ -327,26 +331,148 @@ fn Checker.list_exports(mut c: Checker, sym: u64, xs: Vec<u64>, f: u64) {
     }
 }
 
+/// Whether `sym` is what the `export =` of the ambient module around it names, which goes by the module itself.
+fn Checker.is_ambient_whole(mut c: Checker, sym: u64) -> bool {
+    let up = c.symbols[sym].parent
+    if !c.modules.linked || !c.is_module_symbol(up) { return false }
+    if c.modules.export_equals.lookup(up) is .Some(e) { c.follow(e) == sym } else { false }
+}
 /// Whether a symbol is a file or a `declare module "name"`.
 fn Checker.is_module_symbol(c: Checker, sym: u64) -> bool { sym != 0 && c.symbols[sym].name.starts_with("\"") }
 
 /// The module that `from`, a string in node `at`, names. 0 if the program has none.
-fn Checker.module_named(c: Checker, at: u64, from: str) -> u64 {
+fn Checker.module_named(mut c: Checker, at: u64, from: str) -> u64 {
+    let with = c.attributes_at(at)
+    c.module_with(at, from, with)
+}
+/// The same for an import whose attributes have the type `with`, or 0 without any.
+fn Checker.module_with(mut c: Checker, at: u64, from: str, with: u64) -> u64 {
+    let (known, found) = c.module_without_pattern(at, from)
+    // Attributes can ask for a pattern even if the name leads somewhere.
+    if found && with == 0 { return known }
+    let pattern = c.pattern_named(from, with)
+    if pattern != 0 { pattern } else { known }
+}
+/// The file or the ambient module of exactly this name, and whether that settles what the name means.
+fn Checker.module_without_pattern(c: Checker, at: u64, from: str) -> (u64, bool) {
     let f = c.unit_of(at)
-    if f < c.files.len() { if c.files[f].links.lookup(from) is .Some(to) { return if to < c.files.len() { c.files[to].symbol } else { 0 } } }
+    if f < c.files.len() { if c.files[f].links.lookup(from) is .Some(to) { return (if to < c.files.len() { c.files[to].symbol } else { 0 }, true) } }
     let hit = c.modules.ambient_modules.lookup(from) ?? 0
-    if hit != 0 { return hit }
+    if hit != 0 { return (hit, true) }
     // What a package's `exports` leaves out can't be imported, even if the file is loaded.
-    if f < c.files.len() && !(c.modules.node_formats && !from.starts_with(".")) { let to = c.loaded_file(f, from); if to < c.files.len() { return c.files[to].symbol } }
-    // `declare module "*.css"`: the longest matching prefix wins.
+    if f < c.files.len() && !(c.modules.node_formats && !from.starts_with(".")) { let to = c.loaded_file(f, from); if to < c.files.len() { return (c.files[to].symbol, true) } }
+    (0, false)
+}
+
+/// The `declare module "*.css"` for `from`, given the type of the import's attributes or 0, or 0.
+/// Of those whose attributes the import has, the ones that ask for more win, then the longest prefix.
+fn Checker.pattern_named(mut c: Checker, from: str, with: u64) -> u64 {
+    let fitting: Vec<(PatternModule, u64)> = []
+    for p in c.modules.patterns.clone() {
+        let parts = p.name.split("*")
+        if from.len() < parts[0].len() + parts[1].len() || !from.starts_with(parts[0]) || !from.ends_with(parts[1]) { continue }
+        let wanted = c.asked_attributes(p.symbol)
+        if wanted != 0 && !c.has_attributes(with, wanted) { continue }
+        fitting.push((p.clone(), wanted))
+    }
     let best: u64 = 0
     let size: u64 = 0
-    for key in c.modules.ambient_modules.keys_view() {
-        let parts = key.split("*")
-        if parts.len() != 2 || from.len() < parts[0].len() + parts[1].len() || !from.starts_with(parts[0]) || !from.ends_with(parts[1]) { continue }
-        if best == 0 || parts[0].len() > size { best = c.modules.ambient_modules.lookup(key) ?? 0; size = parts[0].len() }
+    for (p, wanted) in fitting {
+        let outdone = false
+        for (_, other) in fitting { if other != wanted && c.has_attributes(other, wanted) && !c.has_attributes(wanted, other) { outdone = true } }
+        if outdone { continue }
+        let prefix = p.name.split("*")[0].len()
+        if best == 0 || prefix > size { best = p.symbol; size = prefix }
     }
     best
+}
+/// Whether attributes of one type are enough where those of another are asked for. 0 is none at all.
+fn Checker.has_attributes(mut c: Checker, with: u64, wanted: u64) -> bool {
+    if wanted == 0 { return true }
+    if c.modules.fresh_attributes.contains(with) { for p in c.props(with) { if c.prop(wanted, p.name).is_none() { return false } } }
+    let from = if with != 0 { with } else { c.intern_type(Type { kind: .Literal }) }
+    c.assignable(from, wanted)
+}
+/// The type of the attributes that imports of an ambient module need, or 0.
+fn Checker.asked_attributes(mut c: Checker, m: u64) -> u64 {
+    let d = c.symbols[m].declarations[0]
+    if c.kind(d) != .Module || c.kind(c.nodes[d].name) != .String || c.nodes[d].second == 0 { return 0 }
+    let wanted = c.nodes[d].second
+    if c.nodes[wanted].items.is_empty() { 0 } else { c.type_of_node(wanted, 0) }
+}
+
+/// The type of the attributes that an import, a re-export, an `import()` type or an `import()` call
+/// has, or 0 if it has none. They only matter to patterns.
+fn Checker.attributes_at(mut c: Checker, at: u64) -> u64 {
+    if c.modules.patterns.is_empty() { return 0 }
+    let fresh = c.kind(at) == .Call
+    let written: u64 = match c.kind(at) {
+        .Import | .ExportDecl | .ImportType => c.nodes[at].second,
+        .Call => {
+            if c.nodes[at].items.len() < 2 { return 0 }
+            let options = c.nodes[at].items[1]
+            while c.kind(options) == .Paren { options = c.nodes[options].first }
+            let inline = if c.kind(options) == .Object { c.attributes_in(options) } else { 0 }
+            if inline == 0 {
+                let given = c.type_of_expression(options, 0)
+                let .Some(p) = c.prop(given, "with") else { return 0 }
+                let with = c.prop_type(p)
+                return if c.props(with).is_empty() { 0 } else { with }
+            }
+            inline
+        }
+        _ => 0,
+    }
+    while c.kind(written) == .Paren { written = c.nodes[written].first }
+    if written == 0 || c.nodes[written].items.is_empty() { return 0 }
+    if c.modules.attribute_types.lookup(written) is .Some(t) { return t }
+    let ps: Vec<Property> = []
+    for p in c.nodes[written].items.clone() {
+        if c.kind(p) != .PropertyAssignment { continue }
+        // The value keeps its literal type, as if the attributes were constant.
+        let given = c.type_of_expression(c.nodes[p].first, 0)
+        ps.push(Property { name: c.key(c.nodes[p].name), value_type: c.regular(given) })
+    }
+    let t = c.intern_type(Type { kind: .Literal, properties: ps })
+    c.modules.attribute_types.insert(written, t)
+    if fresh { let _ = c.modules.fresh_attributes.insert(t) }
+    t
+}
+/// The object literal that is `with` in the options of an `import()` call, or 0.
+fn Checker.attributes_in(c: Checker, options: u64) -> u64 {
+    for p in c.nodes[options].items {
+        if c.kind(p) == .PropertyAssignment && c.key(c.nodes[p].name) == "with" && c.kind(c.nodes[p].first) == .Object { return c.nodes[p].first }
+    }
+    0
+}
+
+/// The attributes of the `import()` that is all of the variable's value being written, if they lead
+/// from the name of the module `m` to it, or 0.
+fn Checker.original_attributes(mut c: Checker, m: u64) -> u64 {
+    let subject = c.printer.subject
+    if subject == 0 || !(c.kind(c.nodes[subject].parent) is .Declarator | .BindingElement) { return 0 }
+    let call = c.nodes[c.nodes[subject].parent].first
+    if c.kind(call) != .Call || c.kind(c.nodes[call].first) != .Identifier || c.text_of(c.nodes[call].first) != "import" { return 0 }
+    if c.nodes[call].items.is_empty() || c.kind(c.nodes[call].items[0]) != .String { return 0 }
+    let with = c.attributes_at(call)
+    if with != 0 && c.module_with(call, unquote(c.symbols[m].name), with) == m { with } else { 0 }
+}
+/// `import("m")` for an ambient module, with the attributes it needs.
+fn Checker.ambient_import(mut c: Checker, m: u64) -> str {
+    let original = c.original_attributes(m)
+    let wanted = if original != 0 { original } else { c.asked_attributes(m) }
+    let out: Vec<str> = []
+    if wanted != 0 {
+        let ps = c.props(wanted)
+        ps.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+        for p in ps {
+            let t = c.prop_type(p)
+            // Only a literal can be written as a value.
+            if c.type_kind(t) != .StringLiteral { continue }
+            out.push("${if is_identifier(p.name) { p.name.clone() } else { quote(p.name) }}: ${quote(c.types[t].text)}")
+        }
+    }
+    "import(${c.symbols[m].name}${if out.is_empty() { "" } else { ", { with: { ${std.text.join(out, ", ")} } }" }})"
 }
 /// The unit that a specifier in unit `f` names although `File.links` lacks it: the loader lists only
 /// some forms of import. It must be part of the program for another reason.
@@ -383,7 +509,7 @@ fn Checker.file_at(c: Checker, base: str) -> u64 {
     }
     c.files.len()
 }
-fn Checker.module_at(c: Checker, at: u64, lit: u64) -> u64 {
+fn Checker.module_at(mut c: Checker, at: u64, lit: u64) -> u64 {
     if !(c.kind(lit) is .String | .PlainTemplate) { return 0 }
     let f = c.unit_of(at)
     if f < c.files.len() && c.files[f].overrides.len() > 0 && c.tokens[c.nodes[lit].first_token].start >= c.files[f].source.text_start {
@@ -611,7 +737,7 @@ fn Checker.import_type_of(mut c: Checker, i: u64, m: u64) -> u64 {
     let t = c.regular(t)
     if args.is_empty() { t } else { c.apply_args(t, args) }
 }
-fn Checker.imported_by(c: Checker, i: u64) -> u64 { let x = c.nodes[i].first; if c.kind(x) == .LiteralType { c.module_at(i, c.nodes[x].first) } else { 0 } }
+fn Checker.imported_by(mut c: Checker, i: u64) -> u64 { let x = c.nodes[i].first; if c.kind(x) == .LiteralType { c.module_at(i, c.nodes[x].first) } else { 0 } }
 fn Checker.export_path(mut c: Checker, m: u64, x: u64, want: u64) -> u64 {
     if c.kind(x) != .Member { return c.member_symbol(m, c.name_of(x), want) }
     let left = c.export_path(m, c.nodes[x].first, NAMESPACE)
