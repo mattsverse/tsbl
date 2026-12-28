@@ -280,6 +280,10 @@ case('invalid type import resolution mode points to the attribute value', {
     'main.ts': 'import type {T} from "./lib" with {"resolution-mode":"x"};',
 }, BUNDLER, ['main.ts(1,54): TS1453'])
 
+case('missing comma operand has zero width before whitespace', {
+    'main.ts': '( , );',
+}, ['--noWrite'], ['main.ts(1,2): TS2695', 'main.ts(1,3): TS1109', 'main.ts(1,5): TS1109'], status=1)
+
 case('missing parameter retains its place in an overload', {
     'main.ts': 'function f(`hello`);\nfunction f(x: string);\nfunction f(x:string){return x;}',
 }, ['--noWrite'], ['main.ts(1,10): TS7010', 'main.ts(1,12): TS1003',
