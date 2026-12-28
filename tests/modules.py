@@ -22,6 +22,13 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('private members from separate default exports identify both modules', {
+    'a.ts': 'export default class X {private x=1}',
+    'b.ts': 'export default class X {private x=1}',
+    'main.ts': 'import A from "./a"; import B from "./b";\nfunction take(a:A){}\ntake(new B());',
+}, BUNDLER, ['main.ts(3,6): TS2345'],
+     prints=['import("b").default', 'import("a").default', "Types have separate declarations of a private property 'x'."])
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
