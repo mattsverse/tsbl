@@ -1345,8 +1345,48 @@ fn Checker.type_ref(mut c: Checker, i: u64, m: u64) -> u64 {
         if x != 0 && has(c.nodes[x].flags, STATIC) { return c.intern_type(Type { kind: .Opaque, text: c.types[c.param_type(nd)].text.clone(), flags: UNRESOLVED }) }
     }
     let args = c.types_of_nodes(c.nodes[i].type_params.clone(), m)
-    if !c.file.js && !c.accepts_count(sym, args.len()) { return ANY }
+    if c.file.js {
+        if args.len() > c.own_param_nodes(sym).len() { return ANY }
+    } else if !c.accepts_count(sym, args.len()) { return ANY }
+    if c.reenters_mapped(sym, i, args, m) is .Some(t) { return t }
     c.type_of_symbol(sym, args, m)
+}
+/// What the reference `i` with the type arguments `args` means if it occurs in the alias `sym` of a
+/// `{ [K in keyof T]: X }` and gives one of the alias's own type parameters for `T`. The compiler
+/// looks such a parameter up among the arguments once more, so `F<U, string>` maps over `string`.
+fn Checker.reenters_mapped(mut c: Checker, sym: u64, i: u64, args: Vec<u64>, m: u64) -> Option<u64> {
+    let nodes = c.nodes[i].type_params.clone()
+    let at = c.mapped_over_param(sym)
+    if at >= nodes.len() { return .None }
+    let own = c.own_params(sym)
+    if at >= own.len() { return .None }
+    let given = c.type_of_node(nodes[at], 0)
+    if own[at] == given || !c.parts(given).any({ x => own.contains(x) }) { return .None }
+    let all = c.fill_args(sym, args)
+    let over: Vec<u64> = []
+    for x in c.parts(given) {
+        let k = own.find_index({ p => p == x }) ?? own.len()
+        over.push(if k < own.len() { all[k] } else { c.instantiate(x, m) })
+    }
+    let now = all.clone()
+    now[at] = c.union(over)
+    let t = c.type_of_symbol(sym, now, m)
+    // A union is made member by member and goes by the arguments that were written.
+    .Some(if c.type_kind(given) == .Union && c.type_kind(t) == .Union { c.with_alias(c.plain(t), sym, all) } else { t })
+}
+/// Which of its type parameters the alias `sym` maps the keys of, or their number if it does no such thing.
+fn Checker.mapped_over_param(mut c: Checker, sym: u64) -> u64 {
+    let params = c.own_param_nodes(sym)
+    let at = c.symbols[sym].declarations.find_index({ d => c.kind(d) == .Alias }) ?? c.symbols[sym].declarations.len()
+    if at == c.symbols[sym].declarations.len() { return params.len() }
+    let body = c.nodes[c.symbols[sym].declarations[at]].type_node
+    while c.kind(body) == .ParenthesizedType { body = c.nodes[body].first }
+    if c.kind(body) != .MappedType { return params.len() }
+    let keys = c.nodes[c.nodes[body].first].first
+    if c.kind(keys) != .TypeOperator || c.nodes[keys].operator != "keyof" { return params.len() }
+    let p = c.bare_param(c.nodes[keys].first)
+    if p == 0 { return params.len() }
+    params.find_index({ d => d == c.types[p].node }) ?? params.len()
 }
 /// What the reference `i` in a comment means if its name has a meaning of its own in JSDoc, or 0.
 fn Checker.documented_type(mut c: Checker, i: u64, m: u64) -> u64 {
@@ -1525,13 +1565,24 @@ fn Checker.constraint(mut c: Checker, t: u64) -> u64 {
         .Intersection => {
             if !c.generic(t) { return t }
             let xs: Vec<u64> = []
-            for x in c.types[t].members.clone() { let k = if c.type_kind(x) is .Param | .Index { c.constraint(x) } else { x }; xs.push(k) }
+            for x in c.types[t].members.clone() {
+                // Nothing is known about a member of a type parameter without a constraint.
+                let k = if c.is_unbounded(x) { UNKNOWN } else if c.type_kind(x) is .Param | .Index { c.constraint(x) } else { x }
+                xs.push(k)
+            }
             c.intersection(xs)
         }
         .Keyof => { let s = c.union_of_two(STRING, NUMBER); c.union_of_two(s, SYMBOL) }
         .StringMapping | .TemplateLiteral => STRING,
         _ => t,
     }
+}
+
+/// Whether `t` is a member of a type parameter without a constraint, or a member of such a member.
+fn Checker.is_unbounded(mut c: Checker, t: u64) -> bool {
+    if c.type_kind(t) != .Index { return false }
+    let o = c.types[t].members[0]
+    c.is_unbounded(o) || c.type_kind(o) == .Param && c.constraint(o) == UNKNOWN
 }
 
 fn Checker.keyof(mut c: Checker, t: u64) -> u64 {
@@ -1615,7 +1666,9 @@ fn Checker.index_type(mut c: Checker, o: u64, key: u64) -> u64 {
         if c.type_kind(o) is .Literal | .Declared | .Ref { for i in c.indexes(o) { return i.value_type } }
         return NEVER
     }
-    if o == ANY || key == ANY { return if o == ANY { ANY } else { let _ = key; ANY } }
+    if o == ANY { return ANY }
+    // `T[any]` waits for `T`. After that it is what an index signature holds.
+    if key == ANY && !c.waits_for_object(o) { return c.any_member(o) }
     if key == NEVER || o == NEVER { return NEVER }
     if c.type_kind(key) == .Union && key != BOOLEAN && !c.generic(o) {
         let out: Vec<u64> = []
@@ -1640,6 +1693,21 @@ fn Checker.index_type(mut c: Checker, o: u64, key: u64) -> u64 {
         return c.union(out)
     }
     c.lookup_key(o, key) ?? ANY
+}
+
+/// Whether the members of `t` depend on a type parameter.
+fn Checker.waits_for_object(c: Checker, t: u64) -> bool {
+    match c.type_kind(t) {
+        .Param | .ThisType | .Index | .Conditional => true,
+        .Union | .Intersection => c.types[t].members.any({ x => c.waits_for_object(x) }),
+        _ => false,
+    }
+}
+/// What a key of type `any` finds in the object `o`.
+fn Checker.any_member(mut c: Checker, o: u64) -> u64 {
+    if c.type_kind(o) == .Union { let out: Vec<u64> = []; for x in c.types[o].members.clone() { out.push(c.any_member(x)) }; return c.union(out) }
+    if c.is_array(o) || c.type_kind(o) == .Tuple { return c.lookup_key(o, NUMBER) ?? ANY }
+    ANY
 }
 
 /// `M[K]` for a mapped type `M` over known keys and a generic `K`: what `M` says about `K`.

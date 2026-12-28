@@ -521,6 +521,7 @@ fn Checker.node_level(c: Checker, i: u64) -> u64 {
 /// A type as it was written.
 fn Checker.node_text(mut c: Checker, i: u64) -> str {
     if i == 0 { return "any" }
+    if c.printer.given != 0 && c.starts_given(i) { return c.given_text(i) }
     if c.file.js && !c.printer.unmapped && c.kind(i) == .TypeReference {
         let name = c.nodes[i].name
         if c.kind(name) == .Member && c.is_exports(c.nodes[name].first) && c.find("exports", c.nodes[name].scope, NAMESPACE) == 0 && c.find("exports", c.nodes[name].scope, VALUE) != 0 {
@@ -528,7 +529,7 @@ fn Checker.node_text(mut c: Checker, i: u64) -> str {
         }
     }
     // Type parameters made anew are not those of the source.
-    if !c.printer.fresh.is_empty() && !c.printer.unmapped && !c.mark_sign.is_empty() && c.names_fresh(i) { return c.unplaced_text(i) }
+    if !c.printer.fresh.is_empty() && !c.printer.unmapped && !c.mark_sign.is_empty() && c.names_fresh(i) && (c.printer.given == 0 || c.is_simple_type(i)) { return c.unplaced_text(i) }
     // The rest of a type from JSDoc stays, even if this part of it can't be written here.
     if c.file.js && c.kind(i) == .TypeQuery && !c.reusable(i, i) { let t = c.type_of_node(i, 0); return c.type_text(t) }
     c.recursion += 1
@@ -538,6 +539,50 @@ fn Checker.node_text(mut c: Checker, i: u64) -> str {
         c.placed(i, if inner.is_empty() && c.file.js { "any" } else { inner })
     }
     c.recursion -= 1
+    s
+}
+
+/// The written type `i` where `m` says what type parameters stand for. Only the parts that name one
+/// of them are made anew: mapped types and the arguments of aliases stay as they were written.
+fn Checker.node_text_given(mut c: Checker, i: u64, m: u64) -> str {
+    let outer = c.printer.given
+    c.printer.given = m
+    let s = c.node_text(i)
+    c.printer.given = outer
+    s
+}
+/// Whether the written type `i` is a type parameter that `Printer.given` replaces, or reads its keys or members.
+fn Checker.starts_given(mut c: Checker, i: u64) -> bool {
+    match c.kind(i) {
+        .TypeReference => { let p = c.bare_param(i); p != 0 && c.mapped_to(c.printer.given, p) != 0 && c.mapped_to(c.printer.given, p) != p }
+        .TypeOperator if c.nodes[i].operator == "keyof" => c.starts_given(c.nodes[i].first),
+        .IndexedAccess => c.starts_given(c.nodes[i].first),
+        .ParenthesizedType => c.starts_given(c.nodes[i].first),
+        _ => false,
+    }
+}
+/// Whether the written type `i` is a name, or the keys or a member of one.
+fn Checker.is_simple_type(c: Checker, i: u64) -> bool {
+    match c.kind(i) {
+        .TypeReference => c.nodes[i].type_params.is_empty(),
+        .TypeOperator => c.nodes[i].operator == "keyof" && c.is_simple_type(c.nodes[i].first),
+        .IndexedAccess | .ParenthesizedType => c.is_simple_type(c.nodes[i].first),
+        _ => false,
+    }
+}
+fn Checker.given_text(mut c: Checker, i: u64) -> str {
+    let m = c.printer.given
+    c.printer.given = 0
+    let t = c.type_of_node(i, m)
+    let up = c.nodes[i].parent
+    let s = match c.kind(up) {
+        .ArrayType => c.type_text_within(t, 0),
+        .IndexedAccess if c.nodes[up].first == i => c.type_text_within(t, 0),
+        .TypeOperator => c.type_text_within(t, 2),
+        .IntersectionType | .UnionType => c.type_text_within(t, 2),
+        _ => c.type_text(t),
+    }
+    c.printer.given = m
     s
 }
 
@@ -561,10 +606,13 @@ fn Checker.annotation_text(mut c: Checker, i: u64) -> str {
 }
 /// The type behind `extends` with its `infer` names. The compiler makes it again, but keeps annotations.
 fn Checker.inferring_text(mut c: Checker, i: u64) -> str {
-    if c.printer.unmapped { return c.node_text(i) }
+    let resolved = if c.kind(i) == .MappedType { c.type_of_node(i, 0) } else { 0 }
+    let known = resolved != 0 && c.type_kind(resolved) != .Mapped
+    if c.printer.unmapped && !known { return c.node_text(i) }
     // A type that only the library can name is written out, with the `infer`s that it was given.
-    if c.is_library_private(i) {
-        let t = c.type_of_node(i, 0)
+    // So are the members of a mapped type whose keys are known.
+    if known || c.is_library_private(i) {
+        let t = if known { resolved } else { c.type_of_node(i, 0) }
         c.printer.spelled_infers = true
         let s = c.type_text(t)
         c.printer.spelled_infers = false
@@ -1054,7 +1102,7 @@ fn Checker.type_text_nested(mut c: Checker, whole: u64) -> str {
     }
     // What the syntax gives doesn't count as visited.
     let by_syntax = free != 0 && c.types[t].node == free && c.type_kind(t) is .Literal | .Function
-    let nested = structural || c.type_kind(t) is .Literal | .Declared | .Function | .Value | .Ref | .Mapped
+    let nested = structural || c.type_kind(t) is .Literal | .Declared | .Function | .Value | .Ref | .Tuple | .Mapped
     if nested && !by_syntax && c.is_visited(t) { return "/*elided*/ any" }
     if nested { c.printer.open_types.push(t) }
     if nested && !by_syntax { c.printer.visited.push(t) }
@@ -1078,7 +1126,7 @@ fn Checker.is_visited(mut c: Checker, t: u64) -> bool {
     // Widening a recursive object can create a fresh type for each method's receiver, so the
     // literal it comes from counts.
     if c.type_kind(t) == .Literal && c.types[t].node != 0 { return v.any({ x => c.type_kind(x) == .Literal && c.types[x].node == c.types[t].node }) }
-    if !v.contains(t) || c.type_kind(t) == .Ref && !c.spelled_out(c.types[t].symbol) { return false }
+    if !v.contains(t) || c.type_kind(t) == .Ref && !c.is_array(t) && !c.spelled_out(c.types[t].symbol) { return false }
     if c.type_kind(t) != .Value { return true }
     // A class that inherits the member whose value it is sees another copy of itself there.
     let d = c.symbols[c.types[t].symbol].declarations[0]
@@ -1160,6 +1208,10 @@ fn Checker.type_text_inner(mut c: Checker, t: u64) -> str {
         .Param => {
             let name = c.param_name(v.symbol, v.text)
             if !c.printer.spelled_infers || c.kind(v.node) != .InferType { return name }
+            // The first `infer` of that name is where it is declared.
+            let at = v.node
+            for d in c.symbols[v.symbol].declarations { if c.nodes[d].first_token < c.nodes[at].first_token { at = d } }
+            name = c.placed(c.nodes[at].name, name)
             let bound = c.nodes[v.node].first
             if bound == 0 { return "infer $name" }
             let limit = c.type_text(c.type_of_node(bound, 0))
@@ -1539,7 +1591,7 @@ fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str
             one = "${if kept_params { c.placed_token(at, word.clone()) } else { word }} $one"
         }
         if has(c.nodes[nd].flags, CONST) { one = "${if kept_params { c.placed_token(c.nodes[nd].first_token, "const") } else { "const" }} $one" }
-        if c.nodes[nd].first != 0 { let x = if (s.type_map == 0 || c.slim(c.nodes[nd].first, s.type_map) == 0) && c.reusable(c.nodes[nd].first, s.node) { c.node_text(c.nodes[nd].first) } else { let b = c.type_of_node(c.nodes[nd].first, s.type_map); c.type_text(b) }; one.push(" extends $x") }
+        if c.nodes[nd].first != 0 { let x = if (s.type_map == 0 || c.slim(c.nodes[nd].first, s.type_map) == 0) && c.reusable(c.nodes[nd].first, s.node) { c.node_text(c.nodes[nd].first) } else if s.type_map != 0 && c.reusable(c.nodes[nd].first, s.node) { c.node_text_given(c.nodes[nd].first, s.type_map) } else { let b = c.type_of_node(c.nodes[nd].first, s.type_map); c.type_text(b) }; one.push(" extends $x") }
         if c.nodes[nd].second != 0 { let y = if s.type_map == 0 && c.reusable(c.nodes[nd].second, s.node) { if kept_params { c.node_text(c.nodes[nd].second) } else { c.unplaced_text(c.nodes[nd].second) } } else { let b = c.type_of_node(c.nodes[nd].second, s.type_map); c.type_text(b) }; one.push(" = $y") }
         head.push(if kept_params { c.placed(nd, one) } else { one })
     }

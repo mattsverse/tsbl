@@ -453,8 +453,33 @@ fn Checker.add_wanted(mut c: Checker, want: u64, depth: u64, mut out: Vec<u64>) 
     for x in c.parts(c.plain(want)) {
         let v = c.types[c.plain(x)].clone()
         if v.kind != .Conditional || depth > 4 { if !out.contains(x) { out.push(x) }; continue }
-        for branch in [c.nodes[v.node].third, c.nodes[v.node].type_node] { let b = c.type_of_node(branch, v.type_map); c.add_wanted(b, depth + 1, mut out) }
+        let yes = c.type_of_node(c.nodes[v.node].third, c.narrowed_map(v.node, v.type_map))
+        c.add_wanted(yes, depth + 1, mut out)
+        let no = c.type_of_node(c.nodes[v.node].type_node, v.type_map)
+        c.add_wanted(no, depth + 1, mut out)
     }
+}
+/// What the type parameters stand for where the conditional type `nd` holds: in the first branch of
+/// `T extends U ? X : Y`, `T` is also a `U`.
+fn Checker.narrowed_map(mut c: Checker, nd: u64, m: u64) -> u64 {
+    let p = c.bare_param(c.nodes[nd].first)
+    let nodes: Vec<u64> = []
+    c.infer_nodes(c.nodes[nd].second, mut nodes)
+    if p == 0 || !nodes.is_empty() { return m }
+    let known = c.mapped_to(m, p)
+    let check = if known != 0 { known } else { p }
+    let bound = c.type_of_node(c.nodes[nd].second, m)
+    if !(c.type_kind(check) is .Param | .Index) || !(c.type_kind(c.plain(bound)) is .Tuple | .Ref | .Literal | .Declared) { return m }
+    c.replaced(m, p, c.intersection([check, bound]))
+}
+/// What a conditional type that isn't decided yet gives for the constraint of what it checks, or 0.
+fn Checker.conditional_bound(mut c: Checker, t: Type) -> u64 {
+    let p = c.bare_param(c.nodes[t.node].first)
+    let check = if p == 0 { 0 } else { c.mapped_to(t.type_map, p) }
+    if check == 0 || c.type_kind(check) != .Index { return 0 }
+    let bound = c.constraint(check)
+    if bound is ANY | UNKNOWN || c.generic(bound) { return 0 }
+    c.conditional_type(t.node, c.replaced(t.type_map, p, bound))
 }
 /// Whether an undecided conditional type leads to what it checks where that extends a type that
 /// keeps the literal, as in `T extends string ? T : U`.
@@ -462,6 +487,8 @@ fn Checker.checks_literal(mut c: Checker, want: u64, t: u64, depth: u64) -> bool
     for x in c.parts(c.plain(want)) {
         let v = c.types[c.plain(x)].clone()
         if v.kind != .Conditional || depth > 4 { continue }
+        let bound = c.conditional_bound(v)
+        if bound != 0 && c.mentions(bound, c.base_of(t)) { return true }
         let check = c.type_of_node(c.nodes[v.node].first, v.type_map)
         let yes = c.type_of_node(c.nodes[v.node].third, v.type_map)
         if check == yes { let bound = c.type_of_node(c.nodes[v.node].second, v.type_map); if c.mentions(bound, c.base_of(t)) || c.wants_literal(bound, t) { return true } }
@@ -838,6 +865,8 @@ fn Checker.want_prop(mut c: Checker, t: u64, name: str) -> u64 {
     if c.type_kind(p) == .Conditional {
         let out: Vec<u64> = []
         for x in c.wanted_parts(p) { if c.type_kind(c.plain(x)) != .Conditional { let w = c.want_prop(x, name); if w != 0 { out.push(w) } } }
+        // Where one branch takes anything, the others still say what a literal is for.
+        if out.any({ x => !(x is ANY | UNKNOWN) }) { out = out.filter { x => !(x is ANY | UNKNOWN) } }
         return if out.is_empty() { 0 } else { c.union(out) }
     }
     if c.type_kind(p) == .Index {
@@ -864,6 +893,17 @@ fn Checker.maps_inferred(c: Checker, t0: u64) -> bool {
     let t = c.plain(t0)
     c.type_kind(t) == .Mapped || c.type_kind(t) == .Intersection && c.types[t].members.any({ x => c.type_kind(c.plain(x)) == .Mapped })
 }
+/// Whether an undecided conditional type can lead to a mapped type over one of `tps`, so that the
+/// whole object it is matched with settles that parameter.
+fn Checker.may_map_inferred(mut c: Checker, t0: u64, tps: Vec<u64>) -> bool {
+    let t = c.plain(t0)
+    if c.type_kind(t) != .Conditional { return false }
+    for x in c.wanted_parts(t) {
+        let v = c.types[c.plain(x)].clone()
+        if v.kind == .Mapped && c.nodes[v.node].second == 0 && tps.contains(c.mapped_source(v.node, v.type_map)) { return true }
+    }
+    false
+}
 /// The type of a literal argument whose functions that wait for their parameter types are `unknown`,
 /// which is what those types are inferred from.
 fn Checker.settled_part(mut c: Checker, x0: u64, want: u64) -> u64 {
@@ -874,7 +914,7 @@ fn Checker.settled_part(mut c: Checker, x0: u64, want: u64) -> u64 {
         for e in c.nodes[x].items.clone() {
             if c.kind(e) is .Spread | .Omitted { return ANY }
             let k = c.number_literal("${xs.len()}", false)
-            let w = if want == 0 { 0 } else { let p = c.plain(want); c.lookup_key(p, k) ?? 0 }
+            let w = if want == 0 { 0 } else { let p = c.plain(want); c.lookup_key(p, k) ?? c.want_prop(want, "${xs.len()}") }
             xs.push(c.settled_part(e, w))
         }
         let fs: Vec<u64> = Vec.filled(xs.len(), 0u64)
@@ -2631,7 +2671,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         if c.sensitive(x) {
             if !tps.is_empty() && c.kind(c.skip_parens(x)) is .Object | .Array {
                 // Infer from independent members before processing later arguments.
-                if force { c.infer_rejected(x, 0, pt, tps, mut got) } else if generics.is_empty() && !c.maps_inferred(pt) { c.step_settled(c.skip_parens(x), pt, s, tps, mut got) }
+                if force { c.infer_rejected(x, 0, pt, tps, mut got) } else if generics.is_empty() && !c.maps_inferred(pt) && !c.may_map_inferred(pt, tps) { c.step_settled(c.skip_parens(x), pt, s, tps, mut got) }
             }
             types.push(0)
             continue
@@ -2723,9 +2763,10 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         if !tps.is_empty() {
             let early: Map<u64, Vec<u64>> = Map.new()
             let bare = c.kind(c.skip_parens(x)) is .Object | .Array
-            let mapped = bare && c.maps_inferred(pt)
+            let decides = bare && c.may_map_inferred(pt, tps)
+            let mapped = decides || bare && c.maps_inferred(pt)
             if mapped {
-                let part = c.settled_part(x, 0)
+                let part = c.settled_part(x, if decides { pt } else { 0 })
                 for p in tps { for k in [p, p + CO, p + CONTRA, p + FIXED] { if got.lookup(k) is .Some(xs) { early.insert(k, xs) } } }
                 c.infer(part, pt, tps, mut early, false)
             }
@@ -2794,7 +2835,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
                 let pt = c.param_at(ps, i)
                 i += 1
                 let x = c.skip_parens(x0)
-                if ok && pt != 0 && types[i - 1] == 0 && c.kind(x) is .Object | .Array && !c.maps_inferred(pt) { let w = c.instantiate(pt, m); ok = c.settled_fits(x, w); continue }
+                if ok && pt != 0 && types[i - 1] == 0 && c.kind(x) is .Object | .Array && !c.maps_inferred(pt) && !c.may_map_inferred(pt, tps) { let w = c.instantiate(pt, m); ok = c.settled_fits(x, w); continue }
                 if !ok || pt == 0 || types[i - 1] != 0 || !(c.kind(x) is .Arrow | .FunctionExpression) { continue }
                 let w = c.instantiate(pt, m)
                 let ss = c.call_signatures(c.non_null(w))
@@ -2910,9 +2951,19 @@ fn Checker.infer_rest(mut c: Checker, ps: Vec<Parameter>, args: Vec<u64>, types:
         // Several arguments make a readonly tuple for a `const` parameter, unless its bound is mutable.
         let bound = if own { c.constraint(all) } else { UNKNOWN }
         let fixed = konst && !c.wants_mutable_array(bound) && !(xs.len() == 1 && fs[0] == REST && c.type_kind(xs[0]) == .Param)
-        let tuple = c.tuple(xs, fs, "", if fixed { READONLY } else { 0 })
+        let tuple = if xs.len() == 1 && fs[0] == REST && c.spreads_whole(xs[0]) { xs[0] } else { c.tuple(xs, fs, "", if fixed { READONLY } else { 0 }) }
         if own { got.insert(all, [tuple]) } else { c.infer(tuple, all, tps, mut got, false) }
     }
+}
+/// Whether spreading only `t` gives `t` itself: a type parameter for arrays that can change.
+fn Checker.spreads_whole(mut c: Checker, t: u64) -> bool {
+    if c.type_kind(t) != .Param { return false }
+    let bound = c.constraint(t)
+    bound != UNKNOWN && bound != ANY && c.parts(bound).all({ x => c.is_mutable_list(x) })
+}
+fn Checker.is_mutable_list(c: Checker, t0: u64) -> bool {
+    let t = c.plain(t0)
+    c.is_array(t) && c.types[t].symbol == c.library.array_symbol || c.type_kind(t) == .Tuple && !has(c.types[t].flags, READONLY)
 }
 /// What a function says about the constraint of the rest parameter that takes it.
 fn Checker.infer_element(mut c: Checker, t: u64, pt: u64, tps: Vec<u64>, mut got: Map<u64, Vec<u64>>) {
