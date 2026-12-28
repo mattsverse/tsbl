@@ -215,7 +215,7 @@ with (root/'src/lib_index.blood').open('a') as out:
 def built_in_names(out):
     members = defaultdict(set)
     for path in [*sorted(lib.glob('lib.es*.d.ts')), lib / 'lib.dom.d.ts', lib / 'lib.webworker.d.ts']:
-        for owner, body in re.findall(r'^interface (Console|Date|RegExp|Error|Promise|PromiseLike|Map|ReadonlyMap|WeakMap|Set|ReadonlySet|WeakSet)\b[^\n{]*\{\n(.*?)^\}', path.read_text(), re.M | re.S):
+        for owner, body in re.findall(r'^interface (Console|Function|Date|RegExp|Error|Promise|PromiseLike|Map|ReadonlyMap|WeakMap|Set|ReadonlySet|WeakSet)\b[^\n{]*\{\n(.*?)^\}', path.read_text(), re.M | re.S):
             members[owner].update(re.findall(r'^    (?:readonly )?(\w+)\??[:(<]', body, re.M))
     # Window inherits the DOM event handlers and storage mixins. The
     # global window object also sees script globals, resolved at use sites.
