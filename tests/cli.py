@@ -32,12 +32,12 @@ with tempfile.TemporaryDirectory() as work:
     src.write_text('declare let a:{b?:{c:string}}|undefined; type C=typeof a.b.c;')
     ordered=run('--noEmit','main.ts',expected=2).stderr
     assert re.findall(r'error TS(\d+):',ordered)==['18048','2532'], ordered
-    # Grammar errors on jumps are suppressed by syntax diagnostics and
-    # by the enclosing ambient statement list.
+    # Syntax diagnostics suppress jump errors. The first invalid statement
+    # in an ambient list gets TS1036 and later jumps get their own errors.
     for name, source, codes in [
         ('main.ts', 'public break;', ['1128']),
-        ('main.ts', 'declare namespace A {break; continue;}', ['1036']),
-        ('jumps.d.ts', 'break; continue;', ['1036']),
+        ('main.ts', 'declare namespace A {break; continue;}', ['1036', '1104']),
+        ('jumps.d.ts', 'break; continue;', ['1036', '1104']),
         ('main.ts', 'break; continue;', ['1105', '1104']),
     ]:
         Path(work, name).write_text(source)
