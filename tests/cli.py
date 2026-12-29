@@ -1126,3 +1126,17 @@ with tempfile.TemporaryDirectory() as work:
     src.write_text('export interface Object { [name: string]: number }')
     run('--noEmit', src.name)
     print('Global Object index signatures passed')
+
+with tempfile.TemporaryDirectory() as work:
+    Path(work, 'good.ts').write_text('export const ok = 1;')
+    Path(work, 'bad.ts').write_text('const names = { x: "a" } as const;\nexport class C { [names.x] = 1; }')
+    for folder, options in [('normal', []), ('fast', ['--noCheck']), ('types', ['--emitDeclarationOnly'])]:
+        errors = run('--target', 'esnext', '--declaration', '--declarationMap',
+                     '--isolatedDeclarations', '--outDir', folder, *options, 'bad.ts', 'good.ts', expected=1).stderr
+        assert re.findall(r'error TS(\d+)', errors) == ['9038'], errors
+        outputs = {path.name for path in Path(work, folder).iterdir()}
+        expected = {'good.d.ts', 'good.d.ts.map'}
+        if folder != 'types':
+            expected.update({'bad.js', 'good.js'})
+        assert outputs == expected, outputs
+    print('Isolated declaration output checks passed')
