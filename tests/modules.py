@@ -335,6 +335,11 @@ case('an empty export name retains its literal type through a self import', {
     'main.ts': 'const empty = "empty"; export {empty as ""};\nimport {"" as value} from "./main";\nconst x: "other" = value;',
 }, BUNDLER, ['main.ts(3,7): TS2322'], prints=['"empty"'])
 
+case('an alias in a second script cannot augment a type merged with an erased namespace', {
+    'first.ts': 'interface A {} namespace A {}',
+    'second.ts': 'type A = {}',
+}, ['--target', 'esnext'], ['second.ts(1,6): TS2649'], roots=('first.ts', 'second.ts'))
+
 case('namespace aliases distinguish explicit type exports from interfaces', {
     'a.ts': 'type Foo = {x:number}; class A {}; export type {Foo, A}; export interface I{}',
     'main.ts': 'import a = require("./a");\nimport foo = a.Foo;\nimport cls = a.A;\nimport iface = a.I;',
