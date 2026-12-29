@@ -900,7 +900,14 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             return true
         }
         if a.kind == .Library && a.name == "Object" {
-            return want.all({ field => has(field.fl, OPT) || one_of(field.name, OBJ_MEMBERS) })
+            for field in want {
+                if field.name == "[]" && field.ty == ANY { continue }
+                if one_of(field.name, "toString valueOf") {
+                    let actual = c.mk(Ty { kind: .Function, ret: if field.name == "toString" { STR } else { s } })
+                    if !c.ok(actual, field.ty) { return false }
+                } else if !has(field.fl, OPT) && !one_of(field.name, OBJ_MEMBERS) { return false }
+            }
+            return true
         }
         if a.kind == .Library && one_of(a.name, "ArrayLike Iterable AsyncIterable") {
             for p in want {
@@ -1317,19 +1324,48 @@ pub fn Checker.relation_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str 
     c.structural_detail(s, t, pad)
 }
 
+/// A missing call or construct signature is reported against the first overload.
+priv fn Checker.missing_signature(mut c: Checker, source: u64, signature: u64, construct: bool, pad: str) -> str {
+    let first = if c.is_k(signature, .Overloads) && !c.ty[signature].xs.is_empty() { c.ty[signature].xs[0] } else { signature }
+    let path: Vec<u64> = [first]
+    let text = if c.is_k(first, .Function) { c.show_signature(mut path, c.t(first), true) } else { c.show(first) }
+    let prefix = if construct { "new " } else { "" }
+    "\n${pad}Type '${c.show(source)}' provides no match for the signature '$prefix$text'."
+}
+
 /// Why the structure of `s` does not fit `t`.
 priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str {
-    if c.is_k(s, .Library) && c.ty[s].name == "Object" && (c.ty[t].kind is .Library | .Array | .Object | .Reference) {
-        let missing = if c.ty[t].kind is .Object | .Reference { c.missing_fields(s, t) } else { c.builtin_requirements(t) }
-        if !missing.is_empty() {
-            let why = missing_message(missing, c.show(s), c.show(t))
-            return "\n${pad}$OBJECT_HINT\n$pad  $why"
+    if c.is_k(s, .Library) && c.ty[s].name == "Object" {
+        let hint = "\n${pad}$OBJECT_HINT"
+        let deeper = "${pad}  "
+        if c.ty[t].kind is .Library | .Array | .Object | .Reference {
+            let missing = if c.ty[t].kind is .Object | .Reference { c.missing_fields(s, t) } else { c.builtin_requirements(t) }
+            if !missing.is_empty() {
+                let why = missing_message(missing, c.show(s), c.show(t))
+                return "$hint\n$deeper$why"
+            }
+        }
+        if c.ty[t].kind is .Function | .Object | .Reference | .Overloads {
+            for key in ["()", "new"] {
+                let signatures = c.call_signatures(t, key)
+                if signatures.is_empty() { continue }
+                let why = c.missing_signature(s, signatures[0], key == "new", deeper)
+                return "$hint$why"
+            }
+            for field in c.members_of(t) {
+                if !one_of(field.name, "toString valueOf") { continue }
+                let actual = c.mk(Ty { kind: .Function, ret: if field.name == "toString" { STR } else { s } })
+                if !c.ok(actual, field.ty) {
+                    let why = c.property_detail(Relation { source: s, target: t }, field, actual, field.ty, deeper)
+                    return "$hint$why"
+                }
+            }
         }
     }
     if c.is_k(t, .Library) || c.is_k(t, .Reference) && c.ty[t].name == "Boolean" && c.sc[0].types.lookup("Boolean") == .Some(c.ty[t].sym) {
         let name = c.ty[t].name.clone()
         if one_of(name, "Object Function") && c.prototype_conflict(s, t) is .Some((field, expected)) {
-            return "\n${pad}Types of property '${field.name}' are incompatible.\n${pad}  Type '${c.show(field.ty)}' is not assignable to type '${c.show(expected)}'.${c.relation_detail(field.ty, expected, "${pad}    ")}"
+            return c.property_detail(Relation { source: s, target: t }, field, field.ty, expected, pad)
         }
         if name == "Boolean" && (c.ty[s].kind is .Object | .Reference) && c.prop(s, "valueOf") is .None {
             return "\n${pad}The types returned by 'valueOf()' are incompatible between these types.\n${pad}  Type 'Object' is not assignable to type 'boolean'."
@@ -1671,9 +1707,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
     }
     let callable = c.is_k(s, .Library) && one_of(c.ty[s].name, "Function Generator AsyncGenerator") || c.is_k(s, .Constructor)
     if c.is_k(t, .Function) && (callable || (c.ty[s].kind is .Reference | .Object) && c.prop(s, "()") is .None) {
-        let path: Vec<u64> = [t]
-        let signature = c.show_signature(mut path, c.t(t), true)
-        return "\n${pad}Type '${c.show(s)}' provides no match for the signature '$signature'."
+        return c.missing_signature(s, t, false, pad)
     }
     if !(c.ty[t].kind is .Object | .Reference) && !(c.array_like(t) && (c.ty[s].kind is .Object | .Reference | .Function | .Constructor | .Overloads | .Array | .Tuple)) { return "" }
     if s == NULL || s == UNDEF || s == VOID || s == UNKNOWN {
@@ -1690,9 +1724,10 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
     let members = c.members_of(t)
     for p in members {
         if p.name == "new" && !c.is_k(s, .Constructor) && !c.primitive_operand(s) && c.prop(s, "new") is .None {
-            let path: Vec<u64> = [p.ty]
-            let signature = if c.is_k(p.ty, .Function) { c.show_signature(mut path, c.t(p.ty), true) } else { c.show(p.ty) }
-            return "\n${pad}Type '${c.show(s)}' provides no match for the signature 'new $signature'."
+            return c.missing_signature(s, p.ty, true, pad)
+        }
+        if p.name == "()" && (c.ty[s].kind is .Reference | .Object) && c.prop(s, "()") is .None {
+            return c.missing_signature(s, p.ty, false, pad)
         }
         if p.name == "[]" || !(c.ty[s].kind is .Object | .Reference | .Constructor | .Tuple) && c.ty[s].statics == 0 { continue }
         let .Some(q) = c.prop(s, p.name) else { continue }
