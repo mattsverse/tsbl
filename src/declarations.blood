@@ -39,13 +39,13 @@ fn Checker.print_file(mut c: Checker) -> str {
     let names = c.file.used_names.clone()
     // Printing a type can make more declarations visible, so print until nothing new turns up.
     loop {
-        let before = c.printer.visible_symbols.len()
+        let before = c.printer.visible_symbols.len() + c.printer.visible_imports.len() + c.printer.self_named.len()
         c.steps = 0
         // Made-up names count in the order of the final text.
         if !c.printer.fresh_names.is_empty() { c.printer.fresh_names = Map.new(); c.file.used_names = names.clone() }
         out = c.file_text()
         rounds += 1
-        if c.printer.visible_symbols.len() == before || rounds > 40 { break }
+        if c.printer.visible_symbols.len() + c.printer.visible_imports.len() + c.printer.self_named.len() == before || rounds > 40 { break }
     }
     out
 }
@@ -285,7 +285,7 @@ fn Checker.declares_first(c: Checker, i: u64) -> bool {
 fn Checker.statement_rows(mut c: Checker, i: u64, nested: bool, mut out: Vec<Statement>) {
     let n = c.nodes[i].clone()
     if !(n.kind is .Var | .FunctionDeclaration | .Class | .Interface | .Alias | .Enum | .Module | .Import | .ImportEq | .ExportDecl | .ExportAssign | .ExportAs) { return }
-    if c.internal(i) { return }
+    if c.internal(i) || c.file.unwritten.contains(i) { return }
     let lead = c.leading_comments(i)
     let dflt = has(n.flags, DEFAULT)
     let export = has(n.flags, EXPORT) || dflt && n.kind == .Class
@@ -300,7 +300,7 @@ fn Checker.statement_rows(mut c: Checker, i: u64, nested: bool, mut out: Vec<Sta
     match n.kind {
         .Import => { if c.import_text(i) is .Some(text) { out.push(Statement { lead, start, text: "$text$stop", import: true }) } }
         .ImportEq => {
-            if !c.visible(i, nested) { return }
+            if !c.visible(i, nested) || !export && c.file.is_module && c.shares_import(n.symbol) && !c.printer.visible_imports.contains(n.symbol) { return }
             let name = c.leaf_text(n.name)
             let kind = if has(n.flags, TYPE_ONLY) { "type " } else { "" }
             let text = if n.first != 0 { c.mark_entity(n.first, VALUE | TYPE | NAMESPACE); "import $kind$name = ${c.entity_place(n.first)};" }
@@ -424,23 +424,26 @@ fn Checker.statement_rows(mut c: Checker, i: u64, nested: bool, mut out: Vec<Sta
             out.push(Statement { lead, start, word, mods: "${c.declare_word(i, declare)}${if has(n.flags, CONST) { "${c.statement_word(i, "const", nested)} " } else { "" }}${c.stray_modifiers(i, nested, n.flags & STRAY)}", text: "enum ${c.leaf_text(n.name)} $body$stop", export, needs_marker: !export })
         }
         .Module => {
-            if !c.visible(i, nested) && !c.file.export_namespaces.contains(i) { return }
+            let isolated = c.file.isolated_classes.lookup(i)
+            if !c.visible(i, nested) && !c.file.export_namespaces.contains(i) && isolated.is_none() { return }
             let global = c.kind(n.name) == .Identifier && c.text_of(n.name) == "global" && c.tokens[c.token_before(n.name)].text != "namespace" && c.tokens[c.token_before(n.name)].text != "module"
             let quoted = c.kind(n.name) == .String
             // Only a file or an ambient module can hold these. Another ambient namespace shows them as they are.
             if nested && !export && (global || quoted) && !c.in_ambient(i) { return }
             let mods = c.declare_word(i, declare)
-            let text = if global { c.leaf_text(n.name) } else if quoted { "module ${c.leaf_text(n.name)}" } else { mods.push(c.stray_modifiers(i, nested, n.flags & STRAY)); "namespace ${if c.file.export_namespaces.lookup(i) is .Some(whole) { c.whole_name(whole) } else { c.leaf_text(n.name) }}" }
+            let text = if global { c.leaf_text(n.name) } else if quoted { "module ${c.leaf_text(n.name)}" } else { mods.push(c.stray_modifiers(i, nested, n.flags & STRAY)); "namespace ${if c.file.export_namespaces.lookup(i) is .Some(whole) { c.whole_name(whole) } else if isolated.is_some() { c.fresh_name(i, "_ns") } else { c.leaf_text(n.name) }}" }
             let inner = i
             while c.nodes[inner].first != 0 { inner = c.nodes[inner].first; text.push(".${c.leaf_text(c.nodes[inner].name)}") }
             if n.second != 0 { text.push(" with ${c.node_text(n.second)}") }
             if !has(c.nodes[inner].flags, HAS_BODY) { text.push(";") } else { text.push(" "); text.push(c.mark_before(c.body_brace(inner))); let body = c.namespace_body(inner, global); let behind = c.docs_behind(c.tokens[c.body_brace(inner)].end); text.push(if behind.is_empty() { body } else { "{$behind${body[1..body.len()]}" }); text.push(c.node_end(inner)) }
             text.push(stop)
             out.push(Statement { lead, start, word, mods, text, export, needs_marker: !export && !quoted && !global })
+            if isolated is .Some(known) { let made = c.nodes[i].items[0]; c.isolated_export(i, made, known, mut out) }
         }
         .Class => {
             if !c.visible(i, nested) { return }
-            c.class_out(i, c.leaf_text(n.name), lead, place, mut out)
+            if c.file.isolated_classes.lookup(i) is .Some(known) { c.named_class_out(i, known, lead, place, mut out) }
+            else { c.class_out(i, c.leaf_text(n.name), lead, place, mut out) }
             if c.file.js { c.expandos(i, place, mut out) }
         }
         _ => {}
@@ -490,12 +493,12 @@ fn Checker.import_text(mut c: Checker, i: u64) -> Option<str> {
     let from = "${c.module_text(n.first)}${c.attributes_text(n.second)};"
     if n.name == 0 && n.third == 0 && !has(n.flags, HAS_BODY) { return .Some("${c.written_words(n.first_token)}import $from") }
     let parts: Vec<str> = []
-    if n.name != 0 && c.printer.visible_symbols.contains(c.nodes[n.name].symbol) { parts.push(c.leaf_text(c.nodes[n.name].name)) }
-    if n.third != 0 && c.printer.visible_symbols.contains(c.nodes[n.third].symbol) { parts.push(c.placed(n.third, "* as ${c.leaf_text(c.nodes[n.third].name)}")) }
+    if n.name != 0 && c.import_shown(c.nodes[n.name].symbol) { parts.push(c.leaf_text(c.nodes[n.name].name)) }
+    if n.third != 0 && c.import_shown(c.nodes[n.third].symbol) { parts.push(c.placed(n.third, "* as ${c.leaf_text(c.nodes[n.third].name)}")) }
     let list: Vec<str> = []
     // The names that a variable took from `require` stay together.
-    let required = n.first_token >= c.file.source_end && !has(n.flags, TYPE_ONLY) && n.items.any({ s => c.printer.visible_symbols.contains(c.nodes[s].symbol) })
-    for s in n.items { if required || c.printer.visible_symbols.contains(c.nodes[s].symbol) { list.push(c.specifier_entry_text(s)) } }
+    let required = n.first_token >= c.file.source_end && !has(n.flags, TYPE_ONLY) && n.items.any({ s => c.import_shown(c.nodes[s].symbol) })
+    for s in n.items { if required || c.import_shown(c.nodes[s].symbol) { list.push(c.specifier_entry_text(s)) } }
     if !list.is_empty() {
         let open = c.token_before(n.items[0])
         parts.push("${c.mark_before(open)}{ ${std.text.join(list, ", ")} }${c.mark_after(c.skip(open) - 1)}")
@@ -927,6 +930,35 @@ fn Checker.abstract_first(c: Checker, i: u64) -> bool {
     false
 }
 
+/// Prints a class that `exports` has under the class's own name. A class that mentions itself goes into a
+/// namespace, where its name can't mean the export.
+fn Checker.named_class_out(mut c: Checker, i: u64, known: IsolatedClass, lead: str, place: Placement, mut out: Vec<Statement>) {
+    let name = c.leaf_text(c.nodes[i].name)
+    let own = c.nodes[i].symbol
+    let shown = c.printer.visible_symbols.remove(own)
+    if c.printer.self_named.contains(i) {
+        let space = c.fresh_name(i, "_ns")
+        c.printer.indent += 1
+        let inner: Vec<Statement> = []
+        c.class_out(i, name, c.leading_comments(i), Placement { exported: true, nested: true }, mut inner)
+        c.printer.indent -= 1
+        let rows: Vec<str> = []
+        for o in inner { rows.push("${o.lead}${o.start}${if o.export { "${o.word} " } else { "" }}${o.mods}${o.text}") }
+        out.push(Statement { lead: "", text: "${place.ambient()}namespace $space ${c.body(rows)}" })
+        c.isolated_export(i, i, known, mut out)
+    } else {
+        c.class_out(i, name, lead, place, mut out)
+        if c.printer.visible_symbols.contains(own) { let _ = c.printer.self_named.insert(i) }
+    }
+    if shown { c.mark(own) }
+}
+/// Exports the class `made` from the namespace that `fresh_name` called `space`.
+fn Checker.isolated_export(mut c: Checker, space: u64, made: u64, known: IsolatedClass, mut out: Vec<Statement>) {
+    let alias = c.fresh_name(known.specifier, known.alias)
+    out.push(Statement { lead: "", text: "import $alias = ${c.fresh_name(space, "_ns")}.${c.text_of(c.nodes[made].name)};", import: true })
+    out.push(Statement { lead: "", text: "export { $alias as ${c.leaf_text(c.nodes[known.specifier].name)} };", marker: true })
+}
+
 /// Prints a class under the name `called`, after a variable for what it extends if that needs one.
 fn Checker.class_out(mut c: Checker, i: u64, called: str, lead: str, place: Placement, mut out: Vec<Statement>) {
     let n = c.nodes[i].clone()
@@ -939,7 +971,8 @@ fn Checker.class_out(mut c: Checker, i: u64, called: str, lead: str, place: Plac
     for h in n.params {
         if c.kind(h) != .Extends { continue }
         let x = c.nodes[h].first
-        if !c.is_entity(x) && c.kind(x) != .Null {
+        // Such a declaration has a base only if that has a name.
+        if own && !c.is_entity(x) && c.kind(x) != .Null {
             let base = c.fresh_name(h, "${if n.name != 0 { c.text_of(n.name) } else { "default" }}_base")
             c.printer.scope = c.type_scope(i)
             c.printer.base_scope = c.printer.scope
