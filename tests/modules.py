@@ -22,6 +22,20 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('an earlier script sees class members assigned in a later script', {
+    'use.js': 'Outer.Inner.extra=1;',
+    'def.js': 'var Outer={}; Outer.Inner=class { method(){} };',
+}, ['--allowJs', '--checkJs', '--strict', 'false', '--target', 'esnext'],
+     ['use.js(1,13): TS2339'], roots=('use.js', 'def.js'), prints=['typeof Inner'])
+
+case('a conflicting class does not add properties to the original variable', {
+    'first.js': 'var Foo=function(){};',
+    'second.js': 'class Foo {} Foo.x=1;',
+}, ['--allowJs', '--checkJs', '--target', 'esnext'],
+     ['first.js(1,5): TS2300', 'second.js(1,7): TS2300', 'second.js(1,18): TS2339'],
+     roots=('first.js', 'second.js'), prints=['() => void'])
+
+
 for roots, sites in [
     (('a.ts', 'b.ts'), ('a.ts', 'b.ts')),
     (('a.ts', 'c.js'), ('a.ts', 'c.js')),
