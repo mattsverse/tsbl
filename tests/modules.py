@@ -356,6 +356,15 @@ case('Temporal factories preserve distinct calendar and instant fields', {
 }, ['--target', 'esnext'],
    ['main.ts(2,7): TS2322', 'main.ts(4,3): TS2339', 'main.ts(6,7): TS2322', 'main.ts(7,4): TS2339'])
 
+case('ambient inline namespaces expose re-exported values but hide private bindings', {
+    'lib.d.ts': 'declare module "values" { const o: { id: number }; export = o; }\n'
+                'declare module "names" { export { id as code } from "values"; export const tag: string; const hidden: string; }',
+    'main.ts': '/// <reference path="./lib.d.ts" />\nimport {hidden} from "names";\n'
+               'declare const ns: typeof import("names");\nconst wrong: string = ns.code;\n'
+               'const other: number = ns.tag;\nns.missing;',
+}, ['--target', 'es2020', '--module', 'commonjs', '--skipLibCheck'],
+   ['main.ts(2,9): TS2459', 'main.ts(4,7): TS2322', 'main.ts(5,7): TS2322', 'main.ts(6,4): TS2339'])
+
 case('ambient assignments expose a default function and typed named properties', {
     'lib.d.ts': 'declare module "tools" { function run(): void; export = run; }\n'
                 'declare module "sizes" { const sizes: {x:number}; export = sizes; }',

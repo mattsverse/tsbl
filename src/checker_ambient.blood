@@ -64,6 +64,7 @@ priv fn Checker.link_inline_ambient(mut c: Checker, units: Vec<Unit>) {
             let assigned = c.sc[scope].vals.lookup("export=") ?? 0
             let owner = if member { c.namespace_scopes.lookup(assigned) ?? scope } else { scope }
             let symbol = if query || nested { c.sc[owner].vals.lookup(name) ?? 0 } else { c.sc[owner].types.lookup(name) ?? 0 }
+            if symbol == 0 && query && !member { c.inline_ambient.insert(x, scope) }
             if symbol == 0 { continue }
             c.inline_types.insert(x, InlineImport { symbol, token: if member { end+1 } else { at }, query, module: if nested { spec } else { "" } })
         }
@@ -162,6 +163,11 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         for d in members {
             c.hoist_vars(d)
             if c.n[d].kind == .Import { imports.push(d); scopes.push(c.cur) }
+            if c.n[d].kind == .ReExport && c.at(c.n[d].b) != "*" {
+                let list = c.ambient_reexports.remove(c.cur) ?? []
+                list.push(d)
+                c.ambient_reexports.insert(c.cur, move list)
+            }
         }
         c.hoist(members)
         c.alias_exports_of(members)
@@ -191,6 +197,11 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
             let name = c.n[c.n[d].a].s.clone()
             if c.sc[c.cur].vals.lookup(name) is .Some(id) { c.sc[c.cur].vals.insert("default", id) }
             if c.sc[c.cur].types.lookup(name) is .Some(id) { c.sc[c.cur].types.insert("default", id) }
+            // Bind an export assignment before inline import queries are linked.
+            if item.kind == .ExportAssignment {
+                if c.sc[c.cur].vals.lookup(name) is .Some(id) { c.sc[c.cur].vals.insert("export=", id) }
+                if c.sc[c.cur].types.lookup(name) is .Some(id) { c.sc[c.cur].types.insert("export=", id) }
+            }
         }
         // A global augmentation inside an ambient package sees that
         // package's imports. Its declarations are visible to every file.
@@ -247,7 +258,20 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
 }
 
 pub fn Checker.link_ambient(mut c: Checker, n: Node, scope: u64) {
-    c.link_ambient_named(n, c.ambient_surface(scope), unquote(c.at(n.a)))
+    let surface = c.ambient_surface(scope)
+    let display = unquote(c.at(n.a))
+    if surface != scope && !c.sc[scope].vals.contains("export=") && n.kind == .Import {
+        for binding in n.xs {
+            let item = c.node(binding)
+            if item.a == 0 { continue }
+            let name = unquote(c.at(item.a))
+            if c.sc[surface].vals.contains(name) || c.sc[surface].types.contains(name) { continue }
+            if c.sc[scope].vals.contains(name) || c.sc[scope].types.contains(name) {
+                c.err(item.a, 2459, "Module '\"$display\"' declares '$name' locally, but it is not exported.")
+            }
+        }
+    }
+    c.link_ambient_named(n, surface, display)
 }
 
 // Keep the declaration scope intact for local references. An alias can
@@ -312,6 +336,7 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
             if val is .Some(id) {
                 let local = c.find_val(b.s)
                 if local == 0 { continue }
+                c.link_alias(local, id, if b.a == 0 { n.t } else { b.t })
                 let value = c.sym_type(id)
                 if name == "*" && !require && (c.ty[value].kind is .Function | .Overloads) {
                     let fields = c.ty[c.ty[value].statics].ps.clone()
@@ -663,4 +688,32 @@ priv fn Checker.check_ambient_bindings(mut c: Checker, block: Node) {
             c.ambient_bindings.insert(move key, move entries)
         }
     }
+}
+
+/// Resolve a bare typeof import lazily, after the ambient declarations
+/// and their export assignments are available across the whole program.
+pub fn Checker.ambient_query(mut c: Checker, scope: u64, display: str) -> u64 {
+    let props: Vec<Prop> = []
+    for decl in c.ambient_reexports.lookup(scope) ?? [] {
+        let n = c.node(decl)
+        let .Some(from) = c.ambient_scopes.lookup(unquote(c.at(n.a))) else { continue }
+        let assigned = c.sc[from].vals.lookup("export=") ?? 0
+        let owner = if assigned != 0 { c.sym_type(assigned) } else { 0 }
+        if owner != 0 && c.resolving_members.contains(owner) { return c.mk(Ty { kind: .Object }) }
+        for binding in n.xs {
+            let b = c.node(binding)
+            let key = unquote(c.at(b.a))
+            if owner != 0 {
+                if c.prop(owner, key) is .Some(field) { props.push(Prop { name: b.s.clone(), ty: field.ty }) }
+            } else if c.sc[from].vals.lookup(key) is .Some(id) {
+                props.push(Prop { name: b.s.clone(), ty: c.sym_type(id) })
+            }
+        }
+    }
+    let surface = c.ambient_surface(scope)
+    for key in c.sc[surface].vals.keys() {
+        let id = c.sc[surface].vals.lookup(key) ?? 0
+        if id != 0 && c.syms[id].kind != .Import && !c.erased_namespace(id) { props.push(Prop { name: key.clone(), ty: c.sym_type(id), fl: RO }) }
+    }
+    c.mk(Ty { kind: .Object, name: "typeof import(\"$display\")", ps: move props })
 }
