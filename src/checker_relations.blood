@@ -503,6 +503,12 @@ priv fn Checker.ok_shape(mut c: Checker, s: u64, t: u64, prim: bool) -> bool {
     // Assume a recursive edge is compatible until a member disproves it.
     // Reuse the result for sibling members of the same top-level comparison.
     let key = Relation { source: s, target: t }
+    if !c.tentative.is_empty() && c.is_k(s, .Array) && c.tentative.contains(key) { return true }
+    if c.is_k(s, .Array) && c.is_k(t, .Array) && c.relation_path.len() >= 4 && c.expanding_sequence(s) {
+        c.tentative.push(key)
+        c.provisional += 1
+        return true
+    }
     if !c.variance_stack.is_empty() && c.expanding_array(key) { return true }
     if c.relations.lookup(key) is .Some(answer) {
         c.reliability = c.reliability | answer.reliability
@@ -530,7 +536,7 @@ priv fn Checker.ok_shape(mut c: Checker, s: u64, t: u64, prim: bool) -> bool {
     }
     if !c.confirmed.is_empty() {
         let comparison = c.recursive_comparison(key)
-        if c.confirmed.lookup(comparison) == .Some(c.rebound) { return true }
+        if c.confirmed.lookup(comparison) is .Some(epoch) && (epoch == c.rebound || c.stable_sequence(key)) { return true }
     }
     let start = c.tentative.len()
     if c.relation_path.len() >= 2 && c.expanding(c.relation_path, s, true) && c.expanding(c.relation_path, t, false) {
@@ -557,7 +563,7 @@ priv fn Checker.ok_shape(mut c: Checker, s: u64, t: u64, prim: bool) -> bool {
         if !r || c.relation_path.len() == 1 {
             while c.tentative.len() > start {
                 let pair = c.tentative.pop() ?? key
-                if r && c.measurements == 0 && c.fixed[pair.source] && c.fixed[pair.target] {
+                if r && c.measurements == 0 && (c.fixed[pair.source] && c.fixed[pair.target] || c.stable_sequence(pair)) {
                     let comparison = c.recursive_comparison(pair)
                     c.confirmed.insert(comparison, c.rebound)
                 }
@@ -585,6 +591,7 @@ priv fn Checker.ok_shape(mut c: Checker, s: u64, t: u64, prim: bool) -> bool {
 /// change the answer and must be resolved again.
 priv fn Checker.reject_assumption(mut c: Checker, pair: Relation, start: u64) {
     if c.measurements != 0 || c.stops.len() <= start { return }
+    if c.relation_path.any({ step => c.is_k(step.source, .Array) }) { return }
     for i in start..c.stops.len() {
         if c.stops[i] < ASSUMED || c.stops[i] >= MEMBERS { return }
     }
@@ -666,13 +673,12 @@ priv fn Checker.each_variant_fits(mut c: Checker, source: Ty, t: u64) -> bool {
         let id = c.mk(move variant)
         let matched = false
         for shape in shapes {
-            let compatible = true
-            for (index, _) in slots {
+            let compatible = for (index, _) in slots {
                 let name = if tuple { "$index" } else { source.ps[index].name.clone() }
-                let .Some(field) = c.prop(shape, name) else { compatible = false; break }
+                let .Some(field) = c.prop(shape, name) else { break false }
                 let item = if tuple { c.ty[id].xs[index] } else { c.ty[id].ps[index].ty }
-                if !c.ok(item, field.ty) { compatible = false; break }
-            }
+                if !c.ok(item, field.ty) { break false }
+            } else { true }
             if !compatible { continue }
             matched = true
             if !c.ok(id, shape) { return false }
@@ -1957,7 +1963,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         if p.name == "()" && (c.ty[s].kind is .Reference | .Object) && c.prop(s, "()") is .None {
             return c.missing_signature(s, p.ty, false, pad)
         }
-        if c.sequence_method(s, p) is .Some(method) && !members.any({ field => field.index_key == NUM }) && (c.detail_path.len() == 1 || !c.repeated_array_method(method.ty, p.ty)) && !c.ok(method.ty, p.ty) {
+        if c.sequence_method(s, p) is .Some(method) && !members.any({ field => field.index_key == NUM }) && !c.repeated_array_method(method.ty, p.ty) && !c.ok(method.ty, p.ty) {
             return c.property_detail(Relation { source: s, target: t }, p, method.ty, p.ty, pad)
         }
         if p.name == "[]" || !(c.ty[s].kind is .Object | .Reference | .Constructor | .Tuple) && c.ty[s].statics == 0 { continue }
@@ -3741,4 +3747,44 @@ priv fn Checker.repeated_array_method(c: Checker, from: u64, to: u64) -> bool {
         return c.detail_path.any({ pair => c.is_k(pair.source, .Overloads) && c.ty[pair.target].guarded == RECEIVER_GUARD })
     }
     false
+}
+
+/// The first syntax site to instantiate a reference gives it its recursion
+/// identity. Fresh literals and the regular arrays returned by their methods
+/// have separate identities. Once a side expands it stays expanded below it.
+priv fn Checker.expanding_sequence(c: Checker, current: u64) -> bool {
+    let count: u64 = 0
+    let previous: u64 = 0
+    let sites: Map<(u64, u64), (u64, u64)> = Map.new()
+    let nested = false
+    for pair in c.relation_path {
+        if !c.is_k(pair.source, .Array) { continue }
+        if !c.ty[pair.source].array_literal {
+            if pair.source >= previous { count += 1 }
+            previous = pair.source
+        }
+        if c.reference_sites.lookup(pair.target) is .Some(site) {
+            let key = (c.ty[pair.target].sym, site)
+            let (last, depth) = sites.lookup(key) ?? (0, 0)
+            if pair.target >= last { depth += 1 }
+            if depth >= 3 { nested = true }
+            sites.insert(key, (pair.target, depth))
+        }
+    }
+    nested && (count >= 3 || count == 2 && current >= previous)
+}
+
+priv fn Checker.stable_sequence(mut c: Checker, pair: Relation) -> bool {
+    if !c.is_k(pair.source, .Array) { return false }
+    if c.fixed[pair.source] && c.fixed[pair.target] { return true }
+    if !c.is_k(pair.target, .Array) { return false }
+    let item = c.ty[pair.target].xs[0]
+    if !c.is_k(item, .TypeParameter) || c.constraint_of(item) != 0 { return false }
+    // A generic callback can return U or a container of that same U.
+    // Rebinding unrelated parameters cannot change this comparison.
+    for part in c.parts(c.ty[pair.source].xs[0]) {
+        if part == item || c.fixed[part] { continue }
+        if !c.is_k(part, .Reference) || !c.ty[part].xs.all({ arg => arg == item || c.fixed[arg] }) { return false }
+    }
+    true
 }
