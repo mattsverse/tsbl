@@ -932,6 +932,23 @@ case('attribute requirements separate exports and reject unmatched imports', {
      roots=('types.d.ts', 'main.ts'), prints=['typeof import("*.asset", { with: { type: "css" } })'])
 
 
+case('an ambient export conflicts with a variable in a second declaration', {
+    'a.d.ts': 'declare module "base" { export const foo:number }\n'
+              'declare module "m" { import {foo} from "base"; export {foo as x}; }',
+    'b.d.ts': 'declare module "m" { export const x:number; }',
+}, BUNDLER, ['a.d.ts(2,63): TS2451', 'b.d.ts(1,35): TS2451'], roots=('a.d.ts', 'b.d.ts'))
+
+for declaration, expected in [
+    ('const A:number; type B=string;', []),
+    ('type A=number; const B:string;', ['aug.d.ts(2,33): TS2300', 'aug.d.ts(2,49): TS2451',
+                                       'index.d.ts(1,14): TS2300', 'index.d.ts(1,16): TS2451']),
+]:
+    case(f'augmentation checks re-export declaration spaces for {declaration}', {
+        'base.d.ts': 'export interface A { a: string } export const B: number;',
+        'index.d.ts': 'export type {A,B} from "./base";',
+        'aug.d.ts': 'import "./index";\ndeclare module "./index" { ' + declaration + ' }',
+    }, BUNDLER, expected, roots=('aug.d.ts',))
+
 case('an invalid attribute delays module errors until a binding is used', {
     'main.ts': 'import x from "x" with { a: 0 };\nimport y from "y" with { a: 0 }; y;',
 }, ['--target', 'esnext', '--module', 'esnext'],
