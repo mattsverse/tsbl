@@ -500,6 +500,7 @@ enum R { A, // first
 }
 # Those that ask for maps, and those about declarations with a name in a range that has some of everything.
 UPSTREAM = ['compiler/arrayFakeFlatNoCrashInferenceDeclarations.ts', 'transpile/declarationBasicSyntax.ts', 'compiler/declarationMap*.ts', 'compiler/declFile*.ts', 'compiler/declarationEmit[A-G]*.ts*',
+            'compiler/objectBindingPatternContextuallyTypesArgument.ts', 'compiler/intraBindingPatternReferences.ts',
             'compiler/declarationEmitNoCrash*.ts', 'conformance/classes/classStaticBlock/classStaticBlock25.ts',
             'conformance/esDecorators/classDeclaration/esDecorators-classDeclaration-sourceMap.ts', 'conformance/jsdoc/importTag5.ts']
 
