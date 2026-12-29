@@ -348,6 +348,15 @@ case('an unfinished decorated expression leaves the next statement intact', {
     'main.ts': 'const a = @decorator\nmissing!',
 }, [*BUNDLER, '--noWrite'], ['main.ts(1,21): TS1109', 'main.ts(2,1): TS2304'], status=1)
 
+case('local exports expose globally augmented classes and interfaces under aliases', {
+    'lib.d.ts': 'declare global { class Model { id: string; } interface Info {x:number} }\n'
+                'export { Model, Model as Other, Info };',
+    'main.ts': 'import * as B from "./lib";\nimport { Model as M, Info } from "./lib";\n'
+               'const a:string=new B.Other().id;\nconst x:number=new B.Model().id;\n'
+               'const y:number=new M().id;\nconst z:Info={x:"x"};\nconst t:B.Info={x:"x"};',
+}, ['--target', 'esnext', '--module', 'commonjs'],
+   ['main.ts(4,7): TS2322', 'main.ts(5,7): TS2322', 'main.ts(6,15): TS2322', 'main.ts(7,17): TS2322'])
+
 case('qualified ambient bases supply inherited members to Pick with skipLibCheck', {
     'base.d.ts': 'declare module "transport" { export class Socket { write(s:string): boolean; } }\n'
                  'declare module "node:transport" { export * from "transport"; }\n'
