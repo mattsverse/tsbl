@@ -759,7 +759,7 @@ pub fn Checker.explicit_any_type(c: Checker, x: u64) -> bool {
     let id = c.find_type(n.s)
     if id == 0 || c.syms[id].kind != .TypeAlias { return false }
     let decl = c.n[c.syms[id].node]
-    if c.any_keyword(decl.a) { return true }
+    if c.failed_aliases.contains(id) || c.any_keyword(decl.a) { return true }
     for i in 0..std.num.min(n.xs.len(), decl.ys.len()) {
         if !c.any_keyword(n.xs[i]) { continue }
         let name = c.n[decl.ys[i]].s
@@ -1042,7 +1042,16 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         }
         return c.unresolved_qualified(n)
     }
-    if n.kind == .ArrayType { return c.arr(c.resolve(n.a)) }
+    if n.kind == .ArrayType {
+        let before = c.tail_overflows
+        let element = c.resolve(n.a)
+        // The element of an array is instantiated only when it is read.
+        if c.tail_overflows != before && c.quiet != 0 {
+            c.tail_overflows = before
+            return c.mk(Ty { kind: .Array, xs: [element], element_limit: true })
+        }
+        return c.arr(element)
+    }
     if n.kind == .ReadonlyType {
         let t = c.resolve(n.a)
         if !(c.ty[t].kind is .Array | .Tuple) { return t }
@@ -1255,6 +1264,11 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         }
         let t = c.resolve(n.a)
         let k = c.resolve(n.b)
+        if c.ty[t].element_limit && (k == NUM || c.is_k(k, .NumberLiteral)) {
+            if c.quiet == 0 { return c.instantiation_limit(n.t) }
+            c.tail_overflows += 1
+            return ANY
+        }
         if k == NUM && c.conditional_union(t) {
             // A condition that waits for its type arguments defers the access
             // as a whole. Every alternative still has to accept the key.
@@ -1699,7 +1713,12 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         let right = c.alias_parameter(d, args, condition.b)
         if s.open == 0 && left != 0 && (left == right || right == NEVER && left != ANY) {
             if left == NEVER { return NEVER }
-            return c.alias_part(id, args, if left == right { condition.c } else { condition.xs[0] })
+            let selected = if left == right { condition.c } else { condition.xs[0] }
+            let part = c.alias_part(id, args, selected)
+            if c.n[selected].kind == .ConditionalType && c.is_k(part, .Conditional) {
+                return c.named_alias(part, n.s, args, id)
+            }
+            return part
         }
     }
     // An alias that refers to itself can still be named.
@@ -1708,6 +1727,12 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     }
     c.entered.push(id)
     if s.open != 0 && !nested {
+        if c.n[d.a].kind == .ConditionalType && previous.0 == args &&
+            args.any({ a => c.ty[a].sym != 0 && c.ty[a].alias != 0 && (c.ty[a].kind is .Array | .Library) }) {
+            c.tail_overflows += 1
+            c.provisional += 1
+            return ANY
+        }
         // A recursive property refers to another instantiation. Keep the
         // arguments here and resolve its members only when they are read.
         if c.n[d.a].kind == .ObjectType && args.len() == d.ys.len() {
@@ -1763,13 +1788,21 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     let branch = rhs == .ConditionalType && !c.is_k(r, .Union) && !c.is_k(r, .Conditional)
     let forwarded = c.ty[r].alias != 0 && (rhs == .TypeQuery && d.ys.is_empty() || rhs == .TypeName && (c.n[d.a].xs.is_empty() || c.homomorphic_alias(c.ty[r].alias)) ||
         rhs == .ConditionalType && c.is_k(c.ty[r].alias, .Keys))
-    // Keep a direct recursive array name without building a cyclic type
-    // graph. Iterating this array yields the same named array again.
-    if rhs == .ArrayType && args.is_empty() && c.n[c.n[d.a].a].kind == .TypeName && c.n[c.n[d.a].a].s == d.s && c.is_k(r, .Array) {
-        let named = c.t(r)
-        named.alias = c.mk(Ty { kind: .Tuple, name: n.s.clone(), sym: id })
-        named.sym = id
-        r = c.mk(move named)
+    // Keep a reference to a recursive container without interning a cyclic
+    // graph. Its element or fulfillment value is the same instantiation.
+    let inner = if rhs == .ArrayType && c.is_k(r, .Array) { c.n[d.a].a }
+        else if rhs == .TypeName && c.is_k(r, .Library) && one_of(c.n[d.a].s, "Promise PromiseLike") && c.n[d.a].xs.len() == 1 { c.n[d.a].xs[0] }
+        else { 0 }
+    if inner != 0 && c.n[inner].kind == .TypeName && c.n[inner].s == d.s && c.n[inner].xs.len() == d.ys.len() {
+        let same = for i in 0..d.ys.len() {
+            if c.n[c.n[inner].xs[i]].s != c.n[d.ys[i]].s { break false }
+        } else { true }
+        if same {
+            let named = c.t(r)
+            named.alias = c.mk(Ty { kind: .Tuple, name: n.s.clone(), sym: id, xs: args.clone() })
+            named.sym = id
+            r = c.mk(move named)
+        }
     }
     // A reference with explicit arguments keeps the alias for diagnostics,
     // but comparisons still use the referenced declaration and its arguments.
@@ -2484,7 +2517,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
         return c.match_pattern(n.xs[1], c.union(values))
     }
     if n.kind == .ArrayType || n.kind == .TypeName && one_of(n.s, "Array ReadonlyArray") && n.xs.len() == 1 {
-        let el = if v.kind == .Array { v.xs[0] } else if v.kind == .Tuple { c.union(v.xs) } else { ANY }
+        let el = if v.kind == .Array { c.array_item(value) } else if v.kind == .Tuple { c.union(v.xs) } else { ANY }
         return c.match_pattern(if n.kind == .ArrayType { n.a } else { n.xs[0] }, el)
     }
     if n.kind == .ReadonlyType { return c.match_pattern(n.a, value) }
@@ -2520,6 +2553,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
             c.ty[alias].sym != 0 && c.ty[alias].sym == c.find_type(n.s)
         for i in 0..n.xs.len() {
             let ty = if matching && i < c.ty[alias].xs.len() { c.ty[alias].xs[i] }
+                else if v.kind == .Library && v.sym != 0 && v.alias != 0 && one_of(v.name, "Promise PromiseLike") { value }
                 else if (v.kind is .Reference | .Library | .Tuple) && i < v.xs.len() { v.xs[i] } else { ANY }
             if !c.match_pattern(n.xs[i], ty) { return false }
         }
