@@ -91,6 +91,18 @@ with (root/'src/lib_index.blood').open('w') as out:
         print(f'        "{symbol}" => "{ty}",', file=out)
     print('        _ => "",\n    }\n}', file=out)
 
+    sites = []
+    for path in sorted(lib.glob('lib.es*.d.ts')):
+        text = path.read_text()
+        for match in re.finditer(r'^(?:declare var|interface) (Symbol)\b', text, re.M):
+            start = match.start(1)
+            line = text.count('\n', 0, start) + 1
+            column = start - text.rfind('\n', 0, start)
+            sites.append(f'("{path.name[4:-5]}", {line}, {column})')
+    print('\n/// The Symbol value and its merged wrapper declarations in library order.', file=out)
+    print('pub fn symbol_sites() -> Vec<(str, u64, u64)> {', file=out)
+    print('    [' + ',\n     '.join(', '.join(sites[i:i+2]) for i in range(0, len(sites), 2)) + ']\n}', file=out)
+
     locations = defaultdict(list)
     for file in order:
         text = (lib / f'lib.{file}.d.ts').read_text()
@@ -280,6 +292,14 @@ def interface_requirements(out):
                 groups[owner].append((file, ' '.join(dict.fromkeys(names))))
     print('\n/// Required properties in declaration order, grouped by standard library file.', file=out)
     print('pub fn interface_requirements(owner: str) -> Vec<(str, str)> {\n    match owner {', file=out)
+    # The Symbol wrapper has its own primitive methods. Only the
+    # later library augmentations contribute missing members here.
+    print('        "Symbol" => [', file=out)
+    for file in ('es2019.symbol', 'es2015.symbol.wellknown'):
+        body = re.search(r'^interface Symbol \{\n(.*?)^\}', global_source(file), re.M | re.S)[1]
+        names = re.findall(r'^    (?:readonly )?(\w+|\[Symbol\.\w+\])[:(<]', body, re.M)
+        print(f'            ("{file}", "{" ".join(names)}"),', file=out)
+    print('        ],', file=out)
     for owner, groups_for_owner in sorted(groups.items()):
         print(f'        "{owner}" => [', file=out)
         for file, names in groups_for_owner:
