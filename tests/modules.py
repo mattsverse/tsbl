@@ -553,6 +553,15 @@ case('factory imports after a cyclic dependency still provide a base', {
 }, BUNDLER + ['--strict'], ['core.ts(1,86): TS2322'])
 
 
+case('an unresolved base and dynamic import retain their respective types', {
+    'main.ts': '''import Base from "missing";
+class Child extends Base { f(){super.missing();this.missing();} }
+import("missing").value;''',
+}, BUNDLER + ['--target', 'esnext'], [
+    'main.ts(1,18): TS2307', 'main.ts(2,53): TS2339', 'main.ts(3,8): TS2307', 'main.ts(3,19): TS2339',
+], prints=["Property 'missing' does not exist on type 'Child'", "Property 'value' does not exist on type 'Promise<any>'"])
+
+
 case('type-only cycles initialize exported values before their consumers', {
     'a.ts': '''import type {T} from "./b";
 export const obj = {get:(v:T)=>v};''',
