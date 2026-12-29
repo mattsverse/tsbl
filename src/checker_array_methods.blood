@@ -1,0 +1,184 @@
+namespace tsbl.checker
+
+// The members that the library declares on Array<T> and ReadonlyArray<T>.
+// Calls through a property access use the shorthands of `lib_method`, which
+// infer from the argument expressions. A member selected as a type, such as
+// `T[]["map"]`, needs the signature as declared.
+
+/// The named members of an array in declaration order, limited to the
+/// selected library files.
+pub fn Checker.array_keys(c: Checker, readonly: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in ARRAY_KEYS.split(" ") {
+        if !array_member(name, readonly) { continue }
+        let available = match name {
+            "[Symbol.iterator]" => c.library.files.contains("es2015.iterable"),
+            "[Symbol.unscopables]" => c.library.files.contains("es2015.symbol.wellknown"),
+            _ => tsbl.libindex.required_year("Array", name, c.library.files) <= c.library.year,
+        }
+        if available { names.push(name.clone()) }
+    }
+    names
+}
+
+/// The declared type of an array method, with the receiver's element for T.
+/// The type is cached so that repeated selections share type parameters.
+pub fn Checker.array_signature(mut c: Checker, receiver: u64, name: str) -> u64 {
+    let element = c.element_type(receiver) ?? ANY
+    // Substitution does not reach the constraint of a signature's own type
+    // parameter. The shorthand stays correct until the element is known.
+    if !c.free_parameters(element).is_empty() { return c.lib_method(receiver, name) }
+    if c.array_signatures.lookup((receiver, name.clone())) is .Some(known) { return known }
+    let signature = c.declared_method(receiver, element, name)
+    c.array_signatures.insert((receiver, name.clone()), signature)
+    signature
+}
+
+/// The declared type of an array method that was read as a value, or 0 if `t`
+/// is something else. Calls keep the shorthand, but it has no signature that
+/// could be compared or printed.
+pub fn Checker.read_method(mut c: Checker, t: u64) -> u64 {
+    let y = c.t(t)
+    if y.kind != .Callback || !array_member(y.name, false) || y.xs.is_empty() || !c.free_parameters(y.xs[0]).is_empty() { return 0 }
+    let receiver = c.mk(Ty { kind: .Array, xs: [y.xs[0]], readonly: y.readonly })
+    c.array_signature(receiver, y.name)
+}
+
+priv fn Checker.declared_method(mut c: Checker, receiver: u64, element: u64, name: str) -> u64 {
+    let readonly = c.ty[receiver].readonly
+    let fresh = c.arr(element)
+    let index = Prop { name: "fromIndex", ty: NUM, fl: OPT }
+    let start = Prop { name: "start", ty: NUM }
+    let start_option = Prop { name: "start", ty: NUM, fl: OPT }
+    let end = Prop { name: "end", ty: NUM, fl: OPT }
+    let items = Prop { name: "items", ty: fresh, fl: REST }
+    match name {
+        "toString" => c.method_type([], STR),
+        "toLocaleString" => c.locale_method(),
+        "pop" | "shift" => c.method_type([], c.union([element, UNDEF])),
+        "push" | "unshift" => c.method_type([items], NUM),
+        "concat" => c.concat_overloads(element),
+        "join" => c.method_type([Prop { name: "separator", ty: STR, fl: OPT }], STR),
+        "reverse" | "toReversed" => c.method_type([], fresh),
+        "slice" => c.method_type([start_option, end], fresh),
+        "sort" | "toSorted" => {
+            let compare = c.method_type([Prop { name: "a", ty: element }, Prop { name: "b", ty: element }], NUM)
+            c.method_type([Prop { name: "compareFn", ty: compare, fl: OPT }], if name == "sort" { receiver } else { fresh })
+        }
+        "splice" | "toSpliced" => {
+            let remove = c.method_type([start.clone(), Prop { name: "deleteCount", ty: NUM, fl: OPT }], fresh)
+            let replace = c.method_type([start, Prop { name: "deleteCount", ty: NUM }, items], fresh)
+            // The two declarations list their overloads in opposite orders.
+            c.mk(Ty { kind: .Overloads, xs: if name == "splice" { [remove, replace] } else { [replace, remove] } })
+        }
+        "indexOf" | "lastIndexOf" => c.method_type([Prop { name: "searchElement", ty: element }, index], NUM),
+        "includes" => c.method_type([Prop { name: "searchElement", ty: element }, index], BOOL),
+        "every" => c.every_contract(c.mk(Ty { kind: .Array, xs: [element], readonly }), 0),
+        "some" => c.predicate_method(element, readonly, name, BOOL),
+        "findIndex" | "findLastIndex" => c.predicate_method(element, readonly, name, NUM),
+        "forEach" => c.predicate_method(element, readonly, name, VOID),
+        "filter" | "find" | "findLast" => c.selecting_overloads(element, readonly, name),
+        "map" => {
+            let parameter = c.add(Node { kind: .TypeParameter, s: "U" })
+            let result = c.type_key(parameter)
+            let callback = c.element_callback(element, readonly, "array", result)
+            c.mk(Ty { kind: .Function, xs: [parameter], ps: [Prop { name: "callbackfn", ty: callback }, this_argument()], ret: c.arr(result) })
+        }
+        "flatMap" => c.flat_map_method(element),
+        "flat" => c.flat_method(),
+        "reduce" | "reduceRight" => c.reduce_overloads(element, readonly, 0),
+        "fill" => c.method_type([Prop { name: "value", ty: element }, start_option, end], receiver),
+        "copyWithin" => c.method_type([Prop { name: "target", ty: NUM }, start, end], receiver),
+        "at" => c.method_type([Prop { name: "index", ty: NUM }], c.union([element, UNDEF])),
+        "with" => c.method_type([Prop { name: "index", ty: NUM }, Prop { name: "value", ty: element }], fresh),
+        _ => c.lib_method(receiver, name),
+    }
+}
+
+priv fn Checker.method_type(mut c: Checker, move ps: Vec<Prop>, ret: u64) -> u64 {
+    c.mk(Ty { kind: .Function, ps: move ps, ret })
+}
+
+priv fn this_argument() -> Prop { Prop { name: "thisArg", ty: ANY, fl: OPT } }
+
+/// `(value: T, index: number, array: T[]) => R`. The find methods call their
+/// last parameter `obj`.
+priv fn Checker.element_callback(mut c: Checker, element: u64, readonly: bool, last: str, ret: u64) -> u64 {
+    let array = c.mk(Ty { kind: .Array, xs: [element], readonly })
+    c.method_type([Prop { name: "value", ty: element }, Prop { name: "index", ty: NUM }, Prop { name: last.clone(), ty: array }], ret)
+}
+
+priv fn Checker.predicate_method(mut c: Checker, element: u64, readonly: bool, name: str, ret: u64) -> u64 {
+    let each = name == "forEach"
+    let last = if name == "findIndex" || name == "find" { "obj" } else { "array" }
+    let callback = c.element_callback(element, readonly, last, if each { VOID } else { UNKNOWN })
+    c.method_type([Prop { name: if each { "callbackfn" } else { "predicate" }, ty: callback }, this_argument()], ret)
+}
+
+/// A type predicate narrows the selected elements. The second overload
+/// accepts any other test and keeps the element type.
+priv fn Checker.selecting_overloads(mut c: Checker, element: u64, readonly: bool, name: str) -> u64 {
+    let parameter = c.add(Node { kind: .TypeParameter, s: "S" })
+    c.bounds.insert(parameter, element)
+    let selected = c.type_key(parameter)
+    let last = if name == "find" { "obj" } else { "array" }
+    let guard = c.t(c.element_callback(element, readonly, last, BOOL))
+    guard.guarded = 1
+    guard.guard = selected
+    let predicate = c.mk(move guard)
+    let many = name == "filter"
+    let narrowed = c.mk(Ty { kind: .Function, xs: [parameter], ps: [Prop { name: "predicate", ty: predicate }, this_argument()],
+        ret: if many { c.arr(selected) } else { c.union([selected, UNDEF]) } })
+    let general = c.predicate_method(element, readonly, name, if many { c.arr(element) } else { c.union([element, UNDEF]) })
+    c.mk(Ty { kind: .Overloads, xs: [narrowed, general] })
+}
+
+priv fn Checker.concat_overloads(mut c: Checker, element: u64) -> u64 {
+    let fresh = c.arr(element)
+    let sequence = c.mk(Ty { kind: .Object, name: "ConcatArray<${c.show(element)}>", ps: [
+        Prop { name: "length", ty: NUM, fl: RO },
+        Prop { name: "[]", index_key: NUM, index_name: "n", ty: element, fl: RO },
+        Prop { name: "join", ty: c.array_signature(fresh, "join"), fl: METHOD },
+        Prop { name: "slice", ty: c.array_signature(fresh, "slice"), fl: METHOD }
+    ] })
+    let signatures: Vec<u64> = []
+    for item in [sequence, c.union([element, sequence])] {
+        signatures.push(c.method_type([Prop { name: "items", ty: c.arr(item), fl: REST }], fresh))
+    }
+    c.mk(Ty { kind: .Overloads, xs: move signatures })
+}
+
+/// ES5 declares the method without parameters. A later library file merges an
+/// overload that takes locales.
+priv fn Checker.locale_method(mut c: Checker) -> u64 {
+    let plain = c.method_type([], STR)
+    if !c.library.files.contains("es2015.core") { return plain }
+    let options = c.mk(Ty { kind: .Object, xs: [c.number_format_options(false), c.date_time_options(false)] })
+    let localized = c.method_type([Prop { name: "locales", ty: c.union([STR, c.arr(STR)]) }, Prop { name: "options", ty: options, fl: OPT }], STR)
+    c.mk(Ty { kind: .Overloads, xs: [plain, localized], merged_overloads: true })
+}
+
+priv fn Checker.flat_map_method(mut c: Checker, element: u64) -> u64 {
+    let parameter = c.add(Node { kind: .TypeParameter, s: "U" })
+    let context = c.add(Node { kind: .TypeParameter, s: "This" })
+    c.defaults.insert(context, UNDEF)
+    let result = c.type_key(parameter)
+    let receiver = c.type_key(context)
+    // Both declarations pass a mutable array to the callback.
+    let callback = c.t(c.element_callback(element, false, "array", c.union([result, c.mk(Ty { kind: .Array, xs: [result], readonly: true })])))
+    callback.this_ty = receiver
+    let ps: Vec<Prop> = [Prop { name: "callback", ty: c.mk(move callback) }, Prop { name: "thisArg", ty: receiver, fl: OPT }]
+    c.mk(Ty { kind: .Function, xs: [parameter, context], ps: move ps, ret: c.arr(result) })
+}
+
+/// The receiver is inferred from the call, so that nested arrays keep their depth.
+priv fn Checker.flat_method(mut c: Checker) -> u64 {
+    let source = c.add(Node { kind: .TypeParameter, s: "A" })
+    let depth = c.add(Node { kind: .TypeParameter, s: "D" })
+    c.bounds.insert(depth, NUM)
+    c.defaults.insert(depth, c.lit(.NumberLiteral, "1"))
+    let array = c.type_key(source)
+    let levels = c.type_key(depth)
+    let item = c.mk(Ty { kind: .SignatureUtility, name: "FlatArray", xs: [array, levels] })
+    c.mk(Ty { kind: .Function, xs: [source, depth], this_ty: array, ps: [Prop { name: "depth", ty: levels, fl: OPT }], ret: c.arr(item) })
+}
