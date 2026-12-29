@@ -331,6 +331,16 @@ case('qualified ambient bases supply inherited members to Pick with skipLibCheck
                'use({cols: 80, write(chunk){return chunk.length > 0;}});',
 }, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
 
+case('JavaScript parameter defaults contribute only initialized binding names', {
+    'main.js': 'export const object = ({required, optional=false}={}) => {};\n'
+               'export const array = ([required, optional=false]=[]) => {};\nobject({required:true});',
+}, ['--target', 'esnext', '--allowJs', '--checkJs', '--noEmit'],
+   ['main.js(1,25): TS2339', 'main.js(2,24): TS7031', 'main.js(3,9): TS2353'], roots=('main.js',))
+
+case('tuple defaults report missing bindings and preserve contextual types', {
+    'main.ts': 'type F = (p?: [string?,number?])=>void;\nconst f:F = ([x,y]=[]) => {const z:number=x;};',
+}, ['--target', 'esnext'], ['main.ts(2,15): TS7031', 'main.ts(2,17): TS7031', 'main.ts(2,34): TS2322'])
+
 case('JavaScript constructors evolve arrays while methods infer from independent writes', {
     'main.js': 'class A { constructor(){this.foo=[]; this.foo.push("x"); this.foo.unshift(1); } }\n'
                'class B { m(){this.foo=[]; this.foo.push(1);} }\n'
