@@ -46,7 +46,7 @@ case('isolated export aliases distinguish local type imports from erased namespa
 
 case('preserve checks file extensions and distinguishes requires from ES imports', {
     'dep.cjs': 'module.exports.readFile = function () {};',
-    'esm.cjs': 'import { readFile as fromEsm } from "./dep.cjs"; fromEsm;',
+    'esm.cjs': 'import { readFile as fromEsm, missing } from "./dep.cjs"; fromEsm; import e from "./e.mjs";',
     'cjs.cjs': 'const {readFile} = require("./dep.cjs");readFile();',
     'f.cts': 'export default 0;',
     'e.mts': 'export = 0;',
@@ -54,7 +54,7 @@ case('preserve checks file extensions and distinguishes requires from ES imports
     'use.ts': 'import e from "./e.mjs"; import f = require("./f.cjs"); f.default;\n'
               'import g from "./g";g.default; import h = require("./g");h.default;',
 }, ['--target', 'esnext', '--module', 'preserve', '--checkJs', '--verbatimModuleSyntax'],
-    ['esm.cjs(1,10): TS1293', 'f.cts(1,1): TS1286', 'use.ts(1,8): TS1192'],
+    ['esm.cjs(1,10): TS1293', 'esm.cjs(1,31): TS2305', 'esm.cjs(1,75): TS1293', 'f.cts(1,1): TS1286', 'use.ts(1,8): TS1192'],
     roots=('esm.cjs', 'cjs.cjs', 'f.cts', 'use.ts'))
 
 
