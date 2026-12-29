@@ -320,6 +320,17 @@ case('an unfinished decorated expression leaves the next statement intact', {
     'main.ts': 'const a = @decorator\nmissing!',
 }, [*BUNDLER, '--noWrite'], ['main.ts(1,21): TS1109', 'main.ts(2,1): TS2304'], status=1)
 
+case('qualified ambient bases supply inherited members to Pick with skipLibCheck', {
+    'base.d.ts': 'declare module "transport" { export class Socket { write(s:string): boolean; } }\n'
+                 'declare module "node:transport" { export * from "transport"; }\n'
+                 'declare module "terminal" { import * as net from "node:transport"; '
+                 'class Writer extends net.Socket { cols:number } }',
+    'main.ts': '/// <reference path="./base.d.ts" />\nimport {Writer} from "terminal";\n'
+               'declare const w:Writer;\nw.write(1);\n'
+               'declare function use(w:Pick<Writer, "cols"|"write">):void;\n'
+               'use({cols: 80, write(chunk){return chunk.length > 0;}});',
+}, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
+
 case('a reopened global namespace sees both earlier exports and local aliases', {
     'base.d.ts': 'declare namespace Shared { interface Base { x: string } }',
     'main.ts': '/// <reference path="./base.d.ts" />\nexport {};\ntype Local = number;\n'
