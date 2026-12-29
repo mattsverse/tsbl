@@ -227,6 +227,13 @@ def built_in_names(out):
     for path in [*sorted(lib.glob('lib.es*.d.ts')), lib / 'lib.dom.d.ts', lib / 'lib.webworker.d.ts']:
         for owner, body in re.findall(r'^interface (Console|Function|Date|RegExp|Error|Promise|PromiseLike|Map|ReadonlyMap|WeakMap|Set|ReadonlySet|WeakSet|Symbol)\b[^\n{]*\{\n(.*?)^\}', path.read_text(), re.M | re.S):
             members[owner].update(re.findall(r'^    (?:readonly )?(\w+)\??[:(<]', body, re.M))
+    # Temporal lives in a namespace. Its factory return types are checked
+    # natively, with the instance and constructor surfaces taken from the lib.
+    temporal = (lib / 'lib.esnext.temporal.d.ts').read_text()
+    for owner in re.findall(r'^    var (\w+): \w+Constructor;', temporal, re.M):
+        for name in (owner, owner + 'Constructor'):
+            body = re.search(rf'^    interface {name} \{{\n(.*?)^    \}}', temporal, re.M | re.S).group(1)
+            members[name].update(re.findall(r'^        (?:readonly )?(\w+)\??[:(<]', body, re.M))
     # Window inherits the DOM event handlers and storage mixins. The
     # global window object also sees script globals, resolved at use sites.
     dom = (lib / 'lib.dom.d.ts').read_text()

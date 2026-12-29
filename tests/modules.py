@@ -331,6 +331,13 @@ case('qualified ambient bases supply inherited members to Pick with skipLibCheck
                'use({cols: 80, write(chunk){return chunk.length > 0;}});',
 }, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
 
+case('Temporal factories preserve distinct calendar and instant fields', {
+    'main.ts': 'const i = Temporal.Instant.from("s");\nconst ns: number = i.epochNanoseconds;\n'
+               'i.toString({timeZone:"UTC"});\ni.year;\n'
+               'const md = Temporal.PlainMonthDay.from("02-15");\nconst code: number = md.monthCode;\nmd.month;',
+}, ['--target', 'esnext'],
+   ['main.ts(2,7): TS2322', 'main.ts(4,3): TS2339', 'main.ts(6,7): TS2322', 'main.ts(7,4): TS2339'])
+
 case('ambient assignments expose a default function and typed named properties', {
     'lib.d.ts': 'declare module "tools" { function run(): void; export = run; }\n'
                 'declare module "sizes" { const sizes: {x:number}; export = sizes; }',
