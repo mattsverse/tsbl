@@ -355,6 +355,50 @@ case('a malformed shorthand does not bind the name after the dot', {
 }, ['--noWrite', '--target', 'es2015'],
     ['main.ts(1,10): TS18004', 'main.ts(1,11): TS1005'], status=1)
 
+for order, extra in [('default', []), ('typesfirst', ['main.js(1,25): TS2307'])]:
+    case('invalid JSDoc import assignment under ' + order, {
+        'main.js': '/** @import x = require("unavailable") */',
+    }, ['--noWrite', '--noEmit', '--checkOrder', order, '--allowJs', '--checkJs', '--target', 'es2015'],
+        ['main.js(1,15): TS1005', 'main.js(1,15): TS1141', *extra], roots=('main.js',), status=1)
+
+case('a CommonJS function expression exports a value without an instance type', {
+    'main.js': '/** @typedef {import("./factory")} Factory */',
+    'factory.js': 'module.exports = function create() { return {}; };',
+}, ['--noEmit', '--allowJs', '--checkJs', '--target', 'esnext'],
+    ['main.js(1,15): TS1340'], roots=('main.js', 'factory.js'))
+
+case('JSDoc inheritance checks the mixin and its captured superclass', {
+    'main.js': """class Base { value = 1; }
+class Other { other = 1; }
+/**
+ * @template {new (...args: any[]) => any} T
+ * @param {T} Parent
+ */
+function mix(Parent) { return class extends Parent { extra = true; }; }
+/** @extends {Base} */
+class Good extends mix(Base) {}
+/** @extends {Other} */
+class Bad extends mix(Base) {}
+""",
+}, ['--noEmit', '--allowJs', '--checkJs', '--target', 'esnext'],
+    ['main.js(10,15): TS8023'], roots=('main.js',))
+
+case('JSDoc inheritance specializes factory constructor parameters', {
+    'main.js': """/** @template T */
+class A {
+    /** @param {T} value */
+    constructor(value) { this.value = value; }
+    /** @returns {typeof A} */
+    static extend() { return this; }
+}
+/** @extends {A<string>} */
+class B extends A.extend() {}
+new B("ok");
+new B(1);
+""",
+}, ['--noEmit', '--allowJs', '--checkJs', '--target', 'esnext'],
+    ['main.js(11,7): TS2345'], roots=('main.js',))
+
 case('an incomplete decorator retains type and expression errors', {
     'main.ts': '@<[[import(argument,\n',
 }, ['--noWrite', '--target', 'es2015'],
