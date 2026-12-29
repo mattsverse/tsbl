@@ -316,6 +316,10 @@ case('two star paths to one value preserve the value', {
     'main.ts': 'import {A} from "./two"; new A();',
 }, BUNDLER)
 
+case('isolated class fields require a literal key or global Symbol property', {
+    'main.ts': 'const names = { x: "a" } as const;\nexport class C { [names.x] = 1; [Symbol.iterator]():void {} }',
+}, ['--target', 'esnext', '--declaration', '--isolatedDeclarations', '--noWrite'], ['main.ts(2,18): TS9038'], status=1)
+
 case('namespace aliases distinguish explicit type exports from interfaces', {
     'a.ts': 'type Foo = {x:number}; class A {}; export type {Foo, A}; export interface I{}',
     'main.ts': 'import a = require("./a");\nimport foo = a.Foo;\nimport cls = a.A;\nimport iface = a.I;',
