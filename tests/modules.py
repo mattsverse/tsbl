@@ -313,6 +313,12 @@ case('implicit namespace members inherit their exported module path', {
     'main.ts': 'import {draw as left} from "./a"; import {draw as right} from "./b";\nlet item=left();\nitem=right();',
 }, BUNDLER, ['main.ts(3,1): TS2741'], prints=['import("a").View.UI.Item', 'import("b").View.UI.Item'])
 
+case('a named import combines an ambient namespace type with the exported value property', {
+    'api.d.ts': 'declare module "api" { namespace api { interface Item { refresh():this } interface Client extends Item { Item:number } } const api:api.Client; export = api; }',
+    'main.ts': 'import * as api from "api"; import {Item} from "api";\nconst value:number=Item;\nconst a:api.Item=api;\nconst b:Item=api.refresh();\nconst c:Item=a;',
+}, ['--module', 'commonjs', '--target', 'es2015'], ['main.ts(4,7): TS2322', 'main.ts(5,7): TS2322'],
+     roots=('api.d.ts', 'main.ts'), prints=['import("api").Client.Item', "'Client' is assignable to the constraint of type 'this'"])
+
 case('import types distinguish namespaces from nested types and values', {
     'a.ts': 'export namespace N { export interface A{} export const x=1 } export default N',
     'main.ts': 'type T=import("./a").N;\ntype U=import("./a").default;\ntype V=import("./a").N.A;\ntype W=typeof import("./a").default;',
