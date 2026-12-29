@@ -223,9 +223,34 @@ def baselines(pattern):
             options.update(part.split('=', 1) for part in variant[1].lower().split(',') if '=' in part)
         # Inputs come first. Without the fixture, an emitted .js has the stem of an earlier TypeScript input.
         known = max(1, sum(k.lower() == 'filename' for k, _ in OPTION.findall(fixture.read_bytes().decode('utf-8', 'replace')))) if case and fixture.is_file() else 0
+        # TypeScript consumes the project config before printing its input
+        # sections. Match the actual virtual files, so the first declaration
+        # cannot be mistaken for an input when the config is absent.
+        roots = set()
+        if known > 1 and any(re.search(r'\.d\.[cm]?ts$', n) for n, _ in sections):
+            text = decode(fixture.read_bytes())
+            try:
+                test = parse(text, fixture.name)
+                units = test.units
+                if units and len(units) <= len(sections) and all(
+                    posixpath.basename(name.replace('\\', '/')) == posixpath.basename(section.replace('\\', '/'))
+                    for (name, _), (section, _) in zip(units, sections)
+                ):
+                    known = len(units)
+                    settings = next((s for name, s in upstream().configurations(text)
+                                     if name == (variant[1] if variant else '')), None)
+                    if settings is not None:
+                        roots = {name for name, _ in compilation(upstream(), test, settings).roots}
+            except (HarnessError, ValueError):
+                pass
         if known > len(sections):
             known = 0
-        inputs = [(n, t) for n, t in (sections[:known] if known else sections) if SOURCE.search(n)]
+        candidates = sections[:known] if known else sections
+        if roots:
+            # When only one of several same-named inputs emits a file,
+            # pair project roots before their dependencies.
+            candidates = [pair for _, pair in sorted(enumerate(candidates), key=lambda entry: units[entry[0]][0] not in roots)]
+        inputs = [(n, t) for n, t in candidates if SOURCE.search(n)]
         seen, sources = set(), []
         for name, body in inputs:
             if not known and re.search(r'\.[cm]?jsx?$', name) and stem(name) in seen:
