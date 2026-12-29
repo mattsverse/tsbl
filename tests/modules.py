@@ -932,6 +932,12 @@ case('attribute requirements separate exports and reject unmatched imports', {
      roots=('types.d.ts', 'main.ts'), prints=['typeof import("*.asset", { with: { type: "css" } })'])
 
 
+case('an invalid attribute delays module errors until a binding is used', {
+    'main.ts': 'import x from "x" with { a: 0 };\nimport y from "y" with { a: 0 }; y;',
+}, ['--target', 'esnext', '--module', 'esnext'],
+     ['main.ts(1,19): TS2322', 'main.ts(1,29): TS2858', 'main.ts(2,15): TS2307',
+      'main.ts(2,19): TS2322', 'main.ts(2,29): TS2858'])
+
 case('a default binding named require is a normal ES import', {
     'base.ts': 'export default function require(value: string) {}',
     'main.ts': 'import require from "./base"; require("ok");',
