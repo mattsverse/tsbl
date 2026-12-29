@@ -72,6 +72,28 @@ case('JSON keys and values are validated without evaluating computed names', {
      'bad.json(1,51): TS1327', 'bad.json(1,60): TS1327'])
 
 
+for module, export, pure, alias in [
+    ('commonjs', 'export =', 1282, 1283),
+    ('esnext', 'export default', 1284, 1285),
+]:
+    case(f'verbatim {module} exports require a runtime value', {
+        'pure.ts': f'interface I {{}}\n{export} I;',
+        'dep.d.ts': 'export declare class C {}',
+        'alias.ts': f'import type {{ C }} from "./dep";\n{export} C;',
+    }, ['--target', 'esnext', '--module', module, '--verbatimModuleSyntax'],
+        [f'pure.ts(2,{len(export) + 2}): TS{pure}', f'alias.ts(2,{len(export) + 2}): TS{alias}'],
+        roots=('pure.ts', 'alias.ts'))
+
+
+case('verbatim CommonJS distinguishes type namespaces and value exports', {
+    'dep.d.ts': 'export declare const value: number;',
+    'main.ts': 'import * as ns from "./dep";\nimport("./dep");\n'
+               'export namespace Types { export type X = string }\n'
+               'export namespace Values { export let a = 3 }\nexport default class C {}',
+}, ['--target', 'esnext', '--module', 'commonjs', '--verbatimModuleSyntax'],
+    ['main.ts(1,13): TS1295', 'main.ts(2,1): TS1295', 'main.ts(4,1): TS1287', 'main.ts(5,1): TS1287'])
+
+
 case('DOM dataset properties and generic CSS keys', {
     'main.ts': 'declare let e:HTMLElement;\nconst x:string=e.dataset.title;\ne.dataset.name=42;\n'
                'function read<K extends keyof CSSStyleDeclaration>(k:K){return e.dataset[k]}',
