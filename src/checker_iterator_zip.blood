@@ -1,0 +1,557 @@
+namespace tsbl.checker
+
+// Iterator.zip and Iterator.zipKeyed. Both factories resolve their library
+// overloads in declaration order, then map the inputs to the yielded values.
+
+/// What the padding of one input contributes to its position.
+@derive(Copy)
+priv struct ZipPadding { value: u64, required: bool }
+
+/// The values of an iterator or iterable object, or nothing for other types.
+priv fn Checker.zip_yield(mut c: Checker, input: u64) -> Option<u64> {
+    if input == ANY { return .Some(UNKNOWN) }
+    let values: Vec<u64> = []
+    for part in c.parts(input) {
+        if part == NEVER { continue }
+        if part == ANY { values.push(UNKNOWN); continue }
+        if part == UNKNOWN || part == OBJECT || c.primitive_operand(part) { return .None }
+        if c.deferred(part) {
+            let bound = if c.is_k(part, .TypeParameter) { c.base_constraint(part) } else { c.apparent(part) }
+            if bound == 0 || bound == part { return .None }
+            if bound != ANY && c.zip_yield(bound) is .None { return .None }
+            return .Some(ANY)
+        }
+        if c.is_k(part, .Library) && c.ty[part].name == "Iterator" && !c.ty[part].xs.is_empty() {
+            values.push(c.ty[part].xs[0])
+            continue
+        }
+        if (c.ty[part].kind is .Library | .Reference) && unboxed(c.ty[part].name) == STR && c.global_type(c.ty[part].name) {
+            values.push(STR)
+            continue
+        }
+        if c.element_type(part) is .Some(item) { values.push(item); continue }
+        // An iterator without [Symbol.iterator] yields what an iterable
+        // returning it would yield.
+        if c.index_member(part, "next") is .None { return .None }
+        let method = c.mk(Ty { kind: .Function, ret: part })
+        let wrapper = c.mk(Ty { kind: .Object, ps: [Prop { name: "[Symbol.iterator]", ty: method, fl: METHOD }] })
+        values.push(c.element_type(wrapper)?)
+    }
+    .Some(c.union(values))
+}
+
+priv fn Checker.zip_iterable(mut c: Checker, item: u64) -> u64 { c.mk(Ty { kind: .Library, name: "Iterable", xs: [item] }) }
+
+/// `T & object`, leaving out `object` where T already implies it.
+priv fn Checker.zip_object(mut c: Checker, t: u64) -> u64 {
+    if t == ANY || t == UNDEF || t == NEVER { return t }
+    if t == UNKNOWN || t == OBJECT || c.empty_shape(t) { return OBJECT }
+    if c.is_k(t, .Union) && c.parts(t).contains(UNDEF) { return c.union([c.zip_object(c.without(t, [UNDEF])), UNDEF]) }
+    if (c.is_k(t, .Library) && c.ty[t].name == "Iterable") || c.parts(t).any({ part => c.primitive_operand(part) || c.deferred(part) }) {
+        return c.mk(Ty { kind: .Object, xs: [t, OBJECT] })
+    }
+    t
+}
+
+priv fn Checker.zip_input(mut c: Checker) -> u64 {
+    let iterator = c.mk(Ty { kind: .Library, name: "Iterator", xs: [UNKNOWN, ANY, ANY] })
+    let either = c.union([c.zip_iterable(UNKNOWN), iterator])
+    c.aliased(c.mk(Ty { kind: .Object, xs: [either, OBJECT] }), "IteratorInput", [UNKNOWN])
+}
+
+/// The options that stop at the shortest input or require equal lengths.
+priv fn Checker.zip_plain_options(mut c: Checker) -> Vec<u64> {
+    let mode = c.union([c.lit(.StringLiteral, "shortest"), UNDEF])
+    let shortest = c.mk(Ty { kind: .Object, ps: [Prop { name: "mode", ty: mode, fl: OPT }] })
+    let strict = c.mk(Ty { kind: .Object, ps: [Prop { name: "mode", ty: c.lit(.StringLiteral, "strict") }] })
+    [c.aliased(shortest, "IteratorZipShortestOptions", []), c.aliased(strict, "IteratorZipStrictOptions", [])]
+}
+
+/// Every mode, with `padding` as the type argument of the longest one.
+priv fn Checker.zip_options(mut c: Checker, padding: u64) -> u64 {
+    let plain = c.zip_plain_options()
+    let mode = Prop { name: "mode", ty: c.lit(.StringLiteral, "longest") }
+    let field = Prop { name: "padding", ty: c.union([c.zip_object(padding), UNDEF]), fl: OPT }
+    let longest = c.aliased(c.mk(Ty { kind: .Object, ps: [mode, field] }), "IteratorZipLongestOptions", [padding])
+    c.aliased(c.union([plain[0], longest, plain[1]]), "IteratorZipOptions", [padding])
+}
+
+/// The longest mode of the overloads that require their padding.
+priv fn Checker.zip_padded_options(mut c: Checker, padding: u64) -> u64 {
+    let mode = Prop { name: "mode", ty: c.lit(.StringLiteral, "longest") }
+    c.mk(Ty { kind: .Object, ps: [mode, Prop { name: "padding", ty: c.zip_object(padding) }] })
+}
+
+/// The inputs of a call. Without strict null checks a nullish value widens
+/// to any before inference.
+priv fn Checker.zip_argument(mut c: Checker, x: u64, hint: u64) -> u64 {
+    let source = c.ex(x, hint)
+    if !c.options.strict_nulls && (source == NULL || source == UNDEF) { ANY } else { source }
+}
+
+/// Whether an argument satisfies a parameter, including fresh object checks.
+priv fn Checker.zip_accepts(mut c: Checker, x: u64, source: u64, target: u64) -> bool {
+    let denied = c.denied
+    c.quiet += 1
+    c.assignable(x, source, target, c.n[x].t, true)
+    c.quiet -= 1
+    let accepted = c.denied == denied
+    c.denied = denied
+    accepted
+}
+
+priv fn Checker.zip_takes(mut c: Checker, call: Node, options: u64, targets: Vec<u64>) -> bool {
+    if call.xs.len() < 2 || options == UNDEF { return true }
+    let wanted = targets.clone()
+    wanted.push(UNDEF)
+    c.zip_accepts(call.xs[1], options, c.union(wanted))
+}
+
+/// The type of `padding` when every alternative of the options supplies it.
+priv fn Checker.zip_required_padding(mut c: Checker, options: u64) -> Option<u64> {
+    let values: Vec<u64> = []
+    for part in c.parts(options) {
+        if !(c.ty[part].kind is .Object | .Reference) { return .None }
+        let field = c.prop(part, "padding")?
+        if has(field.fl, OPT) || field.index_key != 0 { return .None }
+        values.push(field.ty)
+    }
+    .Some(c.union(values))
+}
+
+/// The padding inferred through an optional property. Alternatives without
+/// one, such as the shortest mode, contribute no candidate.
+priv fn Checker.zip_optional_padding(mut c: Checker, options: u64) -> Option<u64> {
+    let values: Vec<u64> = []
+    for part in c.parts(options) {
+        if !(c.ty[part].kind is .Object | .Reference) { continue }
+        let .Some(field) = c.prop(part, "padding") else { continue }
+        let value = c.without(field.ty, [UNDEF])
+        if value != NEVER { values.push(value) }
+    }
+    if values.is_empty() { .None } else { .Some(c.union(values)) }
+}
+
+priv fn Checker.zip_sequence(c: Checker, t: u64) -> bool { t == ANY || c.parts(t).all({ part => c.ty[part].kind is .Array | .Tuple }) }
+
+priv fn Checker.zip_partial(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .Union) { return c.utility("Partial", [t]) }
+    let parts: Vec<u64> = []
+    for part in c.parts(t) { parts.push(c.utility("Partial", [part])) }
+    c.union(parts)
+}
+
+/// The padding of one input, for one alternative of the padding type. A
+/// numeric name addresses the same position as the number it spells.
+priv fn Checker.zip_padding_part(mut c: Checker, padding: u64, key: u64) -> ZipPadding {
+    if padding == ANY || c.deferred(padding) { return ZipPadding { value: ANY, required: true } }
+    if padding == UNKNOWN || padding == OBJECT || c.primitive_operand(padding) { return ZipPadding { value: NEVER, required: false } }
+    let kind = c.ty[key].kind
+    let sequence = c.ty[padding].kind is .Array | .Tuple
+    if kind is .StringLiteral | .NumberLiteral | .UniqueSymbol {
+        let name = if kind == .UniqueSymbol { c.symbol_property(key) } else { c.ty[key].name.clone() }
+        if sequence && kind != .UniqueSymbol && tsbl.numeric.numeric_name(name) {
+            if c.is_k(padding, .Array) { return ZipPadding { value: c.array_item(padding), required: false } }
+            let shape = c.t(padding)
+            let i = std.num.parse_u64(name) ?? std.u64.MAX
+            if c.spread_at(padding, i, false) is .Some(item) { return ZipPadding { value: item, required: false } }
+            if i < shape.xs.len() { return ZipPadding { value: c.tuple_item(padding, i), required: i < shape.xs.len() - shape.tuple_optional } }
+            if one_of(name, "NaN Infinity -Infinity") { return ZipPadding { value: c.element_type(padding) ?? NEVER, required: false } }
+            return ZipPadding { value: if shape.tuple_rest == 0 { NEVER } else { shape.tuple_rest }, required: false }
+        }
+        let .Some(field) = c.index_member(padding, name) else { return ZipPadding { value: NEVER, required: false } }
+        if has(field.fl, PRIV | PROT) { return ZipPadding { value: NEVER, required: false } }
+        if field.name == "?" { return ZipPadding { value: ANY, required: true } }
+        let optional = has(field.fl, OPT)
+        return ZipPadding { value: if optional { c.union([field.ty, UNDEF]) } else { field.ty }, required: !optional && field.index_key == 0 }
+    }
+    if key == NUM && sequence { return ZipPadding { value: c.element_type(padding) ?? NEVER, required: false } }
+    // An index signature reads each property that its keys cover.
+    let values: Vec<u64> = []
+    if !sequence {
+        for field in c.members_of(padding) {
+            if has(field.fl, PRIV | PROT) || one_of(field.name, "() new") { continue }
+            if field.name == "?" { return ZipPadding { value: ANY, required: false } }
+            let own = c.member_key_type(field)
+            let numeric = key == NUM && c.is_k(own, .StringLiteral) && tsbl.numeric.numeric_name(field.name)
+            if !numeric && !c.ok(own, key) && !c.ok(key, own) && !(key == NUM && own == STR) { continue }
+            values.push(if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty })
+        }
+    }
+    ZipPadding { value: c.union(values), required: false }
+}
+
+/// The value at one position: what the input yields, its padding, and `extra`
+/// where the padding might be absent.
+priv fn Checker.zip_value(mut c: Checker, input: u64, key: u64, extra: u64, padding: u64) -> u64 {
+    let values: Vec<u64> = []
+    // An input that can be undefined yields nothing in that case.
+    for part in c.parts(input) { if c.zip_yield(part) is .Some(item) { values.push(item) } }
+    let required = true
+    for part in c.parts(padding) {
+        let found = c.zip_padding_part(part, key)
+        values.push(found.value)
+        required = required && found.required
+    }
+    if !required { values.push(extra) }
+    let value = c.union(values)
+    // `boolean` is a union too, so the alias names it like any other.
+    if value == BOOL { value = c.mk(Ty { kind: .Union, xs: [FALSE, TRUE] }) }
+    if c.is_k(value, .Union) { c.aliased(value, "IteratorZipValue", [input, key, extra, padding]) } else { value }
+}
+
+/// The tuples or arrays that `zip` yields for a sequence of inputs.
+priv fn Checker.zip_result(mut c: Checker, inputs: u64, extra: u64, padding: u64) -> u64 {
+    let args: Vec<u64> = [inputs, extra, padding]
+    if inputs == ANY {
+        let shape = c.t(c.arr(c.zip_value(ANY, NUM, extra, padding)))
+        shape.alias = c.mk(Ty { kind: .Tuple, name: "IteratorZipResult", xs: args })
+        return c.mk(move shape)
+    }
+    let results: Vec<u64> = []
+    for part in c.parts(inputs) {
+        if c.ty[part].xs.any({ x => c.ty[x].spread_element }) { return ANY }
+        let types = c.ty[part].xs.clone()
+        if c.ty[part].tuple_rest != 0 { types.push(c.ty[part].tuple_rest) }
+        let keys = c.sequence_keys(part)
+        let values: Vec<u64> = []
+        for i in 0..types.len() { values.push(c.zip_value(types[i], keys[i], extra, padding)) }
+        let shape = c.t(part)
+        shape.alias = 0
+        results.push(c.mapped_sequence(c.mk(move shape), 4, move values))
+    }
+    let result = c.union(results)
+    if c.is_k(result, .Union) { c.aliased(result, "IteratorZipResult", args) } else { result }
+}
+
+/// The default padding: each input can also supply its own values.
+priv fn Checker.zip_default_padding(mut c: Checker, inputs: u64) -> u64 {
+    if inputs == ANY { return ANY }
+    let results: Vec<u64> = []
+    for part in c.parts(inputs) {
+        if c.ty[part].kind is .Array | .Tuple {
+            let types = c.ty[part].xs.clone()
+            if c.ty[part].tuple_rest != 0 { types.push(c.ty[part].tuple_rest) }
+            let values: Vec<u64> = []
+            for item in types { values.push(c.union([c.zip_yield(c.without(item, [UNDEF])) ?? NEVER, UNDEF])) }
+            results.push(c.mapped_sequence(part, RO | OPT, move values))
+            continue
+        }
+        let fields: Vec<Prop> = []
+        for field in c.members_of(part) {
+            if has(field.fl, PRIV | PROT) || one_of(field.name, "() new") { continue }
+            let copy = field.clone()
+            copy.ty = c.union([c.zip_yield(c.without(field.ty, [UNDEF])) ?? NEVER, UNDEF])
+            copy.write_ty = 0
+            copy.fl = if copy.index_key == 0 { RO | OPT } else { RO }
+            fields.push(move copy)
+        }
+        results.push(c.aliased(c.mk(Ty { kind: .Object, ps: move fields }), "IteratorZipDefaultPadding", [part]))
+    }
+    c.union(results)
+}
+
+/// The public properties of a record of inputs. Arrays and library objects
+/// always have members that are no inputs.
+priv fn Checker.zip_fields(mut c: Checker, record: u64) -> Option<Vec<Prop>> {
+    if c.ty[record].kind is .Array | .Tuple | .Library | .Constructor | .EnumObject { return .None }
+    if record == OBJECT || !(c.ty[record].kind is .Object | .Reference) { return .Some([]) }
+    .Some(c.members_of(record).filter { field => !has(field.fl, PRIV | PROT) && !one_of(field.name, "() new") })
+}
+
+/// Whether every property is an iterator, an iterable or undefined.
+priv fn Checker.zip_record(mut c: Checker, record: u64) -> bool {
+    for part in c.parts(record) {
+        if part == ANY { continue }
+        if c.deferred(part) {
+            let bound = if c.is_k(part, .TypeParameter) { c.base_constraint(part) } else { c.apparent(part) }
+            if bound != 0 && bound != part && c.zip_record(bound) { continue }
+            return false
+        }
+        let .Some(fields) = c.zip_fields(part) else { return false }
+        for field in fields {
+            if field.name == "?" || field.ty == UNDEF { continue }
+            if c.zip_yield(c.without(field.ty, [UNDEF])) is .None { return false }
+        }
+    }
+    true
+}
+
+priv fn Checker.zip_object_type(mut c: Checker, t: u64) -> bool {
+    c.parts(t).all({ part =>
+        if c.is_k(part, .TypeParameter) {
+            let bound = c.base_constraint(part)
+            bound != 0 && c.zip_object_type(bound)
+        } else { part != UNKNOWN && !c.primitive_operand(part) }
+    })
+}
+
+/// The result of an object whose properties are not known to be inputs.
+priv fn Checker.zip_unknown_record(mut c: Checker) -> u64 {
+    let keys = c.aliased(c.union([STR, NUM, SYMB]), "PropertyKey", [])
+    c.utility("Record", [keys, UNKNOWN])
+}
+
+/// The objects that `zipKeyed` yields. Inputs that can be undefined become
+/// optional properties, and those that are always undefined disappear.
+priv fn Checker.zip_keyed_result(mut c: Checker, record: u64, extra: u64, padding: u64) -> u64 {
+    let results: Vec<u64> = []
+    for part in c.parts(record) {
+        if c.deferred(part) { return ANY }
+        let present: Vec<Prop> = []
+        let optional: Vec<Prop> = []
+        if part == ANY {
+            let index = Prop { name: "[]", ty: c.zip_value(ANY, STR, extra, padding), index_key: STR, index_name: "x" }
+            results.push(c.zip_intersection([], [index]))
+            continue
+        }
+        let fields = c.zip_fields(part) ?? []
+        if fields.any({ field => field.name == "?" }) { return ANY }
+        if fields.all({ field => field.ty == ANY || field.ty == UNDEF || field.ty == NEVER }) {
+            if fields.is_empty() { results.push(c.zip_unknown_record()) }
+            continue
+        }
+        for field in fields {
+            let input = if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty }
+            if input == UNDEF { continue }
+            // Without strict null checks undefined fits every input type.
+            let absent = !c.options.strict_nulls || input == ANY || c.parts(input).contains(UNDEF)
+            let value = c.zip_value(input, c.member_key_type(field), extra, padding)
+            if absent && !(c.options.exact_optional && field.index_key == 0) && c.options.strict_nulls { value = c.zip_optional_value(value) }
+            let copy = Prop {
+                name: field.name.clone(), ty: value, literal_key: field.literal_key, index_key: field.index_key,
+                index_name: if field.index_key == 0 { "" } else { "x" }, fl: if absent && field.index_key == 0 { OPT } else { 0 }
+            }
+            if absent { optional.push(move copy) } else { present.push(move copy) }
+        }
+        results.push(c.zip_intersection(present, optional))
+    }
+    c.union(results)
+}
+
+/// Adds undefined to the value of an optional property. The alias of a value
+/// that is either boolean stays visible, as with any other union.
+priv fn Checker.zip_optional_value(mut c: Checker, value: u64) -> u64 {
+    if !c.is_k(value, .Union) || c.ty[value].xs != [FALSE, TRUE].to_vec() { return c.union([value, UNDEF]) }
+    let origin = c.mk(Ty { kind: .Union, xs: [UNDEF, value], origin: true })
+    c.mk(Ty { kind: .Union, xs: [UNDEF, BOOL], alias: origin })
+}
+
+/// The library builds the two halves as separate mapped types. Neither is
+/// dropped when it is empty.
+priv fn Checker.zip_intersection(mut c: Checker, present: Vec<Prop>, optional: Vec<Prop>) -> u64 {
+    let first = c.mk(Ty { kind: .Object, ps: present.clone() })
+    let second = c.mk(Ty { kind: .Object, ps: optional.clone() })
+    c.mk(Ty { kind: .Object, xs: [first, second] })
+}
+
+/// Calls whose argument lists fit no overload at all. Every argument is
+/// still checked for its own errors.
+priv fn Checker.zip_unfit(mut c: Checker, call: Node) -> bool {
+    let first = Prop { name: "iterables", ty: ANY }
+    let signature = c.mk(Ty { kind: .Function, ps: [first, Prop { name: "options", ty: ANY, fl: OPT }], ret: ANY })
+    let untyped = call
+    untyped.ys = []
+    let failed = c.overload_arity(untyped, [signature])
+    if !failed && call.ys.len() > 2 {
+        c.err(c.n[call.ys[0]].t, 2558, "Expected 2 type arguments, but got ${call.ys.len()}.")
+        failed = true
+    }
+    if !failed && !call.xs.is_empty() && !call.xs.any({ x => c.n[x].kind == .Spread }) { return false }
+    for arg in call.xs { c.ex(arg, ANY) }
+    true
+}
+
+/// Report the options against the last overload that takes this many
+/// arguments.
+priv fn Checker.zip_options_error(mut c: Checker, call: Node, options: u64, padding: u64) {
+    if call.xs.len() < 2 { return }
+    let before = c.out.len()
+    c.assignable(call.xs[1], options, c.union([c.zip_options(padding), UNDEF]), c.n[call.xs[1]].t, true)
+    c.overload_diagnostics(before)
+}
+
+/// Explain an argument that is not an iterable of iterators or iterables.
+priv fn Checker.zip_inputs_error(mut c: Checker, x: u64, source: u64) {
+    let wanted = c.zip_iterable(c.zip_input())
+    let target = c.mk(Ty { kind: .Object, xs: [wanted, OBJECT] })
+    let before = c.out.len()
+    let literal = c.node(c.unparenthesized(x))
+    if literal.kind == .ObjectLiteral {
+        for id in literal.xs {
+            let item = c.node(id)
+            if item.kind != .PropertyAssignment || item.s == "[]" || item.s == "[Symbol.iterator]" { continue }
+            c.excess_property(item, target)
+            c.overload_diagnostics(before)
+            return
+        }
+    }
+    let shown = c.widen(if literal.kind == .ArrayLiteral { c.peek(x, 0) } else { source })
+    let detail = ""
+    if c.is_k(shown, .Union) {
+        let parts = c.parts(shown)
+        c.order_union(mut parts, true)
+        for part in parts {
+            if !c.primitive_operand(part) && c.element_type(part) is .Some(item) && c.zip_yield(item).is_some() { continue }
+            detail = "\n  Type '${c.show(part)}' is not assignable to type '${c.show(target)}'.${c.zip_iterable_detail(part, wanted, "    ")}"
+            break
+        }
+    } else if c.is_k(shown, .TypeParameter) {
+        let bound = c.base_constraint(shown)
+        if bound != 0 { detail = "\n  Type '${c.show(bound)}' is not assignable to type '${c.show(target)}'.${c.zip_iterable_detail(bound, wanted, "    ")}" }
+    } else { detail = c.zip_iterable_detail(shown, wanted, "  ") }
+    c.err(c.n[x].t, 2345, "Argument of type '${c.show(shown)}' is not assignable to parameter of type '${c.show(target)}'.$detail")
+    c.overload_diagnostics(before)
+}
+
+priv fn Checker.zip_iterable_detail(mut c: Checker, source: u64, target: u64, pad: str) -> str {
+    let from = c.show(source)
+    let reason = "\n${pad}Type '$from' is not assignable to type '${c.show(target)}'."
+    if c.primitive_operand(source) || source == UNKNOWN { return reason }
+    let .Some(item) = c.element_type(source) else {
+        if source == OBJECT || c.index_member(source, "[Symbol.iterator]").is_some() { return reason }
+        return "\n${pad}Property '[Symbol.iterator]' is missing in type '$from' but required in type '${c.show(target)}'."
+    }
+    // Compare the yield branch of the iterator results, as the completed
+    // values of the target are unconstrained.
+    let shape = c.ty[source]
+    let done = if shape.kind == .Library && one_of(shape.name, "Generator IterableIterator IteratorObject") && shape.xs.len() > 1 { shape.xs[1] }
+        else if shape.kind == .Library && shape.name == "Iterable" || !c.options.strict_iterator_return { ANY } else { UNDEF }
+    let input = c.ty[target].xs[0]
+    let yields = c.show(item)
+    let wanted = c.show(input)
+    let end = if c.options.exact_optional { " with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties." } else { "." }
+    let text = "$reason\n$pad  The types returned by '[Symbol.iterator]().next(...)' are incompatible between these types."
+    text.push("\n$pad    Type 'IteratorResult<$yields, ${c.show(done)}>' is not assignable to type 'IteratorResult<$wanted, any>'$end")
+    text.push("\n$pad      Type 'IteratorYieldResult<$yields>' is not assignable to type 'IteratorResult<$wanted, any>'$end")
+    text.push("\n$pad        Type 'IteratorYieldResult<$yields>' is not assignable to type 'IteratorYieldResult<$wanted>'$end")
+    text.push("\n$pad          Type '$yields' is not assignable to type '$wanted'.")
+    if c.is_k(item, .Union) {
+        let parts = c.parts(item)
+        c.order_union(mut parts, true)
+        for part in parts {
+            if c.zip_yield(part).is_some() { continue }
+            text.push("\n$pad            Type '${c.show(part)}' is not assignable to type '$wanted'.")
+            break
+        }
+    }
+    text
+}
+
+/// Iterator.zip(iterables, options). A tuple or array of inputs keeps its
+/// positions, while any other iterable yields arrays of one element type.
+pub fn Checker.iterator_zip(mut c: Checker, call: Node) -> u64 {
+    if c.zip_unfit(call) { return c.iterator_object(if call.xs.any({ x => c.n[x].kind == .Spread }) { ANY } else { NEVER }) }
+    let explicit: Vec<u64> = []
+    for arg in call.ys { explicit.push(c.resolve(arg)) }
+    let count = explicit.len()
+    let list = c.mk(Ty { kind: .Array, xs: [UNKNOWN], readonly: true })
+    let positions = c.union([list, c.mk(Ty { kind: .Tuple })])
+    let hint = if count == 0 { positions } else if c.zip_sequence(explicit[0]) { explicit[0] } else { c.arr(explicit[0]) }
+    let padding_hint = if count < 2 { positions } else if c.zip_sequence(explicit[1]) { explicit[1] } else { c.arr(explicit[1]) }
+    let x = call.xs[0]
+    let source = c.zip_argument(x, hint)
+    let options = if call.xs.len() < 2 { UNDEF } else { c.ex(call.xs[1], c.zip_options(padding_hint)) }
+    let empty = c.mk(Ty { kind: .Object })
+    let plain = c.zip_plain_options()
+    if count == 0 && c.is_k(source, .Tuple) && c.ty[source].xs.is_empty() && c.ty[source].tuple_rest == 0 {
+        let any_padding = c.mk(Ty { kind: .Object, xs: [c.zip_iterable(UNKNOWN), OBJECT] })
+        if c.zip_takes(call, options, [c.zip_options(any_padding)]) { return c.iterator_object(NEVER) }
+    }
+    let bound = if count == 0 && c.is_k(source, .TypeParameter) { c.base_constraint(source) } else { source }
+    let inputs = if count == 0 { bound } else { explicit[0] }
+    let sequence = inputs != 0 && c.zip_sequence(inputs) && (inputs == ANY || c.parts(inputs).all({ part =>
+        // An optional position can be undefined, which is no input.
+        c.zip_yield(c.element_type(part) ?? UNKNOWN).is_some()
+    }))
+    if sequence && (count == 0 || c.zip_accepts(x, source, inputs)) {
+        let generic = bound != source
+        if count < 2 && c.zip_takes(call, options, plain) {
+            return c.iterator_object(if generic { ANY } else { c.zip_result(inputs, NEVER, empty) })
+        }
+        if count != 1 && c.zip_required_padding(options) is .Some(given) {
+            let padding = if count == 2 { explicit[1] } else { given }
+            if padding != UNDEF && c.zip_sequence(padding) && c.zip_accepts(call.xs[1], options, c.zip_padded_options(padding)) {
+                return c.iterator_object(if generic { ANY } else { c.zip_result(inputs, UNDEF, padding) })
+            }
+        }
+        let padding = if count == 2 { explicit[1] } else { c.zip_optional_padding(options) ?? c.zip_default_padding(inputs) }
+        if c.zip_sequence(padding) && c.zip_takes(call, options, [c.zip_options(padding)]) {
+            return c.iterator_object(if generic { ANY } else { c.zip_result(inputs, UNDEF, c.zip_partial(padding)) })
+        }
+    }
+    // The remaining overloads only know the common type of the inputs.
+    let item = if count != 0 { explicit[0] } else if source == ANY { ANY } else if bound == 0 || !c.zip_object_type(bound) { UNKNOWN } else { c.element_type(bound) ?? UNKNOWN }
+    let yielded = c.zip_yield(item)
+    if bound != source && yielded is .Some(value) && value != UNKNOWN { yielded = .Some(ANY) }
+    if yielded is .None && count != 0 {
+        if !c.zip_sequence(item) || c.parts(item).any({ part => c.zip_yield(c.element_type(part) ?? UNKNOWN) is .None }) {
+            c.err(c.n[call.ys[0]].t, 2344, "Type '${c.show(item)}' does not satisfy the constraint 'IteratorInput<unknown>'.")
+        }
+        return c.iterator_object(NEVER)
+    }
+    if yielded is .Some(value) && (count == 0 || c.zip_accepts(x, source, c.zip_iterable(item))) {
+        if count < 2 && c.zip_takes(call, options, plain) { return c.iterator_object(c.arr(value)) }
+        let given = c.zip_optional_padding(options)
+        let padding = if count == 2 { explicit[1] } else if given is .Some(iterable) { c.element_type(iterable) ?? value } else { value }
+        let accepted = c.mk(Ty { kind: .Object, xs: [c.zip_iterable(padding), OBJECT] })
+        if c.zip_takes(call, options, [c.zip_options(accepted)]) { return c.iterator_object(c.arr(c.union([value, padding, UNDEF]))) }
+        c.zip_options_error(call, options, accepted)
+    } else if yielded is .Some(_) {
+        let before = c.out.len()
+        c.assignable(x, source, c.mk(Ty { kind: .Object, xs: [c.zip_iterable(item), OBJECT] }), c.n[x].t, true)
+        c.overload_diagnostics(before)
+    } else { c.zip_inputs_error(x, source) }
+    c.iterator_object(NEVER)
+}
+
+/// Iterator.zipKeyed(iterables, options). Its last overload accepts objects
+/// with inherited or non-enumerable members, whose values stay unknown.
+pub fn Checker.iterator_zip_keyed(mut c: Checker, call: Node) -> u64 {
+    if c.zip_unfit(call) { return c.iterator_object(ANY) }
+    let explicit: Vec<u64> = []
+    for arg in call.ys { explicit.push(c.resolve(arg)) }
+    let count = explicit.len()
+    let x = call.xs[0]
+    let source = c.zip_argument(x, if count == 0 { 0 } else { explicit[0] })
+    let options = if call.xs.len() < 2 { UNDEF } else { c.ex(call.xs[1], c.zip_options(if count < 2 { UNKNOWN } else { explicit[1] })) }
+    let record = if count == 0 { source } else { explicit[0] }
+    let empty = c.mk(Ty { kind: .Object })
+    let object = c.zip_object_type(record)
+    if count != 0 && !object {
+        c.err(c.n[call.ys[0]].t, 2344, "Type '${c.show(record)}' does not satisfy the constraint 'object'.")
+        return c.iterator_object(ANY)
+    }
+    let inputs = object && c.zip_record(record)
+    let fits = count == 0 || c.zip_accepts(x, source, record)
+    if inputs && fits {
+        if count < 2 && c.zip_takes(call, options, c.zip_plain_options()) { return c.iterator_object(c.zip_keyed_result(record, NEVER, empty)) }
+        if count != 1 && c.zip_required_padding(options) is .Some(given) {
+            let padding = if count == 2 { explicit[1] } else { given }
+            if c.zip_accepts(call.xs[1], options, c.zip_padded_options(padding)) {
+                return c.iterator_object(c.zip_keyed_result(record, UNDEF, padding))
+            }
+        }
+        let padding = if count == 2 { explicit[1] } else { c.zip_optional_padding(options) ?? c.zip_default_padding(record) }
+        if c.zip_takes(call, options, [c.zip_options(padding)]) { return c.iterator_object(c.zip_keyed_result(record, UNDEF, c.zip_partial(padding))) }
+    }
+    let before = c.out.len()
+    if count == 2 {
+        // Only the overloads with a padding parameter take two arguments.
+        if inputs && fits { c.zip_options_error(call, options, explicit[1]) }
+        else {
+            c.assignable(x, source, record, c.n[x].t, true)
+            c.overload_diagnostics(before)
+        }
+    } else if !object || inputs {
+        c.err(c.n[x].t, 2345, "Argument of type '${c.show(source)}' is not assignable to parameter of type 'never'.")
+        c.overload_diagnostics(before)
+    } else if !fits {
+        c.assignable(x, source, record, c.n[x].t, true)
+        c.overload_diagnostics(before)
+    } else {
+        if c.zip_takes(call, options, [c.zip_options(OBJECT)]) { return c.iterator_object(c.zip_unknown_record()) }
+        c.zip_options_error(call, options, OBJECT)
+    }
+    c.iterator_object(if object { c.zip_keyed_result(record, NEVER, empty) } else { ANY })
+}
