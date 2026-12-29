@@ -32,6 +32,18 @@ with tempfile.TemporaryDirectory() as work:
     src.write_text('declare let a:{b?:{c:string}}|undefined; type C=typeof a.b.c;')
     ordered=run('--noEmit','main.ts',expected=2).stderr
     assert re.findall(r'error TS(\d+):',ordered)==['18048','2532'], ordered
+    # Grammar errors on jumps are suppressed by syntax diagnostics and
+    # by the enclosing ambient statement list.
+    for name, source, codes in [
+        ('main.ts', 'public break;', ['1128']),
+        ('main.ts', 'declare namespace A {break; continue;}', ['1036']),
+        ('jumps.d.ts', 'break; continue;', ['1036']),
+        ('main.ts', 'break; continue;', ['1105', '1104']),
+    ]:
+        Path(work, name).write_text(source)
+        jumps = run('--noEmit', name, expected=2).stderr
+        assert re.findall(r'error TS(\d+):', jumps) == codes, jumps
+    Path(work, 'jumps.d.ts').unlink()
     src.write_text('/*😀*/ let x = ;')
     failure=run('--noEmit','main.ts',expected=2)
     assert 'main.ts(1,16): error TS1109:' in failure.stderr, failure.stderr
