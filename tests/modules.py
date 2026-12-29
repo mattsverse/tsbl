@@ -58,6 +58,12 @@ case('preserve checks file extensions and distinguishes requires from ES imports
     roots=('esm.cjs', 'cjs.cjs', 'f.cts', 'use.ts'))
 
 
+case('resolved declaration packages must be imported by their runtime name', {
+    'node_modules/@types/foo-bar/index.d.ts': 'export interface Foo { bar: string }',
+    'main.ts': 'import { Foo } from "@types/foo-bar";',
+}, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(1,21): TS6137'])
+
+
 case('DOM dataset properties and generic CSS keys', {
     'main.ts': 'declare let e:HTMLElement;\nconst x:string=e.dataset.title;\ne.dataset.name=42;\n'
                'function read<K extends keyof CSSStyleDeclaration>(k:K){return e.dataset[k]}',
