@@ -320,6 +320,21 @@ case('isolated class fields require a literal key or global Symbol property', {
     'main.ts': 'const names = { x: "a" } as const;\nexport class C { [names.x] = 1; [Symbol.iterator]():void {} }',
 }, ['--target', 'esnext', '--declaration', '--isolatedDeclarations', '--noWrite'], ['main.ts(2,18): TS9038'], status=1)
 
+case('a matching named export suggests a replacement for a missing default', {
+    'mod.ts': 'export interface A {}',
+    'main.ts': 'import A from "./mod";',
+}, ['--target', 'esnext', '--module', 'commonjs'], ['main.ts(1,8): TS2613'], prints=['import { A } from'])
+
+case('JavaScript imports of ambient interfaces point at the exported name', {
+    'dep.d.ts': 'declare module "dep" { export interface Item {} }',
+    'main.js': 'import { Item as Other } from "dep";',
+}, [*BUNDLER, '--allowJs', '--checkJs'], ['main.js(1,10): TS18042'],
+    roots=('dep.d.ts', 'main.js'), prints=['import("dep").Item'])
+
+case('an empty export name retains its literal type through a self import', {
+    'main.ts': 'const empty = "empty"; export {empty as ""};\nimport {"" as value} from "./main";\nconst x: "other" = value;',
+}, BUNDLER, ['main.ts(3,7): TS2322'], prints=['"empty"'])
+
 case('namespace aliases distinguish explicit type exports from interfaces', {
     'a.ts': 'type Foo = {x:number}; class A {}; export type {Foo, A}; export interface I{}',
     'main.ts': 'import a = require("./a");\nimport foo = a.Foo;\nimport cls = a.A;\nimport iface = a.I;',
