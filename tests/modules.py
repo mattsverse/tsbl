@@ -78,6 +78,19 @@ case('resolved declaration packages must be imported by their runtime name', {
 }, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(1,21): TS6137'])
 
 
+case('an unbraced JSON object preserves its recovered keys for importers', {
+    'main.ts': 'import a = require("./bad.json"); a.missing;',
+    'bad.json': 'bad data',
+}, ['--noWrite', '--target', 'es2015', '--module', 'commonjs', '--resolveJsonModule'],
+    ['bad.json(1,1): TS1005', 'bad.json(1,1): TS1136', 'bad.json(1,5): TS1005',
+     'bad.json(1,5): TS1136', 'bad.json(1,9): TS1005', 'main.ts(1,37): TS2339'],
+    prints=['{ bad: any; data: any; }'], status=1)
+
+case('a TypeScript-only JavaScript diagnostic leaves module grammar checks enabled', {
+    'main.js': 'const a = {}; export = a;',
+}, ['--noWrite', '--noEmit', '--allowJs', '--checkJs', '--target', 'es2015', '--module', 'esnext'],
+    ['main.js(1,15): TS8003', 'main.js(1,15): TS1203'], roots=('main.js',), status=1)
+
 case('JSON keys and values are validated without evaluating computed names', {
     'main.ts': 'import data = require("./bad.json");',
     'bad.json': """{"ok": [{foo:1}, {"x": bad}], [computed]: 1, "y": 'hello', 12: 4}""",
@@ -331,6 +344,19 @@ case('unparenthesized signatures do not leak expressions into the next statement
 case('an instance property type cannot see a constructor parameter', {
     'main.ts': 'class C { field:typeof value; constructor(value:number) {} }',
 }, ['--target', 'es2015', '--strict', 'false'], ['main.ts(1,24): TS2844'])
+
+case('an incomplete decorator retains type and expression errors', {
+    'main.ts': '@<[[import(argument,\n',
+}, ['--noWrite', '--target', 'es2015'],
+     ['main.ts(1,2): TS1109', 'main.ts(1,12): TS1141', 'main.ts(1,12): TS2304',
+      'main.ts(1,21): TS1109', 'main.ts(2,1): TS1005'], status=1)
+
+case('a missing comparison operand leaves the assignment for the enclosing expression', {
+    'main.ts': "export = } x = ( y = z ==== 'function') {\n",
+}, ['--noWrite', '--target', 'es2015'],
+     ['main.ts(1,10): TS1109', 'main.ts(1,12): TS2304', 'main.ts(1,16): TS2364',
+      'main.ts(1,18): TS2304', 'main.ts(1,22): TS2304', 'main.ts(1,27): TS1109',
+      'main.ts(1,39): TS1005', 'main.ts(2,1): TS1005'], status=1)
 
 case('a misplaced hashbang leaves the following regex intact', {
     'main.ts': 'const a=1;\n#!/usr/bin/env node',
