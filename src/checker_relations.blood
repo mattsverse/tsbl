@@ -365,7 +365,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
             // object, keeping the declaration owners of private fields.
             return c.each_variant_fits(Ty { kind: .Object, ps: c.members_of(s) }, t)
         }
-        return a.kind == .Object && c.each_variant_fits(a, t)
+        return (a.kind is .Object | .Tuple) && c.each_variant_fits(a, t)
     }
     if (a.kind is .Function | .Overloads) && b.kind == .Overloads || a.kind == .Overloads && b.kind == .Function {
         // Each target signature needs one that fits, whatever their type parameters.
@@ -589,36 +589,49 @@ pub fn Checker.units(mut c: Checker, t: u64) -> Vec<u64> {
 /// Whether an object whose discriminant takes several values fits a union of
 /// objects, because it fits one of them for each value.
 priv fn Checker.each_variant_fits(mut c: Checker, source: Ty, t: u64) -> bool {
-    let shapes = c.parts(t).filter { part => c.ty[part].kind is .Object | .Reference }
-    if shapes.len() < 2 || !source.xs.is_empty() { return false }
-    for i in 0..source.ps.len() {
-        let field = source.ps[i]
+    let tuple = source.kind == .Tuple
+    let shapes = c.parts(t).filter { part => if tuple { c.is_k(part, .Tuple) } else { c.ty[part].kind is .Object | .Reference } }
+    if shapes.len() < 2 || !tuple && !source.xs.is_empty() { return false }
+    let slots: Vec<(u64, Vec<u64>)> = []
+    let combinations: u64 = 1
+    let count = if tuple { source.xs.len() } else { source.ps.len() }
+    for i in 0..count {
+        let field = if tuple { Prop { name: "$i", ty: source.xs[i] } } else { source.ps[i].clone() }
         let optional = has(field.fl, OPT) && c.options.strict_nulls
         let read = if optional { c.union([field.ty, UNDEF]) } else { field.ty }
         let values = c.units(read)
-        // A unit in a target (such as undefined) can distinguish a
-        // nonliteral alternative in the source, e.g. number | undefined.
         let mixed = values.len() == 1 && c.is_k(read, .Union)
         if mixed { values = c.parts(read) }
-        if values.len() < 2 || values.len() > 25 { continue }
-        let name = source.ps[i].name.clone()
+        if values.len() < 2 { continue }
         let tells = shapes.any({ shape =>
-            match c.prop(shape, name) {
-                .Some(field) => c.units(field.ty).all({ unit => values.contains(unit) && (!mixed ||
+            match c.prop(shape, field.name) {
+                .Some(other) => other.ty != read && c.units(other.ty).all({ unit => values.contains(unit) && (!mixed ||
                     unit == TRUE || unit == FALSE || unit == NULL || unit == UNDEF || (c.ty[unit].kind is .StringLiteral | .NumberLiteral | .EnumLiteral)) }),
                 .None => false,
             }
         })
         if !tells { continue }
-        return values.all({ value =>
-            let variant = source.clone()
-            variant.ps[i].ty = value
-            if optional { variant.ps[i].fl -= OPT }
-            let id = c.mk(move variant)
-            c.ok(id, t)
-        })
+        combinations *= values.len()
+        if combinations > 25 { return false }
+        slots.push((i, values))
     }
-    false
+    if slots.is_empty() { return false }
+    for k in 0..combinations {
+        let cursor = k
+        let variant = source.clone()
+        for (index, choices) in slots {
+            let item = choices[cursor % choices.len()]
+            cursor /= choices.len()
+            if tuple { variant.xs[index] = item }
+            else {
+                variant.ps[index].ty = item
+                if has(variant.ps[index].fl, OPT) && c.options.strict_nulls { variant.ps[index].fl -= OPT }
+            }
+        }
+        let id = c.mk(move variant)
+        if !shapes.any({ shape => c.ok(id, shape) }) { return false }
+    }
+    true
 }
 /// Whether a part of an intersection is generic, so that its members say
 /// nothing about what it accepts. A `mixed` source can come from a signature
@@ -1528,15 +1541,25 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
             if c.is_k(part, .TypeParameter) && c.ty[part].name == "this" && c.constraint_of(part) == s { same = true }
             if !same && c.is_k(s, .Object) && (c.is_k(part, .Reference) || c.is_k(part, .Object) && c.ty[part].xs.is_empty()) {
                 for field in c.ty[s].ps.clone() {
-                    if !c.case_literal(field.ty) || has(field.fl, OPT) { continue }
+                    if has(field.fl, OPT) { continue }
                     let .Some(other) = c.prop(part, field.name) else { continue }
-                    if !c.case_literal(other.ty) { continue }
-                    if field.ty != other.ty { same = false; break }
-                    same = true
+                    if c.case_literal(field.ty) && c.case_literal(other.ty) {
+                        if field.ty != other.ty { same = false; break }
+                        same = true
+                    } else if c.is_k(field.ty, .Union) || c.is_k(other.ty, .Union) {
+                        let left = c.units(field.ty)
+                        let right = c.units(other.ty)
+                        if !left.all({ unit => c.case_literal(unit) }) || !right.all({ unit => c.case_literal(unit) }) { continue }
+                        if !left.any({ unit => right.contains(unit) }) { same = false; break }
+                        same = true
+                    }
                 }
             }
             if same { matching.push(part) }
         }
+        // An overlapping key that keeps every constituent cannot
+        // distinguish a branch. Fall back to the shared-key comparison.
+        if matching.len() == c.ty[t].xs.len() && matching.len() > 1 { matching.clear() }
         if matching.len() == 1 && c.is_k(s, .Object) && c.ty[s].alias == 0 &&
             c.missing_fields(s, matching[0]).is_empty() && !c.ok(s, matching[0]) {
             return c.relation_detail(s, matching[0], pad)
@@ -3565,4 +3588,18 @@ pub fn Checker.unresolved_constraint(mut c: Checker, t: u64) -> Option<str> {
     let name = annotation.s.clone()
     if c.find_type(name) != 0 || c.global_type(name) || c.constraint_of(t) != ANY { return .None }
     .Some(name)
+}
+
+test "tuple discriminants must cover each possible combination" {
+    let source = "declare const pair:['a'|'b',number];"
+    assert codes("$source const good:['a',number]|['b',number]=pair;") == ""
+    assert codes("$source const bad:['a',number]|['b',string]=pair;") == "2322"
+    assert codes("declare const s:{a:0|1,b:0|1}; const t:{a:0,b:0}|{a:0,b:1}|{a:1,b:0}=s;") == "2322"
+}
+
+test "the discriminant product limit counts only fields that distinguish alternatives" {
+    let source = "type N=0|1|2; declare const s:{a:N,b:N,c:N}; type T={a:0,b:N,c:N}|{a:1,b:N,c:N}|{a:2,b:N,c:N};"
+    assert codes("$source const x:T=s;") == ""
+    assert codes("$source const x:T|{a:N,b:1,c:1}=s;") == "2322"
+    assert codes("type N=0|1|2; declare const s:[N,N,N]; const x:[0,N,N]|[1,N,N]|[2,N,N]=s;") == ""
 }
