@@ -10,6 +10,14 @@ with tempfile.TemporaryDirectory() as work:
         return proc
     src=Path(work,'main.ts')
     out=src.with_suffix('.js')
+    # A misplaced declaration ends the class or argument list. Checking
+    # the recovered statements must not invent duplicate class members.
+    src.write_text('class C { public const var export x=1; var constructor(){} }\n'
+                   'function f() {} f(var(unknownValue));\n')
+    recovered = run('--target', 'esnext', '--noEmit', 'main.ts', expected=2)
+    assert re.findall(r'TS(\d+):', recovered.stderr) == [
+        '1440', '1068', '1005', '1005', '1128', '1135', '1134', '1005',
+    ], recovered.stderr
     src.write_text('interface Config { value: number }\n'
                    'function twice(n: number): number { return n * 2; }\n'
                    'const x: number = twice(21);\nconsole.log(x);\n')
