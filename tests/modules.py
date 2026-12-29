@@ -385,6 +385,13 @@ case('UMD namespace and module augmentations share typed exports', {
 }, ['--target', 'es2015', '--module', 'commonjs'],
    ['main.ts(4,7): TS2322', 'main.ts(5,7): TS2322', 'main.ts(6,7): TS2322'])
 
+case('global variable annotations check cycles and resolve module locals', {
+    'main.ts': 'export {}; interface Local {} const selfRef=1;\ndeclare global {\n'
+               'const a: typeof b;\nconst b: typeof a;\nconst selfRef: typeof selfRef;\n'
+               'const local: Local;\nconst z: Missing;\n}',
+}, ['--target', 'esnext'], ['main.ts(3,7): TS2502', 'main.ts(4,7): TS2502',
+                            'main.ts(5,7): TS2502', 'main.ts(7,10): TS2304'])
+
 case('a reopened global namespace sees both earlier exports and local aliases', {
     'base.d.ts': 'declare namespace Shared { interface Base { x: string } }',
     'main.ts': '/// <reference path="./base.d.ts" />\nexport {};\ntype Local = number;\n'
