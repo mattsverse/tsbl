@@ -328,6 +328,16 @@ case('unparenthesized signatures do not leak expressions into the next statement
     'main.ts': 'type U=string | (x:number,y:number) => void; type I=number & new () => boolean & null;',
 }, [*BUNDLER, '--noWrite'], ['main.ts(1,16): TS1385', 'main.ts(1,61): TS1388'], status=1)
 
+case('an instance property type cannot see a constructor parameter', {
+    'main.ts': 'class C { field:typeof value; constructor(value:number) {} }',
+}, ['--target', 'es2015', '--strict', 'false'], ['main.ts(1,24): TS2844'])
+
+case('a misplaced hashbang leaves the following regex intact', {
+    'main.ts': 'const a=1;\n#!/usr/bin/env node',
+}, ['--noWrite', '--target', 'es2015', '--lib', 'es5'],
+     ['main.ts(2,1): TS18026', 'main.ts(2,3): TS2362', 'main.ts(2,12): TS2304',
+      'main.ts(2,16): TS1005', 'main.ts(2,16): TS2304'], status=1)
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
