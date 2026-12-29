@@ -319,6 +319,16 @@ case('a named import combines an ambient namespace type with the exported value 
 }, ['--module', 'commonjs', '--target', 'es2015'], ['main.ts(4,7): TS2322', 'main.ts(5,7): TS2322'],
      roots=('api.d.ts', 'main.ts'), prints=['import("api").Client.Item', "'Client' is assignable to the constraint of type 'this'"])
 
+case('exported namespace imports keep their public name through ambient star exports', {
+    'lib.d.ts': 'declare module "base" { export function load(s:string):Promise<number[]>; }\n'
+                'declare module "lib" { import * as impl from "base"; export {impl as promises}; }\n'
+                'declare module "node:lib" { export * from "lib"; }',
+    'main.ts': 'import * as l from "node:lib";\nimport { promises } from "lib";\n'
+               'const a:string=l.promises.load("x");\nconst b:string=promises.load("x");\nconst c=l.impl;\nimport {impl} from "lib";\ndeclare let lib:typeof import("node:lib");\nconst d:string=lib.promises.load("x");',
+}, BUNDLER, ['main.ts(3,7): TS2322', 'main.ts(4,7): TS2322', 'main.ts(5,11): TS2339',
+             'main.ts(6,9): TS2460', 'main.ts(8,7): TS2322'],
+     roots=('lib.d.ts', 'main.ts'), prints=["Type 'Promise<number[]>'", "Property 'impl' does not exist"])
+
 case('import types distinguish namespaces from nested types and values', {
     'a.ts': 'export namespace N { export interface A{} export const x=1 } export default N',
     'main.ts': 'type T=import("./a").N;\ntype U=import("./a").default;\ntype V=import("./a").N.A;\ntype W=typeof import("./a").default;',
