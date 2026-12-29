@@ -316,6 +316,11 @@ case('two star paths to one value preserve the value', {
     'main.ts': 'import {A} from "./two"; new A();',
 }, BUNDLER)
 
+case('namespace aliases distinguish explicit type exports from interfaces', {
+    'a.ts': 'type Foo = {x:number}; class A {}; export type {Foo, A}; export interface I{}',
+    'main.ts': 'import a = require("./a");\nimport foo = a.Foo;\nimport cls = a.A;\nimport iface = a.I;',
+}, ['--module', 'commonjs', '--target', 'esnext'], ['main.ts(2,14): TS1379', 'main.ts(3,14): TS1379'])
+
 case('an exported unresolved internal alias needs both value and namespace lookup', {
     'main.ts': 'import Foo = Missing;\nexport {Foo as F};',
 }, BUNDLER, ['main.ts(1,1): TS2303', 'main.ts(1,14): TS2304',
