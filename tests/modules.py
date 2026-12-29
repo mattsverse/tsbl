@@ -932,6 +932,32 @@ case('attribute requirements separate exports and reject unmatched imports', {
      roots=('types.d.ts', 'main.ts'), prints=['typeof import("*.asset", { with: { type: "css" } })'])
 
 
+case('a default binding named require is a normal ES import', {
+    'base.ts': 'export default function require(value: string) {}',
+    'main.ts': 'import require from "./base"; require("ok");',
+}, BUNDLER)
+
+for module in ['commonjs', 'esnext']:
+    case(f'isolated decorator metadata imports in {module}', {
+        'base.ts': 'export interface I {} export class C {}',
+        'main.ts': """import {I,C} from './base';
+import type {I as IT} from './base';
+import * as ns from './base';
+declare const dec:any;
+@dec class Test {
+ constructor(x:I) {}
+ @dec method(x:I, y:C, z:IT): I {return x}
+ @dec prop!:I;
+ @dec rest(...values:I[]) {}
+ @dec qualified!:ns.I;
+ @dec mixed!:I|string;
+ plain!:I;
+}""",
+    }, ['--module', module, '--target', 'esnext', '--experimentalDecorators',
+        '--emitDecoratorMetadata', '--isolatedModules'],
+        [] if module == 'commonjs' else [f'main.ts({loc}): TS1272' for loc in
+                                       ('6,16', '7,16', '7,31', '8,13', '9,22')])
+
 case('type-only exports retain their declaration spaces in an import conflict', {
     'values.ts': 'function A(){} interface B{} export type {A,B};',
     'main.ts': 'import {A,B} from "./values"; namespace A{export const x=1;} namespace B{export const x=2;}',
