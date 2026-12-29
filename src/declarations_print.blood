@@ -262,6 +262,7 @@ fn Checker.reusable(mut c: Checker, i: u64, root: u64) -> bool {
             let s = c.find(name, c.nodes[x].scope, want)
             if s != 0 {
                 let d = c.symbols[s].declarations[0]
+                if c.printer.expands_aliases && c.names_local_alias(i) { return true }
                 if (c.is_enclosed(s) || c.is_local(s)) && !c.inside(d, root) { return false }
                 // The name of a class expression means nothing outside of it.
                 if c.kind(d) == .ClassExpression && !c.inside(d, root) && c.printer.open_types.len() > 0 { return false }
@@ -281,6 +282,21 @@ fn Checker.reusable(mut c: Checker, i: u64, root: u64) -> bool {
     for y in c.nodes[i].params.clone() { if !c.reusable(y, root) { return false } }
     for y in c.nodes[i].type_params.clone() { if !c.reusable(y, root) { return false } }
     true
+}
+
+/// Whether the written type `i` names an alias from the body of a function, which is spelled out elsewhere.
+fn Checker.names_local_alias(mut c: Checker, i: u64) -> bool {
+    if c.kind(i) != .TypeReference || c.kind(c.nodes[i].name) != .Identifier { return false }
+    let sym = c.resolve(c.nodes[i].name, TYPE)
+    sym != 0 && c.is_local(sym) && c.kind(c.symbols[sym].declarations[0]) == .Alias
+}
+/// Whether a type can be copied as it was written once the aliases that `names_local_alias` finds are spelled out.
+fn Checker.reusable_around_aliases(mut c: Checker, i: u64) -> bool {
+    if c.names_local_alias(i) { return false }
+    c.printer.expands_aliases = true
+    let yes = c.reusable(i, i)
+    c.printer.expands_aliases = false
+    yes
 }
 
 /// What a type reference from elsewhere names, if that needs another name here and has one.
@@ -495,7 +511,7 @@ fn Checker.param_type_text(mut c: Checker, p: u64, written: bool) -> str {
     // An inferred type spells out one that is missing behind its colon.
     if t != 0 && c.kind(t) == .Nil && c.printer.inferring && !c.file.js { return c.placed(t, "any") }
     if t != 0 {
-        if c.reusable(t, t) {
+        if c.reusable(t, t) || c.reusable_around_aliases(t) {
             let text = if has(c.nodes[p].flags, PUBLIC | PRIVATE | PROTECTED | READONLY | OVERRIDE) { c.optional_text(p) } else { c.annotation_text(t) }
             if c.nodes[p].first != 0 && !opt && c.strict_nulls {
                 let full = c.type_of_node(t, 0)
@@ -521,7 +537,7 @@ fn Checker.node_level(c: Checker, i: u64) -> u64 {
 /// A type as it was written.
 fn Checker.node_text(mut c: Checker, i: u64) -> str {
     if i == 0 { return "any" }
-    if c.printer.given != 0 && c.starts_given(i) { return c.given_text(i) }
+    if c.printer.given != 0 && c.starts_given(i) || c.names_local_alias(i) { return c.given_text(i) }
     if c.file.js && !c.printer.unmapped && c.kind(i) == .TypeReference {
         let name = c.nodes[i].name
         if c.kind(name) == .Member && c.is_exports(c.nodes[name].first) && c.find("exports", c.nodes[name].scope, NAMESPACE) == 0 && c.find("exports", c.nodes[name].scope, VALUE) != 0 {
@@ -1577,6 +1593,11 @@ fn Checker.signature_type_text(mut c: Checker, s: Signature, arrow: str) -> str 
 fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str {
     let old = c.printer.scope
     if s.node != 0 { c.printer.scope = c.within(c.function_scope(s.node)) }
+    let around = c.printer.signature
+    if around == 0 && (!c.signature_type_params(s).is_empty() || !c.signature_params(s).is_empty()) {
+        c.printer.signature_count += 1
+        c.printer.signature = c.printer.signature_count
+    }
     let head: Vec<str> = []
     // Type parameters that would hide an outer one get a new name.
     let hidden: Vec<u64> = []
@@ -1633,6 +1654,7 @@ fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str
         let from = if kept.node != 0 { kept.node } else { kept.written }
         if from != 0 { ret = c.same_as_written(ret, r, c.nodes[from].type_node, 0) }
     }
+    c.printer.signature = around
     c.printer.scope = old
     for h in hidden { let _ = c.printer.renamed_params.remove(h) }
     let generics = if head.is_empty() { "" } else { "<${std.text.join(head, ", ")}>" }
@@ -1691,12 +1713,33 @@ fn Checker.slim(mut c: Checker, nd: u64, m: u64) -> u64 {
     for p in c.type_maps[m] { if p.param != p.value { names.push(c.types[p.param].text.clone()) } }
     let j = c.nodes[nd].first_token
     while j < c.nodes[nd].end_token { if c.tokens[j].kind == .Word && names.contains(c.tokens[j].text) { return m }; j += 1 }
+    if c.alias_depends(nd, m) { return m }
     // Inferred parts can depend on it without naming it.
     if is_function(c.kind(nd)) {
         for p in c.nodes[nd].params.clone() { if c.nodes[p].type_node == 0 { let t = c.declared_type(p); if c.instantiate(t, m) != t { return m } } }
         if c.nodes[nd].type_node == 0 && has(c.nodes[nd].flags, HAS_BODY) { let t = c.return_type(nd); if c.instantiate(t, m) != t { return m } }
     }
     0
+}
+/// Whether a type written under `i` names an alias from the body of a function that depends on `m`.
+fn Checker.alias_depends(mut c: Checker, i: u64, m: u64) -> bool {
+    if i == 0 || c.kind(i) == .Block { return false }
+    if c.names_local_alias(i) {
+        let sym = c.resolve(c.nodes[i].name, TYPE)
+        // An alias that mentions itself says nothing more the second time.
+        let key = "depends$sym"
+        if !c.resolving.contains(key) {
+            let _ = c.resolving.insert(key.clone())
+            let found = c.slim(c.nodes[c.symbols[sym].declarations[0]].type_node, m) != 0
+            let _ = c.resolving.remove(key)
+            if found { return true }
+        }
+    }
+    for x in [c.nodes[i].type_node, c.nodes[i].first, c.nodes[i].second, c.nodes[i].third] { if c.alias_depends(x, m) { return true } }
+    for x in c.nodes[i].items.clone() { if c.alias_depends(x, m) { return true } }
+    for x in c.nodes[i].params.clone() { if c.alias_depends(x, m) { return true } }
+    for x in c.nodes[i].type_params.clone() { if c.alias_depends(x, m) { return true } }
+    false
 }
 /// The result type of a function declaration or expression.
 fn Checker.return_text(mut c: Checker, f: u64) -> str {
@@ -2007,7 +2050,7 @@ fn Checker.prop_rows(mut c: Checker, p: Property, mut rows: Vec<str>) {
         // Reusing the same anonymous type in one inferred signature
         // preserves the property names but only maps the first annotation.
         let owner = if c.printer.open_types.is_empty() { 0 } else { c.printer.open_types[c.printer.open_types.len() - 1] }
-        let first = c.mark_sign.is_empty() || c.printer.unmapped || c.printer.mapped_annotations.insert(AnnotationSite { owner, node: written })
+        let first = c.mark_sign.is_empty() || c.printer.unmapped || c.printer.mapped_annotations.insert(AnnotationSite { owner, node: written, signature: c.printer.signature })
         let s = if first { c.node_text(written) } else { c.unplaced_text(written) }
         rows.push("$lead$ro$key$opt: $s;")
         return
