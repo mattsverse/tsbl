@@ -277,6 +277,10 @@ case('JSDoc import types report the public namespace alias', {
 }, BUNDLER + ['--checkJs', '--allowJs'], ['main.js(1,29): TS2694'], roots=('main.js',),
      prints=["has no exported member 'default'."])
 
+case('private namespaces stay local when an export alias uses the same name', {
+    'main.ts': "declare module 'm' { namespace X { interface I {} } function y():void; export {y as X}; function f():X.I; }\ndeclare module 'm' { function g():X.I; }",
+}, ['--target', 'es2015'], ['main.ts(2,35): TS2503'])
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
