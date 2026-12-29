@@ -331,6 +331,15 @@ case('qualified ambient bases supply inherited members to Pick with skipLibCheck
                'use({cols: 80, write(chunk){return chunk.length > 0;}});',
 }, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
 
+case('UMD namespace and module augmentations share typed exports', {
+    'lib.d.ts': 'export as namespace Tools; export const version: string;',
+    'main.ts': 'import * as api from "./lib";\n'
+               'declare global { namespace Tools { const size: number; } }\n'
+               'declare module "./lib" { const ready: boolean; }\n'
+               'const a: string = api.size;\nconst b: number = Tools.version;\nconst c: number = Tools.ready;',
+}, ['--target', 'es2015', '--module', 'commonjs'],
+   ['main.ts(4,7): TS2322', 'main.ts(5,7): TS2322', 'main.ts(6,7): TS2322'])
+
 case('a reopened global namespace sees both earlier exports and local aliases', {
     'base.d.ts': 'declare namespace Shared { interface Base { x: string } }',
     'main.ts': '/// <reference path="./base.d.ts" />\nexport {};\ntype Local = number;\n'
