@@ -174,6 +174,12 @@ case('an async call with await as an arrow parameter is not an async arrow', {
 }, ['--strict', 'false', '--noWrite'], ['main.ts(1,11): TS2304', 'main.ts(1,18): TS2304',
     'main.ts(1,37): TS1005', 'main.ts(1,39): TS2403', 'main.ts(1,46): TS1005', 'main.ts(1,53): TS1109'], status=1)
 
+case('an unresolved qualified parameter keeps its spelling in a signature', {
+    'main.ts': 'import fs = require("unavailable");\n'
+               'declare function apply(fn:(x:fs.Api.Result<number>, y:any)=>boolean):void;\n'
+               'apply(()=>{});',
+}, NODE, ['main.ts(1,21): TS2307', 'main.ts(3,7): TS2345'], prints=['(x: fs.Api.Result<number>, y: any) => boolean'])
+
 case('an export assignment forwards the named and default members of a module', {
     'lib.d.ts': 'export const direct: number; declare const def: { name: string }; declare const count: number; export default def; export {count};',
     'entry.d.cts': 'declare const lib: typeof import("./lib.js"); export = lib;',
