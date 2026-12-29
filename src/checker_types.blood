@@ -517,7 +517,11 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
         let shown = c.show_path(mut path, y.xs[0])
         return if c.is_k(y.xs[0], .Object) && !c.ty[y.xs[0]].xs.is_empty() || c.is_k(y.xs[0], .Union) { "keyof ($shown)" } else { "keyof $shown" }
     }
-    if y.kind == .Indexed { return "${c.show_path(mut path, y.xs[0])}[${c.show_path(mut path, y.xs[1])}]" }
+    if y.kind == .Indexed {
+        let object = c.show_path(mut path, y.xs[0])
+        if c.is_k(y.xs[0], .Conditional) && c.ty[y.xs[0]].alias == 0 { object = "($object)" }
+        return "$object[${c.show_path(mut path, y.xs[1])}]"
+    }
     if y.kind == .StringLiteral { return "\"${y.name}\"" }
     if y.kind == .Array {
         let s = c.display_path(mut path, y.xs[0], qualify)
@@ -543,7 +547,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
         let base = if params.is_empty() { y.name.clone() } else { "${y.name}<${std.text.join(params, ", ")}>" }
         return "Omit<$base, ${c.show_path(mut path, y.omitted)}>"
     }
-    if y.kind == .Tuple || y.kind == .Union || y.kind == .Reference || y.kind == .Library || y.kind == .ConditionalAlias {
+    if y.kind == .Tuple || y.kind == .Union || y.kind == .Reference || y.kind == .Library || y.kind == .ConditionalAlias || y.kind == .Recursive {
         let p: Vec<str> = []
         // Literal unions have a deterministic display order. Keep the
         // underlying order for inference and overload selection.
@@ -1162,6 +1166,12 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         }
         let t = c.resolve(n.a)
         let k = c.resolve(n.b)
+        if k == NUM && c.conditional_union(t) {
+            // A condition that waits for its type arguments defers the access
+            // as a whole. Every alternative still has to accept the key.
+            c.check_index_access(n.t, c.mk(Ty { kind: .Indexed, xs: [t, k] }))
+            return c.index_type(t, k, c.n[n.b].t)
+        }
         let access = if k == ANY && !c.any_keyword(n.b) { ANY } else { c.written_index(t, k, c.n[n.b].t) }
         if c.import_projections.contains(x) { return access }
         if c.is_k(t, .Union) && !c.deferred(k) {
@@ -1324,6 +1334,11 @@ pub fn Checker.named_type(mut c: Checker, move n: Node, id: u64, qualified: bool
         }
         args.push(c.resolve(y))
     }
+    c.named_instance(move n, id, qualified, move args)
+}
+
+/// Applies the declaration behind a type name to arguments already resolved.
+priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified: bool, move args: Vec<u64>) -> u64 {
     if hidden_import(n.s) {
         // An import that supplies no type leaves the placeholder that bound it.
         if id == 0 || c.syms[id].kind == .TypeParameter { return c.missing_import_type(n) }
@@ -1577,6 +1592,9 @@ pub fn Checker.named_type(mut c: Checker, move n: Node, id: u64, qualified: bool
             if c.open == s.open { c.recursive_objects.insert(id) }
             return c.mk(Ty { kind: .Reference, name: n.s.clone(), xs: move args, sym: id })
         }
+        if args.len() == d.ys.len() && args.any({ arg => c.generic(arg) }) && c.lazy_reference(d.a, n.t) {
+            return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+        }
         c.depend_on(s.open, id)
         return ANY
     }
@@ -1728,11 +1746,73 @@ priv fn Checker.resolve_alias_body(mut c: Checker, scope: u64, ys: Vec<u64>, arg
     r
 }
 
+/// Whether `t` stands for an alias applied to type arguments inside its own
+/// declaration, rather than for a recursive type query.
+pub fn Checker.recursive_alias(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Recursive) && c.syms[c.ty[t].sym].kind == .TypeAlias
+}
+
+/// Whether two references name the same alias with the same arguments.
+pub fn Checker.same_recursion(c: Checker, a: u64, b: u64) -> bool {
+    c.recursive_alias(a) && c.recursive_alias(b) && c.ty[a].sym == c.ty[b].sym && c.ty[a].xs == c.ty[b].xs
+}
+
+/// Whether the alias name at `token` is read only after its declaration `body`
+/// has a type: as the object of an indexed access within an array or a tuple of
+/// known layout, or as the whole template of a nested mapped type.
+priv fn Checker.lazy_reference(mut c: Checker, body: u64, token: u64) -> bool {
+    if c.lazy_references.lookup(token) is .Some(known) { return known }
+    let first = c.n[body].t
+    let last = c.n[body].e
+    let accessed = false
+    let result = false
+    // Children precede their parents, so an access is seen before the array around it.
+    let start = body
+    while start > 0 && c.n[start-1].t >= first && c.n[start-1].t < last { start -= 1 }
+    if token >= first && token < last {
+        for x in start..body+1 {
+            let n = c.n[x]
+            if n.t > token || n.e <= token { continue }
+            if n.kind == .IndexedAccessType && c.n[n.a].kind == .TypeName && c.n[n.a].t == token { accessed = true }
+            else if n.kind == .MappedType && x != body && c.n[n.b].kind == .TypeName && c.n[n.b].t == token { result = true }
+            else if accessed && (n.kind == .ArrayType || n.kind == .TupleType && (n.a == 0 || c.n[n.a].kind == .ArrayType)) { result = true }
+        }
+    }
+    c.lazy_references.insert(token, result)
+    result
+}
+
+/// What a write to an indexed access of a recursive alias has to fit: the
+/// element of every alternative. Object types come before deferred ones.
+pub fn Checker.recursive_slots(mut c: Checker, t: u64) -> Vec<u64> {
+    if !c.is_k(t, .Indexed) || !c.recursive_alias(c.ty[t].xs[0]) { return [] }
+    let key = c.ty[t].xs[1]
+    let owner = c.unfold(c.ty[t].xs[0])
+    if owner == ANY { return [] }
+    let parts = c.parts(owner)
+    parts.sort_by { a, b => std.Ord.cmp(c.deferred(a), c.deferred(b)) }
+    let slots: Vec<u64> = []
+    for part in parts {
+        let slot = c.index_again(part, key, 0)
+        if !slots.contains(slot) { slots.push(slot) }
+    }
+    slots
+}
+
 /// Recursive type queries hold the declaration identity until its type is
 /// available. Keep the symbolic edge inside the shape, unfolding on reads.
 pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
     if !c.is_k(t, .Recursive) { return t }
     let id = c.ty[t].sym
+    if c.recursive_alias(t) {
+        // The type arguments were checked where the reference was written.
+        let name = c.syms[id].name.clone()
+        let token = c.n[c.syms[id].node].t
+        c.quiet += 1
+        let result = c.named_instance(Node { kind: .TypeName, s: name, t: token }, id, true, c.ty[t].xs.clone())
+        c.quiet -= 1
+        return if c.is_k(result, .Recursive) { ANY } else { result }
+    }
     let ty = c.syms[id].ty
     if ty == 0 || c.is_k(ty, .Recursive) { return ANY }
     let captures = c.ty[t].captures
@@ -1926,6 +2006,7 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
     // Defer generic lookups until a call supplies the receiver and key.
     if object_type == ANY || index == ANY { return ANY }
     if object_type == NEVER || index == NEVER { return NEVER }
+    if c.recursive_alias(object_type) { return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token }) }
     if c.deferred(object_type) && (!c.scalar_intersection(object_type) || c.generic(object_type)) || c.parts(index).any({ x => c.deferred(x) }) {
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
     }

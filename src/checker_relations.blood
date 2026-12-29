@@ -122,7 +122,13 @@ priv fn find_prop(members: Vec<Prop>, name: str) -> Option<Prop> {
     fallback
 }
 pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
-    if c.is_k(s, .Recursive) || c.is_k(t, .Recursive) { return c.ok(c.unfold(s), c.unfold(t)) }
+    if c.is_k(s, .Recursive) || c.is_k(t, .Recursive) {
+        if s == t || c.same_recursion(s, t) { return true }
+        if c.depth > 12 { c.limited += 1; return true }
+        c.deepen()
+        defer { c.depth -= 1 }
+        return c.ok(c.unfold(s), c.unfold(t))
+    }
     if s == t || s == ANY && t != NEVER || t == ANY || t == UNKNOWN || s == NEVER { return true }
     // Distinct literal tags never require a recursive comparison. Test
     // them before the depth bailout, even inside a deeply mapped property.
@@ -157,7 +163,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     c.comparing += 1
     defer { c.comparing -= 1 }
     // What is not known of an intersection has to fit on its own.
-    if c.is_k(t, .Object) && !c.is_k(s, .Union) && c.ty[t].xs.any({ part => c.is_conditional(part) }) {
+    if c.is_k(t, .Object) && !c.is_k(s, .Union) && c.ty[t].xs.any({ part => c.is_conditional(part) || c.is_k(part, .Indexed) && c.recursive_alias(c.ty[part].xs[0]) }) {
         for part in c.ty[t].xs.clone() { if !c.ok(s, part) { return false } }
         return true
     }
@@ -195,6 +201,12 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     if a.kind == .Mapped {
         let apparent = c.mapped_apparent(s)
         if apparent != s && c.ok(apparent, t) { return true }
+    }
+    if b.kind == .Indexed && a.kind != .Union && c.recursive_alias(b.xs[0]) {
+        // The access can be one of its own alternatives, which adds nothing.
+        c.deepen()
+        defer { c.depth -= 1 }
+        return c.recursive_slots(t).all({ slot => slot == t || c.ok(s, slot) })
     }
     if (b.kind is .Keys | .Indexed | .Mapped) && a.kind != .Union && c.generic_related(s, a, b) { return true }
     if a.kind == .Mapped && (b.kind is .Object | .Reference) && !c.scalar_intersection(t) && c.mapped_to_indexes(a, t) { return true }
@@ -868,7 +880,8 @@ priv fn Checker.present_target(c: Checker, source: u64, target: u64) -> u64 {
 /// The line that says why `s` does not fit `t` within an outer mismatch, with
 /// its own reasons below it. Missing properties need no other explanation.
 pub fn Checker.nested_detail(mut c: Checker, s: u64, wanted: u64, pad: str) -> str {
-    let t = c.present_target(s, wanted)
+    let slots = c.recursive_slots(wanted)
+    let t = if slots.is_empty() { c.present_target(s, wanted) } else { c.meet(slots) }
     if c.weak_error(s, t) is .Some(problem) { return "\n${pad}${problem.message}" }
     if c.ty[s].readonly && !c.ty[t].readonly && (c.ty[t].kind is .Array | .Tuple) {
         return "\n${pad}The type '${c.show(s)}' is 'readonly' and cannot be assigned to the mutable type '${c.show(t)}'."
@@ -996,8 +1009,11 @@ pub fn Checker.relation_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str 
             if !c.ok(from, slot) { return c.nested_detail(from, slot, pad) }
         }
     }
-    if c.is_k(t, .Object) && !c.ty[t].xs.is_empty() && c.ty[t].xs.all({ item => c.is_k(item, .Indexed) }) {
+    if !c.is_k(s, .Union) && c.is_k(t, .Object) && !c.ty[t].xs.is_empty() && c.ty[t].xs.all({ item => c.is_k(item, .Indexed) }) {
+        // An access to a recursive alias includes itself. Follow it once.
+        let repeated = c.detail_path.filter { step => step == pair }.len() > 1
         for slot in c.ty[t].xs.clone() {
+            if repeated && !c.recursive_slots(slot).is_empty() { continue }
             if !c.ok(s, slot) { return c.nested_detail(s, slot, pad) }
         }
     }
@@ -1183,6 +1199,13 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         if c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.is_k(part, .Array) }) {
             for part in c.ty[t].xs.clone() {
                 if !c.ok(s, part) { return c.nested_detail(s, part, pad) }
+            }
+        }
+        if c.is_k(t, .Union) {
+            // Next to deferred alternatives, only a sequence is comparable.
+            let sequences = c.parts(t).filter { part => c.ty[part].kind is .Array | .Tuple }
+            if sequences.len() == 1 && c.parts(t).all({ part => part == sequences[0] || c.is_conditional(part) }) {
+                return c.nested_detail(s, sequences[0], pad)
             }
         }
         if c.is_k(s, .Tuple) && c.is_k(t, .Array) {
@@ -1986,7 +2009,8 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
         // Check fresh elements even when the inferred array is assignable.
         if !c.parts(target).any({ part => c.is_k(part, .Tuple) }) {
             let item = c.array_context(target)
-            if item != 0 && item != ANY {
+            // Upstream reports the whole literal if its elements are generic accesses.
+            if item != 0 && item != ANY && !c.is_k(item, .Indexed) {
                 let before = c.out.len()
                 c.assignable(x, s, c.arr(item), tok, arg)
                 if c.out.len() != before { return }
@@ -2038,7 +2062,8 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
             let members = c.members_of(t)
             if members.len() == 1 && members[0].index_key == NUM { e = members[0].ty }
         }
-        if e == 0 {
+        // An indexed access on a generic type cannot blame one element.
+        if e == 0 || c.is_k(e, .Indexed) {
             if !c.ok(s, t) { c.mismatch(tok, s, t, arg) }
             return
         }
@@ -2221,6 +2246,10 @@ priv fn Checker.expanding_pair(c: Checker, path: Vec<Relation>, pair: Relation) 
 
 pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Relation>) -> bool {
     if left == right { return true }
+    if c.recursive_alias(left) && c.recursive_alias(right) && c.ty[left].sym == c.ty[right].sym {
+        for i in 0..c.ty[left].xs.len() { if !c.same_type(c.ty[left].xs[i], c.ty[right].xs[i], mut path) { return false } }
+        return true
+    }
     if c.is_k(left, .Recursive) || c.is_k(right, .Recursive) { return c.same_type(c.unfold(left), c.unfold(right), mut path) }
     let pair = Relation { source: left, target: right }
     if path.contains(pair) || c.expanding_pair(path, pair) { return true }
