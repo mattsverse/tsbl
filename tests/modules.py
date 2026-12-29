@@ -147,6 +147,20 @@ for target, errors in [
         'main.ts': 'const re=/(?<abc>foo)(?<def>.)/dsv; const mod=/(?s:abc)/;',
     }, ['--target', target], [f'main.ts(1,{col}): TS{code}' for col, code in errors])
 
+for flags, library in [
+    ([], ['lib.es5.d.ts(528,5): TS2374', 'lib.es5.d.ts(1507,5): TS2374']),
+    (['--skipDefaultLibCheck'], []),
+    (['--skipLibCheck'], []),
+]:
+    case(f'global numeric indexes merge with ES5 declarations {flags}', {
+        'main.ts': 'interface Array<T> {[index:number]:T}\ninterface String {readonly [index:number]:string}',
+    }, flags, ['main.ts(1,21): TS2374', 'main.ts(2,19): TS2374', *library])
+
+case('module-local numeric indexes do not augment the library', {
+    'main.ts': 'export interface Array<T> {[index:number]:T}',
+}, [])
+
+
 case('a conflicting global function reports its original library declaration', {
     'main.ts': 'var parseInt;',
 }, [], ['lib.es5.d.ts(39,18): TS2300', 'main.ts(1,5): TS2300'])

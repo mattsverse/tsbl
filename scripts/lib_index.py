@@ -114,6 +114,15 @@ with (root/'src/lib_index.blood').open('w') as out:
         print(f'        ("{match[1]}", {line}, {column}),', file=out)
     print('    ]\n}', file=out)
 
+    print('\n/// Numeric index signatures that merge with global interfaces.\npub fn numeric_index_site(name: str) -> Option<(u64, u64)> {\n    match name {', file=out)
+    for interface in re.finditer(r'^interface (\w+)\b[^\n{]*\{\n(.*?)^\}', text, re.M | re.S):
+        index = re.search(r'^    (?:readonly )?\[\w+: number\]:', interface[2], re.M)
+        if index:
+            start = interface.start(2) + index.start() + 4
+            line = text.count('\n', 0, start) + 1
+            print(f'        "{interface[1]}" => .Some(({line}, 5)),', file=out)
+    print('        _ => .None,\n    }\n}', file=out)
+
     functions = sorted({symbol for file in order for symbol in
                         re.findall(r'^(?:declare )?function (\w+)', global_source(file), re.M)})
     print(f'\n/// Global functions can merge with ambient classes.\npub fn library_function(name: str) -> bool {{\n    match name {{', file=out)
