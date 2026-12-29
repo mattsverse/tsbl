@@ -307,6 +307,13 @@ case('an unfinished decorated expression leaves the next statement intact', {
     'main.ts': 'const a = @decorator\nmissing!',
 }, [*BUNDLER, '--noWrite'], ['main.ts(1,21): TS1109', 'main.ts(2,1): TS2304'], status=1)
 
+case('a reopened global namespace sees both earlier exports and local aliases', {
+    'base.d.ts': 'declare namespace Shared { interface Base { x: string } }',
+    'main.ts': '/// <reference path="./base.d.ts" />\nexport {};\ntype Local = number;\n'
+               'declare global { namespace Shared { type Entry = Local; type Visible = Base } }\n'
+               'const wrong: Shared.Entry = "bad";\nconst alsoWrong: Shared.Visible = {x: 1};',
+}, ['--target', 'esnext'], ['main.ts(5,7): TS2322', 'main.ts(6,36): TS2322'])
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
