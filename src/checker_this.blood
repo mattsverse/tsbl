@@ -61,7 +61,7 @@ pub fn Checker.uses_implicit_receiver(c: Checker, function: u64) -> bool {
 /// inferred in the scope around the function, and only if the body needs it.
 pub fn Checker.receiver_type(mut c: Checker, x: u64) -> u64 {
     let .Some(receiver) = c.receivers.lookup(x) else { return 0 }
-    if !c.uses_implicit_receiver(x) { return 0 }
+    if !c.queried_receivers.contains(x) && !c.uses_implicit_receiver(x) { return 0 }
     // Properties of `exports` are not methods of the module.
     if c.commonjs_name(receiver, "exports") || c.commonjs_name(receiver, "module") { return 0 }
     if c.n[receiver].kind == .ObjectLiteral {
@@ -95,4 +95,190 @@ pub fn Checker.contextual_this(c: Checker, context: u64) -> u64 {
         if receiver != 0 { return receiver }
     }
     0
+}
+
+/// The kind of declaration that a type query takes `this` from.
+@derive(Copy, Eq)
+priv enum ThisSite { Source, Namespace, Enum, Function, Member, Signature }
+
+@derive(Copy)
+priv struct ThisOwner {
+    site: ThisSite = .Source
+    /// The function, if the site is one.
+    function: u64 = 0
+    /// Whether a class member owns it, and whether that member is static.
+    class: bool = false
+    stat: bool = false
+    /// Whether an arrow function lies between the query and its owner.
+    arrow: bool = false
+    /// Whether it is in a static initializer of a class with legacy decorators.
+    decorated: bool = false
+}
+
+/// Record what owns `this` in each type query of a file. Children precede
+/// their parents, so the first declaration around a query is its owner.
+pub fn Checker.bind_this_queries(mut c: Checker) {
+    for x in std.mem.take(mut c.this_queries) {
+        let token = c.n[x].t
+        let owner = c.this_owner(x)
+        if owner.site == .Function { c.queried_receivers.insert(owner.function) }
+        c.this_owners.insert(token, owner)
+    }
+}
+
+priv fn Checker.this_owner(c: Checker, query: u64) -> ThisOwner {
+    let token = c.n[query].t
+    let arrow = false
+    for x in (query + 1)..c.n.len() {
+        if !c.encloses(x, token) { continue }
+        let n = c.n[x]
+        if n.kind == .Function {
+            if has(n.fl, ARROW) { arrow = true; continue }
+            // Function and constructor types have no `this` of their own.
+            if has(n.fl, TYPE_SIGNATURE) && !has(n.fl, METHOD) { continue }
+            if x + 1 < c.n.len() {
+                let parent = c.n[x + 1]
+                if parent.a == x && (parent.kind == .ConstructSignature ||
+                    (parent.kind is .Method | .PropertyAssignment) && c.encloses(parent.c, token)) { continue }
+            }
+            return ThisOwner { site: .Function, function: x, class: has(n.fl, CLASS_METHOD), stat: has(n.fl, STATIC), arrow }
+        }
+        if n.kind == .StaticBlock { return ThisOwner { site: .Member, class: true, stat: true, arrow } }
+        if n.kind is .Property | .IndexSignature {
+            // The name of a member is evaluated outside its class.
+            if n.kind == .Property && c.encloses(n.c, token) { continue }
+            let class = c.member_class(x)
+            if class == 0 { return ThisOwner { site: .Signature, arrow } }
+            let stat = has(n.fl, STATIC)
+            let decorated = stat && c.options.legacy_decorators && has(c.n[class].fl, DECORATED) && c.encloses(n.b, token)
+            return ThisOwner { site: .Member, class: true, stat, arrow, decorated }
+        }
+        if n.kind is .Namespace | .AmbientModule | .Augmentation { return ThisOwner { site: .Namespace, arrow } }
+        if n.kind == .Enum { return ThisOwner { site: .Enum, arrow } }
+    }
+    ThisOwner { arrow }
+}
+
+/// Whether the node `x` contains `token`. The missing node contains nothing.
+priv fn Checker.encloses(c: Checker, x: u64, token: u64) -> bool {
+    x != 0 && c.n[x].t <= token && token < c.n[x].e
+}
+
+/// The class that declares `member`, or 0 for a member of another type.
+priv fn Checker.member_class(c: Checker, member: u64) -> u64 {
+    for x in (member + 1)..c.n.len() {
+        if (c.n[x].kind is .Class | .Interface | .ObjectType) && c.n[x].xs.contains(member) {
+            return if c.n[x].kind == .Class { x } else { 0 }
+        }
+    }
+    0
+}
+
+/// The first query between the tokens `start` and `end` that reads the `this`
+/// of a constructor without a function in between, or 0.
+pub fn Checker.constructor_query(c: Checker, start: u64, end: u64) -> u64 {
+    if c.this_owners.is_empty() { return 0 }
+    for token in start..end {
+        let .Some(owner) = c.this_owners.lookup(token) else { continue }
+        if owner.site == .Function && owner.class && !owner.stat && !owner.arrow && c.n[owner.function].s == "constructor" { return token }
+    }
+    0
+}
+
+/// The type of `this` in a type query, which has the same errors as a `this`
+/// expression in that place. Comments have no recorded owner.
+pub fn Checker.queried_this(mut c: Checker, n: Node) -> u64 {
+    let declared = c.sc[c.cur].signature_type
+    let .Some(owner) = c.this_owners.lookup(n.t) else {
+        if c.this_ty == 0 { return ANY }
+        let flow: Option<u64> = if declared { .None } else { c.narrowed("this") }
+        return flow ?? c.this_ty
+    }
+    let at = n.t + 1
+    if owner.decorated { c.err(at, 2816, "Cannot use 'this' in a static property initializer of a decorated class.") }
+    if owner.site == .Source {
+        if c.external { return UNDEF }
+        if owner.arrow && c.options.implicit_this {
+            c.err(at, 7041, "The containing arrow function captures the global value of 'this'.")
+        }
+        return c.global_value_type("globalThis")
+    }
+    if owner.site == .Namespace { c.err(at, 2331, "'this' cannot be referenced in a module or namespace body.") }
+    if owner.site == .Enum { c.err(at, 2332, "'this' cannot be referenced in current location.") }
+    let parameter = c.this_parameter(owner.function)
+    let ty = if parameter != 0 { c.resolve(c.n[parameter].a) }
+        else if owner.class { c.class_receiver(owner.stat, c.at(at+1) == ".") }
+        else if owner.site == .Function { c.function_receiver(owner.function) }
+        else { 0 }
+    if ty == 0 {
+        // The contextual receiver of an expression is only known in its body.
+        let pending = owner.site == .Function && c.this_function != owner.function &&
+            (has(c.n[owner.function].fl, FUNCTION_EXPRESSION) || c.receivers.contains(owner.function))
+        if c.options.implicit_this && !pending {
+            c.err(at, 2683, "'this' implicitly has type 'any' because it does not have a type annotation.")
+        }
+        return ANY
+    }
+    let inside = owner.site != .Function || c.this_function == owner.function
+    let flow: Option<u64> = if declared || !inside { .None } else { c.narrowed("this") }
+    flow ?? ty
+}
+
+/// The explicit `this` parameter of a function, or 0.
+priv fn Checker.this_parameter(c: Checker, function: u64) -> u64 {
+    if function == 0 || c.n[function].xs.is_empty() { return 0 }
+    let first = c.n[function].xs[0]
+    if c.n[first].s == "this" { first } else { 0 }
+}
+
+/// The type of `this` in a class member. A signature can be resolved while
+/// another class is checked, so the owner of the signature comes first. Its
+/// type arguments only matter to a query that reads a property.
+priv fn Checker.class_receiver(mut c: Checker, stat: bool, property: bool) -> u64 {
+    let scope = c.cur
+    while scope != 0 {
+        let instance = c.sc[scope].member_owner
+        if stat && c.sc[scope].static_owner != 0 { return c.sc[scope].static_owner }
+        if !stat && instance != 0 { return if property { instance } else { c.receiver_parameter(instance) } }
+        scope = c.sc[scope].parent
+    }
+    if c.this_ty == 0 { return ANY }
+    if stat && c.is_k(c.this_ty, .Reference) {
+        let id = c.ty[c.this_ty].sym
+        if c.is_k(c.syms[id].ty, .Constructor) { return c.syms[id].ty }
+        return c.mk(Ty { kind: .Constructor, sym: id, name: c.syms[id].name.clone() })
+    }
+    if !stat && c.instance_method_receiver() { return c.receiver_parameter(c.this_ty) }
+    c.this_ty
+}
+
+/// A signature can query another member of its class while the member table
+/// is still being built. Resolve only the declarations with that name.
+pub fn Checker.sibling_member(mut c: Checker, owner: u64, key: str) -> Option<u64> {
+    if !(c.ty[owner].kind is .Reference | .Constructor) || !c.resolving_members.contains(owner) { return .None }
+    let stat = c.is_k(owner, .Constructor)
+    let scope = c.cur
+    while scope != 0 && (if stat { c.sc[scope].static_owner } else { c.sc[scope].member_owner }) != owner { scope = c.sc[scope].parent }
+    let id = c.ty[owner].sym
+    if scope == 0 || c.syms[id].kind != .Class { return .None }
+    let members: Vec<u64> = []
+    for x in c.n[c.syms[id].node].xs {
+        if (c.n[x].kind is .Property | .Method) && c.n[x].c == 0 && c.n[x].s == key && has(c.n[x].fl, STATIC) == stat { members.push(x) }
+    }
+    if members.is_empty() || !c.queried_members.insert(members[0]) { return .None }
+    let current = std.mem.replace(mut c.cur, scope)
+    let fields = c.member_types(members, id, stat)
+    c.cur = current
+    c.queried_members.remove(members[0])
+    if fields.is_empty() { return .None }
+    .Some(if has(fields[0].fl, OPT) { c.union([fields[0].ty, UNDEF]) } else { fields[0].ty })
+}
+
+/// A type query does not make a function context sensitive. Without another
+/// reason to be, the function ignores the receiver of its contextual type.
+priv fn Checker.function_receiver(mut c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    let sensitive = n.ys.is_empty() && (n.xs.any({ p => c.n[p].a == 0 }) || c.uses_implicit_receiver(x))
+    if sensitive && c.this_function == x { return c.this_ty }
+    if c.options.implicit_this { c.receiver_type(x) } else { 0 }
 }
