@@ -89,7 +89,8 @@ priv fn Checker.arrow_tail(mut c: Checker, t: u64, move ys: Vec<u64>, move xs: V
     let outer = c.yield_context
     c.yield_context = false
     let sync = std.mem.replace(mut c.sync_function, !has(fl, ASYNC))
-    defer { c.yield_context = outer; c.sync_function = sync }
+    let awaited = std.mem.replace(mut c.top_level_await, .None)
+    defer { c.yield_context = outer; c.sync_function = sync; c.top_level_await = awaited }
     // A statement after an arrow starts a recovered block even when
     // its opening brace is absent. Keep local bindings in the arrow.
     let block = one_of(c.at(c.p), "var const if for while switch return throw try do break continue debugger") ||
@@ -135,6 +136,11 @@ priv fn Checker.assign_arm(mut c: Checker, arm: bool) -> u64 {
     }
     let l = c.binary(0)
     if c.eat("?") {
+        if c.cur_is("}") {
+            // Both arms are missing. Leave the brace for its own list.
+            let missing = c.add(Node { kind: .Unknown, t: c.p })
+            return c.add(Node { kind: .Conditional, t, a: l, b: missing, c: missing })
+        }
         let b = c.assign_arm(true)
         c.eat(":")
         let e = c.assign_arm(arm)
@@ -158,7 +164,7 @@ priv fn prec(s: str) -> u64 {
 priv fn Checker.binary(mut c: Checker, min: u64) -> u64 {
     let t = c.p
     // Keep an infix operator for the loop when its left operand is missing.
-    let l = if one_of(c.at(t), "|| && ?? *") { c.add(Node { kind: .Unknown, t }) }
+    let l = if one_of(c.at(t), "|| && ?? * >") { c.add(Node { kind: .Unknown, t }) }
         else { c.jsx_siblings(c.unary()) }
     while !c.eof() {
         let s = c.operator()
@@ -175,7 +181,7 @@ priv fn Checker.binary(mut c: Checker, min: u64) -> u64 {
         }
         // Separated greater-than tokens cannot form a shift. Leave the
         // next operator for this precedence level after the missing operand.
-        let b = if s == ">" && c.cur_is(">") || c.cur_is("=") || c.cur_is(")") { c.add(Node { kind: .Unknown, t: c.p }) }
+        let b = if s == ">" && c.cur_is(">") || one_of(c.at(c.p), "= ) ;") { c.add(Node { kind: .Unknown, t: c.p }) }
             else { c.binary(if s == "**" { p - 1 } else { p }) }
         if one_of(s, "&& || ??") {
             for operand in [l, b] {
@@ -207,6 +213,7 @@ pub fn Checker.unary(mut c: Checker) -> u64 {
     let operator = s == "await" && !c.declaration_file && (!c.sync_function || c.await_operand(t))
     if c.kind(t) != "string" && (operator || one_of(s, "! ~ + - ++ -- typeof void delete")) {
         c.p += 1
+        if operator && c.top_level_await.is_some() { c.top_level_await = .Some(true) }
         // Preserve the delimiter for recovery after a missing operand.
         if operator && one_of(c.at(c.p), ") ] } ; ,") { return c.add(Node { kind: .Await, s, t }) }
         // A prefix update consumes a left-hand side, without a second
@@ -406,7 +413,10 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
     if c.jsx && s == "<" { return c.add(Node { kind: .Unknown, t }) }
     if s == "(" {
         c.p += 1
-        let a = c.expr()
+        // A statement keyword cannot start the operand. Leave it for the
+        // enclosing list.
+        let missing = one_of(c.at(c.p), "for while if switch return throw var const")
+        let a = if missing { c.add(Node { kind: .Unknown, t: c.p }) } else { c.expr() }
         c.eat(")")
         return c.add(Node { kind: .Parenthesized, t, a })
     }
@@ -437,6 +447,19 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
             // Recover a missing brace before a bare template. The object
             // becomes the tag when postfix parsing resumes.
             if c.at(c.p).starts_with("`") { break }
+            if c.cur_is(".") {
+                // A dot starts a member whose name and colon are missing.
+                // Its value is an access on a missing expression.
+                let a = c.postfix()
+                xs.push(c.add(Node { kind: .PropertyAssignment, t: before, a }))
+                c.eat(",")
+                continue
+            }
+            if c.ends_object() { break }
+            if c.starts_nothing(before) || !c.starts_member() {
+                c.p += 1
+                continue
+            }
             if c.cur_is("...") { xs.push(c.element()) } else {
                 if c.cur_is("export") && c.wordy(c.p+1) { c.p += 1 }
                 let fl = c.modifiers()
@@ -464,6 +487,7 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
                     c.p += 1
                 }
                 let method = c.cur_is("(") || c.cur_is("<")
+                let reserved = c.kind(pt) == "keyword" && (one_of(name, "await yield") || tsbl.scan.keyword_kind(name).is_reserved())
                 if before < pt && c.at(before) != "@" {
                     for i in before..pt {
                         let modifier = c.at(i)
@@ -476,7 +500,7 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
                 if method {
                     let a = c.func(pt, name.clone(), (fl & (ASYNC | GEN | GET | REST)) | METHOD, false)
                     xs.push(c.add(Node { kind: .PropertyAssignment, s: name, t: pt, a, c: computed, fl }))
-                } else if c.eat(":") || c.kind(pt) == "keyword" && c.wordy(c.p) {
+                } else if c.eat(":") || reserved && c.wordy(c.p) {
                     // A reserved word cannot be a shorthand. After a
                     // missing colon the following identifier is its value.
                     let a = c.assign()
@@ -487,11 +511,8 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
                     // Recovery can reach a name in a malformed method body.
                     // Only a complete property may bind a shorthand value.
                     let shorthand = computed == 0 && c.wordy(pt) && c.at(pt) == name &&
-                        (c.kind(pt) != "keyword" || one_of(name, "get set")) && !has(fl, GET | REST) && !c.cur_is(">")
+                        !reserved && !has(fl, GET | REST | GEN) && !c.cur_is(">")
                     let a = c.add(Node { kind: .Identifier, s: name.clone(), t: pt, fl: if shorthand { SHORTHAND } else { 0 } })
-                    // A dotted suffix on a malformed shorthand is not
-                    // a second property or a reference to its field name.
-                    while shorthand && c.cur_is(".") && c.wordy(c.p+1) { c.p += 2 }
                     let b = if c.eat("=") { c.assign() } else { 0 }
                     xs.push(c.add(Node { kind: .PropertyAssignment, s: name, t: pt, a, b, c: computed }))
                 }
@@ -503,6 +524,8 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
         c.eat("}")
         return c.add(Node { kind: .ObjectLiteral, t, xs: move xs })
     }
+    // The access follows a missing operand.
+    if s == "." { return c.add(Node { kind: .Unknown, t }) }
     if s == "function" || s == "async" && c.at(t + 1) == "function" {
         let fl: u64 = if s == "async" { ASYNC } else { 0 }
         c.eat("async")
@@ -544,6 +567,31 @@ pub fn Checker.primary(mut c: Checker) -> u64 {
     if k == "regex" || k == "regexp" { return c.add(Node { kind: .RegexLiteral, t }) }
     if c.wordy(t) && s != "import" && s != "new" { return c.add(Node { kind: .Identifier, s, t }) }
     c.add(Node { kind: .Unknown, t })
+}
+
+/// Whether an object member starts at the current token.
+priv fn Checker.starts_member(c: Checker) -> bool {
+    c.wordy(c.p) || one_of(c.at(c.p), "[ * ... @") || one_of(c.kind(c.p), "number string bigint")
+}
+
+/// Whether a malformed object literal ends before the current token. A token
+/// that can start a statement returns to the enclosing statement list. The
+/// second parse of a statement with a top-level await has no enclosing list.
+/// A variable declaration list ends at an arrow or a line break.
+priv fn Checker.ends_object(c: Checker) -> bool {
+    if c.starts_member() { return false }
+    if c.variable_list && (c.cur_is("=>") || c.nl(c.p)) { return true }
+    if c.starts_nothing(c.p) { return false }
+    c.top_level_await != .Some(true) || !c.has_module_syntax()
+}
+
+/// Whether an import or export declaration makes the file a module.
+priv fn Checker.has_module_syntax(c: Checker) -> bool {
+    if c.explicit_module { return true }
+    for i in c.file_start..c.tok.len() {
+        if one_of(c.at(i), "import export") && (i == c.file_start || c.nl(i) || one_of(c.at(i-1), "; }")) && !one_of(c.at(i+1), "( . :") { return true }
+    }
+    false
 }
 
 /// Outside an await context only a same-line literal or name makes
