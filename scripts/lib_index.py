@@ -165,6 +165,9 @@ def platform_shapes(out, group):
             code = platform_type(ty)
             flags = int(bool(ro)) + 2 * int(bool(opt))
             fields[key] = f'{key}:{code}{flags}'
+        if name.endswith('EventMap'):
+            for key, event in re.findall(r'^    "(\w+)": (\w+);$', body, re.M):
+                fields[key] = f'{key}:a0{event}'
         if '[Symbol.iterator](' in body:
             iterable.add(name)
         for key, value in re.findall(r'^    \[\w+: (number|string)\]: (string(?: \| undefined)?);$', body, re.M):
