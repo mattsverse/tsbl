@@ -287,6 +287,22 @@ case('equality comparisons distinguish identically named interfaces from differe
     'main.ts': 'import * as A from "./a"; import * as B from "./b";\ndeclare let a:A.F, b:B.F;\nif (a === b) {}',
 }, BUNDLER, ['main.ts(3,5): TS2367'], prints=['import("a").F', 'import("b").F'])
 
+case('path references supply namespace members before aliases are checked', {
+    'internal.ts': 'namespace My.Internal { export const enum Flag { Off, On } }',
+    'main.ts': '/// <reference path="./internal.ts" />\nnamespace App.Entry { import I = My.Internal;\nconst value:never = I.Flag.Off; }',
+}, ['--target', 'es2015'], ['main.ts(3,7): TS2322'], prints=["Type 'Flag.Off'"])
+
+case('cyclic path references retain the opening namespace exports', {
+    'main.ts': '/// <reference path="./other.ts" />\nnamespace A.B { export class Item {} }',
+    'other.ts': '/// <reference path="./main.ts" />\nnamespace A.B { export function read() { return B.Item; } }',
+}, ['--target', 'es2015'])
+
+case('a missing default expression leaves the next variable declaration intact', {
+    'main.js': 'export default class A {}\nexport default var A = 10;',
+}, ['--target', 'es2015', '--allowJs', '--checkJs', '--noWrite'],
+     ['main.js(1,22): TS2528', 'main.js(1,22): TS2652', 'main.js(2,15): TS2528',
+      'main.js(2,16): TS1109', 'main.js(2,20): TS2652'], roots=('main.js',), status=1)
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
