@@ -41,6 +41,10 @@ with tempfile.TemporaryDirectory() as work:
     recovered=run('--noWrite','main.ts',expected=1).stderr
     assert all(f'TS{code}' in recovered for code in (1138,2304,2322)), recovered
     assert "Parameter ':'" not in recovered, recovered
+    src.write_text("var v = (a): => {};\ndeclare function dec<T>(target:T):T;\nenum E { @dec A }")
+    recovered=run('--noWrite','main.ts',expected=1).stderr
+    assert re.findall(r'error TS(\d+):', recovered) == ['2304','1005','1005','1132','1146','2304','1128'], recovered
+    assert "Cannot find name 'a'." in recovered and "Cannot find name 'A'." in recovered, recovered
     for malformed, count in [('class C { public {[name:string]:Value}; }', 1),
                              ('var x = { private [x: string]: string; }', 2)]:
         src.write_text(malformed)
