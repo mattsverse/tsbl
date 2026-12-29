@@ -978,6 +978,8 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             for p in want {
                 if p.name == "length" {
                     if !c.ok(c.sequence_length(s), p.ty) { return false }
+                } else if c.sequence_method(s, p) is .Some(method) {
+                    if !c.ok(method.ty, p.ty) { return false }
                 } else if a.kind == .Tuple && c.prop(s, p.name) is .Some(field) && field.index_key == 0 {
                     let actual = if has(p.fl, OPT) && !c.options.exact_optional { c.without(field.ty, [UNDEF]) } else { field.ty }
                     if !c.ok(actual, p.ty) { return false }
@@ -1955,6 +1957,9 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         if p.name == "()" && (c.ty[s].kind is .Reference | .Object) && c.prop(s, "()") is .None {
             return c.missing_signature(s, p.ty, false, pad)
         }
+        if c.sequence_method(s, p) is .Some(method) && !members.any({ field => field.index_key == NUM }) && (c.detail_path.len() == 1 || !c.repeated_array_method(method.ty, p.ty)) && !c.ok(method.ty, p.ty) {
+            return c.property_detail(Relation { source: s, target: t }, p, method.ty, p.ty, pad)
+        }
         if p.name == "[]" || !(c.ty[s].kind is .Object | .Reference | .Constructor | .Tuple) && c.ty[s].statics == 0 { continue }
         let .Some(q) = c.prop(s, p.name) else { continue }
         if p.name.starts_with("#") && p.owner != q.owner {
@@ -2188,7 +2193,7 @@ priv fn Checker.property_detail(mut c: Checker, owner: Relation, member: Prop, s
             a = if c.ty[from].xs.is_empty() { c.ty[from].ret } else { c.contextual_signature(from, c.t(to)).ret }
             b = c.ty[to].ret
         }
-        if !(c.ty[a].kind is .Reference | .Object) || !(c.ty[b].kind is .Reference | .Object) { break }
+        if !(c.ty[a].kind is .Reference | .Object | .Array) || !(c.ty[b].kind is .Reference | .Object) { break }
         // Type arguments explain the rest without a path into the members.
         if c.unrelated_argument(a, b) is .Some(found) && !found.invariant { break }
         if !c.missing_fields(a, b).is_empty() { break }
@@ -2208,12 +2213,13 @@ priv fn Checker.property_detail(mut c: Checker, owner: Relation, member: Prop, s
         }
         let advanced = for p in fields {
             if one_of(p.name, "new () [] ?") { break false }
-            let .Some(q) = c.prop(a, p.name) else { continue }
+            let .Some(q) = (if c.is_k(a, .Array) { c.sequence_method(a, p) } else { c.prop(a, p.name) }) else { continue }
             if has(p.fl | q.fl, PRIV | PROT) || p.name.starts_with("#") || has(q.fl, OPT) && !has(p.fl, OPT) { break false }
             let left = c.receiver_member(a, q)
             let right = c.receiver_member(b, p)
             if has(q.fl, OPT) && !c.options.exact_optional { left = c.union([left, UNDEF]) }
             if has(p.fl, OPT) && !c.options.exact_optional { right = c.union([right, UNDEF]) }
+            if c.is_k(a, .Array) && c.repeated_array_method(left, right) { continue }
             if seen.contains(Relation { source: left, target: right }) { continue }
             if seen.len() >= 2 && c.expanding(seen, left, true) && c.expanding(seen, right, false) { continue }
             if c.ok(left, right) { continue }
@@ -2727,6 +2733,10 @@ priv fn Checker.exact_optional_mismatch(mut c: Checker, s: u64, t: u64) -> bool 
 }
 
 pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg: bool) {
+    if c.n[x].kind == .Function && c.recursive_alias(t) && c.n[c.n[c.syms[c.ty[t].sym].node].a].kind == .Function {
+        c.assignable(x, s, c.unfold(t), tok, arg)
+        return
+    }
     defer { if !arg { c.report_expansion(tok) } }
     if !c.large_products.is_empty() && c.product_assignment(s, t, tok) { return }
     if t == ANY || s == ANY && (t != NEVER || !c.surely_any(x) && !c.failed_lookup(x) && !(c.n[c.unparenthesized(x)].kind is .New | .Call)) { return }
@@ -3693,4 +3703,42 @@ pub fn Checker.unresolved_constraint(mut c: Checker, t: u64) -> Option<str> {
     let name = annotation.s.clone()
     if c.find_type(name) != 0 || c.global_type(name) || c.constraint_of(t) != ANY { return .None }
     .Some(name)
+}
+
+/// Array callbacks normally infer from an expression. In a structural
+/// comparison the other signature supplies the contextual callback.
+priv fn Checker.sequence_method(mut c: Checker, source: u64, p: Prop) -> Option<Prop> {
+    if !c.is_k(source, .Array) || !c.is_k(p.ty, .Function) { return .None }
+    let method = c.t(p.ty)
+    if p.name == "slice" {
+        let ret = c.arr(c.ty[source].xs[0])
+        let params: Vec<Prop> = [Prop { name: "start", ty: NUM, fl: OPT }, Prop { name: "end", ty: NUM, fl: OPT }]
+        return .Some(Prop { name: p.name.clone(), ty: c.mk(Ty { kind: .Function, ps: move params, ret }) })
+    }
+    if p.name == "every" && method.guarded == RECEIVER_GUARD {
+        let ty = c.every_signatures.lookup(source) ?? 0
+        if ty == 0 { ty = c.every_contract(source, 0); c.every_signatures.insert(source, ty) }
+        return .Some(Prop { name: p.name.clone(), ty })
+    }
+    if p.name == "flatMap" && !method.ps.is_empty() && c.is_k(method.ps[0].ty, .Function) {
+        let result = c.ty[method.ps[0].ty].ret
+        let elements: Vec<u64> = []
+        for part in c.parts(result) {
+            elements.push(if c.ty[part].kind is .Array | .Tuple { c.element_type(part) ?? ANY } else { part })
+        }
+        method.ret = c.arr(c.union(elements))
+        return .Some(Prop { name: p.name.clone(), ty: c.mk(move method) })
+    }
+    .None
+}
+
+priv fn Checker.repeated_array_method(c: Checker, from: u64, to: u64) -> bool {
+    if !c.is_k(to, .Function) { return false }
+    if c.is_k(from, .Function) {
+        return c.detail_path.contains(Relation { source: c.ty[from].ret, target: c.ty[to].ret })
+    }
+    if c.is_k(from, .Overloads) && c.ty[to].guarded == RECEIVER_GUARD {
+        return c.detail_path.any({ pair => c.is_k(pair.source, .Overloads) && c.ty[pair.target].guarded == RECEIVER_GUARD })
+    }
+    false
 }
