@@ -252,10 +252,10 @@ with (root/'src/lib_index.blood').open('a') as out:
 # Missing-member diagnostics enumerate merged interface declarations in library order.
 def interface_requirements(out):
     groups = defaultdict(list)
-    paths = [lib / 'lib.es5.d.ts', *sorted(lib.glob('lib.es*.d.ts'))]
+    paths = [lib / 'lib.es5.d.ts', *sorted(lib.glob('lib.es*.d.ts')), lib / 'lib.scripthost.d.ts']
     for path in dict.fromkeys(paths):
         file = path.name[4:-5]
-        for owner, body in re.findall(r'^interface (Array|ReadonlyArray|String|Number|Function|Error|RegExp|ObjectConstructor)\b[^\n{]*\{\n(.*?)^\}', global_source(file), re.M | re.S):
+        for owner, body in re.findall(r'^interface (Array|ReadonlyArray|String|Number|Function|Error|RegExp|Date|ObjectConstructor)\b[^\n{]*\{\n(.*?)^\}', global_source(file), re.M | re.S):
             names = re.findall(r'^    (?:readonly )?(\w+|\[Symbol\.\w+\])[:(<]', body, re.M)
             if names:
                 groups[owner].append((file, ' '.join(dict.fromkeys(names))))
