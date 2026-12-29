@@ -868,11 +868,20 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
         if c.parts(a).all({ part => c.primitive_operand(part) }) {
             c.err(c.n[n.a].t, 2358, "The left-hand side of an 'instanceof' expression must be of type 'any', an object type or a type parameter.")
         }
+        let methods: Vec<u64> = []
         for part in c.parts(b) {
             if part == NEVER || part == ANY || !c.options.strict_nulls && (part == NULL || part == UNDEF) { continue }
-            if !c.valid_instance_target(part, c.n[n.b].t) {
+            if !c.valid_instance_target(part, mut methods) {
                 c.err(c.n[n.b].t, 2359, "The right-hand side of an 'instanceof' expression must be either of type 'any', a class, function, or other type assignable to the 'Function' interface type, or an object type with a 'Symbol.hasInstance' method.")
-                break
+                return BOOL
+            }
+        }
+        if !methods.is_empty() {
+            let method = c.union(methods)
+            let signature = if c.is_k(method, .Union) { c.union_call(method, Node { kind: .Call, t: n.t, a: n.b, xs: [n.a] }) } else { method }
+            let calls = c.call_signatures(signature, "()")
+            if !calls.is_empty() && !c.ok(c.instance_result(n, a, calls), BOOL) {
+                c.err(c.n[n.b].t, 2861, "An object's '[Symbol.hasInstance]' method must return a boolean value for it to be used on the right-hand side of an 'instanceof' expression.")
             }
         }
         return BOOL
@@ -1579,6 +1588,36 @@ pub fn Checker.object_method(mut c: Checker, name: str) -> u64 {
 /// provides a property or an applicable index signature. A missing key
 /// belongs to the entire receiver in the diagnostic.
 priv fn Checker.union_element(mut c: Checker, n: Node, receiver: u64, index: u64, numeric: bool, writing: bool) -> u64 {
+    if c.is_k(index, .UniqueSymbol) {
+        let name = c.symbol_property(index)
+        let values: Vec<u64> = []
+        let indexed = false
+        let named = false
+        for part in c.parts(receiver) {
+            if c.index_member(part, name) is .Some(field) && field.name == name {
+                named = true
+                values.push(c.receiver_member(part, field))
+                if has(field.fl, OPT) { values.push(UNDEF) }
+            } else if c.is_k(part, .Library) && name.starts_with("[Symbol.") {
+                let member = c.library_member(part, name)
+                if member == ANY || member == 0 { return ANY }
+                named = true
+                values.push(member)
+            } else if c.members_of(part).find({ p => p.index_key == SYMB }) is .Some(field) {
+                indexed = true
+                values.push(field.ty)
+            } else { values.clear(); break }
+        }
+        // The union needs a common property or a common index signature.
+        if named != indexed && !values.is_empty() {
+            if indexed && c.options.unchecked_index { values.push(UNDEF) }
+            return c.union(values)
+        }
+        if c.options.implicit_any {
+            c.report_missing(n, receiver, "unique symbol", "Property '${c.index_symbol_name(n.b, index)}' does not exist on type")
+        }
+        return ANY
+    }
     let literal = c.ty[index].kind is .StringLiteral | .NumberLiteral
     if !literal && index != STR && index != NUM && index != ANY { return ANY }
     let name = c.ty[index].name.clone()
@@ -1837,7 +1876,7 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
     if y.statics != 0 && (literal || key.kind == .UniqueSymbol) {
         if c.prop(y.statics, if literal { key.name } else { c.symbol_property(i) }) is .Some(field) { return field.ty }
     }
-    if y.kind == .Library && one_of(y.name, "Generator AsyncGenerator") && key.kind == .UniqueSymbol {
+    if y.kind == .Library && one_of(y.name, "Generator AsyncGenerator Iterable AsyncIterable IterableIterator AsyncIterableIterator IteratorObject AsyncIteratorObject") && key.kind == .UniqueSymbol {
         return c.library_member(o, c.symbol_property(i))
     }
     if (y.kind is .Function | .Overloads) && c.options.implicit_any && !literal && (i == STR || i == NUM) && c.named_expando(n.a) != 0 {
@@ -3396,22 +3435,72 @@ priv fn Checker.regular_property(c: Checker, field: Prop, value: u64) -> bool {
 
 /// A callable or constructable value is a legal instanceof target.
 /// An ordinary object can opt in with a boolean-producing method.
-priv fn Checker.valid_instance_target(mut c: Checker, value: u64, token: u64) -> bool {
+priv fn Checker.valid_instance_target(mut c: Checker, value: u64, mut methods: Vec<u64>) -> bool {
     let target = if c.is_k(value, .TypeParameter) { c.base_constraint(value) } else { value }
     if target == ANY || target == NEVER { return true }
     if target == 0 || target == UNKNOWN || target == OBJECT || c.primitive_operand(target) || (c.ty[target].kind is .Array | .Tuple) { return false }
     if c.is_k(target, .Library) { return c.ty[target].name != "Object" }
-    if !(c.ty[target].kind is .Object | .Reference) { return true }
-    if c.ok(target, c.mk(Ty { kind: .Library, name: "Function" })) { return true }
-    let .Some(member) = c.index_member(target, "[Symbol.hasInstance]") else { return false }
+    if !(c.ty[target].kind is .Object | .Reference | .Constructor) { return true }
+    // Distinct instance methods on an intersection form an overload set.
+    if c.is_k(target, .Object) && c.ty[target].xs.len() > 1 {
+        let overloads: Vec<u64> = []
+        for part in c.ty[target].xs.clone() {
+            if c.index_member(part, "[Symbol.hasInstance]") is .Some(field) && field.index_key == 0 && !has(field.fl, OPT) {
+                overloads.append_move(c.call_signatures(field.ty, "()"))
+            }
+        }
+        if overloads.len() > 1 {
+            methods.push(c.mk(Ty { kind: .Overloads, xs: move overloads }))
+            return true
+        }
+    }
+    let .Some(member) = c.index_member(target, "[Symbol.hasInstance]") else {
+        return c.is_k(target, .Constructor) || c.ok(target, c.mk(Ty { kind: .Library, name: "Function" }))
+    }
     if has(member.fl, OPT) || member.index_key != 0 { return false }
     if member.ty == ANY { return true }
     let calls = c.call_signatures(member.ty, "()")
     if calls.is_empty() { return false }
-    if !c.ok(c.ty[calls[0]].ret, BOOL) {
-        c.err(token, 2861, "An object's '[Symbol.hasInstance]' method must return a boolean value for it to be used on the right-hand side of an 'instanceof' expression.")
-    }
+    methods.push(member.ty)
     true
+}
+
+/// A custom instance test is a one-argument call. Infer from the operand
+/// already evaluated by the binary expression so side effects happen once.
+priv fn Checker.instance_result(mut c: Checker, n: Node, left: u64, calls: Vec<u64>) -> u64 {
+    let candidates = calls.filter { id => c.takes_arguments(c.ty[id], 1) }
+    let before = c.out.len()
+    let result = c.ty[calls[0]].ret
+    let token = c.n[n.a].t
+    if candidates.is_empty() {
+        let call = Node { kind: .Call, t: token, a: n.b, xs: [n.a] }
+        let _ = c.overload_arity(call, calls)
+    }
+    for i in 0..candidates.len() {
+        let signature = c.t(candidates[i])
+        let target = c.parameter_context(signature, 0, false)
+        result = signature.ret
+        if !signature.xs.is_empty() {
+            let parameters: Vec<u64> = []
+            for id in signature.xs { parameters.push(c.type_key(id)) }
+            let inference = Inferences.start(parameters)
+            c.collect(mut inference, left, target, DIRECT)
+            let bindings = c.solution(inference, result, Map.new())
+            target = c.subst(target, bindings, true)
+            result = c.subst(result, bindings, true)
+        }
+        if c.ok(left, target) { return result }
+        if i+1 == candidates.len() {
+            c.assignable(n.a, left, target, token, true)
+            if candidates.len() > 1 { c.overload_diagnostics(before) }
+        }
+    }
+    for i in before..c.out.len() {
+        let why = c.out[i].message.replace("\n", "\n  ")
+        c.out[i].code = 2860
+        c.out[i].message = "The left-hand side of an 'instanceof' expression must be assignable to the first argument of the right-hand side's '[Symbol.hasInstance]' method.\n  $why"
+    }
+    result
 }
 
 /// A type query can read an unfinished function signature. Only printing
