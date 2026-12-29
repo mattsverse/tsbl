@@ -393,6 +393,11 @@ case('ambient inline namespaces expose re-exported values but hide private bindi
 }, ['--target', 'es2020', '--module', 'commonjs', '--skipLibCheck'],
    ['main.ts(2,9): TS2459', 'main.ts(4,7): TS2322', 'main.ts(5,7): TS2322', 'main.ts(6,4): TS2339'])
 
+case('an index signature on an ambient export assignment does not create named exports', {
+    'lib.d.ts': 'declare module "values" { interface Box { id:number; [k:string]:number } const box:Box; export = box; }',
+    'main.ts': '/// <reference path="./lib.d.ts" />\nimport {missing, id} from "values";\nconst bad:string=id;',
+}, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(2,9): TS2305', 'main.ts(3,7): TS2322'])
+
 case('ambient assignments expose a default function and typed named properties', {
     'lib.d.ts': 'declare module "tools" { function run(): void; export = run; }\n'
                 'declare module "sizes" { const sizes: {x:number}; export = sizes; }',
