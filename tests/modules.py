@@ -174,6 +174,14 @@ case('an async call with await as an arrow parameter is not an async arrow', {
 }, ['--strict', 'false', '--noWrite'], ['main.ts(1,11): TS2304', 'main.ts(1,18): TS2304',
     'main.ts(1,37): TS1005', 'main.ts(1,39): TS2403', 'main.ts(1,46): TS1005', 'main.ts(1,53): TS1109'], status=1)
 
+case('an export assignment forwards the named and default members of a module', {
+    'lib.d.ts': 'export const direct: number; declare const def: { name: string }; declare const count: number; export default def; export {count};',
+    'entry.d.cts': 'declare const lib: typeof import("./lib.js"); export = lib;',
+    'main.ts': 'import * as ns from "./entry.cjs"; import def from "./entry.cjs";\n'
+               'const name: string = def.name; const count: number = ns.count;\n'
+               'const show: never = ns;',
+}, NODE, ['main.ts(3,7): TS2322'], prints=["{ readonly direct: number; default: { name: string; }; count: number; }"])
+
 case('namespace import leaves global types visible in bare type positions', {
     'a.ts': 'export const x = 1;',
     'main.ts': 'import * as Array from "./a";\nlet a:Array<number> = [""];\nArray.x;',
