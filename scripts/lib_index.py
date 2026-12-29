@@ -238,6 +238,16 @@ def built_in_names(out):
     # global window object also sees script globals, resolved at use sites.
     dom = (lib / 'lib.dom.d.ts').read_text()
     parents = re.search(r'^interface Window extends ([^{]+) \{', dom, re.M).group(1).split(', ')
+    site = dom.index('interface Window extends ') + len('interface ')
+    print('\n/// Window inherits these required properties from its DOM mixins.', file=out)
+    print(f'pub const WINDOW_LINE: u64 = {dom.count(chr(10), 0, site) + 1}', file=out)
+    print(f'pub const WINDOW_COLUMN: u64 = {site - dom.rfind(chr(10), 0, site)}', file=out)
+    print('pub fn window_inherited() -> Vec<(str, str, str)> {\n    [', file=out)
+    for owner in parents:
+        body = re.search(rf'^interface {owner}\b[^\n{{]*\{{\n(.*?)^\}}', dom, re.M | re.S)[1]
+        for name, ty in re.findall(r'^    (?:readonly )?(\w+): (\w+);', body, re.M):
+            print(f'        ("{owner}", "{name}", "{ty}"),', file=out)
+    print('    ]\n}', file=out)
     for owner in ['Window', *parents]:
         for body in re.findall(rf'^interface {owner}\b[^\n{{]*\{{\n(.*?)^\}}', dom, re.M | re.S):
             members['Window'].update(re.findall(r'^    (?:(?:readonly|get|set) )?(\w+)\??[:(<]', body, re.M))
