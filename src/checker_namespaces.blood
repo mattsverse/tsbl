@@ -69,6 +69,62 @@ priv fn Checker.forward_exports(mut c: Checker, owner: u64, block: u64) {
     c.quiet -= 1
 }
 
+/// Interfaces exported by all bodies of a namespace share one symbol, even
+/// before the later bodies are checked. Each declaration keeps its own scope,
+/// so its members still see the private declarations beside it.
+priv fn Checker.merge_forward_interfaces(mut c: Checker, owner: u64, block: u64, xs: Vec<u64>, implicit: bool) {
+    let local = c.cur
+    let outer = c.sc[local].parent
+    let shared = c.namespace_scopes.lookup(owner) ?? outer
+    defer { c.cur = local }
+    for body in c.namespace_bodies(owner) {
+        if c.n[body].a <= block { continue }
+        let items = c.n[c.n[body].a].xs.clone()
+        let all = has(c.n[body].fl, AMBIENT) && !c.explicit_exports(items)
+        let merged: Map<str,u64> = Map.new()
+        for x in items {
+            let item = c.n[x]
+            if item.kind != .Interface || !all && !has(item.fl, EXPORTED) { continue }
+            let name = item.s.clone()
+            // An unexported declaration in this body has its own symbol.
+            let exported = xs.any({ y => c.n[y].s == name && c.n[y].kind is .Interface | .Class && (implicit || has(c.n[y].fl, EXPORTED)) })
+            let target = c.sc[shared].types.lookup(name) ?? (if exported { c.sc[local].types.lookup(name) ?? 0 } else { 0 })
+            if target == 0 || !(c.syms[target].kind is .Interface | .Class) { continue }
+            if !c.syms[target].decls.contains(x) { c.syms[target].decls.push(x) }
+            merged.insert(name.clone(), target)
+            if outer != shared { c.sc[outer].types.insert(move name, target) }
+        }
+        if merged.is_empty() || items.all({ x => c.n[x].kind != .Interface || !merged.contains(c.n[x].s) || c.augmentation_scopes.contains(x) }) { continue }
+        c.cur = outer
+        c.push_scope(0)
+        c.quiet += 1
+        for x in items { c.hoist_vars(x) }
+        c.hoist(items)
+        c.quiet -= 1
+        for name in merged.keys() { c.sc[c.cur].types.insert(name.clone(), merged.lookup(name) ?? 0) }
+        for x in items {
+            if c.n[x].kind == .Interface && merged.contains(c.n[x].s) { c.augmentation_scopes.insert(x, c.cur) }
+        }
+        c.cur = local
+    }
+}
+
+/// A class or function can follow its namespace in another body of their
+/// common parent. The namespace must not be in a different file or come first.
+priv fn Checker.check_prior_namespaces(mut c: Checker, id: u64) {
+    let symbol = c.syms[id].clone()
+    if has(c.n[symbol.node].fl, AMBIENT) { return }
+    for x in c.function_namespaces.lookup(id) ?? [] {
+        let n = c.node(x)
+        if n.t >= symbol.pos || has(n.fl, AMBIENT) || !c.instantiated(x) { continue }
+        if c.crosses_file(n.t, symbol.pos) {
+            c.err(n.t, 2433, "A namespace declaration cannot be in a different file from a class or function with which it is merged.")
+        } else {
+            c.err(n.t, 2434, "A namespace declaration cannot be located prior to a class or function with which it is merged.")
+        }
+    }
+}
+
 /// A namespace alias denotes a remote type, but a conflicting declaration
 /// belongs to the local alias. Never merge into the target's symbol.
 pub fn Checker.alias_collision(mut c: Checker, alias: u64, declaration: u64) {
@@ -130,6 +186,8 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
             }
         }
     }
+    // Exports of earlier namespaces that a class or function here augments.
+    let augmented: Map<u64,Vec<Prop>> = Map.new()
     // A dotted namespace can reopen one declared in an earlier body.
     for x in xs {
         if !implicit_exports && !has(c.n[x].fl, EXPORTED) { continue }
@@ -145,16 +203,26 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
                 c.sc[c.cur].types.insert(key.clone(), previous)
             }
         }
-        if !(c.n[x].kind is .Namespace | .Enum) { continue }
+        if !(c.n[x].kind is .Namespace | .Enum | .Class | .FunctionDeclaration) { continue }
         if c.sc[shared].vals.lookup(key) is .Some(previous) {
+            if c.n[x].kind is .Class | .FunctionDeclaration {
+                if c.syms[previous].kind != .Namespace { continue }
+                augmented.insert(previous, c.ty[c.syms[previous].ty].ps.clone())
+            }
             c.sc[c.cur].vals.insert(key.clone(), previous)
         }
     }
     c.check_merge_exports(xs, c.ambient_scope)
     c.hoist_vars(n.a)
     c.hoist(xs)
-    if c.augmentation_imports.contains(n.a) {
-        for x in xs { if c.n[x].kind == .Interface { c.augmentation_scopes.insert(x, c.cur) } }
+    for x in xs { if c.n[x].kind is .Interface | .Class { c.augmentation_scopes.insert(x, c.cur) } }
+    c.merge_forward_interfaces(id, n.a, xs, implicit_exports)
+    for symbol in augmented.keys() {
+        c.check_prior_namespaces(symbol)
+        if c.syms[symbol].kind != .Class { continue }
+        let class = c.t(c.syms[symbol].ty)
+        class.ps = augmented.lookup(symbol) ?? []
+        c.syms[symbol].ty = c.mk(move class)
     }
     c.check_reopened_functions(shared, xs, implicit_exports)
     if !c.unreachable_parents.contains(n.a) { c.check_reachability(xs) }
@@ -261,6 +329,9 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
             }
         }
     }
+    for symbol in augmented.keys() {
+        if c.syms[symbol].kind == .Function { c.export_statics(symbol, augmented.lookup(symbol) ?? []) }
+    }
     c.forget_types()
     let members: Vec<Prop> = []
     for name in c.sc[shared].vals.keys() {
@@ -279,14 +350,7 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
             c.syms[id].ty = c.sym_type(id)
         }
     } else if c.syms[id].kind == .Function {
-        let callable = c.sym_type(id)
-        let merged = c.t(c.attach_exports(callable, members))
-        if merged.statics != 0 {
-            let properties = c.t(merged.statics)
-            properties.name = "typeof ${n.s}"
-            merged.statics = c.mk(move properties)
-        }
-        c.syms[id].ty = c.mk(move merged)
+        c.export_statics(id, members)
     } else if c.syms[id].kind is .Class | .Enum {
         let merged = c.t(c.syms[id].ty)
         merged.ps = move members
@@ -395,6 +459,18 @@ pub fn Checker.attach_exports(mut c: Checker, callable: u64, fields: Vec<Prop>) 
     }
     merged.statics = c.mk(Ty { kind: .Object, ps: move members })
     c.mk(move merged)
+}
+
+/// Add the exports of a merged namespace to the function `id`.
+priv fn Checker.export_statics(mut c: Checker, id: u64, fields: Vec<Prop>) {
+    let callable = c.sym_type(id)
+    let merged = c.t(c.attach_exports(callable, fields))
+    if merged.statics != 0 {
+        let properties = c.t(merged.statics)
+        properties.name = "typeof ${c.syms[id].name}"
+        merged.statics = c.mk(move properties)
+    }
+    c.syms[id].ty = c.mk(move merged)
 }
 
 /// Reopened namespaces share exported values with one another and with
