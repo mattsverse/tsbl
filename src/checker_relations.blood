@@ -9,12 +9,12 @@ priv enum ParameterMismatch {
 }
 
 pub fn Checker.parameters_fit(mut c: Checker, source: Ty, target: Ty) -> bool {
-    c.parameter_mismatch(source, target) is .None
+    c.parameter_mismatch(source, target, false) is .None
 }
 
 /// Compare every argument position accepted by both signatures. A rest array
 /// supplies its element at every later position, including the other rest tail.
-priv fn Checker.parameter_mismatch(mut c: Checker, source: Ty, target: Ty) -> Option<ParameterMismatch> {
+priv fn Checker.parameter_mismatch(mut c: Checker, source: Ty, target: Ty, explain: bool) -> Option<ParameterMismatch> {
     let a = source.ps.len()
     let b = target.ps.len()
     let rest_a = a > 0 && has(source.ps[a-1].fl, REST)
@@ -47,6 +47,7 @@ priv fn Checker.parameter_mismatch(mut c: Checker, source: Ty, target: Ty) -> Op
         let from = if has(target.ps[right].fl, REST | OPT) { c.parameter_context(target, i, false) } else { target.ps[right].ty }
         let to = if has(source.ps[left].fl, REST | OPT) { c.parameter_context(source, i, false) } else { source.ps[left].ty }
         if from == 0 || to == 0 { break }
+        if explain && c.detail_path.contains(Relation { source: from, target: to }) { continue }
         // Matching optional callbacks share the same undefined branch.
         // Compare the signatures directly, preserving callback variance.
         if has(source.ps[left].fl, OPT) && has(target.ps[right].fl, OPT) &&
@@ -1575,45 +1576,11 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
             }
         } else if c.is_k(target, .Function) && !c.ok(s, target) { return c.relation_detail(s, target, pad) }
     }
-    if c.is_k(t, .Function) && c.is_k(s, .Function) {
-        let b = c.t(t)
-        let a = c.contextual_signature(s, b)
-        if c.parameter_mismatch(a, b) is .Some(issue) {
-            match issue {
-                .Arity(required, given) => return "\n${pad}Target signature provides too few arguments. Expected $required or more, but got $given.",
-                .Types(left, right, from, to) => {
-                    // Comparing callback signatures enters the parameter list
-                    // directly, without another assignment diagnostic.
-                    let detail = if c.is_k(from, .Function) && c.is_k(to, .Function) && c.ty[from].xs.is_empty() && c.ty[to].xs.is_empty() && c.ty[from].guarded == 0 {
-                        c.relation_detail(from, to, "${pad}  ")
-                    } else { c.nested_detail(from, to, "${pad}  ") }
-                    return "\n${pad}Types of parameters '${parameter_symbol_name(a.ps[left].name, left)}' and '${parameter_symbol_name(b.ps[right].name, right)}' are incompatible.$detail"
-                },
-            }
-        }
-        if b.guarded != 0 && b.ret == BOOL {
-            let path: Vec<u64> = []
-            if a.guarded == 0 || a.ret != BOOL || a.guard == 0 {
-                return "\n${pad}Signature '${c.show_signature(mut path, a, true)}' must be a type predicate."
-            }
-            let reason = ""
-            if a.guarded != b.guarded {
-                if a.guarded == RECEIVER_GUARD || b.guarded == RECEIVER_GUARD {
-                    reason = "\n$pad  A 'this'-based type guard is not compatible with a parameter-based type guard."
-                } else if a.guarded <= a.ps.len() && b.guarded <= b.ps.len() {
-                    reason = "\n$pad  Parameter '${a.ps[a.guarded-1].name}' is not in the same position as parameter '${b.ps[b.guarded-1].name}'."
-                }
-            } else if !c.ok(a.guard, b.guard) { reason = c.nested_detail(a.guard, b.guard, "${pad}  ") }
-            if !reason.is_empty() {
-                let from = c.signature_result(mut path, a)
-                let to = c.signature_result(mut path, b)
-                return "\n${pad}Type predicate '$from' is not assignable to '$to'.$reason"
-            }
-        }
-        if b.ret != VOID && !c.ok(a.ret, b.ret) {
-            return c.nested_detail(a.ret, b.ret, pad)
-        }
+    if c.is_k(t, .Function) && c.is_k(s, .Reference) && c.prop(s, "()") is .Some(call) &&
+        c.is_k(call.ty, .Function) && c.ty[call.ty].xs.is_empty() && c.ty[t].xs.is_empty() {
+        return c.relation_detail(call.ty, t, pad)
     }
+    if c.is_k(t, .Function) && c.is_k(s, .Function) { return c.call_detail(s, t, pad, false) }
     if c.is_k(s, .Reference) && c.is_k(t, .Array) && c.prop(s, "concat") is .Some(_) {
         if c.members_of(s).find({ p => p.name == "[]" && p.index_key == NUM }) is .Some(element) {
             let item = c.ty[t].xs[0]
@@ -1727,6 +1694,63 @@ priv fn Checker.exceeds_constraint(mut c: Checker, literal: u64, bound: u64) -> 
         if item.kind == .PropertyAssignment && item.s != "[]" && c.prop(bound, item.s).is_none() { return true }
     }
     false
+}
+
+priv fn Checker.callback_signature(mut c: Checker, t: u64) -> u64 {
+    let sig = if c.is_k(t, .Reference) && c.prop(t, "()") is .Some(call) { call.ty } else { t }
+    if c.is_k(sig, .Function) && c.ty[sig].xs.is_empty() { sig } else { 0 }
+}
+
+priv fn Checker.call_detail(mut c: Checker, s: u64, t: u64, pad: str, callback: bool) -> str {
+    let b = c.t(t)
+    let a = c.contextual_signature(s, b)
+    let pair = Relation { source: s, target: t }
+    if callback { c.detail_path.push(pair) }
+    defer { if callback { let _ = c.detail_path.pop() ?? pair } }
+    // A recursive return to this signature cannot explain its own
+    // parameter mismatch. Continue with the result type instead.
+    if c.detail_path.filter({ step => step == pair }).len() > 1 {
+        if b.ret != VOID && !c.ok(a.ret, b.ret) { return c.nested_detail(a.ret, b.ret, pad) }
+        return ""
+    }
+    if c.parameter_mismatch(a, b, true) is .Some(issue) {
+        match issue {
+            .Arity(required, given) => return "\n${pad}Target signature provides too few arguments. Expected $required or more, but got $given.",
+            .Types(left, right, from, to) => {
+                // Comparing callback signatures enters the parameter list
+                // directly, without another assignment diagnostic.
+                let f = c.callback_signature(from)
+                let g = c.callback_signature(to)
+                let detail = if !callback && f != 0 && g != 0 && c.ty[f].guarded == 0 {
+                    c.call_detail(f, g, "${pad}  ", true)
+                } else { c.nested_detail(from, to, "${pad}  ") }
+                return "\n${pad}Types of parameters '${parameter_symbol_name(a.ps[left].name, left)}' and '${parameter_symbol_name(b.ps[right].name, right)}' are incompatible.$detail"
+            },
+        }
+    }
+    if b.guarded != 0 && b.ret == BOOL {
+        let path: Vec<u64> = []
+        if a.guarded == 0 || a.ret != BOOL || a.guard == 0 {
+            return "\n${pad}Signature '${c.show_signature(mut path, a, true)}' must be a type predicate."
+        }
+        let reason = ""
+        if a.guarded != b.guarded {
+            if a.guarded == RECEIVER_GUARD || b.guarded == RECEIVER_GUARD {
+                reason = "\n$pad  A 'this'-based type guard is not compatible with a parameter-based type guard."
+            } else if a.guarded <= a.ps.len() && b.guarded <= b.ps.len() {
+                reason = "\n$pad  Parameter '${a.ps[a.guarded-1].name}' is not in the same position as parameter '${b.ps[b.guarded-1].name}'."
+            }
+        } else if !c.ok(a.guard, b.guard) { reason = c.nested_detail(a.guard, b.guard, "${pad}  ") }
+        if !reason.is_empty() {
+            let from = c.signature_result(mut path, a)
+            let to = c.signature_result(mut path, b)
+            return "\n${pad}Type predicate '$from' is not assignable to '$to'.$reason"
+        }
+    }
+    if b.ret != VOID && !c.ok(a.ret, b.ret) {
+        return c.nested_detail(a.ret, b.ret, pad)
+    }
+    ""
 }
 
 /// Why the source does not fit every instantiation of the target parameter.
