@@ -388,6 +388,20 @@ case('default identifier re-exports a type', {
 case('export lists distinguish global and unknown names', {
     'main.ts': 'export {string, X, undefined};export type {number}',
 }, BUNDLER, ['main.ts(1,9): TS2661', 'main.ts(1,17): TS2304', 'main.ts(1,20): TS2661', 'main.ts(1,44): TS2661'])
+case('a reopened global interface resolves its base in the augmenting module', {
+    'globals.d.ts': 'interface Shared {original:boolean}',
+    'main.ts': 'export {}; interface Local {extra:string}\n'
+               'declare global { interface Shared extends Local {} }\n'
+               'declare const x:Shared; const ok:boolean=x.original;\n'
+               'const bad:number=x.extra;',
+}, BUNDLER, ['main.ts(4,7): TS2322'], roots=('globals.d.ts', 'main.ts'))
+case('an ambient module can extend a global interface through an aliased import', {
+    'globals.d.ts': 'interface Shared {original:boolean}\n'
+                    'declare module "values" { export class RecordBase { extra: string } }\n'
+                    'declare module "wrapper" { import {RecordBase as Local} from "values"; '
+                    'global { interface Shared extends Local {} } }',
+    'main.ts': 'declare const v:Shared;\nconst bad:number=v.extra;\nconst ok:boolean=v.original;',
+}, BUNDLER, ['main.ts(2,7): TS2322'], roots=('globals.d.ts', 'main.ts'))
 case('an augmentation cannot re-export an enclosing type', {
     'main.ts': 'type Y=string;export {};declare global {export {Y as Z};}',
 }, BUNDLER, ['main.ts(1,41): TS2666'])
