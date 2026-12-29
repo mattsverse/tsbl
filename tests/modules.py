@@ -345,6 +345,16 @@ case('an instance property type cannot see a constructor parameter', {
     'main.ts': 'class C { field:typeof value; constructor(value:number) {} }',
 }, ['--target', 'es2015', '--strict', 'false'], ['main.ts(1,24): TS2844'])
 
+case('an accessor keyword before a generator is a separate shorthand', {
+    'main.ts': 'const c={ get\n *x() {} };\n',
+}, ['--noWrite', '--target', 'es2015', '--strict', 'false'],
+    ['main.ts(1,11): TS18004', 'main.ts(2,2): TS1005'], status=1)
+
+case('a malformed shorthand does not bind the name after the dot', {
+    'main.ts': 'const b={a.b};\n',
+}, ['--noWrite', '--target', 'es2015'],
+    ['main.ts(1,10): TS18004', 'main.ts(1,11): TS1005'], status=1)
+
 case('an incomplete decorator retains type and expression errors', {
     'main.ts': '@<[[import(argument,\n',
 }, ['--noWrite', '--target', 'es2015'],
