@@ -534,6 +534,25 @@ let item: Base.T = {n: 1};
 const invalid: number = Base.added;
 const valid: number = Base.original;""",
 }, ['--module', 'commonjs'], ['main.ts(5,7): TS2322'])
+for root in ('main.ts', 'core.ts'):
+    case(f'factory bases contextually type callbacks across a cycle from {root}', {
+        'lib.ts': 'export declare function service<T>(): {new(): {}; of(value:T):T};',
+        'main.ts': 'import * as C from "./lib"; import { make } from "./core";\n'
+                   'export class Service extends C.service<{run:(cwd:string)=>string}>(){}\n'
+                   'export const live = make();',
+        'core.ts': 'import * as S from "./main"; export function make(){return S.Service.of({run:cwd=>cwd.missing})}',
+    }, BUNDLER + ['--strict'], ['core.ts(1,87): TS2339'], roots=(root,), prints=["Property 'missing' does not exist on type 'string'"])
+
+
+case('factory imports after a cyclic dependency still provide a base', {
+    'lib.ts': 'export declare function service<T>(): {new(): {}; of(value:T):T};',
+    'main.ts': 'import { make } from "./core"; import { service } from "./lib";\n'
+               'export class Service extends service<{run:(cwd:string)=>string}>(){}\n'
+               'export const live = make();',
+    'core.ts': 'import { Service } from "./main"; export function make(){return Service.of({run:cwd=>cwd.length})}',
+}, BUNDLER + ['--strict'], ['core.ts(1,86): TS2322'])
+
+
 case('type-only cycles initialize exported values before their consumers', {
     'a.ts': '''import type {T} from "./b";
 export const obj = {get:(v:T)=>v};''',
