@@ -73,7 +73,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
 /// The declarations of a program that is one source without its imports.
 fn alone(path: str, text: str, options: tsbl.declarations.Options) -> str {
     let file = tsbl.modules.File {
-        path: path.clone(), text: text.clone(), tokens: tsbl.scan.scan(text), links: Map.new(), untyped: Map.new(), offset: 0, root: true
+        path: path.clone(), text: text.clone(), tokens: tsbl.syntax.tokens(text, path), links: Map.new(), untyped: Map.new(), offset: 0, root: true
     }
     let layout = tsbl.modules.new_layout()
     layout.paths.push(path.clone())
@@ -502,6 +502,11 @@ def statements(text):
     return re.split(r'\n(?=\S)', normal(text))
 
 
+def percent(matched, total):
+    value = f'{100 * matched / total:.1f}%'
+    return '<100%' if matched < total and value == '100.0%' else value
+
+
 def summarize(title, rows):
     if not rows:
         return
@@ -513,8 +518,8 @@ def summarize(title, rows):
         if row['status'] in ('identical', 'mismatch'):
             matched += (want & collections.Counter(statements(row['actual']))).total()
     rest = {k: v for k, v in counts.items() if k != 'identical'}
-    print(f"{title}: {counts['identical']}/{len(rows)} files identical ({100 * counts['identical'] / len(rows):.1f}%), "
-          f'{matched}/{total} top-level lines or blocks present ({100 * matched / total:.1f}%) {json.dumps(rest)}')
+    print(f"{title}: {counts['identical']}/{len(rows)} files identical ({percent(counts['identical'], len(rows))}), "
+          f'{matched}/{total} top-level lines or blocks present ({percent(matched, total)}) {json.dumps(rest)}')
 
 
 def main():
