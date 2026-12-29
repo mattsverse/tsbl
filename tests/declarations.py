@@ -42,7 +42,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let options = tsbl.declarations.Options { missing_imports: true }
         let joined = false
-        let path = "/input.ts"
+        let names: Vec<str> = []
         let args = std.os.args()
         if args.len() == 2 && args[0] == "--programs" {
             // One program per paragraph, one argument per line.
@@ -53,14 +53,15 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             if arg == "--no-strict-nulls" { options.strict_nulls = false }
             else if arg == "--exact-optional" { options.exact_optional = true }
             else if arg == "--strip-internal" { options.strip_internal = true }
-            else if arg == "--jsx" { path = "/input.tsx" }
-            else if arg == "--js" { path = "/input.js" }
+            else if arg.starts_with("--file=") { names.push(arg[7..arg.len()].clone()) }
             else if arg == "--joined" { joined = true }
             else {
                 let text = tsbl.modules.read_source(arg)?
-                if !joined { std.sys.Stdio.write_out(alone(path, text, options))?; continue }
+                if !joined { std.sys.Stdio.write_out(alone(names[0], text, options))?; continue }
+                let index: u64 = 0
                 for part in text.split(MARK) {
-                    std.sys.Stdio.write_out(alone(path, part, options))?
+                    std.sys.Stdio.write_out(alone(names[index], part, options))?
+                    index += 1
                     std.sys.Stdio.write_out(MARK)?
                 }
             }
@@ -93,6 +94,9 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         if arg == "--no-strict-nulls" { options.strict_nulls = false }
         else if arg == "--exact-optional" { options.exact_optional = true }
         else if arg == "--strip-internal" { options.strip_internal = true }
+        else if arg == "--implicit-any" { options.implicit_any = true }
+        else if arg == "--implicit-this" { options.implicit_this = true }
+        else if arg == "--loose-functions" { options.strict_functions = false }
         else if arg == "--remove-comments" { options.remove_comments = true }
         else if arg == "--node" { how.node = true; options.node_formats = true }
         else if arg == "--node16" { how.node16 = true }
@@ -267,8 +271,12 @@ def references(pattern, jobs):
 
 
 def command(binary, row):
-    jsx = ['--jsx'] if row['file'].endswith(('.tsx', '.jsx')) else ['--js'] if re.search(r'\.[cm]?js$', row['file']) else []
-    return [str(binary), *row['flags'], *jsx]
+    return [str(binary), *row['flags']]
+
+
+def source_name(row):
+    # A declaration can name one of its own exports through import("./module").
+    return '--file=/' + posixpath.basename(row['file'].replace('\\', '/'))
 
 
 def judge(row, output):
@@ -281,7 +289,7 @@ def evaluate(binary, row):
         path = Path(work, 'input')
         path.write_bytes(row['source'].encode('utf-8', 'surrogateescape'))
         try:
-            run = subprocess.run([*command(binary, row), path], capture_output=True, timeout=LIMIT)
+            run = subprocess.run([*command(binary, row), source_name(row), path], capture_output=True, timeout=LIMIT)
         except subprocess.TimeoutExpired:
             return {**row, 'status': 'timeout'}
     if run.returncode:
@@ -307,7 +315,7 @@ def evaluate_all(binary, rows, pool):
             joined.write(MARK.join(sources))
             joined.flush()
             try:
-                run = subprocess.run([*head, '--joined', joined.name], capture_output=True, timeout=LIMIT)
+                run = subprocess.run([*head, '--joined', *(source_name(rows[i]) for i in group), joined.name], capture_output=True, timeout=LIMIT)
                 outputs = run.stdout.split(MARK)
                 if run.returncode == 0 and len(outputs) == len(group) + 1:
                     return [(i, judge(rows[i], output)) for i, output in zip(group, outputs)]
@@ -330,6 +338,9 @@ def program_flags(test, options, disk):
     result = []
     if options.get('strictNullChecks', options.get('strict')) is False:
         result.append('--no-strict-nulls')
+    for key, option in [('noImplicitAny', '--implicit-any'), ('noImplicitThis', '--implicit-this'), ('strictFunctionTypes', '--loose-functions')]:
+        if options.get(key, options.get('strict')) is False:
+            result.append(option)
     if options.get('exactOptionalPropertyTypes') is True:
         result.append('--exact-optional')
     if options.get('stripInternal') is True:
