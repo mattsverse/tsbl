@@ -1,6 +1,12 @@
 /// Text of types: written ones from the syntax tree, inferred ones from `T`.
 namespace tsbl.declarations
 
+/// How deep instantiations of the same declaration can be in each other.
+const MAX_NESTED_ORIGINS: u64 = 10
+/// The declaration that a type without a name comes from: a node, or the symbol of a class.
+@derive(Copy, Eq)
+struct Origin { node: u64, symbol: u64 }
+
 /// Precedence of printed types: 0 primary, 1 `typeof`, 2 operators, 3 `&`, 4 `|`, 5 functions and conditionals.
 fn wrap(s: str, level: u64, max: u64) -> str { if level > max && s != "/*elided*/ any" { "($s)" } else { s.clone() } }
 
@@ -1210,14 +1216,17 @@ fn Checker.type_text(mut c: Checker, t: u64) -> str {
     if c.printer.open_types.is_empty() && !c.printer.mapped_names.is_empty() { c.printer.mapped_names.clear() }
     if c.printer.open_types.is_empty() && !c.printer.written.is_empty() { c.printer.written.clear() }
     if c.printer.type_text_depth == 0 && !c.printer.mapped_annotations.is_empty() { c.printer.mapped_annotations.clear() }
+    if c.printer.type_text_depth == 0 { c.printer.overlong = false }
     c.printer.type_text_depth += 1
     let text = c.type_text_nested(t)
     c.printer.type_text_depth -= 1
-    if c.printer.type_text_depth == 0 && too_long(text) { c.report_length() }
+    // A type that is too long stays so whatever else it has, and only the report counts.
+    if !c.printer.overlong && too_long(text) { c.printer.overlong = true; c.report_length() }
     c.printer.inferring = outer
     text
 }
 fn Checker.type_text_nested(mut c: Checker, whole: u64) -> str {
+    if c.printer.overlong { return "any" }
     let t = c.reduced(whole)
     if c.printer.open_types.len() > 60 { return "any" }
     if !c.spend() { c.report_length(); return "any" }
@@ -1237,7 +1246,7 @@ fn Checker.type_text_nested(mut c: Checker, whole: u64) -> str {
     let by_syntax = free != 0 && c.types[t].node == free && c.type_kind(t) is .Literal | .Function
     let nested = structural || c.type_kind(t) is .Literal | .Declared | .Function | .Value | .Ref | .Tuple | .Mapped
     let copy = !by_syntax && c.is_member_copy(t)
-    if nested && !by_syntax && c.is_visited(t) { return "/*elided*/ any" }
+    if nested && !by_syntax && (c.is_visited(t) || c.nests_without_end(t)) { return "/*elided*/ any" }
     // The compiler copies what it wrote for the same type before, and copies have no comments. A signature
     // with parameters has a scope of its own for them.
     let expanded_class = c.type_kind(t) == .Ref && c.is_expr_class(c.types[t].symbol)
@@ -1306,6 +1315,28 @@ fn Checker.is_visited(mut c: Checker, t: u64) -> bool {
     let last = v[v.len() - 1].written
     if c.kind(member) != .PropertyDeclaration || has(c.nodes[member].flags, STATIC) || c.type_kind(last) != .Ref || c.types[last].symbol != c.types[t].symbol { return true }
     c.as_base(last, c.nodes[c.nodes[member].parent].symbol) == 0 || v.count({ x => x.written == t }) > 1
+}
+/// Where a type that is written with its members comes from. All instantiations of it share that.
+fn Checker.origin_of(mut c: Checker, t: u64) -> Option<Origin> {
+    let v = c.types[t].clone()
+    match v.kind {
+        .Declared | .Function | .Mapped | .Conditional | .Literal => {
+            let node = if v.node != 0 { v.node } else { v.instance_of }
+            if node == 0 { .None } else { .Some(Origin { node, symbol: 0 }) }
+        }
+        .Value => .Some(Origin { node: 0, symbol: v.symbol }),
+        .Ref => if !c.is_array(t) && c.spelled_out(v.symbol) { .Some(Origin { node: 0, symbol: v.symbol }) } else { .None },
+        _ => .None,
+    }
+}
+/// Whether `t` is inside so many instantiations of its own declaration that the compiler gives up on
+/// them. Each can be another type, so none of them has to come up twice.
+fn Checker.nests_without_end(mut c: Checker, t: u64) -> bool {
+    if c.printer.visited.len() <= MAX_NESTED_ORIGINS { return false }
+    let .Some(origin) = c.origin_of(t) else { return false }
+    let depth: u64 = 0
+    for x in c.printer.visited.clone() { if c.origin_of(x.written) is .Some(o) && o == origin { depth += 1 } }
+    depth > MAX_NESTED_ORIGINS
 }
 /// Whether what the function `f` returns mentions its `this`.
 fn Checker.returns_this(c: Checker, f: u64) -> bool {
@@ -1388,6 +1419,7 @@ fn Checker.type_text_inner(mut c: Checker, t: u64) -> str {
         }
         .Enum => c.symbol_text(v.symbol, TYPE),
         .Param => {
+            if c.printer.copied_params.lookup(t) is .Some(own) { return own }
             let name = c.param_name(v.symbol, v.text)
             if !c.printer.spelled_infers || c.kind(v.node) != .InferType { return name }
             // The first `infer` of that name is where it is declared.
@@ -1708,18 +1740,59 @@ fn Checker.param_name(mut c: Checker, sym: u64, name: str) -> str {
     c.printer.foreign_params.push(sym)
     made
 }
+/// Whether a signature around what is being written has a type parameter called `name`. It can be
+/// from another file.
+fn Checker.names_open_param(c: Checker, name: str) -> bool {
+    c.printer.open_params.any({ x => (c.printer.copied_params.lookup(x) ?? c.types[x].text) == name })
+}
 /// `name_1`, `name_2`, ... : the first one that is free. It stays taken until the signature that
 /// it is part of ends.
 fn Checker.unused_name(mut c: Checker, name: str) -> str {
     let i: u64 = 1
-    while c.file.used_names.contains("${name}_$i") || c.renamed_to("${name}_$i") || c.printer.made_params.contains("${name}_$i") { i += 1 }
+    while c.file.used_names.contains("${name}_$i") || c.renamed_to("${name}_$i") || c.names_open_param("${name}_$i") || c.printer.made_params.contains("${name}_$i") { i += 1 }
     let _ = c.printer.made_params.insert("${name}_$i")
     "${name}_$i"
 }
 fn escape_template(s: str) -> str { s.replace("\\", "\\\\").replace("`", "\\`").replace("$${", "\\$${").replace("\n", "\\n") }
 
+/// `s` with type parameters of its own. Each instantiation of a generic signature has another copy of
+/// them, so a type that is given one of them isn't the same as with the declared one.
+fn Checker.with_own_params(mut c: Checker, s: Signature) -> Signature {
+    if s.node == 0 || s.type_map == 0 { return s.clone() }
+    let declared = c.signature_type_params(s).filter { p => c.nodes[c.types[p].node].parent == s.node }
+    if declared.is_empty() { return s.clone() }
+    // A function is instantiated if it mentions a type parameter from outside, but a call signature
+    // along with the type around it.
+    let whole = if c.kind(s.node) is .CallSignature | .ConstructSignature { c.nodes[s.node].parent } else { s.node }
+    let given: Vec<TypeArgument> = []
+    for x in c.type_maps[s.type_map].clone() {
+        if x.param == x.value || declared.contains(x.param) { continue }
+        let one = c.new_map([x])
+        if c.slim(whole, one) != 0 { given.push(x) }
+    }
+    if given.is_empty() { return s.clone() }
+    let site = c.new_map(given.clone())
+    let own: Vec<u64> = []
+    let pairs: Vec<TypeArgument> = []
+    for p in declared {
+        let v = c.types[p].clone()
+        v.type_map = site
+        let copy = c.intern_type(move v)
+        own.push(copy)
+        pairs.push(TypeArgument { param: p, value: copy })
+    }
+    let renewed = c.new_map(pairs.clone())
+    for x in c.type_maps[s.type_map].clone() { if !declared.contains(x.param) { pairs.push(x) } }
+    let ps: Vec<Parameter> = []
+    for p in s.params { let ty = c.instantiate(p.value_type, renewed); ps.push(Parameter { value_type: ty, ..p.clone() }) }
+    let ret = if s.return_type != 0 { c.instantiate(s.return_type, renewed) } else { 0 }
+    let all = c.new_map(move pairs)
+    Signature { type_map: all, params: ps, return_type: ret, type_params: own, ..s.clone() }
+}
+
 /// `<T>(a: T): R`, with `arrow` between the parameters and the result.
-fn Checker.signature_type_text(mut c: Checker, s: Signature, arrow: str) -> str {
+fn Checker.signature_type_text(mut c: Checker, s0: Signature, arrow: str) -> str {
+    let s = c.with_own_params(s0)
     let outer = c.printer.inferring
     let taken = c.printer.made_params.clone()
     c.printer.inferring = true
@@ -1760,9 +1833,25 @@ fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str
     let head: Vec<str> = []
     // Type parameters that would hide an outer one get a new name.
     let hidden: Vec<u64> = []
+    let opened = c.printer.open_params.len()
+    let copied = false
+    let copies = c.printer.copied_params.clone()
+    let names = c.printer.renamed_params.clone()
     for t in c.signature_type_params(s) {
         let sym = c.types[t].symbol
         let name = c.types[t].text.clone()
+        // So do those that are another copy of one around them, which keeps its name.
+        let others = c.printer.open_params.filter { x => x != t && sym != 0 && c.types[x].symbol == sym }
+        let again = c.printer.open_params.contains(t)
+        c.printer.open_params.push(t)
+        if !others.is_empty() {
+            copied = true
+            for x in others { if !c.printer.copied_params.contains(x) { let own = c.param_name(sym, name); c.printer.copied_params.insert(x, own) } }
+            let made = if again { c.printer.copied_params.lookup(t) ?? name } else { c.unused_name(name) }
+            c.printer.copied_params.insert(t, made.clone())
+            c.printer.renamed_params.insert(sym, made)
+            continue
+        }
         let outer = c.find(name, old, TYPE)
         if sym == 0 || c.printer.renamed_params.contains(sym) || outer == 0 || outer == sym || c.kind(c.symbols[outer].declarations[0]) != .TypeParameter { continue }
         c.printer.renamed_params.insert(sym, c.unused_name(name))
@@ -1834,6 +1923,8 @@ fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str
     c.printer.signature = around
     c.printer.scope = old
     for h in hidden { let _ = c.printer.renamed_params.remove(h) }
+    if copied { c.printer.renamed_params = move names; c.printer.copied_params = move copies }
+    c.printer.open_params.truncate(opened)
     let generics = if head.is_empty() { "" } else { "<${std.text.join(head, ", ")}>" }
     "$generics(${std.text.join(ps, ", ")})$arrow$ret"
 }
