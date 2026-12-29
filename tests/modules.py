@@ -281,6 +281,12 @@ case('private namespaces stay local when an export alias uses the same name', {
     'main.ts': "declare module 'm' { namespace X { interface I {} } function y():void; export {y as X}; function f():X.I; }\ndeclare module 'm' { function g():X.I; }",
 }, ['--target', 'es2015'], ['main.ts(2,35): TS2503'])
 
+case('equality comparisons distinguish identically named interfaces from different modules', {
+    'a.ts': 'export interface F { a: number }',
+    'b.ts': 'export interface F { b: number }',
+    'main.ts': 'import * as A from "./a"; import * as B from "./b";\ndeclare let a:A.F, b:B.F;\nif (a === b) {}',
+}, BUNDLER, ['main.ts(3,5): TS2367'], prints=['import("a").F', 'import("b").F'])
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
