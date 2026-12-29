@@ -107,7 +107,11 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         else if arg == "--implicit-this" { options.implicit_this = true }
         else if arg == "--loose-functions" { options.strict_functions = false }
         else if arg == "--remove-comments" { options.remove_comments = true }
-        else if arg == "--node" { how.node = true; options.node_formats = true }
+        else if arg == "--node" { how.node = true }
+        else if arg == "--node-module" { how.node_module = true; options.node_formats = true }
+        else if arg == "--commonjs" { how.commonjs = true }
+        else if arg == "--arbitrary-extensions" { how.arbitrary_extensions = true }
+        else if arg == "--types-first" { how.types_first = true }
         else if arg == "--node16" { how.node16 = true }
         else if arg == "--preserve-jsx" { how.preserve_jsx = true }
         else if arg == "--ts-extensions" { how.allow_ts_extensions = true }
@@ -132,6 +136,7 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         else { paths.push(arg) }
     }
     how.names = true
+    how.emit_declarations = true
     let program = tsbl.modules.load_program(paths, how)?
     let files = program.files
     let made = tsbl.declarations.emit_portable(files, move program.layout, options)
@@ -372,10 +377,21 @@ def program_flags(test, options, disk):
         result.append('--remove-comments')
     # Values are names from upstream's Go sources, such as core.ModuleKindNode16.
     kind = lambda name: re.sub(r'^core\.(?:ModuleResolutionKind|ModuleKind)', '', str(options.get(name) or ''))
-    if (kind('moduleResolution') or kind('module')).lower() in ('node16', 'node18', 'node20', 'nodenext'):
+    node = ('node16', 'node18', 'node20', 'nodenext')
+    module = kind('module').lower()
+    resolution = kind('moduleResolution').lower() or module
+    if resolution in node:
         result.append('--node')
-        if (kind('moduleResolution') or kind('module')).lower() != 'nodenext':
+        if resolution != 'nodenext':
             result.append('--node16')
+    if module in node:
+        result.append('--node-module')
+    if module == 'commonjs':
+        result.append('--commonjs')
+    if options.get('allowArbitraryExtensions') is True:
+        result.append('--arbitrary-extensions')
+    if str(options.get('checkOrder', '')).lower().endswith('typesfirst'):
+        result.append('--types-first')
     if str(options.get('jsx') or '').lower().endswith('preserve'):
         result.append('--preserve-jsx')
     if options.get('allowImportingTsExtensions') is True or options.get('rewriteRelativeImportExtensions') is True:
