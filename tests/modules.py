@@ -316,6 +316,11 @@ case('two star paths to one value preserve the value', {
     'main.ts': 'import {A} from "./two"; new A();',
 }, BUNDLER)
 
+case('an exported unresolved internal alias needs both value and namespace lookup', {
+    'main.ts': 'import Foo = Missing;\nexport {Foo as F};',
+}, BUNDLER, ['main.ts(1,1): TS2303', 'main.ts(1,14): TS2304',
+             'main.ts(1,14): TS2503', 'main.ts(2,9): TS2303'])
+
 case('an unresolved named re-export cycle reports each alias', {
     'a.ts': 'export type { A } from "./main";',
     'main.ts': 'export type { A } from "./a";',
