@@ -1569,7 +1569,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         let id = if c.infer_mode == 1 { c.find_type(n.s) } else { 0 }
         return if id != 0 && c.syms[id].kind == .Infer { c.syms[id].ty } else { ANY }
     }
-    if n.kind == .MappedType { c.check_mapped(n); return c.mapped_type(n) }
+    if n.kind == .MappedType { c.check_mapped(n); return c.mapped_type(n, false) }
     if n.kind == .KeyOf {
         let owner = c.resolve(n.a)
         // A library type without a model is `any`, but its keys are not known.
@@ -1579,6 +1579,24 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     }
     if n.kind == .TypeQuery { return c.query_type(n) }
     if n.kind == .IndexedAccessType {
+        // An indexed recursive map over a fixed domain can keep its
+        // key symbolic while the enclosing tuple length is still open.
+        let table = c.node(n.a)
+        if table.kind == .MappedType && table.c == 0 && c.n[table.a].kind == .TypeName &&
+            c.n[n.b].kind == .TypeName && c.n[table.a].s == c.n[n.b].s && c.n[table.b].kind == .TypeName {
+            let alias = c.find_type(c.n[table.b].s)
+            if alias != 0 && c.syms[alias].kind == .TypeAlias {
+                let body = c.n[c.n[c.syms[alias].node].a]
+                if body.kind == .ConditionalType && body.xs[0] == x && c.n[body.a].kind == .IndexedAccessType {
+                    let owner = c.resolve(c.n[body.a].a)
+                    if c.deferred(owner) {
+                        c.check_mapped(table)
+                        let mapped = c.mapped_type(table, true)
+                        return c.mk(Ty { kind: .Indexed, xs: [mapped, c.resolve(n.b)] })
+                    }
+                }
+            }
+        }
         // An instantiated lookup table with a concrete key needs only the
         // selected member. Checking the declaration still visits every arm.
         if c.quiet > 0 && c.lookup_table(n) {
@@ -2272,6 +2290,9 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, i
     let condition = c.node(d.a)
     let recursive = c.node(condition.xs[0])
     let subject = c.node(condition.a)
+    if subject.kind == .IndexedAccessType && unquote(c.n[subject.b].s) == "length" && recursive.kind == .IndexedAccessType {
+        if c.tuple_mapping(id, scope, d, initial, tok) is .Some(value) { return value }
+    }
     if subject.kind == .IndexedAccessType && unquote(c.n[subject.b].s) == "length" && recursive.kind == .UnionType {
         if c.tuple_union(id, scope, d, initial, tok) is .Some(value) { return value }
     }
@@ -3063,7 +3084,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
     }
     true
 }
-priv fn Checker.mapped_type(mut c: Checker, n: Node) -> u64 {
+priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
     if c.n[n.a].kind == .TypeName && c.n[n.a].s == n.s {
         c.err(c.n[n.a].t, 2313, "Type parameter '${n.s}' has a circular constraint.")
         return ANY
@@ -3076,7 +3097,7 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node) -> u64 {
         for part in c.parts(source) {
             let mark = c.enter_types(0)
             c.declare_type(c.n[c.n[n.a].a].s, .TypeParameter, c.n[n.a].a, part)
-            results.push(c.mapped_type(n))
+            results.push(c.mapped_type(n, false))
             c.leave_types(mark)
         }
         return c.union(results)
@@ -3108,7 +3129,7 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node) -> u64 {
     if source == 0 { source = c.modifiers_source(n.a, keys) }
     // A concrete intersection such as string & {} already supplies
     // an index domain. It needs no generic binder for a later substitution.
-    let deferred = c.parts(keys).any({ x => c.deferred(x) && !(c.valid_index_key(x) && !c.open_type(x, 0)) })
+    let deferred = symbolic || c.parts(keys).any({ x => c.deferred(x) && !(c.valid_index_key(x) && !c.open_type(x, 0)) })
     if !deferred && n.c != 0 {
         // Even a finite set of input keys can produce names that depend on
         // another type parameter. Keep its binder until that argument is known.
@@ -3818,5 +3839,79 @@ priv fn Checker.tuple_union(mut c: Checker, id: u64, scope: u64, d: Node, initia
         result = c.union(values)
         c.union_expansions.insert(frame.clone(), result)
     }
+    .Some(result)
+}
+
+/// Aggregate the recursive alternatives of a mapped type indexed by its
+/// entire key set. When the next key replaces the preceding one, each row
+/// requests the same set of applications. Only the first row expands them.
+priv fn Checker.tuple_mapping(mut c: Checker, id: u64, scope: u64, d: Node, initial: Vec<u64>, tok: u64) -> Option<u64> {
+    let condition = c.node(d.a)
+    let subject = c.n[condition.a].a
+    let access = c.node(condition.xs[0])
+    let table = c.node(access.a)
+    if table.kind != .MappedType || table.c != 0 || c.n[condition.b].kind != .LiteralType ||
+        c.n[table.a].kind != .TypeName || c.n[access.b].kind != .TypeName || c.n[table.a].s != c.n[access.b].s { return .None }
+    let call = c.node(table.b)
+    if call.kind != .TypeName || call.s != d.s || call.xs.len() != d.ys.len() || initial.len() != d.ys.len() { return .None }
+    let slot = for i in 0..d.ys.len() {
+        if c.n[d.ys[i]].s == c.n[subject].s { break i }
+    } else { return .None }
+    if !c.is_k(initial[slot], .Tuple) { return .None }
+    let index = for i in 0..call.xs.len() {
+        let term = c.node(call.xs[i])
+        if i == slot { continue }
+        let value = if term.kind == .IndexedAccessType && c.n[term.a].kind == .TupleType && c.n[term.b].s == "0" && !c.n[term.a].xs.is_empty() { c.n[term.a].xs[0] } else { call.xs[i] }
+        if c.n[value].kind == .TypeName && c.n[value].s == table.s { break i }
+    } else { return .None }
+    for i in 0..call.xs.len() {
+        if i != slot && i != index && (c.n[call.xs[i]].kind != .TypeName || c.n[call.xs[i]].s != c.n[d.ys[i]].s) { return .None }
+    }
+    let keys = c.with_args(scope, d.ys, initial, table.a)
+    if !c.is_k(keys, .Union) || !c.ty[keys].xs.all({ t => c.ty[t].kind is .NumberLiteral | .StringLiteral }) { return .None }
+    let width = c.ty[keys].xs.len()
+    let stop = c.with_args(scope, d.ys, initial, condition.b)
+    let args = initial.clone()
+    let frames: Vec<Application> = []
+    let work: u64 = 0
+    let result = loop {
+        let key = Application { symbol: id, args: args.clone(), depth: ANY_DEPTH }
+        if c.union_expansions.lookup(key) is .Some(done) { break done }
+        let length = c.with_args(scope, d.ys, args, condition.a)
+        if !c.is_k(length, .NumberLiteral) { return .None }
+        if c.ok(length, stop) {
+            if frames.is_empty() { return .None }
+            // The aggregate argument already contains every key. A direct
+            // projection needs no per-key instantiation or additional scope.
+            let projected = c.alias_parameter(d, args, condition.c)
+            if projected != 0 { break projected }
+            let output = c.node(condition.c)
+            let tuple = output.kind == .TupleType && output.a == 0 && output.b == 0 &&
+                output.xs.all({ x => c.alias_parameter(d, args, x) != 0 })
+            let values: Vec<u64> = []
+            for item in c.parts(keys) {
+                args[index] = item
+                if tuple {
+                    let members: Vec<u64> = []
+                    for x in output.xs { members.push(c.alias_parameter(d, args, x)) }
+                    values.push(c.mk(Ty { kind: .Tuple, xs: move members }))
+                } else { values.push(c.with_args(scope, d.ys, args, condition.c)) }
+            }
+            break c.union(values)
+        }
+        let next = c.with_args(scope, d.ys, args, call.xs[slot])
+        if !c.is_k(next, .Tuple) || c.ty[next].xs.len() <= c.ty[args[slot]].xs.len() || frames.len() > 32 { return .None }
+        // Each populated mapped property instantiates the recursive
+        // reference, even when its result has already been computed.
+        work += if frames.is_empty() { width } else { width * width }
+        frames.push(move key)
+        if work >= 5000000 {
+            if c.quiet == 0 || c.querying_types { c.instantiation_limit(tok) }
+            break ANY
+        }
+        args[slot] = next
+        args[index] = keys
+    }
+    for frame in frames { c.union_expansions.insert(frame.clone(), result) }
     .Some(result)
 }
