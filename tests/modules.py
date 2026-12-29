@@ -303,6 +303,10 @@ case('a missing default expression leaves the next variable declaration intact',
      ['main.js(1,22): TS2528', 'main.js(1,22): TS2652', 'main.js(2,15): TS2528',
       'main.js(2,16): TS1109', 'main.js(2,20): TS2652'], roots=('main.js',), status=1)
 
+case('an unfinished decorated expression leaves the next statement intact', {
+    'main.ts': 'const a = @decorator\nmissing!',
+}, [*BUNDLER, '--noWrite'], ['main.ts(1,21): TS1109', 'main.ts(2,1): TS2304'], status=1)
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
