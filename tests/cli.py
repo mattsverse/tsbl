@@ -4,6 +4,34 @@ import re, subprocess, tempfile, sys
 exe = Path(sys.argv[1] if len(sys.argv)>1 else '.cache/tsbl').resolve()
 
 with tempfile.TemporaryDirectory() as work:
+    # Namespace spreads expand exported signatures. Direct references retain their names.
+    root = Path(work)
+    (root/'decl.ts').write_text("""export const id = <T>(x:T)=>x;
+export const read = (x:string)=>x;
+export function get(x:string){return x}
+export const expr = function(x:number){return x}
+""")
+    (root/'main.ts').write_text("""import * as d from './decl';
+export const all={...d};
+export const one=d.id;
+export const item={my:d.read};
+""")
+    subprocess.run([exe, '--declaration', '--emitDeclarationOnly', '--target', 'esnext',
+                    'main.ts'], cwd=root, check=True, timeout=10)
+    assert (root/'main.d.ts').read_text() == """import * as d from './decl';
+export declare const all: {
+    id: <T>(x: T) => T;
+    read: (x: string) => string;
+    get(x: string): string;
+    expr: (x: number) => number;
+};
+export declare const one: typeof d.id;
+export declare const item: {
+    my: typeof d.read;
+};
+"""
+
+with tempfile.TemporaryDirectory() as work:
     def run(*args, expected=0):
         proc=subprocess.run([exe,*args], cwd=work, capture_output=True, text=True, timeout=10)
         assert proc.returncode==expected,(args,proc)
