@@ -64,6 +64,14 @@ case('resolved declaration packages must be imported by their runtime name', {
 }, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(1,21): TS6137'])
 
 
+case('JSON keys and values are validated without evaluating computed names', {
+    'main.ts': 'import data = require("./bad.json");',
+    'bad.json': """{"ok": [{foo:1}, {"x": bad}], [computed]: 1, "y": 'hello', 12: 4}""",
+}, ['--target', 'esnext', '--module', 'commonjs', '--resolveJsonModule'],
+    ['bad.json(1,10): TS1327', 'bad.json(1,24): TS1328', 'bad.json(1,31): TS1327',
+     'bad.json(1,51): TS1327', 'bad.json(1,60): TS1327'])
+
+
 case('DOM dataset properties and generic CSS keys', {
     'main.ts': 'declare let e:HTMLElement;\nconst x:string=e.dataset.title;\ne.dataset.name=42;\n'
                'function read<K extends keyof CSSStyleDeclaration>(k:K){return e.dataset[k]}',
