@@ -1721,7 +1721,7 @@ priv fn Checker.union_element(mut c: Checker, n: Node, receiver: u64, index: u64
             if numeric {
                 if writing && (c.widen(part) == STR || c.ty[part].readonly) { readonly_index = true }
                 if kind == .Tuple && slot < c.ty[part].xs.len() {
-                    values.push(c.tuple_item(part, slot))
+                    values.push(if writing && c.options.exact_optional { c.ty[part].xs[slot] } else { c.tuple_item(part, slot) })
                     continue
                 }
                 values.push(if kind == .Array { c.array_item(part) } else if kind == .Tuple { c.union(c.ty[part].xs.clone()) } else { STR })
@@ -1953,7 +1953,7 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
     if numeric && y.kind == .Tuple && literal {
         let index = std.num.parse_u64(key.name) ?? std.u64.MAX
         if c.spread_at(o, index, checked) is .Some(item) { return item }
-        if index < y.xs.len() { return c.tuple_item(o, index) }
+        if index < y.xs.len() { return if writing && c.options.exact_optional { y.xs[index] } else { c.tuple_item(o, index) } }
         if y.tuple_rest != 0 { return if checked { c.union([y.tuple_rest, UNDEF]) } else { y.tuple_rest } }
         if key.name.starts_with("-") { c.err(at, 2514, "A tuple type cannot be indexed with a negative value.") }
         else { c.err(at, 2493, "Tuple type '${c.show(o)}' of length '${y.xs.len()}' has no element at index '${key.name}'.") }
@@ -2699,12 +2699,14 @@ priv fn Checker.expression(mut c: Checker, x: u64, want: u64, constant: bool) ->
                 }
             }
             let exact = false
-            if c.options.exact_optional && (left.kind is .PropertyAccess | .ElementAccess) && c.parts(v).contains(UNDEF) && !c.ok(v, t) {
+            if c.options.exact_optional && (left.kind is .PropertyAccess | .ElementAccess) && c.parts(v).contains(UNDEF) &&
+                !c.ok(UNDEF, t) && !c.ok(v, t) && !c.is_k(c.peek(left.a, 0), .Tuple) {
                 let key = if left.kind == .PropertyAccess { left.s.clone() } else { unquote(c.n[left.b].s) }
                 if c.prop(c.peek(left.a, 0), key) is .Some(p) { exact = has(p.fl, OPT) }
             }
             if exact {
-                c.err(left.t, 2412, "Type '${c.show(v)}' is not assignable to type '${c.show(t)}' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.")
+                let why = if c.is_k(v, .Union) { c.nested_detail(UNDEF, t, "  ") } else { "" }
+                c.err(left.t, 2412, "Type '${c.show(v)}' is not assignable to type '${c.show(t)}' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the type of the target.$why")
             } else { c.assignable(rhs, v, t, left.t, false) }
             // A readonly assignment suppresses the type mismatch, but still
             // flows through the declared property type on subsequent reads.
@@ -2717,6 +2719,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, want: u64, constant: bool) ->
                 decl.kind == .Variable && decl.a == 0 && decl.b == 0 && !has(decl.fl, AMBIENT) && (binding.func == c.sc[c.cur].func || binding.func != 0)
             } else { false }
             c.assign_from(n.a, if left.kind is .ArrayLiteral | .ObjectLiteral { v } else if auto || t == ANY && left.kind == .Identifier && c.n[n.b].kind == .ArrayLiteral { c.widen(v) }
+                else if exact { c.assignment_type(c.union([t, UNDEF]), v) }
                 else if t == BOOL || c.is_k(t, .Union) { c.assignment_type(t, v) }
                 else if left.kind == .ElementAccess && c.is_k(t, .Indexed) && (v == UNDEF || v == NULL) &&
                     !c.mapped_intersection_key(c.ty[t].xs[0], c.ty[t].xs[1]) { v }
@@ -2799,6 +2802,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, want: u64, constant: bool) ->
         let hint = c.array_context(want)
         let r: Vec<u64> = []
         let placeholders: Vec<u64> = []
+        let omitted: u64 = 0
         let tail: u64 = 0
         for i in 0..n.xs.len() {
             let h = if tuple && alternatives { c.tuple_binding(shape, r.len(), n.t, true) }
@@ -2836,7 +2840,13 @@ priv fn Checker.expression(mut c: Checker, x: u64, want: u64, constant: bool) ->
                 }
                 continue
             }
+            if tuple && c.options.exact_optional && c.n[n.xs[i]].kind == .Elision {
+                if omitted == 0 { omitted = r.len() + 1 }
+                r.push(NEVER)
+                continue
+            }
             let e = c.expression(n.xs[i], c.direct_hint(n.xs[i], h), constant)
+            if tuple && c.options.exact_optional && h == BOOL && (e == TRUE || e == FALSE) { r.push(e); continue }
             let explicit_union = c.n[n.xs[i]].kind == .Identifier && c.is_k(e, .Union)
             // Empty nested literals start with a bottom element type.
             // In loose mode nullish literals behave the same way. Defer
@@ -2876,7 +2886,10 @@ priv fn Checker.expression(mut c: Checker, x: u64, want: u64, constant: bool) ->
             if c.options.strict_nulls && !c.js && (hint == 0 || hint == ANY || hint == UNKNOWN || c.deferred(hint) || c.is_k(hint, .Tuple)) { return c.arr(NEVER) }
             return c.arr(if hint != 0 { hint } else { ANY })
         }
-        if tuple { return c.mk(Ty { kind: .Tuple, xs: move r, tuple_rest: tail }) }
+        if tuple {
+            let optional = if omitted == 0 { 0 } else { r.len()+1-omitted }
+            return c.mk(Ty { kind: .Tuple, xs: move r, tuple_rest: tail, tuple_optional: optional })
+        }
         if r.len() > 1000 && c.excessive_subtype_checks(r) {
             c.err(n.t, 2590, "Expression produces a union type that is too complex to represent.")
             return ANY
