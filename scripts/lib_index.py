@@ -104,6 +104,16 @@ with (root/'src/lib_index.blood').open('w') as out:
         print(f'        "{symbol}" => [{", ".join(sites)}],', file=out)
     print('        _ => [],\n    }\n}', file=out)
 
+    text = (lib / 'lib.es5.d.ts').read_text()
+    body = re.search(r'^interface Object \{\n(.*?)^\}', text, re.M | re.S)
+    print('\n/// Global Object members checked against user-supplied index signatures.\npub fn object_sites() -> Vec<(str, u64, u64)> {\n    [', file=out)
+    for match in re.finditer(r'^    (\w+)(?=[:(])', body[1], re.M):
+        start = body.start(1) + match.start(1)
+        line = text.count('\n', 0, start) + 1
+        column = start - text.rfind('\n', 0, start)
+        print(f'        ("{match[1]}", {line}, {column}),', file=out)
+    print('    ]\n}', file=out)
+
     functions = sorted({symbol for file in order for symbol in
                         re.findall(r'^(?:declare )?function (\w+)', global_source(file), re.M)})
     print(f'\n/// Global functions can merge with ambient classes.\npub fn library_function(name: str) -> bool {{\n    match name {{', file=out)

@@ -1113,3 +1113,16 @@ with tempfile.TemporaryDirectory() as work:
     assert '''Exported variable '"api"' ''' in errors and '''Property '"bar"' ''' in errors, errors
     assert not Path(work, 'out/index.d.cts').exists()
     print('Private names in CommonJS exports passed')
+
+with tempfile.TemporaryDirectory() as work:
+    src = Path(work, 'global.ts')
+    src.write_text('interface Object { [name: string]: number }')
+    errors = run('--target', 'es2015', '--noEmit', src.name, expected=2).stderr
+    assert re.findall(r'lib.es5.d.ts\((\d+),5\): error TS2411', errors) == [
+        '122', '125', '128', '131', '137', '143', '149'
+    ], errors
+    for option in ('--skipLibCheck', '--skipDefaultLibCheck'):
+        run('--target', 'es2015', '--noEmit', option, src.name)
+    src.write_text('export interface Object { [name: string]: number }')
+    run('--noEmit', src.name)
+    print('Global Object index signatures passed')
