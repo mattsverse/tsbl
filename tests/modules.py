@@ -324,6 +324,10 @@ case('an ambient variable can reference a namespace alias before its body is che
                '    import Alias = N;\n    export var value: Alias;\n}',
 }, ['--target', 'es2015'], ['main.ts(2,1): TS2668', 'main.ts(2,23): TS2664', 'main.ts(4,23): TS2709'])
 
+case('unparenthesized signatures do not leak expressions into the next statement', {
+    'main.ts': 'type U=string | (x:number,y:number) => void; type I=number & new () => boolean & null;',
+}, [*BUNDLER, '--noWrite'], ['main.ts(1,16): TS1385', 'main.ts(1,61): TS1388'], status=1)
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
