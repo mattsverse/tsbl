@@ -314,6 +314,16 @@ case('a reopened global namespace sees both earlier exports and local aliases', 
                'const wrong: Shared.Entry = "bad";\nconst alsoWrong: Shared.Visible = {x: 1};',
 }, ['--target', 'esnext'], ['main.ts(5,7): TS2322', 'main.ts(6,36): TS2322'])
 
+case('an invalid augmentation still checks its nested modules', {
+    'main.ts': 'export {};\ndeclare export module "a" { module "inside" {} }',
+}, ['--target', 'es2015'], ['main.ts(2,1): TS2668', 'main.ts(2,9): TS1029',
+                           'main.ts(2,23): TS2664', 'main.ts(2,36): TS2435'])
+
+case('an ambient variable can reference a namespace alias before its body is checked', {
+    'main.ts': 'export namespace N { export class C {} }\nexport declare module "aug" {\n'
+               '    import Alias = N;\n    export var value: Alias;\n}',
+}, ['--target', 'es2015'], ['main.ts(2,1): TS2668', 'main.ts(2,23): TS2664', 'main.ts(4,23): TS2709'])
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
