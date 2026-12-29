@@ -922,6 +922,11 @@ case('type-only exports retain their declaration spaces in an import conflict', 
     'values.ts': 'function A(){} interface B{} export type {A,B};',
     'main.ts': 'import {A,B} from "./values"; namespace A{export const x=1;} namespace B{export const x=2;}',
 }, BUNDLER, ['main.ts(1,9): TS2440'])
+case('erased namespaces preserve merged imports across re-exports', {
+    'base.ts': 'const A = {}; export type {A}; export const enum E {X}',
+    'barrel.ts': 'import {A,E} from "./base"; namespace A{} namespace E{export type T=number} export {A,E};',
+    'main.ts': 'import {A,E} from "./barrel";\nA; E.X;',
+}, BUNDLER, ['barrel.ts(1,11): TS2440', 'main.ts(2,1): TS1362'], roots=('main.ts',))
 case('named exports from shorthand modules propagate through barrels', {
     'decls.d.ts': 'declare module "legacy";',
     'adapter.ts': 'export {run as execute} from "legacy";',
