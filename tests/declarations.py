@@ -87,6 +87,7 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
     let options = tsbl.declarations.Options { missing_imports: true }
     let how = tsbl.modules.Resolution { root: "", node: false, allow_js: false, aliases: Map.new(), paths_dir: "", no_resolve: false }
     let paths: Vec<str> = []
+    let bom = ""
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
@@ -94,6 +95,14 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         if arg == "--no-strict-nulls" { options.strict_nulls = false }
         else if arg == "--exact-optional" { options.exact_optional = true }
         else if arg == "--strip-internal" { options.strip_internal = true }
+        else if arg == "--bom" { bom = "\\u{FEFF}" }
+        else if arg == "--no-lib" { options.library = [] }
+        else if arg == "--target" { options.library = [tsbl.libindex.default_library(std.num.parse_u64(args[i]) ?? 0)]; i += 1 }
+        else if arg == "--lib" {
+            let name = tsbl.libindex.named_library(args[i])
+            if !name.is_empty() { options.library.push(name) }
+            i += 1
+        }
         else if arg == "--implicit-any" { options.implicit_any = true }
         else if arg == "--implicit-this" { options.implicit_this = true }
         else if arg == "--loose-functions" { options.strict_functions = false }
@@ -127,7 +136,7 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
     let files = program.files
     let made = tsbl.declarations.emit_portable(files, move program.layout, options)
     let at: u64 = 0
-    while at < files.len() { std.sys.Stdio.write_out("${files[at].path}\n${made[at].text}$MARK")?; at += 1 }
+    while at < files.len() { std.sys.Stdio.write_out("${files[at].path}\n${bom}${made[at].text}$MARK")?; at += 1 }
 }
 '''
 
@@ -194,6 +203,9 @@ def baselines(pattern):
             continue
         text = path.read_bytes().decode('utf-8', 'surrogateescape').replace('\r\n', '\n')
         text = text.split('\n//// [DtsFileErrors]')[0]
+        # These lines delimit outputs from the harness's second, noCheck
+        # emit. They are neither source text nor part of a declaration.
+        text = re.sub(r'^!!!! File [^\n]+ missing from original emit, but present in noCheck emit\n', '', text, flags=re.M)
         marks = list(SECTION.finditer(text))
         sections = [(m[1], text[m.end():(marks[i + 1].start() if i + 1 < len(marks) else len(text))]) for i, m in enumerate(marks)]
         case = sections.pop(0)[0] if sections and sections[0][0].startswith('tests/cases/') else ''
@@ -336,6 +348,17 @@ def upstream():
 def program_flags(test, options, disk):
     """The driver's arguments for a configuration of upstream's harness."""
     result = []
+    if options.get('emitBOM') is True:
+        result.append('--bom')
+    if options.get('noLib') is True or 'lib' in options:
+        result.append('--no-lib')
+        if options.get('noLib') is not True:
+            libraries = options['lib']
+            for name in libraries.split(',') if isinstance(libraries, str) else libraries or []:
+                if name.strip():
+                    result += ['--lib', name.strip()]
+    elif target := re.fullmatch(r'core.ScriptTargetES(\d+)', str(options.get('target'))):
+        result += ['--target', target[1]]
     if options.get('strictNullChecks', options.get('strict')) is False:
         result.append('--no-strict-nulls')
     for key, option in [('noImplicitAny', '--implicit-any'), ('noImplicitThis', '--implicit-this'), ('strictFunctionTypes', '--loose-functions')]:
