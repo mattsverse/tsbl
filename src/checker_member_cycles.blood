@@ -1,0 +1,249 @@
+namespace tsbl.checker
+
+// The members of a class or interface include those of its instantiated bases.
+// A base argument like `Omit<T, K>` lists the members of `T` as soon as it is
+// instantiated. If `T` is the type whose members are being collected, every
+// attempt starts another one. TypeScript stops after 100 nested instantiations
+// and names the types that it met at least three times.
+//
+// This follows the syntax of the declarations. It covers the arguments that are
+// certain to list members and treats all others as deferred.
+
+/// A named type on TypeScript's instantiation stack.
+@derive(Eq)
+priv struct InstantiationFrame { node: u64, name: str }
+
+/// An argument that lists the members of `owner`, below the types that lead there.
+priv struct MemberDemand { owner: u64, frames: Vec<InstantiationFrame> = [] }
+
+/// What a type parameter stands for: a class or interface, or 0, and what its
+/// argument demands when it is instantiated.
+priv struct BoundArgument { owner: u64 = 0, demands: Vec<MemberDemand> = [] }
+
+/// Where an argument occurs. The name of an alias replaces that of its body, and
+/// an alias defers the elements of its arrays and tuples.
+priv struct ArgumentPlace { alias: str = "", node: u64 = 0, defers: bool = false }
+
+/// The classes and interfaces whose members are being collected.
+priv struct MemberPath {
+    owners: Vec<u64> = []
+    /// The number of frames below each owner.
+    starts: Vec<u64> = []
+    frames: Vec<InstantiationFrame> = []
+}
+
+/// Reports a class or interface whose members are needed to instantiate its own
+/// bases. The first one that reaches a cycle owns the diagnostic.
+pub fn Checker.check_member_cycle(mut c: Checker, id: u64, token: u64) {
+    if id == 0 || c.quiet != 0 { return }
+    let path = MemberPath {}
+    let names = c.member_cycle(id, mut path)
+    if names.is_empty() { return }
+    if names.len() == 1 {
+        c.err(token, 5114, "Instantiations of type '${names[0]}' appear infinitely circular.")
+    } else {
+        c.err(token, 5115, "Instantiations of the following types appear infinitely circular: '${std.text.join(names, "', '")}'.")
+    }
+}
+
+/// The names of the types that repeat while collecting the members of `id`.
+priv fn Checker.member_cycle(mut c: Checker, id: u64, mut path: MemberPath) -> Vec<str> {
+    for i in 0..path.owners.len() {
+        if path.owners[i] == id { return repeated_names(path.frames, path.starts[i]) }
+    }
+    if !c.collected_members.insert(id) { return [] }
+    path.owners.push(id)
+    path.starts.push(path.frames.len())
+    let demands: Vec<MemberDemand> = []
+    let seen: Set<u64> = Set.new()
+    c.base_demands(id, Map.new(), true, mut seen, mut demands)
+    for demand in demands {
+        let height = path.frames.len()
+        for frame in demand.frames { path.frames.push(frame.clone()) }
+        let names = c.member_cycle(demand.owner, mut path)
+        if !names.is_empty() { return names }
+        path.frames = path.frames.slice(0, height)
+    }
+    let _ = path.owners.pop() ?? 0
+    let _ = path.starts.pop() ?? 0
+    []
+}
+
+/// The frames from `start` on repeat until the stack is full. Names are listed
+/// in the order in which their types occur for the third time.
+priv fn repeated_names(frames: Vec<InstantiationFrame>, start: u64) -> Vec<str> {
+    let stack = frames.clone()
+    for _ in 0..2 {
+        for i in start..frames.len() { stack.push(frames[i].clone()) }
+    }
+    let names: Vec<str> = []
+    for i in 0..stack.len() {
+        let count: u64 = 0
+        for j in 0..=i { if stack[j] == stack[i] { count += 1 } }
+        if count == 3 && !names.contains(stack[i].name) { names.push(stack[i].name.clone()) }
+    }
+    names
+}
+
+/// Collects what instantiating the inherited bases of `id` demands. The bases
+/// that `id` names itself are resolved before its members, without type arguments
+/// to instantiate them with.
+priv fn Checker.base_demands(mut c: Checker, id: u64, bound: Map<str, BoundArgument>, root: bool, mut seen: Set<u64>, mut demands: Vec<MemberDemand>) {
+    if !seen.insert(id) { return }
+    let decl = c.node(c.syms[id].node)
+    let bases: Vec<(u64, str, Vec<u64>)> = []
+    if decl.kind == .Class {
+        if decl.a == 0 || c.n[decl.a].kind != .Identifier { return }
+        bases.push((decl.a, c.n[decl.a].s.clone(), if decl.b == 0 { [] } else { c.n[decl.b].ys.clone() }))
+    } else if decl.kind == .Interface {
+        if decl.b == 0 { return }
+        for base in c.n[decl.b].xs { if c.n[base].kind == .TypeName { bases.push((base, c.n[base].s.clone(), c.n[base].xs.clone())) } }
+    }
+    let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+    defer { c.cur = old }
+    for (node, name, args) in bases {
+        let base = c.find_type(name)
+        if base == 0 {
+            if !one_of(name, "Array ReadonlyArray Map ReadonlyMap Set ReadonlySet WeakMap WeakSet Promise PromiseLike") { continue }
+        } else if c.syms[base].kind != .Class && (c.syms[base].kind != .Interface || decl.kind == .Class) { continue }
+        if !root {
+            for arg in args {
+                for demand in c.argument_demands(arg, bound, ArgumentPlace {}) { demands.push(below(InstantiationFrame { node, name: name.clone() }, demand)) }
+            }
+        }
+        if base == 0 { continue }
+        let params = c.n[c.syms[base].node].ys.clone()
+        let next: Map<str, BoundArgument> = Map.new()
+        for i in 0..std.num.min(params.len(), args.len()) {
+            let owner = c.bound_owner(args[i], bound)
+            if owner == 0 { owner = c.named_owner(args[i]) }
+            next.insert(c.n[params[i]].s.clone(), BoundArgument { owner })
+        }
+        c.base_demands(base, next, false, mut seen, mut demands)
+    }
+}
+
+priv fn below(frame: InstantiationFrame, demand: MemberDemand) -> MemberDemand {
+    let frames: Vec<InstantiationFrame> = [frame.clone()]
+    for inner in demand.frames { frames.push(inner.clone()) }
+    MemberDemand { owner: demand.owner, frames }
+}
+
+/// The class or interface that a type parameter stands for, or 0.
+priv fn Checker.bound_owner(c: Checker, x: u64, bound: Map<str, BoundArgument>) -> u64 {
+    let n = c.n[x]
+    if n.kind != .TypeName || !n.xs.is_empty() { return 0 }
+    if bound.get_view(n.s) is .Some(argument) { argument.owner } else { 0 }
+}
+
+/// The class or interface that a type node names, also through plain aliases.
+priv fn Checker.named_owner(mut c: Checker, x: u64) -> u64 {
+    let old = c.cur
+    defer { c.cur = old }
+    let at = x
+    for _ in 0..16 {
+        if c.n[at].kind != .TypeName { return 0 }
+        let id = c.find_type(c.n[at].s)
+        if id == 0 { return 0 }
+        if c.syms[id].kind is .Class | .Interface { return id }
+        if c.syms[id].kind != .TypeAlias || !c.n[c.syms[id].node].ys.is_empty() { return 0 }
+        c.cur = c.syms[id].scope
+        at = c.n[c.syms[id].node].a
+    }
+    0
+}
+
+/// What instantiating the type node `x` demands, in the order of evaluation.
+priv fn Checker.argument_demands(mut c: Checker, x: u64, bound: Map<str, BoundArgument>, place: ArgumentPlace) -> Vec<MemberDemand> {
+    if x == 0 || bound.is_empty() { return [] }
+    let n = c.node(x)
+    let inner = ArgumentPlace { defers: place.defers }
+    let found: Vec<MemberDemand> = []
+    match n.kind {
+        .TypeName => { return c.reference_demands(x, n, bound, place) }
+        .KeyOf => {
+            let owner = c.bound_owner(n.a, bound)
+            return if owner != 0 { [MemberDemand { owner }] } else { c.argument_demands(n.a, bound, inner) }
+        }
+        .IndexedAccessType => {
+            found = c.argument_demands(n.a, bound, inner)
+            for demand in c.argument_demands(n.b, bound, inner) { found.push(demand.clone()) }
+        }
+        .UnionType | .IntersectionType => {
+            for part in n.xs { for demand in c.argument_demands(part, bound, inner) { found.push(demand.clone()) } }
+        }
+        .ConditionalType => {
+            found = c.argument_demands(n.a, bound, ArgumentPlace {})
+            c.captured_demands(n, bound, mut found)
+        }
+        .MappedType => {
+            // A type mapped over the keys of its argument waits for its members.
+            if c.n[n.a].kind != .KeyOf || c.bound_owner(c.n[n.a].a, bound) == 0 {
+                found = c.argument_demands(n.a, bound, ArgumentPlace {})
+            }
+            c.captured_demands(n, bound, mut found)
+        }
+        .ObjectType => { c.captured_demands(n, bound, mut found) }
+        .ArrayType => {
+            if place.defers { return [] }
+            found = c.argument_demands(n.a, bound, inner)
+            return c.framed(found, x, "Array")
+        }
+        .TupleType => {
+            if place.defers { return [] }
+            for part in n.xs { for demand in c.argument_demands(part, bound, inner) { found.push(demand.clone()) } }
+        }
+        _ => {}
+    }
+    if place.alias.is_empty() { found } else { c.framed(found, place.node, place.alias) }
+}
+
+priv fn Checker.framed(c: Checker, found: Vec<MemberDemand>, node: u64, name: str) -> Vec<MemberDemand> {
+    let result: Vec<MemberDemand> = []
+    for demand in found { result.push(below(InstantiationFrame { node, name: name.clone() }, demand)) }
+    result
+}
+
+/// Object, mapped and conditional types instantiate the type parameters that they
+/// mention before anything else.
+priv fn Checker.captured_demands(c: Checker, n: Node, bound: Map<str, BoundArgument>, mut found: Vec<MemberDemand>) {
+    if !found.is_empty() { return }
+    for (name, argument) in bound.entries() {
+        if argument.demands.is_empty() { continue }
+        let mentioned = for i in n.t..n.e { if c.at(i) == name { break true } } else { false }
+        if mentioned { for demand in argument.demands { found.push(demand.clone()) } }
+    }
+}
+
+priv fn Checker.reference_demands(mut c: Checker, x: u64, n: Node, bound: Map<str, BoundArgument>, place: ArgumentPlace) -> Vec<MemberDemand> {
+    if n.xs.is_empty() { return if bound.get_view(n.s) is .Some(argument) { argument.demands.clone() } else { [] } }
+    let id = c.find_type(n.s)
+    let own = ArgumentPlace { alias: n.s.clone(), node: x, defers: true }
+    // The outermost alias names a type, except that a conditional type keeps its own.
+    let outer = if place.alias.is_empty() { own.clone() } else { place.clone() }
+    if id != 0 && c.syms[id].kind == .TypeAlias {
+        let decl = c.node(c.syms[id].node)
+        let next: Map<str, BoundArgument> = Map.new()
+        for i in 0..std.num.min(decl.ys.len(), n.xs.len()) {
+            let demands = c.argument_demands(n.xs[i], bound, ArgumentPlace {})
+            next.insert(c.n[decl.ys[i]].s.clone(), BoundArgument { owner: c.bound_owner(n.xs[i], bound), demands })
+        }
+        if c.demanding_aliases.contains(id) { return [] }
+        c.demanding_aliases.insert(id)
+        let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+        let found = c.argument_demands(decl.a, next, if c.n[decl.a].kind == .ConditionalType { own } else { outer })
+        c.cur = old
+        c.demanding_aliases.remove(id)
+        return found
+    }
+    if id != 0 && !(c.syms[id].kind is .Class | .Interface) { return [] }
+    let found: Vec<MemberDemand> = []
+    if id == 0 && n.s == "Omit" {
+        let owner = c.bound_owner(n.xs[0], bound)
+        if owner != 0 { found.push(MemberDemand { owner, frames: [InstantiationFrame { node: x, name: "Exclude" }] }) }
+    } else if id == 0 && !one_of(n.s, "Pick Record Partial Required Readonly Exclude Extract Array ReadonlyArray Map Set Promise") { return [] }
+    for arg in n.xs { for demand in c.argument_demands(arg, bound, ArgumentPlace {}) { found.push(demand.clone()) } }
+    let alias = id == 0 && one_of(n.s, "Omit Pick Record Partial Required Readonly")
+    let named = if alias { outer } else { own }
+    c.framed(found, named.node, named.alias)
+}
