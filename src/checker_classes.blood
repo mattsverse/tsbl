@@ -17,9 +17,9 @@ priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
                 c.bind_names(param.c, .Parameter, c.resolve(param.a), 0)
             }
         }
-        let fields: Map<u64,u64> = Map.new()
+        let fields: Map<u64,FieldWrite> = Map.new()
         c.field_writes(body, n, stat, mut fields)
-        for (field, ty) in fields.entries() { c.rcache.insert(field, c.widen(ty)) }
+        for (field, write) in fields.entries() { c.rcache.insert(field, c.widen(write.ty)) }
         c.quiet -= 1
         c.this_ty = previous
         c.cur = old
@@ -44,7 +44,9 @@ priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
         let initial = c.rcache.lookup(field) ?? UNDEF
         if c.parts(initial).any({ t => t != UNDEF && t != NULL }) { continue }
         let types: Vec<u64> = [initial]
+        let recursive = false
         for (method, rhs) in writes {
+            if c.reads_field(rhs, property.s) { recursive = true; continue }
             let old = c.push_scope(method)
             let previous = c.this_ty
             c.this_ty = if has(property.fl, STATIC) { ANY } else { me }
@@ -59,6 +61,7 @@ priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
             c.this_ty = previous
             c.cur = old
         }
+        if recursive && types.len() == 1 { c.rcache.insert(field, ANY); continue }
         let inferred = c.union(types)
         if c.parts(inferred).all({ t => t == UNDEF || t == NULL }) {
             if c.options.implicit_any { c.err(property.t, 7008, "Member '${property.s}' implicitly has an 'any' type.") }
@@ -68,9 +71,31 @@ priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
     }
 }
 
+/// A method assignment that reads the same field depends on the type
+/// being inferred. Only independent writes contribute to that type.
+priv fn Checker.reads_field(c: Checker, rhs: u64, name: str) -> bool {
+    let pending: Vec<u64> = [rhs]
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        if x == 0 { continue }
+        let n = c.n[x]
+        if n.kind is .Function | .Class { continue }
+        if n.kind == .PropertyAccess && n.s == name && c.n[n.a].kind == .This { return true }
+        if n.kind == .ElementAccess && c.n[n.a].kind == .This && c.n[n.b].kind == .StringLiteral && unquote(c.n[n.b].s) == name { return true }
+        for child in c.children(x) { pending.push(child) }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct FieldWrite {
+    ty: u64
+    evolving: u64 = 0
+}
+
 /// A later write replaces the previous value along one path. Only
 /// alternatives reaching the same exit contribute to the inferred union.
-priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mut fields: Map<u64,u64>) {
+priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mut fields: Map<u64,FieldWrite>) {
     let stmt = c.node(x)
     if stmt.kind == .Block {
         for child in stmt.xs { c.field_writes(child, owner, stat, mut fields) }
@@ -82,9 +107,12 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
         if stmt.c != 0 { c.field_writes(stmt.c, owner, stat, mut fields) }
         for field in owner.xs {
             if !yes.contains(field) && !fields.contains(field) { continue }
-            let a = yes.lookup(field) ?? UNDEF
-            let b = fields.lookup(field) ?? UNDEF
-            fields.insert(field, c.union([a,b]))
+            let a = yes.lookup(field) ?? FieldWrite { ty: UNDEF }
+            let b = fields.lookup(field) ?? FieldWrite { ty: UNDEF }
+            if a.evolving != 0 && b.evolving != 0 {
+                let element = c.inferred_union([a.evolving, b.evolving])
+                fields.insert(field, FieldWrite { ty: c.arr(if element == NEVER { ANY } else { element }), evolving: element })
+            } else { fields.insert(field, FieldWrite { ty: c.union([a.ty,b.ty]) }) }
         }
         return
     }
@@ -93,6 +121,23 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
         return
     }
     if stmt.kind is .Parenthesized | .ExpressionStatement { c.field_writes(stmt.a, owner, stat, mut fields); return }
+    if c.js && stmt.kind == .Call && c.n[stmt.a].kind == .PropertyAccess && one_of(c.n[stmt.a].s, "push unshift") {
+        let receiver = c.node(c.n[stmt.a].a)
+        if receiver.kind != .PropertyAccess || c.n[receiver.a].kind != .This { return }
+        for field in owner.xs {
+            if c.n[field].s != receiver.s || has(c.n[field].fl, STATIC) != stat { continue }
+            let .Some(write) = fields.lookup(field) else { continue }
+            if write.evolving == 0 || stmt.xs.is_empty() { continue }
+            let types: Vec<u64> = [write.evolving]
+            for arg in stmt.xs {
+                let value = if c.n[arg].kind == .Spread { c.element_type(c.peek(c.n[arg].a, 0)) ?? ANY } else { c.peek(arg, 0) }
+                types.push(if c.widening(arg) { c.widen(value) } else { value })
+            }
+            let element = c.inferred_union(types)
+            fields.insert(field, FieldWrite { ty: c.arr(element), evolving: element })
+        }
+        return
+    }
     let a = stmt
     if a.kind != .Assignment || a.s != "=" { return }
     let lhs = c.node(a.a)
@@ -101,7 +146,8 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
     for field in owner.xs {
         let f = c.n[field]
         if f.kind != .Property || f.s != name || has(f.fl, STATIC) != stat || f.a != 0 || f.b != 0 { continue }
-        fields.insert(field, c.peek(a.b, 0))
+        let empty = c.js && c.n[a.b].kind == .ArrayLiteral && c.n[a.b].xs.is_empty()
+        fields.insert(field, FieldWrite { ty: c.peek(a.b, 0), evolving: if empty { NEVER } else { 0 } })
     }
 }
 
@@ -625,7 +671,8 @@ pub fn Checker.class_check(mut c: Checker, x: u64, sym: u64, context: u64, site:
             }
         } else if t == 0 && c.options.implicit_any && q.s != "[]" && !(c.static_context && q.s == "prototype") {
             if c.rcache.lookup(m) is .Some(inferred) {
-                if c.is_k(inferred, .Array) && c.ty[inferred].xs[0] == ANY {
+                let present = if has(q.fl, JS_ASSIGNMENT) { c.union(c.parts(inferred).filter { t => t != UNDEF && t != NULL }) } else { inferred }
+                if c.is_k(present, .Array) && c.ty[present].xs[0] == ANY {
                     c.err(q.t, 7008, "Member '${q.s}' implicitly has an 'any[]' type.")
                 } else if inferred == NULL || inferred == UNDEF {
                     c.err(q.t, 7008, "Member '${q.s}' implicitly has an 'any' type.")

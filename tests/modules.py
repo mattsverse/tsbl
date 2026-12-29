@@ -331,6 +331,14 @@ case('qualified ambient bases supply inherited members to Pick with skipLibCheck
                'use({cols: 80, write(chunk){return chunk.length > 0;}});',
 }, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
 
+case('JavaScript constructors evolve arrays while methods infer from independent writes', {
+    'main.js': 'class A { constructor(){this.foo=[]; this.foo.push("x"); this.foo.unshift(1); } }\n'
+               'class B { m(){this.foo=[]; this.foo.push(1);} }\n'
+               'class C { m(){this.foo=0; this.foo=this.foo+"s";} }\n'
+               '/** @type {boolean} */ const x=new A().foo[0];',
+}, ['--target', 'esnext', '--allowJs', '--checkJs', '--noEmit'],
+   ['main.js(2,15): TS7008', 'main.js(3,27): TS2322', 'main.js(4,30): TS2322'], roots=('main.js',))
+
 case('Temporal factories preserve distinct calendar and instant fields', {
     'main.ts': 'const i = Temporal.Instant.from("s");\nconst ns: number = i.epochNanoseconds;\n'
                'i.toString({timeZone:"UTC"});\ni.year;\n'
