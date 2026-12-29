@@ -1095,3 +1095,21 @@ with tempfile.TemporaryDirectory() as work:
     short = run('--noEmit', 'main.ts', expected=2).stderr
     full = run('--noEmit', '--noErrorTruncation', 'main.ts', expected=2).stderr
     assert ' more ...' in short and members in full, (short, full)
+
+with tempfile.TemporaryDirectory() as work:
+    package = Path(work, 'node_modules/@types/pkg')
+    package.mkdir(parents=True)
+    (package / 'index.d.ts').write_text('interface Private {}\ndeclare const obj: { fn(x: Private): void };\nexport = obj;\n')
+    Path(work, 'index.cjs').write_text(
+        'Object.defineProperty(exports, "api", { value: require("pkg") });\n'
+        'exports["bar"] = require("pkg");\n'
+        'exports.baz = require("pkg");\n'
+    )
+    errors = run('--declaration', '--emitDeclarationOnly', '--allowJs', '--checkJs',
+                 '--module', 'commonjs', '--target', 'es6', '--outDir', 'out', 'index.cjs', expected=1).stderr
+    assert re.findall(r'index.cjs\((\d+,\d+)\): error TS(\d+)', errors) == [
+        ('1,32', '4023'), ('2,1', '4032'), ('3,1', '4032')
+    ], errors
+    assert '''Exported variable '"api"' ''' in errors and '''Property '"bar"' ''' in errors, errors
+    assert not Path(work, 'out/index.d.cts').exists()
+    print('Private names in CommonJS exports passed')
