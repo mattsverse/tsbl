@@ -494,6 +494,23 @@ declare function g<T, P>(r: (p: P, q: T) => string): (props: P, other: number, x
 declare function h<U extends string>(a: U, b: U): string;
 export const i = g(h);
 ''',
+    'expandoNames.ts': r'''const k = "kay", typed: "typed" = "typed", o = { p: "pea" } as const, { p } = o; let loose: "loose" = "loose";
+enum E { A, B = "bee", C = 3 }
+export function f(q: "cue") {}
+f.apply = 1; f.find = 1; f.toString = () => {}; f.length = 1; f.length = 2; f.Partial = 1; f.globalThis = 1; f.async = 1; f.let = 1;
+f[k] = 1; f[typed] = 1; f[loose] = 1; f[o.p] = 1; f[p] = 1; f[E.A] = 1; f[E.B] = 1; f[E.C] = 1; f["lit"] = 1; f[late] = 1;
+const late = "late";
+export function only() {}
+only[o.p] = 1;
+''',
+    'computedMembers.ts': r'''let s: string, n: number, y: symbol; const ok = "ok", u: unique symbol = Symbol();
+export class A { [missing] = 1; [s]() {} [n] = "n"; [y] = true; get [s]() { return 0 } }
+export class B { [("A" + "B") as "AB"] = 1; [s] = "a"; [ok] = 1; [u] = 2; [`t`] = 3 }
+export class C { static [missing] = 1; static [s] = 2; [missing] = "x" }
+export interface I { [("z") as "z"]: 1; b: 2 }
+export let b = new B().AB, spread = { ...(null! as I) };
+export const lit = { [missing]: 1, [s]: "a", [y]: true }, one = { [missing]: 1, b: "a" }, cast = { [("A" + "B") as "AB"]: 1, [s]: "x" };
+''',
     'redeclared.ts': r'''var a = <{}[]>[]; var a = <{}[]>[];
 var b = { x: 1, y: [1] }; var b = { x: 1, y: [1] };
 var c = 1 as number; var c = 1 as number;
@@ -510,7 +527,7 @@ enum R { A, // first
 # Those that ask for maps, and those about declarations with a name in a range that has some of everything.
 UPSTREAM = ['compiler/arrayFakeFlatNoCrashInferenceDeclarations.ts', 'transpile/declarationBasicSyntax.ts', 'compiler/declarationMap*.ts', 'compiler/declFile*.ts', 'compiler/declarationEmit[A-G]*.ts*',
             'compiler/objectBindingPatternContextuallyTypesArgument.ts', 'compiler/intraBindingPatternReferences.ts',
-            'compiler/declarationEmitNoCrash*.ts', 'conformance/classes/classStaticBlock/classStaticBlock25.ts',
+            'compiler/declarationEmitNoCrash*.ts', 'compiler/isolatedDeclarationErrors[CE]*.ts', 'compiler/isolatedDeclarationLazySymbols.ts', 'conformance/classes/classStaticBlock/classStaticBlock25.ts',
             'conformance/esDecorators/classDeclaration/esDecorators-classDeclaration-sourceMap.ts', 'conformance/jsdoc/importTag5.ts']
 
 
