@@ -331,6 +331,15 @@ case('qualified ambient bases supply inherited members to Pick with skipLibCheck
                'use({cols: 80, write(chunk){return chunk.length > 0;}});',
 }, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
 
+case('ambient assignments expose a default function and typed named properties', {
+    'lib.d.ts': 'declare module "tools" { function run(): void; export = run; }\n'
+                'declare module "sizes" { const sizes: {x:number}; export = sizes; }',
+    'main.ts': '/// <reference path="./lib.d.ts" />\nimport * as tools from "tools";\n'
+               'tools.default();\ntools.missing;\nexport * from "tools";\n'
+               'import {x, y} from "sizes";\nconst bad:string=x;',
+}, ['--target', 'es2015', '--module', 'commonjs'],
+   ['main.ts(4,7): TS2339', 'main.ts(5,15): TS2498', 'main.ts(6,12): TS2305', 'main.ts(7,7): TS2322'])
+
 case('export assignment rejects both forms of star export', {
     'lib.ts': 'const api = {x: 1}; export = api;',
     'main.ts': 'export * from "./lib";\nexport * as api from "./lib";\nexport {} from "./lib";',
