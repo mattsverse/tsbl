@@ -224,6 +224,20 @@ case('an augmentation sees its own name for an export-assignment namespace', {
     'main.ts': 'import * as f from "foo";\nconst s:string=new f.A().point().x;',
 }, ['--module', 'commonjs'], ['main.ts(2,7): TS2322'], roots=('main.ts', 'augment.d.ts'))
 
+case('callable values inherit global Function extensions after their own properties', {
+    'main.ts': '''export {};
+declare global { interface Function { now():string; opt?:number } }
+class C {}
+function f(){}
+const a:number=C.now();
+const b:number=f['now']();
+const before:number=C['opt'];
+C['opt']=2;
+class D {static now(){return 2}}
+const d:number=D.now();
+const e:number=C['opt'];''',
+}, BUNDLER, ['main.ts(5,7): TS2322', 'main.ts(6,7): TS2322', 'main.ts(7,7): TS2322'])
+
 case('type stars are visible in type positions but absent from namespace values', {
     'values.ts': 'export class A {} export class B {}',
     'index.ts': 'export type * from "./values"; export {B} from "./values";',
