@@ -173,6 +173,7 @@ with tempfile.TemporaryDirectory() as work:
     (root/'lib/mod.ts').write_text('export const name = "user";')
     (root/'app.ts').write_text('/// <reference path="/lib/global.d.ts" />\nimport {name} from "/lib/mod"; const count: number = total; const label: string = name;')
     run('--noEmit', '--virtualRoot', work, 'app.ts')
+    run('--noEmit', '--virtualRoot', '', 'app.ts')
     (root/'app.ts').write_text("/// <reference path='lib/global.d.ts' />\nconst flag: boolean = total;")
     assert 'TS2322' in run('--noEmit', 'app.ts', expected=2).stderr
 print('Reference directive checks passed')
