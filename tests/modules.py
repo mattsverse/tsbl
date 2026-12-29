@@ -399,6 +399,16 @@ new B(1);
 }, ['--noEmit', '--allowJs', '--checkJs', '--target', 'esnext'],
     ['main.js(11,7): TS2345'], roots=('main.js',))
 
+case('a nullish expando initializer retains the implicit any member type', {
+    'main.js': 'var o = {}; o.y = void 0; o.y + 1;',
+}, ['--noEmit', '--target', 'es2015', '--allowJs', '--checkJs', '--strict'],
+    ['main.js(1,13): TS7008'], roots=('main.js',))
+
+case('a dynamic with scope suppresses lexical namespace this errors', {
+    'main.ts': 'namespace N { with ({}) { var f = () => this; } }',
+}, ['--noEmit', '--target', 'es2015', '--alwaysStrict'],
+    ['main.ts(1,15): TS1101', 'main.ts(1,15): TS2410'])
+
 case('an incomplete decorator retains type and expression errors', {
     'main.ts': '@<[[import(argument,\n',
 }, ['--noWrite', '--target', 'es2015'],
