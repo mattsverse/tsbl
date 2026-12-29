@@ -307,6 +307,12 @@ case('private members from separate default exports identify both modules', {
 }, BUNDLER, ['main.ts(3,6): TS2345'],
      prints=['import("b").default', 'import("a").default', "Types have separate declarations of a private property 'x'."])
 
+case('implicit namespace members inherit their exported module path', {
+    'a.d.ts': 'export namespace View { namespace UI { interface Item { brand: void } } } export function draw(): View.UI.Item',
+    'b.d.ts': 'export namespace View { namespace UI { interface Item { value: number } } } export function draw(): View.UI.Item',
+    'main.ts': 'import {draw as left} from "./a"; import {draw as right} from "./b";\nlet item=left();\nitem=right();',
+}, BUNDLER, ['main.ts(3,1): TS2741'], prints=['import("a").View.UI.Item', 'import("b").View.UI.Item'])
+
 case('import types distinguish namespaces from nested types and values', {
     'a.ts': 'export namespace N { export interface A{} export const x=1 } export default N',
     'main.ts': 'type T=import("./a").N;\ntype U=import("./a").default;\ntype V=import("./a").N.A;\ntype W=typeof import("./a").default;',
