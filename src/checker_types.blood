@@ -575,7 +575,7 @@ priv fn Checker.array_text(c: Checker, element: u64, text: str) -> str {
     let item = c.ty[element]
     // A named alias needs no grouping, unless it supplies the union's origin.
     let named = item.alias != 0 && !c.ty[item.alias].origin && !(c.ty[item.alias].kind is .Keys | .Object)
-    let group = (item.kind is .Union | .Conditional | .Keys) || item.kind == .Object && !item.xs.is_empty() ||
+    let group = item.kind == .TypeParameter && item.name.starts_with("infer ") || (item.kind is .Union | .Conditional | .Keys) || item.kind == .Object && !item.xs.is_empty() ||
         c.arrow_type(element) || item.readonly && (item.kind is .Tuple | .Array)
     if !named && group { "($text)[]" } else { "$text[]" }
 }
@@ -635,6 +635,19 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
     }
     if y.kind == .Recursive && c.syms[y.sym].kind == .Parameter && path.contains(c.syms[y.sym].ty) { return if c.options.no_error_truncation { "any" } else { "..." } }
     if y.kind == .EnumLiteral { return c.enum_type_name(y) }
+    if y.kind == .SignatureUtility && y.name == "FlatArray" && c.is_k(y.xs[1], .NumberLiteral) {
+        // A fixed depth selects the recursive branch at each step. The
+        // parameter inferred inside each level shadows its parent.
+        let depth = std.num.parse_u64(c.ty[y.xs[1]].name) ?? 21
+        if depth <= 21 {
+            let item = "InnerArr"
+            for i in 0..=depth {
+                let input = if i == depth { c.show_path(mut path, y.xs[0]) } else { "InnerArr" }
+                item = "$input extends readonly (infer InnerArr)[] ? $item : $input"
+            }
+            return item
+        }
+    }
     if y.kind is .StringMapping | .SignatureUtility {
         let args: Vec<str> = []
         for x in y.xs { args.push(c.show_path(mut path, x)) }
@@ -1811,6 +1824,14 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         // same substitutions as the rest of the contextual type.
         if n.s == "ThisType" && args.len() == 1 { return c.mk(Ty { kind: .Object, this_ty: args[0] }) }
         if string_mapping_name(n.s) && args.len() == 1 && n.xs.len() == 1 { c.check_bound(n.xs[0], args[0], STR) }
+        if n.s == "FlatArray" && c.global_type(n.s) {
+            if args.len() != 2 {
+                c.err(n.t, 2314, "Generic type 'FlatArray' requires 2 type argument(s).")
+                return ANY
+            }
+            if n.xs.len() == 2 { c.check_bound(n.xs[1], args[1], NUM) }
+            return c.flat_result(args[0], args[1], n.t)
+        }
         if n.s == "Awaited" && args.len() == 1 { return c.unwrap_await(args[0], n.t, .Utility) }
         return c.utility(n.s, args)
     }
@@ -2104,7 +2125,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     let variadic = rhs == .TupleType && tail != 0 && c.n[tail].kind == .TypeName && d.ys.any({ p => c.n[p].s == c.n[tail].s })
     let projected = collapsed || variadic || rhs == .Template || property || rhs == .IntersectionType && c.is_k(r, .Union) && c.parts(r).all({ part => c.ty[part].kind is .StringLiteral | .NumberLiteral })
     let branch = rhs == .ConditionalType && !c.is_k(r, .Union) && !c.is_k(r, .Conditional)
-    let forwarded = c.ty[r].alias != 0 && (rhs == .TypeQuery && d.ys.is_empty() || rhs == .TypeName && (c.n[d.a].xs.is_empty() || c.homomorphic_alias(c.ty[r].alias)) ||
+    let forwarded = c.ty[r].alias != 0 && (rhs == .TypeName && c.ty[c.ty[r].alias].projected_alias || rhs == .TypeQuery && d.ys.is_empty() || rhs == .TypeName && (c.n[d.a].xs.is_empty() || c.homomorphic_alias(c.ty[r].alias)) ||
         rhs == .ConditionalType && c.is_k(c.ty[r].alias, .Keys))
     // Keep a reference to a recursive container without interning a cyclic
     // graph. Its element or fulfillment value is the same instantiation.
@@ -2688,6 +2709,7 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
 pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
     if args.is_empty() || args[0] == ANY { return ANY }
     let t = args[0]
+    if name == "FlatArray" && args.len() == 2 { return c.flat_result(t, args[1], c.tok.len()) }
     if string_mapping_name(name) { return c.string_mapping(name, t) }
     if name == "NonNullable" {
         if t == UNKNOWN { return c.mk(Ty { kind: .Object }) }
@@ -3631,4 +3653,18 @@ priv fn Checker.indexed_library_method(mut c: Checker, owner: u64, name: str) ->
         if p.name == name { return .Some(p.ty) }
     }
     .None
+}
+
+/// Reconstruct the recursive alternative of the library's depth-indexed
+/// FlatArray for a write through an unresolved depth selector.
+pub fn Checker.flat_branch(mut c: Checker, source: u64, depth: u64) -> u64 {
+    let predecessor: Vec<u64> = [c.lit(.NumberLiteral, "-1")]
+    for i in 0..21 { predecessor.push(c.lit(.NumberLiteral, "$i")) }
+    let table = c.mk(Ty { kind: .Tuple, xs: move predecessor })
+    let index = c.mk(Ty { kind: .Indexed, xs: [table, depth] })
+    let inner = c.mk(Ty { kind: .TypeParameter, name: "InnerArr" })
+    let binder = c.mk(Ty { kind: .TypeParameter, name: "infer InnerArr" })
+    let pattern = c.mk(Ty { kind: .Array, xs: [binder], readonly: true })
+    let nested = c.mk(Ty { kind: .SignatureUtility, name: "FlatArray", xs: [inner, index] })
+    c.mk(Ty { kind: .Conditional, xs: [source, pattern, nested, source], distributes: true })
 }
