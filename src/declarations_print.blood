@@ -432,6 +432,10 @@ fn Checker.name_text(mut c: Checker, n: u64) -> str {
 /// A name with its positions.
 fn Checker.name_place(mut c: Checker, n: u64) -> str { let s = c.name_inner(n); c.placed(n, s) }
 fn Checker.name_inner(mut c: Checker, n: u64) -> str {
+    if !c.printer.bare_names && !c.foreign_node(n) && c.tag_names.lookup(n) is .Some(tag) {
+        // What follows a line break is indented.
+        return if tag.ends_with("\n") { "$tag${"    ".repeat(c.printer.indent)}" } else { tag }
+    }
     match c.kind(n) {
         .ObjectPattern => {
             let out: Vec<str> = []
@@ -1170,44 +1174,93 @@ fn Checker.type_text_nested(mut c: Checker, whole: u64) -> str {
     let structural = c.type_kind(t) is .Index | .Conditional
     let free = c.printer.unvisited
     c.printer.unvisited = 0
-    if structural && c.printer.visited.contains(t) {
+    if structural && c.printer.visited.any({ x => x.written == t }) {
         c.cyclic_type()
         return "any"
     }
     // What the syntax gives doesn't count as visited.
     let by_syntax = free != 0 && c.types[t].node == free && c.type_kind(t) is .Literal | .Function
     let nested = structural || c.type_kind(t) is .Literal | .Declared | .Function | .Value | .Ref | .Tuple | .Mapped
+    let copy = !by_syntax && c.is_member_copy(t)
     if nested && !by_syntax && c.is_visited(t) { return "/*elided*/ any" }
-    if nested { c.printer.open_types.push(t) }
-    if nested && !by_syntax { c.printer.visited.push(t) }
-    let s = c.type_text_inner(t)
-    if nested && !by_syntax { c.printer.visited.truncate(c.printer.visited.len() - 1) }
-    if nested { c.printer.open_types.truncate(c.printer.open_types.len() - 1) }
-    // The compiler copies what it wrote for the same type before, and copies have no comments.
+    // The compiler copies what it wrote for the same type before, and copies have no comments. A signature
+    // with parameters has a scope of its own for them.
     let expanded_class = c.type_kind(t) == .Ref && c.is_expr_class(c.types[t].symbol)
     let copied = expanded_class || c.type_kind(t) is .Literal | .Function | .Declared || c.is_array(t) || c.type_kind(t) == .Tuple
-    if by_syntax || !copied || !s.contains("/*elided*/ any") { return s }
     // A method signature has its own scope for copies of a class shape.
-    let key = if expanded_class { "$t:scope:${c.printer.scope}" } else { "$t" }
-    let known = !c.printer.written.insert(key)
+    // Widening can make a type anew for each method's `this`, so an object literal counts by its node.
+    let literal = c.type_kind(t) == .Literal && c.types[t].type_map == 0 && c.types[t].node != 0 && c.kind(c.types[t].node) == .Object
+    let key = "${if expanded_class { "$t:scope:${c.printer.scope}" } else if literal { "${if copy { "copy" } else { "literal" }}:${c.types[t].node}" } else { "$t" }}@${c.printer.signature}"
+    let earlier: Option<Vec<Visit>> = if copied && !by_syntax { c.printer.written.lookup(key) } else { .None }
+    let around = c.printer.visited.clone()
+    if earlier is .Some(first) { c.printer.visited = first.clone() }
+    let before = c.printer.visited.clone()
+    if nested { c.printer.open_types.push(t) }
+    if nested && !by_syntax { c.printer.visited.push(Visit { written: t, copy }) }
+    let s = c.type_text_inner(t)
+    c.printer.visited = around
+    if nested { c.printer.open_types.truncate(c.printer.open_types.len() - 1) }
+    if by_syntax || !copied || !s.contains("/*elided*/ any") { return s }
+    let known = earlier is .Some(_)
+    if !known { c.printer.written.insert(key, before.clone()) }
     // Each method of an object can have its own copy of the type of `this`.
-    if c.type_kind(t) == .Literal && c.types[t].node != 0 && !c.printer.written.insert("${c.types[t].node}:$s") { known = true }
+    if c.type_kind(t) == .Literal && c.types[t].node != 0 {
+        let text = "${c.types[t].node}@${c.printer.signature}:$s"
+        if c.printer.written.contains(text) { known = true } else { c.printer.written.insert(text, move before) }
+    }
     if known { s.replace("/*elided*/ any", "any") } else { s }
+}
+/// Whether `t` belongs to an object literal that is a property or an element in another one, and isn't
+/// `this` in its methods, which has another type.
+fn Checker.is_member_copy(mut c: Checker, t: u64) -> bool {
+    if c.type_kind(t) != .Literal || c.kind(c.types[t].node) != .Object { return false }
+    let up = c.nodes[c.types[t].node].parent
+    let joined = false
+    let listed = false
+    loop {
+        let k = c.kind(up)
+        if k == .Conditional || k == .Binary && among(c.nodes[up].operator, " && || ?? ") || k == .As && has(c.nodes[up].flags, CONST) { joined = true }
+        else if k == .Array { listed = true }
+        else if k != .Paren { break }
+        up = c.nodes[up].parent
+    }
+    let i = c.printer.open_types.len()
+    while i > 0 && c.is_array(c.printer.open_types[i - 1]) { i -= 1 }
+    // An array around it all has no literal of its own, and joined or constant values are made anew.
+    if i == 0 { return c.printer.copies_value || joined || c.printer.open_types.len() > 0 }
+    let outer = c.printer.open_types[i - 1]
+    let host = if c.type_kind(outer) == .Literal { c.types[outer].node } else { 0 }
+    if host != 0 && (if c.kind(up) == .PropertyAssignment { c.nodes[up].parent == host } else { c.kind(up) == .Binary && c.expando_writes(host).contains(up) }) { return true }
+    // A function can return the literal by its name.
+    (listed || c.kind(up) == .PropertyAssignment) && c.printer.returning != 0 && !c.returns_this(c.printer.returning)
 }
 /// Whether a type that has no name of its own is part of itself here.
 fn Checker.is_visited(mut c: Checker, t: u64) -> bool {
     let v = c.printer.visited.clone()
     // Widening a recursive object can create a fresh type for each method's receiver, so the
     // literal it comes from counts.
-    if c.type_kind(t) == .Literal && c.types[t].node != 0 { return v.any({ x => c.type_kind(x) == .Literal && c.types[x].node == c.types[t].node }) }
-    if !v.contains(t) || c.type_kind(t) == .Ref && !c.is_array(t) && !c.spelled_out(c.types[t].symbol) { return false }
+    if c.type_kind(t) == .Literal && c.types[t].node != 0 {
+        let same = [x for x in v if c.type_kind(x.written) == .Literal && c.types[x.written].node == c.types[t].node]
+        return same.any({ x => !x.copy }) || !same.is_empty() && !c.returns_this(c.printer.returning)
+    }
+    if !v.any({ x => x.written == t }) || c.type_kind(t) == .Ref && !c.is_array(t) && !c.spelled_out(c.types[t].symbol) { return false }
     if c.type_kind(t) != .Value { return true }
     // A class that inherits the member whose value it is sees another copy of itself there.
     let d = c.symbols[c.types[t].symbol].declarations[0]
     let member = c.nodes[d].parent
-    let last = v[v.len() - 1]
+    let last = v[v.len() - 1].written
     if c.kind(member) != .PropertyDeclaration || has(c.nodes[member].flags, STATIC) || c.type_kind(last) != .Ref || c.types[last].symbol != c.types[t].symbol { return true }
-    c.as_base(last, c.nodes[c.nodes[member].parent].symbol) == 0 || v.count({ x => x == t }) > 1
+    c.as_base(last, c.nodes[c.nodes[member].parent].symbol) == 0 || v.count({ x => x.written == t }) > 1
+}
+/// Whether what the function `f` returns mentions its `this`.
+fn Checker.returns_this(c: Checker, f: u64) -> bool {
+    if f == 0 { return false }
+    let body = c.nodes[f].first
+    if c.kind(body) != .Block { return c.reads_this(body) }
+    let xs: Vec<u64> = []
+    let empty = false
+    c.returns(body, mut xs, mut empty)
+    xs.any({ x => c.reads_this(x) })
 }
 /// The type arguments to write. Iterables leave out those that match the defaults.
 fn Checker.without_defaults(mut c: Checker, sym: u64, args: Vec<u64>) -> Vec<u64> {
@@ -1693,7 +1746,9 @@ fn Checker.signature_text_inner(mut c: Checker, s: Signature, arrow: str) -> str
     } else if kept.node != 0 && kept.return_type == 0 && kept.type_map == 0 { ret = c.return_text(kept.node) }
     else {
         let r = c.signature_return(kept)
+        let returning = std.mem.replace(mut c.printer.returning, if kept.node != 0 && is_function(c.kind(kept.node)) { kept.node } else { 0 })
         ret = c.type_text(r)
+        c.printer.returning = returning
         let from = if kept.node != 0 { kept.node } else { kept.written }
         if from != 0 { ret = c.same_as_written(ret, r, c.nodes[from].type_node, 0) }
     }
@@ -1790,7 +1845,9 @@ fn Checker.return_text(mut c: Checker, f: u64) -> str {
     if t != 0 && c.reusable(t, f) { return c.node_text(t) }
     let outer = c.printer.inferring
     c.printer.inferring = true
+    let returning = std.mem.replace(mut c.printer.returning, f)
     let text = c.inferred_return_text(f)
+    c.printer.returning = returning
     c.printer.inferring = outer
     text
 }
@@ -2108,8 +2165,11 @@ fn Checker.prop_rows(mut c: Checker, p: Property, mut rows: Vec<str>) {
         let own = c.type_of_node(c.nodes[from].type_node, 0)
         if (if has(p.flags, OPTIONAL) && has(c.nodes[from].flags, OPTIONAL) { c.optional(own) } else { own }) == t && c.reusable(c.nodes[from].type_node, c.nodes[from].type_node) { let s = c.node_text(c.nodes[from].type_node); rows.push("$lead$ro$key$opt: $s;"); return }
     }
+    let returning = c.printer.returning
+    if nd != 0 && c.kind(nd) == .Get { c.printer.returning = nd }
     let tagged = nd != 0 && c.kind(nd) is .PropertyAssignment | .ShorthandProperty && c.nodes[nd].type_node != 0 && c.type_of_node(c.nodes[nd].type_node, 0) == t && c.reusable(c.nodes[nd].type_node, c.nodes[nd].type_node)
     let s = if tagged { if c.nodes[nd].parent == c.printer.literal { c.unplaced_text(c.nodes[nd].type_node) } else { c.node_text(c.nodes[nd].type_node) } } else if nd != 0 && c.kind(nd) is .PropertyAssignment | .PropertyDeclaration && c.nodes[nd].type_node == 0 { c.expression_text(c.nodes[nd].first, t) } else if from != 0 && c.kind(from) == .PropertyAssignment && c.nodes[from].type_node == 0 { c.expression_text(c.nodes[from].first, t) } else { c.type_text(t) }
+    c.printer.returning = returning
     if nd != 0 && c.kind(nd) == .PropertyDeclaration && pm != 0 && !has(p.flags, OPTIONAL) { s = c.same_as_written(s, t, c.nodes[nd].type_node, pm) }
     if nd != 0 && c.kind(nd) is .Get | .Set {
         let siblings = if c.kind(c.nodes[nd].parent) == .Object { p.declarations.filter { d => c.kind(d) is .Get | .Set } } else { c.siblings(c.nodes[c.nodes[nd].parent].items, nd) }
