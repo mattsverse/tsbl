@@ -1,0 +1,472 @@
+namespace tsbl.checker
+
+// Instantiating an alias also instantiates the branch that its condition
+// selects, and the index signatures of an intersection that it maps. Both can
+// refer to the alias again. An argument like `Next[Depth]` ends the recursion
+// for a known `Depth`, but stays deferred for a generic one and only grows. No
+// condition can look into it, so every step selects the same branches again.
+// TypeScript stops after 100 nested instantiations.
+//
+// Measuring a variance makes the arguments of a declaration generic, so this can
+// happen to a type whose uses are all bounded.
+
+/// The most references that a search follows. Finding a cycle takes a few rounds.
+const EXPANSIONS: u64 = 200
+
+/// A reference to an alias of a conditional type, while its body is instantiated.
+priv struct ExpansionFrame { node: u64, name: str, args: Vec<u64> }
+
+priv struct Expansion {
+    frames: Vec<ExpansionFrame> = []
+    /// The types that repeat, once they do.
+    names: Vec<str> = []
+    steps: u64 = 0
+}
+
+/// Reports a reference whose own instantiation never ends.
+pub fn Checker.check_expansion(mut c: Checker, token: u64, id: u64, args: Vec<u64>) {
+    if c.quiet != 0 || !args.any({ arg => c.generic(arg) }) || !c.can_grow(id) { return }
+    let state = c.suspend_relation()
+    let outer = c.begin()
+    let search = Expansion {}
+    // Nothing inside of the alias is this reference.
+    c.expand_alias(0, id, args, mut search)
+    c.forget_resolution(outer)
+    c.resume_relation(move state)
+    if !search.names.is_empty() {
+        c.infinite_instantiation(token, search.names)
+    }
+}
+
+/// Reports what a measurement found, at the innermost call that needed it or
+/// else at `token`. The call may only have been evaluated quietly.
+pub fn Checker.report_expansion(mut c: Checker, token: u64) {
+    if c.endless_expansion.is_empty() { return }
+    if c.endless_token == 0 { c.endless_token = token }
+    if c.quiet != 0 { return }
+    let names = std.mem.replace(mut c.endless_expansion, [])
+    c.infinite_instantiation(std.mem.replace(mut c.endless_token, 0), names)
+}
+
+/// Ends the check of a call inside of the one at the token `outer`, or of none.
+pub fn Checker.leave_call(mut c: Checker, outer: u64) {
+    c.report_expansion(c.call_token)
+    c.call_token = outer
+}
+
+/// The first token of a call.
+pub fn Checker.leading_token(c: Checker, n: Node) -> u64 {
+    let first = n
+    while first.kind is .Call | .PropertyAccess | .ElementAccess | .NonNull | .Instantiation { first = c.n[first.a] }
+    first.t
+}
+
+/// A function that is the whole argument for a type parameter only gets its
+/// context once that is inferred. Its body is then checked with its own result
+/// as the context, which relates the type to what the returned call declares.
+pub fn Checker.expand_results(mut c: Checker, x: u64, ty: u64) {
+    if !c.returns_growing(ty) { return }
+    c.quiet += 1
+    let denied = c.denied
+    c.ex(x, ty)
+    c.denied = denied
+    c.quiet -= 1
+}
+
+/// Whether a function in `t` returns an instance whose variances are not measured
+/// yet and can contain an alias that never ends.
+priv fn Checker.returns_growing(mut c: Checker, t: u64) -> bool {
+    let x = c.t(t)
+    match x.kind {
+        .Function => {
+            let result = if c.is_k(x.ret, .Library) && c.ty[x.ret].name == "Promise" { c.ty[x.ret].xs[0] } else { x.ret }
+            c.is_k(result, .Reference) && !c.expanded_variances.contains(c.ty[result].sym) && c.contains_growing(c.ty[result].sym) || c.is_k(result, .Function) && c.returns_growing(result)
+        }
+        .Object => x.ps.any({ p => c.is_k(p.ty, .Function) && c.returns_growing(p.ty) })
+        .Array | .Tuple => x.xs.any({ item => c.is_k(item, .Function) && c.returns_growing(item) })
+        _ => false
+    }
+}
+
+/// Finds the aliases that never end when the variances of `id` are measured.
+/// That relates every alias that its members apply to its type parameters.
+pub fn Checker.expand_variances(mut c: Checker, id: u64) {
+    if id == 0 || c.expanded_variances.contains(id) || !c.contains_growing(id) { return }
+    let state = c.suspend_relation()
+    let outer = c.begin()
+    let pending: Vec<u64> = [id]
+    while !pending.is_empty() {
+        let next = pending.pop() ?? 0
+        if !c.expanded_variances.insert(next) { continue }
+        if c.can_grow(next) {
+            let names = c.expand_constraints(next)
+            if !names.is_empty() {
+                c.endless_expansion = names
+                c.endless_token = c.call_token
+                break
+            }
+        }
+        for reference in c.generic_references(next) { pending.push(reference.target) }
+    }
+    c.forget_resolution(outer)
+    c.resume_relation(move state)
+}
+
+/// Drops what the types resolved since `outer` depended on. None of them is used.
+priv fn Checker.forget_resolution(mut c: Checker, outer: Resolution) {
+    c.finish(outer)
+    c.provisional = outer.provisional
+    c.unlinked = outer.unlinked
+    c.limited = outer.limited
+    c.lowest = outer.lowest
+    c.deepest = outer.deepest
+    c.stops.truncate(outer.stops)
+    c.entered.truncate(outer.entered)
+}
+
+// ------------------------------------------------------- references in syntax
+
+/// A generic declaration that a type names, and whether an argument wraps a
+/// type parameter in a type that is deferred with it.
+@derive(Copy)
+priv struct GenericReference { target: u64, grows: bool }
+
+/// Whether instantiating the alias `id` can lead back to it with an argument
+/// that grows. This only looks at the syntax, to avoid most searches.
+priv fn Checker.can_grow(mut c: Checker, id: u64) -> bool {
+    if c.syms[id].kind != .TypeAlias { return false }
+    if c.growing_aliases.lookup(id) is .Some(known) { return known }
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = [id]
+    let grows = false
+    let returns = false
+    while !pending.is_empty() {
+        for reference in c.generic_references(pending.pop() ?? 0) {
+            if c.syms[reference.target].kind != .TypeAlias { continue }
+            if reference.grows { grows = true }
+            if reference.target == id { returns = true }
+            if seen.insert(reference.target) { pending.push(reference.target) }
+        }
+    }
+    c.growing_aliases.insert(id, grows && returns)
+    grows && returns
+}
+
+/// Whether measuring the declaration `id` measures an alias that can grow.
+priv fn Checker.contains_growing(mut c: Checker, id: u64) -> bool {
+    if c.growing_members.lookup(id) is .Some(known) { return known }
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = [id]
+    let found = false
+    while !found && !pending.is_empty() {
+        let next = pending.pop() ?? 0
+        if !seen.insert(next) { continue }
+        found = c.can_grow(next)
+        for reference in c.generic_references(next) { pending.push(reference.target) }
+    }
+    c.growing_members.insert(id, found)
+    found
+}
+
+/// The generic declarations that `id` applies to its own type parameters.
+priv fn Checker.generic_references(mut c: Checker, id: u64) -> Vec<GenericReference> {
+    let symbol = c.syms[id].clone()
+    let found: Vec<GenericReference> = []
+    if !(symbol.kind is .TypeAlias | .Class | .Interface) { return found }
+    let old = std.mem.replace(mut c.cur, symbol.scope)
+    defer { c.cur = old }
+    let decls: Vec<u64> = if symbol.decls.is_empty() { [symbol.node] } else { symbol.decls.clone() }
+    for decl in decls {
+        let n = c.node(decl)
+        if !(n.kind is .TypeAlias | .Class | .Interface) { continue }
+        let names: Vec<str> = ["this"]
+        for y in n.ys { names.push(c.n[y].s.clone()) }
+        for i in n.t..n.e { if c.at(i) == "infer" { names.push(c.at(i+1).clone()) } }
+        let pending: Vec<u64> = if n.kind == .TypeAlias { [n.a] } else { n.xs.clone() }
+        while !pending.is_empty() {
+            let x = pending.pop() ?? 0
+            if x == 0 { continue }
+            let part = c.node(x)
+            for y in type_operands(part) { pending.push(y) }
+            if part.kind != .TypeName || part.xs.is_empty() || !c.names_any(part, names) { continue }
+            let target = c.find_type(part.s)
+            if target == 0 || !(c.syms[target].kind is .TypeAlias | .Class | .Interface) { continue }
+            let grows = part.xs.any({ arg => (c.n[arg].kind is .IndexedAccessType | .ConditionalType | .KeyOf | .Template) && c.names_any(c.n[arg], names) })
+            found.push(GenericReference { target, grows })
+        }
+    }
+    found
+}
+
+priv fn Checker.names_any(c: Checker, n: Node, names: Vec<str>) -> bool {
+    for i in n.t..n.e { if names.contains(c.at(i)) { return true } }
+    false
+}
+
+/// The type nodes directly inside of a type or a member. Initializers and
+/// function bodies are not types.
+priv fn type_operands(n: Node) -> Vec<u64> {
+    match n.kind {
+        .TypeName | .OtherType | .TupleType | .UnionType | .IntersectionType => {
+            let parts = n.xs.clone()
+            for y in n.ys { parts.push(y) }
+            parts
+        }
+        .Function => {
+            let parts = n.xs.clone()
+            parts.push(n.a)
+            parts
+        }
+        // The `ys` of a template are its texts.
+        .ObjectType | .Template => n.xs.clone()
+        .IndexedAccessType | .IndexSignature => [n.a, n.b]
+        .ConditionalType => [n.a, n.b, n.c, n.xs[0]]
+        .MappedType => [n.a, n.b, n.c]
+        .ArrayType | .KeyOf | .ReadonlyType | .Property | .Method | .ConstructSignature | .Parameter => [n.a]
+        _ => []
+    }
+}
+
+// ------------------------------------------------------------- instantiation
+
+/// Comparing two instances of a deferred conditional type takes its constraint,
+/// where the constraints of `infer` names replace them. Gives the types that
+/// repeat if a branch then never ends.
+priv fn Checker.expand_constraints(mut c: Checker, id: u64) -> Vec<str> {
+    let symbol = c.syms[id].clone()
+    let decl = c.node(symbol.node)
+    let search = Expansion {}
+    let old = std.mem.replace(mut c.cur, symbol.scope)
+    let mark = c.enter_types(0)
+    let args: Vec<u64> = []
+    for y in decl.ys { args.push(c.type_key(y)) }
+    c.bind_tparams(decl.ys, args)
+    let at = decl.a
+    while search.names.is_empty() && c.n[at].kind == .ConditionalType {
+        let n = c.node(at)
+        if !c.undecided(n, c.resolve(n.a), c.resolve_condition(n.b)) { break }
+        let branch = c.enter_types(0)
+        let infers = c.infer_nodes(n)
+        c.declare_infers(n, infers)
+        c.add_scope(0)
+        for x in infers { c.declare_type(c.n[x].s.clone(), .Infer, x, c.bounds.lookup(x) ?? UNKNOWN) }
+        c.expand(n.c, false, mut search)
+        c.leave_types(branch)
+        at = n.xs[0]
+    }
+    c.leave_types(mark)
+    c.cur = old
+    search.names
+}
+
+priv fn Checker.resolve_condition(mut c: Checker, x: u64) -> u64 {
+    c.infer_clause += 1
+    let against = c.resolve(x)
+    c.infer_clause -= 1
+    against
+}
+
+/// Follows what instantiating the type node `x` instantiates at once. `members`
+/// is set if the members of the result are read as well.
+priv fn Checker.expand(mut c: Checker, x: u64, members: bool, mut search: Expansion) {
+    if x == 0 || !search.names.is_empty() || search.steps >= EXPANSIONS { return }
+    let n = c.node(x)
+    match n.kind {
+        .TypeName => {
+            let id = c.find_type(n.s)
+            if id == 0 || c.syms[id].kind != .TypeAlias || n.xs.is_empty() { return }
+            if c.mapped_argument(id, n) is .Some(source) {
+                // Mapping over an intersection reduces it first, which reads its members.
+                c.expand(source, c.n[source].kind == .IntersectionType || members, mut search)
+                return
+            }
+            if c.reference_arguments(id, n) is .Some(args) {
+                if members { c.expand_members(id, args, mut search) } else { c.expand_alias(x, id, args, mut search) }
+            }
+        }
+        .UnionType | .IntersectionType => { for part in n.xs { c.expand(part, members, mut search) } }
+        .ConditionalType => { c.expand_conditional(n, members, mut search) }
+        .MappedType => { if members { c.expand_index(n, mut search) } }
+        _ => {}
+    }
+}
+
+/// The argument whose keys the alias `id` maps, as in `{ [K in keyof T]: X } & {}`.
+priv fn Checker.mapped_argument(c: Checker, id: u64, n: Node) -> Option<u64> {
+    let decl = c.n[c.syms[id].node]
+    let body = c.n[decl.a]
+    if body.kind == .IntersectionType {
+        let parts = body.xs.filter({ part => c.n[part].kind != .ObjectType || !c.n[part].xs.is_empty() })
+        if parts.len() != 1 { return .None }
+        body = c.n[parts[0]]
+    }
+    if body.kind != .MappedType || c.n[body.a].kind != .KeyOf { return .None }
+    let source = c.n[c.n[body.a].a]
+    if source.kind != .TypeName || !source.xs.is_empty() { return .None }
+    for i in 0..std.num.min(decl.ys.len(), n.xs.len()) { if c.n[decl.ys[i]].s == source.s { return .Some(n.xs[i]) } }
+    .None
+}
+
+/// The type arguments of a reference with the defaults of those left out.
+priv fn Checker.reference_arguments(mut c: Checker, id: u64, n: Node) -> Option<Vec<u64>> {
+    let symbol = c.syms[id].clone()
+    let params = c.n[symbol.node].ys.clone()
+    if n.xs.len() > params.len() { return .None }
+    let args: Vec<u64> = []
+    for arg in n.xs { args.push(c.known_type(arg)) }
+    for i in args.len()..params.len() {
+        let fallback = c.parameter_annotation(symbol, i, true)
+        if fallback == 0 { return .None }
+        args.push(c.with_args(symbol.scope, params, args, fallback))
+    }
+    .Some(args)
+}
+
+/// The type at `x`. The checker recovers from a missing index signature with
+/// `any`, whose members would never end, while its type is `unknown`.
+priv fn Checker.known_type(mut c: Checker, x: u64) -> u64 {
+    let ty = c.resolve(x)
+    if ty == ANY && c.lacks_index(x) { UNKNOWN } else { ty }
+}
+
+priv fn Checker.lacks_index(mut c: Checker, x: u64) -> bool {
+    let n = c.node(x)
+    if n.kind == .TypeName { return n.xs.any({ arg => c.lacks_index(arg) }) }
+    if n.kind != .IndexedAccessType { return false }
+    if c.lacks_index(n.a) { return true }
+    let owner = c.resolve(n.a)
+    let key = c.resolve(n.b)
+    (key == STR || key == NUM) && c.is_k(owner, .Object) && c.prop(owner, "[]").is_none()
+}
+
+/// Instantiates the alias `id` for the reference at `x`.
+priv fn Checker.expand_alias(mut c: Checker, x: u64, id: u64, args: Vec<u64>, mut search: Expansion) {
+    search.steps += 1
+    let decl = c.node(c.syms[id].node)
+    // Other aliases do not nest their own instantiation inside of themselves.
+    let nests = c.n[decl.a].kind == .ConditionalType
+    if nests {
+        search.frames.push(ExpansionFrame { node: x, name: c.syms[id].name.clone(), args: args.clone() })
+        search.names = c.repeating_names(search.frames)
+        if !search.names.is_empty() { return }
+    }
+    c.expand_body(id, args, false, mut search)
+    if nests { search.frames.truncate(search.frames.len() - 1) }
+}
+
+priv fn Checker.expand_members(mut c: Checker, id: u64, args: Vec<u64>, mut search: Expansion) {
+    search.steps += 1
+    c.expand_body(id, args, true, mut search)
+}
+
+priv fn Checker.expand_body(mut c: Checker, id: u64, args: Vec<u64>, members: bool, mut search: Expansion) {
+    let decl = c.node(c.syms[id].node)
+    let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+    let mark = c.enter_types(0)
+    c.bind_tparams(decl.ys, args)
+    c.expand(decl.a, members, mut search)
+    c.leave_types(mark)
+    c.cur = old
+}
+
+/// Follows the branches that `conditional_type` selects.
+priv fn Checker.expand_conditional(mut c: Checker, n: Node, members: bool, mut search: Expansion) {
+    let checked = c.resolve(n.a)
+    let against = c.resolve_condition(n.b)
+    let input = c.node(n.a)
+    let id = if input.kind == .TypeName && input.xs.is_empty() { c.find_type(input.s) } else { 0 }
+    let distribute = id != 0 && (c.syms[id].kind is .TypeParameter | .Infer)
+    if distribute && checked == NEVER { return }
+    let infers = !c.infer_nodes(n).is_empty()
+    let parts: Vec<u64> = if distribute { c.distributive_parts(checked) } else { [checked] }
+    for part in parts {
+        let mark = c.enter_types(0)
+        if distribute { c.declare_type(input.s, .TypeParameter, n.a, part) }
+        if !c.undecided(n, part, against) {
+            let either = part == ANY && against != ANY && against != UNKNOWN
+            if either { c.expand(n.xs[0], members, mut search) }
+            let outer = c.add_scope(0)
+            if c.ok(part, against) && (!infers || c.infer_branch(n, part, against)) { c.expand(n.c, members, mut search) }
+            else if !either {
+                c.cur = outer
+                c.expand(n.xs[0], members, mut search)
+            }
+        }
+        c.leave_types(mark)
+    }
+}
+
+/// Reading the members of a mapped type instantiates its index signatures.
+/// Those of single properties wait until something asks for their types.
+priv fn Checker.expand_index(mut c: Checker, n: Node, mut search: Expansion) {
+    for key in c.index_keys(n) {
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, n.a, key)
+        c.expand(n.b, false, mut search)
+        c.leave_types(mark)
+    }
+}
+
+/// The keys of a mapped type that are whole index domains.
+priv fn Checker.index_keys(mut c: Checker, n: Node) -> Vec<u64> {
+    let source = c.n[n.a]
+    let keys = if source.kind == .IndexedAccessType && c.n[source.a].kind == .MappedType { c.selected_keys(c.node(source.a)) }
+        else if source.kind == .KeyOf && c.known_type(source.a) == UNKNOWN { NEVER }
+        else { c.resolve(n.a) }
+    // The keys of `any` include every string.
+    if keys == ANY { return [STR] }
+    c.parts(keys).filter({ key => key == STR || key == NUM || key == SYMB })
+}
+
+/// The keys that `{ [K in keyof T]: X }[keyof T]` selects from an index signature.
+priv fn Checker.selected_keys(mut c: Checker, table: Node) -> u64 {
+    if c.n[table.a].kind != .KeyOf || c.resolve(c.n[table.a].a) != ANY { return NEVER }
+    let mark = c.enter_types(0)
+    c.declare_type(table.s, .TypeParameter, table.a, STR)
+    let keys = c.resolve(table.b)
+    c.leave_types(mark)
+    keys
+}
+
+// ---------------------------------------------------------------- repetition
+
+/// The names of the types that repeat without end, or nothing. The last frame
+/// is the third in a row for its reference, and nothing decidable has changed.
+priv fn Checker.repeating_names(c: Checker, frames: Vec<ExpansionFrame>) -> Vec<str> {
+    let last = frames.len() - 1
+    let rounds: Vec<u64> = []
+    for i in 0..frames.len() { if frames[i].node == frames[last].node { rounds.push(i) } }
+    if rounds.len() < 3 { return [] }
+    let first = rounds[rounds.len()-3]
+    let middle = rounds[rounds.len()-2]
+    if !c.same_step(frames[first].args, frames[middle].args) || !c.same_step(frames[middle].args, frames[last].args) { return [] }
+    // Types are named in the order in which they occur for the third time.
+    let names: Vec<str> = []
+    for i in 0..last {
+        let repeats = for j in i+1..frames.len() { if frames[j].node == frames[i].node { break true } } else { false }
+        if repeats && !names.contains(frames[i].name) { names.push(frames[i].name.clone()) }
+    }
+    names
+}
+
+/// Whether arguments are the same as before, except for some that wrap their
+/// previous type in another deferred one.
+priv fn Checker.same_step(c: Checker, before: Vec<u64>, after: Vec<u64>) -> bool {
+    let grows = false
+    for i in 0..before.len() {
+        if before[i] == after[i] { continue }
+        let seen: Set<u64> = Set.new()
+        if !c.deferred(after[i]) || !c.wraps(after[i], before[i], mut seen) { return false }
+        grows = true
+    }
+    grows
+}
+
+priv fn Checker.wraps(c: Checker, t: u64, inner: u64, mut seen: Set<u64>) -> bool {
+    if t == 0 || !seen.insert(t) { return false }
+    if t == inner { return true }
+    let x = c.ty[t]
+    if x.kind == .Function || x.kind == .TypeParameter { return false }
+    for part in x.xs { if c.wraps(part, inner, mut seen) { return true } }
+    c.wraps(x.captures, inner, mut seen)
+}
