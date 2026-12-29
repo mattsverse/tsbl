@@ -266,6 +266,17 @@ case('private members from separate default exports identify both modules', {
 }, BUNDLER, ['main.ts(3,6): TS2345'],
      prints=['import("b").default', 'import("a").default', "Types have separate declarations of a private property 'x'."])
 
+case('import types distinguish namespaces from nested types and values', {
+    'a.ts': 'export namespace N { export interface A{} export const x=1 } export default N',
+    'main.ts': 'type T=import("./a").N;\ntype U=import("./a").default;\ntype V=import("./a").N.A;\ntype W=typeof import("./a").default;',
+}, BUNDLER, ['main.ts(1,22): TS2694', 'main.ts(2,22): TS2694'])
+
+case('JSDoc import types report the public namespace alias', {
+    'a.d.ts': 'declare namespace N { export const x: string } export default N;',
+    'main.js': '/** @type {import("./a.js").default} */ export const x = 1;',
+}, BUNDLER + ['--checkJs', '--allowJs'], ['main.js(1,29): TS2694'], roots=('main.js',),
+     prints=["has no exported member 'default'."])
+
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
