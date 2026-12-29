@@ -1148,3 +1148,25 @@ with tempfile.TemporaryDirectory() as work:
             expected.update({'bad.js', 'good.js'})
         assert outputs == expected, outputs
     print('Isolated declaration output checks passed')
+
+with tempfile.TemporaryDirectory() as work:
+    root = Path(work)
+    for name in ('a.ts', 'b.ts', 'b.tsx'):
+        (root/name).write_text('export const value = 1;\n')
+    args = ['--target', 'esnext', '--declaration', '--declarationMap', '--sourceMap',
+            '--jsx', 'preserve', 'a.ts', 'b.ts', 'b.tsx']
+    result = run('--outDir', 'out', *args, expected=1)
+    assert result.stderr.count('TS5056') == 2, result.stderr
+    assert {p.name for p in (root/'out').iterdir()} == {
+        'a.d.ts', 'a.d.ts.map', 'a.js', 'a.js.map', 'b.js', 'b.js.map', 'b.jsx', 'b.jsx.map'}
+    run('--noEmitOnError', '--outDir', 'blocked', *args, expected=1)
+    assert not (root/'blocked').exists()
+    js = root/'input.js'
+    js.write_text('export const protectedInput = 1;\n')
+    result = run('--target', 'esnext', '--allowJs', '--declaration', '--sourceMap',
+                 'input.js', 'a.ts', expected=1)
+    assert 'TS5055' in result.stderr
+    assert js.read_text() == 'export const protectedInput = 1;\n'
+    assert not (root/'input.js.map').exists()
+    assert all((root/name).is_file() for name in ('input.d.ts', 'a.js', 'a.js.map', 'a.d.ts'))
+print('Partial emit and input protection checks passed')
