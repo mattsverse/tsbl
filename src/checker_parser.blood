@@ -11,7 +11,13 @@ pub fn Checker.parameters_until(mut c: Checker, close: str) -> Vec<u64> {
         if c.cur_is("}") || c.cur_is(";") || c.cur_is("(") && !r.is_empty() { break }
         // A reserved word that begins a statement ends a malformed
         // parameter list. Leave recovery to the enclosing statement list.
-        if close == ")" && one_of(c.at(c.p), "enum class function while for if switch return throw var const") { break }
+        let unnamed_const = c.cur_is("const") && one_of(c.at(c.p+1), ": , ) = ?")
+        if close == ")" && !unnamed_const && one_of(c.at(c.p), "enum class function while for if switch return throw var const do try catch finally break continue with debugger super delete instanceof") { break }
+        // Other reserved words that cannot start a parameter are skipped.
+        if close == ")" && one_of(c.at(c.p), "case else extends") {
+            c.p += 1
+            continue
+        }
         let before = c.p
         let fl = c.modifiers()
         let decorators = c.take_decorators(before)
@@ -62,9 +68,13 @@ pub fn Checker.parameters_until(mut c: Checker, close: str) -> Vec<u64> {
         }
         // A token that starts a type also starts a parameter. Its missing
         // name lies directly after the previous token.
-        let named = c.wordy(c.p) || c.cur_is("{") || c.cur_is("[")
+        let modifier = close == ")" && (unnamed_const || one_of(c.at(c.p), "default export in"))
+        let named = (c.wordy(c.p) || c.cur_is("{") || c.cur_is("[")) && !modifier &&
+            !(close == ")" && one_of(c.at(c.p), "void null typeof new true false import"))
         let t = if named { c.p } else { c.p-1 }
         let pat = if named { c.binding() } else { c.add(Node { kind: .BindingIdentifier, t, s: "(Missing)" }) }
+        // A modifier in place of the name is not part of the type.
+        if modifier { c.p += 1 }
         let s = c.n[pat].s.clone()
         if c.eat("?") { fl = fl | OPT }
         let a = c.type_ann()
@@ -82,6 +92,11 @@ pub fn Checker.parameters_until(mut c: Checker, close: str) -> Vec<u64> {
     c.eat(close)
     r
 }
+/// Whether the token at `i` is a reserved word, which cannot name a binding.
+pub fn Checker.reserved(c: Checker, i: u64) -> bool {
+    c.wordy(i) && tsbl.scan.keyword_kind(c.at(i)).is_reserved()
+}
+
 /// Whether a parameter without a name starts at the current token.
 priv fn Checker.starts_unnamed_parameter(c: Checker) -> bool {
     one_of(c.at(c.p), "! < * | & ?") || one_of(c.kind(c.p), "number string bigint")
@@ -104,10 +119,10 @@ pub fn Checker.binding(mut c: Checker) -> u64 {
             xs.push(0)
             continue
         }
-        // An expression that cannot start a binding belongs to the enclosing
-        // statement after recovery from the missing closing bracket.
+        // An expression or statement that cannot start a binding belongs to
+        // the enclosing list after recovery from the missing closing bracket.
         if !o && (c.kind(c.p) == "number" || c.kind(c.p) == "string" ||
-            one_of(c.at(c.p), "while for if switch return throw var const class function")) {
+            c.reserved(c.p) && !one_of(c.at(c.p), "case default else extends")) {
             return c.add(Node { kind: .ArrayBinding, t, xs: move xs })
         }
         if o && c.eat(";") { continue }
@@ -540,6 +555,14 @@ priv fn Checker.recover_import(mut c: Checker, t: u64, xs: Vec<u64>) -> u64 {
     c.add(Node { kind: .Import, t, c: recovered, xs: xs.clone() })
 }
 
+/// Without a valid clause or module name, a reserved word begins the module
+/// specifier. A word that no expression can use starts the next statement.
+priv fn Checker.reserved_import(mut c: Checker, t: u64, move xs: Vec<u64>) -> u64 {
+    if !c.missing_operand() { return c.recover_import(t, xs) }
+    let missing = c.add(Node { kind: .Unknown, t: c.p })
+    c.add(Node { kind: .Import, t, c: missing, xs: move xs })
+}
+
 /// An unbraced control-flow body is nested just like a block item.
 priv fn Checker.statement_body(mut c: Checker) -> u64 {
     let before = c.p
@@ -730,6 +753,12 @@ pub fn Checker.stmt(mut c: Checker) -> u64 {
             let type_only = !phase && !deferred && c.cur_is("type") && !one_of(c.at(c.p+1), "from = ,")
             if type_only { c.p += 1 }
             let flags: u64 = if type_only { TYPE_IMPORT } else { 0 }
+            if type_only && c.reserved(c.p) {
+                // Without a clause after it, `type` is the default binding.
+                xs.push(c.add(Node { kind: .BindingIdentifier, s: "type", t: c.p-1 }))
+                return c.reserved_import(t, move xs)
+            }
+            if !phase && !deferred && c.reserved(c.p) { return c.reserved_import(t, move xs) }
             if c.wordy(c.p) {
                 let name = c.p
                 c.p += 1
@@ -751,6 +780,11 @@ pub fn Checker.stmt(mut c: Checker) -> u64 {
             if c.eat("*") {
                 let remote = c.p-1
                 c.eat("as")
+                if c.reserved(c.p) {
+                    // The missing name still declares an alias.
+                    xs.push(c.add(Node { kind: .BindingIdentifier, s: "(Missing)", t: c.p-1, a: remote, fl: flags }))
+                    return c.reserved_import(t, move xs)
+                }
                 if c.wordy(c.p) {
                     xs.push(c.add(Node { kind: .BindingIdentifier, s: c.at(c.p), t: c.p, a: remote, fl: flags }))
                     c.p += 1
@@ -904,10 +938,8 @@ pub fn Checker.stmt(mut c: Checker) -> u64 {
         c.p += 1
         if c.eat("*") { fl = fl | GEN }
         let nt = c.p
-        let name = if c.wordy(c.p) {
-            let text = c.take_txt()
-            if tsbl.scan.keyword_kind(text).is_reserved() { "" } else { text }
-        } else { "" }
+        // A reserved word leaves the name missing and starts what follows.
+        let name = if c.wordy(c.p) && !c.reserved(c.p) { c.take_txt() } else { "" }
         let a = c.func(nt, name.clone(), fl, false)
         // A semicolon after a function body is a separate empty statement.
         if c.n[a].b == 0 { c.eat(";") }
@@ -966,7 +998,7 @@ pub fn Checker.stmt(mut c: Checker) -> u64 {
         c.p += 1
         let nt = c.p
         if !c.wordy(nt) || tsbl.scan.keyword_kind(c.at(nt)).is_reserved() {
-            return c.add(Node { kind: .Enum, s: "(Missing)", t: nt })
+            return c.add(Node { kind: .Enum, s: "(Missing)", t: nt-1 })
         }
         let name = c.take_txt()
         c.eat("{")
