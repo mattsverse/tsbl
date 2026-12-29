@@ -331,6 +331,17 @@ case('qualified ambient bases supply inherited members to Pick with skipLibCheck
                'use({cols: 80, write(chunk){return chunk.length > 0;}});',
 }, ['--target', 'esnext', '--skipLibCheck'], ['main.ts(4,9): TS2345'])
 
+case('export assignment rejects both forms of star export', {
+    'lib.ts': 'const api = {x: 1}; export = api;',
+    'main.ts': 'export * from "./lib";\nexport * as api from "./lib";\nexport {} from "./lib";',
+}, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(1,15): TS2498', 'main.ts(2,22): TS2498'])
+
+case('named re-exports retain the type of an assigned property', {
+    'lib.ts': 'const api = {x: 1}; export = api;',
+    'named.ts': 'export { x } from "./lib";',
+    'main.ts': 'import { x } from "./named";\nconst wrong:string=x;',
+}, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(2,7): TS2322'])
+
 case('UMD namespace and module augmentations share typed exports', {
     'lib.d.ts': 'export as namespace Tools; export const version: string;',
     'main.ts': 'import * as api from "./lib";\n'
