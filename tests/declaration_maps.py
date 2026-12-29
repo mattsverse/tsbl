@@ -149,6 +149,15 @@ ERRORS = {
     'same outputs': ({'a.ts': b'export let a: 1', 'a.tsx': b'export let b: 1'}, [*WRITE, '--jsx', 'react-jsx', '--noResolve', '--emitDeclarationOnly', 'a.ts', 'a.tsx']),
 }
 SAMPLES = {
+    'inferredQualifiedName.ts': '''declare namespace X { interface Good {} }
+export function make() {
+    return class {
+        a(): X.Good { throw 1 }
+        b(): Y.Unknown { throw 1 }
+    }
+}
+export function explicit(): Y.Unknown { throw 1 }
+''',
     'trailingComments.ts': r'''export class A {
     a: number; /** t1 */
     b = 1 /** t2 */;
