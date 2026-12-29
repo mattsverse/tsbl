@@ -2087,6 +2087,10 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
         let source = c.ex(n.xs[0], 0)
         let element: Option<u64> = if c.is_k(source, .Library) && c.ty[source].name == "Iterator" { .Some(c.ty[source].xs[0]) } else { c.element_type(source) }
         let item = if !n.ys.is_empty() { c.resolve(n.ys[0]) } else { element ?? UNKNOWN }
+        if c.iteration_problem(source, item, true) is .Some(problem) {
+            c.err(c.n[n.xs[0]].t, problem.code, problem.message)
+            return c.iterator_object(item)
+        }
         if element.is_none() && c.index_member(source, "next").is_none() || element is .Some(value) && !c.ok(value, item) {
             let iterable = c.mk(Ty { kind: .Library, name: "Iterable", xs: [item, UNKNOWN, UNDEF] })
             let iterator = c.mk(Ty { kind: .Library, name: "Iterator", xs: [item, UNKNOWN, UNDEF] })
@@ -2102,6 +2106,30 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
     if callee.kind == .PropertyAccess && one_of(callee.s, "zip zipKeyed") && c.n[callee.a].kind == .Identifier &&
         c.n[callee.a].s == "Iterator" && c.find_val("Iterator") == 0 && c.global_value("Iterator") && (c.library.year == 9999 || c.library.files.contains("esnext.iterator")) {
         return if callee.s == "zip" { c.iterator_zip(n) } else { c.iterator_zip_keyed(n) }
+    }
+    if callee.kind == .PropertyAccess && callee.s == "flatMap" && n.xs.len() == 1 {
+        let receiver = c.peek(callee.a, 0)
+        if c.is_k(receiver, .Library) && one_of(c.ty[receiver].name, "IteratorObject ArrayIterator SetIterator MapIterator StringIterator Generator") && c.global_value("Iterator") {
+            c.ex(callee.a, 0)
+            let arg = n.xs[0]
+            let input = c.generator_part(receiver, 0, UNKNOWN)
+            let callback = c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: input }, Prop { name: "index", ty: NUM }], ret: UNKNOWN })
+            let got = c.ex(arg, callback)
+            let result = if c.is_k(got, .Function) { c.ty[got].ret } else { ANY }
+            let item = if n.ys.is_empty() { c.element_type(result) ?? UNKNOWN } else { c.resolve(n.ys[0]) }
+            if c.iteration_problem(result, item, false) is .Some(problem) {
+                let body = c.n[arg].b
+                if c.n[arg].kind == .Function && body != 0 && c.n[body].kind != .Block {
+                    c.err(c.n[body].t, problem.code, problem.message)
+                } else {
+                    let output = c.iteration_source(item)
+                    let target = "(value: ${c.show(input)}, index: number) => $output"
+                    let detail = problem.message.replace("\n", "\n  ")
+                    c.err(c.n[arg].t, 2345, "Argument of type '${c.show(got)}' is not assignable to parameter of type '$target'.\n  $detail")
+                }
+            }
+            return c.iterator_object(item)
+        }
     }
     let immediate = n.a
     while c.n[immediate].kind == .Parenthesized { immediate = c.n[immediate].a }
@@ -2821,6 +2849,10 @@ pub fn Checker.new_(mut c: Checker, n: Node, context: u64) -> u64 {
     defer { c.leave_call(site) }
     if c.n[n.a].kind == .Identifier && c.n[n.a].s == "Array" && c.find_val("Array") == 0 && c.global_value("Array") {
         return c.array_factory(n, context)
+    }
+    if c.n[n.a].kind == .Identifier && c.n[n.a].s == "Iterator" && c.find_val("Iterator") == 0 && c.global_value("Iterator") {
+        c.err(n.t, 2511, "Cannot create an instance of an abstract class.")
+        return ANY
     }
     let original = c.ex(n.a, 0)
     let f = c.parameter_view(original)
@@ -3761,3 +3793,31 @@ priv fn Checker.promise_try(mut c: Checker, call: Node, context: u64) -> u64 {
 }
 
 const INVALID_IMPORT_CALL: str = "This use of 'import' is invalid. 'import()' calls can be written, but they must have parentheses and cannot have type arguments."
+
+priv fn Checker.iteration_source(mut c: Checker, item: u64) -> str {
+    let value = c.show(item)
+    "Iterable<$value, unknown, undefined> | Iterator<$value, unknown, undefined>"
+}
+
+/// Iterator helpers advance without a supplied value. The next signature
+/// must therefore accept the argument list [] or [undefined].
+priv fn Checker.iteration_problem(mut c: Checker, source: u64, item: u64, arg: bool) -> Option<Mismatch> {
+    if !arg && source != ANY && source != NEVER && c.element_type(source).is_none() && c.index_member(source, "next").is_none() {
+        return .Some(assignment_error(c.show(c.widen(source)), c.iteration_source(item), "", false))
+    }
+    if !c.is_k(source, .Library) || !one_of(c.ty[source].name, "Generator Iterator IteratorObject IterableIterator") { return .None }
+    let input = c.generator_part(source, 2, ANY)
+    if c.ok(UNDEF, input) || c.ok(input, UNDEF) { return .None }
+    let done = c.generator_part(source, 1, ANY)
+    let yielded = c.generator_part(source, 0, ANY)
+    let value = c.show(item)
+    let key = c.show(input)
+    let target = "Iterator<$value, unknown, undefined>"
+    let from = "(...[value]: [] | [$key]) => IteratorResult<${c.show(yielded)}, ${c.show(done)}>"
+    let to = "(...[value]: [] | [undefined]) => IteratorResult<$value, unknown>"
+    let message = "\n  Type '${c.show(source)}' is not assignable to type '$target'.\n    Types of property 'next' are incompatible."
+    message.push("\n      Type '$from' is not assignable to type '$to'.\n        Types of parameters '__0' and '__0' are incompatible.")
+    message.push("\n          Type '[] | [undefined]' is not assignable to type '[] | [$key]'.\n            Type '[undefined]' is not assignable to type '[] | [$key]'.")
+    message.push("\n              Type '[undefined]' is not assignable to type '[$key]'.${c.nested_detail(UNDEF, input, "                ")}")
+    .Some(assignment_error(c.show(source), c.iteration_source(item), message, arg))
+}
