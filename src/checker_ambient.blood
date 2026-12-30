@@ -261,9 +261,117 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
     }
 }
 
+/// Seed re-exports from declarations before the file-to-file fixed point.
+/// A named binding keeps both symbol spaces and its declaration scope.
+/// An export assignment can supply its properties only after the provider
+/// has been visited, so give each such member a local export to fill then.
+pub fn Checker.bind_ambient_exports(mut c: Checker, files: Vec<tsbl.modules.File>, mut units: Vec<Unit>) {
+    if c.ambient_modules.is_empty() { return }
+    let old = c.cur
+    defer { c.cur = old }
+    for i in 0..units.len() {
+        c.cur = units[i].scope
+        for x in units[i].statements.clone() {
+            if c.n[x].kind != .ReExport { continue }
+            let n = c.node(x)
+            if n.a == 0 { continue }
+            let spec = unquote(c.at(n.a))
+            if !c.ambient_modules.contains(spec) || files[i].target(spec, c.tok[n.a].start - files[i].offset) is .Some(_) { continue }
+            let scope = c.ambient_scopes.lookup(spec) ?? 0
+            let assigned = scope != 0 && (c.sc[scope].vals.contains("export=") || c.sc[scope].types.contains("export="))
+            let surface = if scope != 0 && !assigned { c.ambient_surface(scope) } else { 0 }
+            let erased = c.at(n.t+1) == "type"
+            if n.c == 0 && c.at(n.b) == "*" {
+                if surface == 0 { continue }
+                let names = c.sc[surface].types.keys()
+                names.append_cloned(c.sc[surface].vals.keys())
+                for key in names {
+                    if key == "default" || units[i].exports.contains(key) { continue }
+                    let id = c.sc[surface].vals.lookup(key) ?? c.sc[surface].types.lookup(key) ?? 0
+                    if id == 0 || c.syms[id].kind == .Import && !c.ambient_exports.contains((id, key.clone())) { continue }
+                    units[i].exports.insert(key.clone(), key.clone())
+                    units[i].origins.insert(key.clone(), surface)
+                    units[i].stars.insert(key.clone(), x)
+                    if erased { units[i].type_exports.insert(key.clone()) }
+                }
+                continue
+            }
+            let bindings: Vec<u64> = if n.c != 0 { [x] } else { n.xs.clone() }
+            for b in bindings {
+                let name = c.n[b].s.clone()
+                if units[i].exports.contains(name) && !units[i].stars.contains(name) { continue }
+                let remote = unquote(c.at(c.n[b].a))
+                if n.c == 0 && surface != 0 && (c.sc[surface].types.contains(remote) || c.sc[surface].vals.contains(remote)) {
+                    units[i].exports.insert(name.clone(), remote)
+                    units[i].origins.insert(name.clone(), surface)
+                } else {
+                    // A shorthand declaration has no enumerable surface.
+                    // Failed explicit aliases are also visible to importers:
+                    // the error belongs at the re-export, not every use.
+                    let local = if n.c != 0 { "@ambient:${n.c}" } else { "@ambient:$b" }
+                    c.declare(local, .Export, ANY, b, c.n[b].t)
+                    units[i].exports.insert(name.clone(), local)
+                    units[i].origins.remove(name)
+                }
+                units[i].stars.remove(name)
+                if erased || has(c.n[b].fl, TYPE_EXPORT) { units[i].type_exports.insert(name) }
+                else { units[i].type_exports.remove(name) }
+            }
+        }
+    }
+}
+
+/// Finish a deferred ambient binding after its provider has been visited.
+priv fn Checker.ambient_reexport(mut c: Checker, n: Node, scope: u64, surface: u64, display: str) {
+    let owner = c.sc[scope].vals.lookup("export=") ?? 0
+    if n.c != 0 {
+        let local = c.sc[c.cur].vals.lookup("@ambient:${n.c}") ?? 0
+        if local != 0 {
+            c.syms[local].ty = c.ambient_query(scope, display)
+            c.namespace_scopes.insert(local, surface)
+            c.namespace_paths.insert(local, "\"$display\"")
+            c.relink()
+        }
+        return
+    }
+    let shared = if owner != 0 { c.namespace_scopes.lookup(owner) ?? 0 } else { surface }
+    for binding in n.xs {
+        let local = "@ambient:$binding"
+        let .Some(id) = c.sc[c.cur].vals.lookup(local) else { continue }
+        let b = c.node(binding)
+        let key = unquote(c.at(b.a))
+        if shared != 0 && (c.sc[shared].types.contains(key) || c.sc[shared].vals.contains(key)) {
+            if c.sc[shared].types.lookup(key) is .Some(typ) { c.sc[c.cur].types.insert(local.clone(), typ) }
+            if c.sc[shared].vals.lookup(key) is .Some(value) { c.sc[c.cur].vals.insert(local, value) }
+            else { c.sc[c.cur].vals.remove(local) }
+            c.relink()
+            continue
+        }
+        if owner != 0 {
+            let value = c.sym_type(owner)
+            if value == ANY { continue }
+            if c.members_of(value).find({ field => field.name == key }) is .Some(field) { c.syms[id].ty = field.ty; continue }
+        } else if scope != surface {
+            let declared = c.sc[scope].types.lookup(key) ?? c.sc[scope].vals.lookup(key) ?? 0
+            if declared != 0 {
+                let alias = c.sc[surface].types.keys().find({ name => c.sc[surface].types.lookup(name) == .Some(declared) }) ??
+                    c.sc[surface].vals.keys().find({ name => c.sc[surface].vals.lookup(name) == .Some(declared) }) ?? ""
+                if alias.is_empty() { c.err(b.a, 2459, "Module '\"$display\"' declares '$key' locally, but it is not exported.") }
+                else { c.err(b.a, 2460, "Module '\"$display\"' declares '$key' locally, but it is exported as '$alias'.") }
+                continue
+            }
+        }
+        c.err(b.a, 2305, "Module '\"$display\"' has no exported member '$key'.")
+    }
+}
+
 pub fn Checker.link_ambient(mut c: Checker, n: Node, scope: u64) {
     let surface = c.ambient_surface(scope)
     let display = unquote(c.at(n.a))
+    if n.kind == .ReExport && (n.c != 0 || !n.xs.is_empty()) {
+        c.ambient_reexport(n, scope, surface, display)
+        return
+    }
     if surface != scope && !c.sc[scope].vals.contains("export=") && n.kind == .Import {
         for binding in n.xs {
             let item = c.node(binding)
