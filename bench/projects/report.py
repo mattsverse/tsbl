@@ -38,22 +38,23 @@ for row, pin in zip(ROWS, PINS):
             assert median(r[metric] for r in samples) == row["medians"][key][metric]
 
 def summary():
-    complete = [key for key in TOOLS if all(key in row["medians"] for row in ROWS)]
+    complete = [row for row in ROWS if all(key in row["medians"] for key in TOOLS)]
+    if not complete:
+        return "<p>No project completed on every compiler.</p>"
     ranks = []
-    for key in complete:
-        medians = [row["medians"][key] for row in ROWS]
+    for key in TOOLS:
+        medians = [row["medians"][key] for row in complete]
         ranks.append((
             sum(m["wall_ms"] for m in medians) / 1000,
             sum(m["cpu_ms"] for m in medians) / 1000,
             max(m["rss_kib"] for m in medians) / 1024,
-            sum(row["preflight"][key]["errors"] for row in ROWS),
-            sum(row["shared_error_headers"][key] for row in ROWS),
+            sum(row["preflight"][key]["errors"] for row in complete),
+            sum(row["shared_error_headers"][key] for row in complete),
         ))
-    if not ranks:
-        return ""
-    text = '<h2>All projects</h2><p>Wall and CPU times sum project medians. Memory shows the highest project median. Error counts come from warm-ups.</p>'
+    title = f"{len(complete)} of {len(ROWS)} projects completed by all four compilers"
+    text = f'<h2>{title}</h2><p>Wall and CPU times sum project medians. Memory shows the highest project median. Error counts come from warm-ups.</p>'
     text += '<div><table><thead><tr><th>Compiler</th><th>Wall · s</th><th>CPU · s</th><th>Peak RSS · MiB</th><th>Errors</th><th>Matched</th></tr></thead><tbody>'
-    for key, values in zip(complete, ranks):
+    for key, values in zip(TOOLS, ranks):
         color = COLORS[list(TOOLS).index(key)]
         text += f'<tr><th scope="row"><i style="background:{color}"></i>{TOOLS[key]}</th>'
         for i, value in enumerate(values[:3]):
