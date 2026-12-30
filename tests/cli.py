@@ -1227,3 +1227,31 @@ with tempfile.TemporaryDirectory() as work:
     assert not (root/'input.js.map').exists()
     assert all((root/name).is_file() for name in ('input.d.ts', 'a.js', 'a.js.map', 'a.d.ts'))
 print('Partial emit and input protection checks passed')
+
+with tempfile.TemporaryDirectory() as work:
+    root = Path(work)
+    src = root / 'src'
+    src.mkdir()
+    (src / 'tsconfig.json').write_text('''{
+        "compilerOptions": {
+            "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": true,
+            "allowJs": true, "outDir": "../build", "rootDir": "."
+        },
+        "files": ["main.ts"]
+    }''')
+    (src / 'main.ts').write_text('import "./inner.json"; import "../shared.json";')
+    (src / 'inner.json').write_text('{"value":1}')
+    shared = root / 'shared.json'
+    shared.write_text('{"value":2}')
+    run('-p', 'src')
+    assert shared.read_text() == '{"value":2}'
+    assert (root / 'build/inner.json').read_text() == '{"value":1}'
+    assert not (root / 'build/shared.json').exists()
+    js = root / 'shared.js'
+    js.write_text('export const value = 2;')
+    (src / 'main.ts').write_text('import "../shared.js";')
+    result = run('-p', 'src', '--declaration', expected=1)
+    assert 'TS5055' in result.stderr and 'TS6059' not in result.stderr, result.stderr
+    assert js.read_text() == 'export const value = 2;'
+    assert (root / 'shared.d.ts').exists()
+print('Source root output checks passed')

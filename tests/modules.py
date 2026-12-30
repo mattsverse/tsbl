@@ -1519,6 +1519,25 @@ case('source files belong under the root directory', {
 }, ['-p', '.'], ['src/main.ts(1,8): TS6059'], roots=())
 
 
+# A JSON file outside the source root is already at its output path.
+# It is still an input for type checking, including under --noEmit.
+JSON_LAYOUT = {
+    'tsconfig.json': '{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","resolveJsonModule":true,"rootDir":"src","outDir":"out"},"files":["src/main.ts"]}',
+    'src/main.ts': 'import cfg from "../config.json";\nconst name: string = cfg.name;\n',
+    'config.json': '{"name":"example"}',
+}
+case('no output or collision for JSON outside rootDir', JSON_LAYOUT, ['-p', '.'], roots=(), emits=['out/main.js'])
+case('check JSON outside rootDir without emitting', {
+    **JSON_LAYOUT, 'config.json': '{"name":1}',
+}, ['-p', '.'], ['src/main.ts(2,7): TS2322'], roots=())
+
+case('implicit root layout is diagnosed once', {
+    'src/tsconfig.json': '{"compilerOptions":{"module":"esnext","outDir":"../out"},"files":["main.ts"]}',
+    'src/main.ts': 'import "../shared";\n',
+    'shared.ts': 'export {};',
+}, ['-p', '.'], ['./tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['out/main.js', 'shared.js'])
+
+
 case('conflicting options do not hide other errors', {
     'main.ts': 'import "./missing.js";\nexport const x: string = 1;\n',
 }, ['--module', 'esnext', '--moduleResolution', 'nodenext'], ['TS5110', 'main.ts(1,8): TS2882', 'main.ts(2,14): TS2322'])

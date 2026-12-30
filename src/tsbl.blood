@@ -164,14 +164,31 @@ priv fn layout_errors(files: Vec<tsbl.modules.File>, output: Output) -> bool nee
         }
     }
     if output.infer_base { return false }
-    let emitted: Vec<str> = []
     let base = absolute(output.cwd, output.base)
+    // An implicit project root that changes the output layout has its own
+    // option diagnostic. Report it before checking individual source paths.
+    if !output.no_emit && !rooted && !(output.flags.lookup("--composite") ?? false) && (!output.dir.is_empty() || declared) {
+        let emitted: Vec<str> = []
+        for file in files {
+            if layout_input(file, output) { emitted.push(absolute(output.cwd, file.name())) }
+        }
+        let common = common_directory(emitted, output.case_sensitive)
+        if !emitted.is_empty() && tsbl.modules.path_key(common, output.case_sensitive) != tsbl.modules.path_key(base, output.case_sensitive) {
+            let other = tsbl.config.dotted(std.path.relative(base, common))
+            let name = std.path.file_name(output.syntax.path) ?? output.syntax.path
+            let (first, second) = if output.dir.is_empty() { ("declarationDir", "") } else { ("outDir", "declarationDir") }
+            option_error(output, first, second, 5011, "The common source directory of '$name' is '$other'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.\n  Visit https://aka.ms/ts6 for migration information.")
+            return true
+        }
+    }
+    // A conflicting output already prevents normal file processing.
+    // The configuration diagnostic above is independent of that phase.
+    if !output.blocked.is_empty() { return false }
     let failed = false
     for i in 0..files.len() {
         let file = files[i]
-        if is_declaration(file.path) || !file.root && in_packages(file.path) || file.path.ends_with(".json") && output.dir.is_empty() { continue }
+        if !layout_input(file, output) { continue }
         let path = absolute(output.cwd, file.name())
-        emitted.push(path.clone())
         if within(base, path, output.case_sensitive) { continue }
         failed = true
         let message = "File '$path' is not under 'rootDir' '$base'. 'rootDir' is expected to contain all source files."
@@ -185,14 +202,7 @@ priv fn layout_errors(files: Vec<tsbl.modules.File>, output: Output) -> bool nee
             std.sys.Stdio.eprintln("${files[place.file].name()}(${pos.line},${pos.column}): error TS6059: $message")
         } else { std.sys.Stdio.eprintln("error TS6059: $message") }
     }
-    if output.no_emit || rooted || (output.flags.lookup("--composite") ?? false) || output.dir.is_empty() && !declared || emitted.is_empty() { return failed }
-    let common = common_directory(emitted, output.case_sensitive)
-    if tsbl.modules.path_key(common, output.case_sensitive) == tsbl.modules.path_key(base, output.case_sensitive) { return failed }
-    let other = tsbl.config.dotted(std.path.relative(base, common))
-    let name = std.path.file_name(output.syntax.path) ?? output.syntax.path
-    let (first, second) = if output.dir.is_empty() { ("declarationDir", "") } else { ("outDir", "declarationDir") }
-    option_error(output, first, second, 5011, "The common source directory of '$name' is '$other'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.\n  Visit https://aka.ms/ts6 for migration information.")
-    true
+    failed
 }
 
 /// Whether the root directory `base` contains `path`.
@@ -320,11 +330,30 @@ priv fn resolution(output: Output, options: tsbl.checker.Options) -> tsbl.module
 priv fn is_declaration(path: str) -> bool {
     tsbl.modules.declaration(path)
 }
+/// JSON files are copied verbatim. If the root cannot be stripped, the
+/// destination is the source itself and TypeScript omits the copy.
+priv fn copies_json(file: tsbl.modules.File, output: Output) -> bool {
+    if output.dir.is_empty() { return false }
+    if output.infer_base { return true }
+    let source = absolute(output.cwd, file.name())
+    let base = absolute(output.cwd, output.base)
+    if !within(base, source, output.case_sensitive) { return false }
+    let target = absolute(output.cwd, output_name(output, file.name(), output.dir))
+    tsbl.modules.path_key(source, output.case_sensitive) != tsbl.modules.path_key(target, output.case_sensitive)
+}
+
+/// Source files considered for layout diagnostics, even under --noEmit.
+priv fn layout_input(file: tsbl.modules.File, output: Output) -> bool {
+    if is_declaration(file.path) || !file.root && in_packages(file.path) { return false }
+    if file.mapped.is_some() && !output.declaration { return false }
+    !file.path.ends_with(".json") || copies_json(file, output)
+}
+
 priv fn can_emit(file: tsbl.modules.File, output: Output) -> bool {
     if output.no_emit || is_declaration(file.path) { return false }
     // A content mapper's own build makes the JavaScript.
     if file.mapped is .Some(m) { if !output.declaration { return false } }
-    if file.path.ends_with(".json") && (output.dir.is_empty() || output.declaration_only || output.stdout) { return false }
+    if file.path.ends_with(".json") && (!copies_json(file, output) || output.declaration_only || output.stdout) { return false }
     if file.root { return true }
     !output.stdout && !in_packages(file.path)
 }
@@ -377,7 +406,11 @@ test "output paths ignore case where the file system does" {
 
 priv fn output_name(output: Output, dest: str, dir: str) -> str {
     if dir.is_empty() { return std.path.normalize(dest) }
-    std.path.normalize(std.path.join(dir, output_relative(output, absolute(output.cwd, dest))))
+    // A file outside the source root keeps its original directory.
+    // Use this same path for collision detection, maps and actual writes.
+    let relative = output_relative(output, absolute(output.cwd, dest))
+    if relative.starts_with("../") || relative.starts_with("/") { return std.path.normalize(dest) }
+    std.path.normalize(std.path.join(dir, relative))
 }
 
 // Check every output against the complete set of inputs before writing.
@@ -440,16 +473,15 @@ priv fn write_output(path: str, dest: str, text: str, output: Output, dir: str) 
     let mark = !dest.ends_with(".map") && !dest.ends_with(".json") && (output.flags.lookup("--emitBOM") ?? false)
     let data = if mark { "\u{FEFF}$text" } else { text.clone() }
     if output.stdout { std.sys.Stdio.write_out(data)?; return false }
-    let file = dest.clone()
+    let file = output_name(output, dest, dir)
     if !dir.is_empty() {
-        let rel = output_relative(output, absolute(output.cwd, dest))
-        if rel.starts_with("../") || rel.starts_with("/") {
-            // The program already reported a file outside the root directory, unless only case differs.
-            if within(output.base, absolute(output.cwd, path), false) { std.sys.Stdio.eprintln("error TS6059: File '$path' is not under 'rootDir' '${output.base}'.") }
+        let source = absolute(output.cwd, path)
+        if output.case_sensitive && !within(output.base, source, true) && within(output.base, source, false) {
+            std.sys.Stdio.eprintln("error TS6059: File '$path' is not under 'rootDir' '${output.base}'. 'rootDir' is expected to contain all source files.")
             return true
         }
-        file = std.path.join(dir, rel)
-        std.sys.Fs.make_dir_all(std.path.parent(file) ?? dir)?
+        let parent = std.path.parent(file) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
     }
     std.sys.write_text(file, data)?
     false
@@ -1180,9 +1212,9 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
     }
     let diagnostics: Vec<tsbl.checker.Diagnostic> = if output.no_check { checked.diagnostics.filter { d => isolated_issue(d.code) } } else { checked.diagnostics }
     output.cwd = std.path.resolve(".")?
-    let misplaced = layout_errors(files, output)
     if !output.no_emit { output.base = source_base(files, output) }
     output.blocked = output_conflicts(files, output)?
+    let misplaced = layout_errors(files, output)
     let conflict = !output.blocked.is_empty()
     let i: u64 = 0
     let errors = conflict || misplaced || !loaded.notices.is_empty()
