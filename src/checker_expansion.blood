@@ -41,10 +41,10 @@ pub fn Checker.check_expansion(mut c: Checker, token: u64, id: u64, args: Vec<u6
 /// Reports what a measurement found, at the innermost call that needed it or
 /// else at `token`. The call may only have been evaluated quietly.
 pub fn Checker.report_expansion(mut c: Checker, token: u64) {
-    if c.endless_expansion.is_empty() { return }
+    if c.endless_expansion.is_none() { return }
     if c.endless_token == 0 { c.endless_token = token }
     if c.quiet != 0 { return }
-    let names = std.mem.replace(mut c.endless_expansion, [])
+    let .Some(names) = std.mem.replace(mut c.endless_expansion, .None) else { return }
     c.infinite_instantiation(std.mem.replace(mut c.endless_token, 0), names)
 }
 
@@ -101,15 +101,52 @@ pub fn Checker.expand_variances(mut c: Checker, id: u64) {
         if c.can_grow(next) {
             let names = c.expand_constraints(next)
             if !names.is_empty() {
-                c.endless_expansion = names
+                c.endless_expansion = .Some(names)
                 c.endless_token = c.call_token
                 break
             }
+        }
+        if c.nests_deeply(next) {
+            c.endless_expansion = .Some([])
+            c.endless_token = c.call_token
+            break
         }
         for reference in c.generic_references(next) { pending.push(reference.target) }
     }
     c.forget_resolution(outer)
     c.resume_relation(move state)
+}
+
+/// Inferring from the result of a generic signature relates the instances in it
+/// that mention its type parameters, which measures their declarations.
+pub fn Checker.expand_returned(mut c: Checker, signature: u64) {
+    let f = c.t(signature)
+    if f.kind == .Function && !f.xs.is_empty() { c.expand_instances(f.ret, c.own_parameters(f), 0) }
+}
+
+/// The same for the parameters of a generic signature.
+pub fn Checker.expand_inputs(mut c: Checker, signature: u64) {
+    let f = c.t(signature)
+    if f.kind != .Function || f.xs.is_empty() { return }
+    let params = c.own_parameters(f)
+    for p in f.ps { c.expand_instances(p.ty, params, 0) }
+}
+
+priv fn Checker.own_parameters(mut c: Checker, f: Ty) -> Vec<u64> {
+    let params: Vec<u64> = []
+    for y in f.xs { params.push(c.type_key(y)) }
+    params
+}
+
+/// Measures the declarations that `t` applies to one of `params`.
+priv fn Checker.expand_instances(mut c: Checker, t: u64, params: Vec<u64>, depth: u64) {
+    if t == 0 || c.fixed[t] || depth > 6 { return }
+    let x = c.t(t)
+    let seen: Set<u64> = Set.new()
+    if x.kind == .Reference && x.xs.any({ arg => params.any({ p => c.wraps(arg, p, mut seen) }) }) { c.expand_variances(x.sym) }
+    if !(x.kind is .Reference | .Library | .Array | .Tuple | .Object | .Union) { return }
+    for part in x.xs { c.expand_instances(part, params, depth + 1) }
+    for p in x.ps { c.expand_instances(p.ty, params, depth + 1) }
 }
 
 /// Drops what the types resolved since `outer` depended on. None of them is used.
@@ -161,7 +198,7 @@ priv fn Checker.contains_growing(mut c: Checker, id: u64) -> bool {
     while !found && !pending.is_empty() {
         let next = pending.pop() ?? 0
         if !seen.insert(next) { continue }
-        found = c.can_grow(next)
+        found = c.can_grow(next) || c.nests_deeply(next)
         for reference in c.generic_references(next) { pending.push(reference.target) }
     }
     c.growing_members.insert(id, found)
@@ -426,6 +463,336 @@ priv fn Checker.selected_keys(mut c: Checker, table: Node) -> u64 {
     let keys = c.resolve(table.b)
     c.leave_types(mark)
     keys
+}
+
+// ------------------------------------------------------------------- nesting
+//
+// Comparing two instances of a deferred conditional type compares the constraint
+// of one, which is another deferred instance if a branch refers to the same alias.
+// TypeScript follows ten instances before it assumes that they are related, and up
+// to five more constraints for each. A type parameter alone supplies one series of
+// instances. A recursive alias that maps the parameter supplies a new series for
+// each of its own steps, so the comparison gets to the last of all these rounds.
+//
+// Every round wraps the arguments of the one before. Instantiating the last ones
+// nests all of them. With one level for each of the 50 rounds that stays below the
+// limit of 100 nested instantiations. With two, the instance itself exceeds it.
+//
+// This recognizes the shapes that are known to take all the rounds. It does not
+// compare the types, so it misses others, like a round that nests two functions.
+
+/// The levels that a round has to add: an object type and an intersection in it.
+const ROUND_LEVELS: u64 = 2
+
+/// Whether comparing instances of the alias `id` instantiates too deeply. The
+/// alias tests its parameter, and combines a recursion over a mapped type of it
+/// with a condition on another alias whose arguments grow.
+priv fn Checker.nests_deeply(mut c: Checker, id: u64) -> bool {
+    if c.syms[id].kind != .TypeAlias { return false }
+    if c.deep_aliases.lookup(id) is .Some(known) { return known }
+    c.deep_aliases.insert(id, false)
+    let symbol = c.syms[id].clone()
+    let decl = c.node(symbol.node)
+    let body = c.node(decl.a)
+    if body.kind != .ConditionalType || !(c.n[body.c].kind is .IntersectionType | .UnionType) { return false }
+    let subject = c.node(body.a)
+    let slot = for i in 0..decl.ys.len() {
+        if subject.kind == .TypeName && subject.xs.is_empty() && c.n[decl.ys[i]].s == subject.s { break i }
+    } else { return false }
+    let parts = c.n[body.c].xs.clone()
+    let old = std.mem.replace(mut c.cur, symbol.scope)
+    let mark = c.enter_types(0)
+    c.quiet += 1
+    let repeats = parts.any({ x => c.n[x].kind == .TypeName && c.n[x].xs.len() == decl.ys.len() && c.find_type(c.n[x].s) == id && c.maps_parameter(c.n[x].xs[slot], subject.s) })
+    let deep = false
+    if repeats && c.any_signature(c.resolve_condition(body.b)) {
+        let terms = Terms {}
+        let known: Map<str, u64> = Map.new()
+        for y in decl.ys { known.insert(c.n[y].s.clone(), terms.add(.Parameter, c.n[y].s, [])) }
+        deep = for x in parts { if c.tests_growth(x, known, mut terms) { break true } } else { false }
+    }
+    c.quiet -= 1
+    c.leave_types(mark)
+    c.cur = old
+    c.deep_aliases.insert(id, deep)
+    deep
+}
+
+/// Whether the type at `x` keeps every key of the type parameter `name`, as in
+/// `{ [K in keyof T]: X }`. Making a property optional drops its signatures.
+priv fn Checker.maps_parameter(mut c: Checker, x: u64, name: str) -> bool {
+    let n = c.node(x)
+    if n.kind == .MappedType {
+        let keys = c.n[n.a]
+        return !has(n.fl, OPT) && !has(n.fl, 8) && keys.kind == .KeyOf && c.names_only(keys.a, name)
+    }
+    if n.kind == .IntersectionType {
+        return n.xs.any({ part => c.maps_parameter(part, name) }) && n.xs.all({ part => c.names_only(part, name) || c.maps_parameter(part, name) })
+    }
+    if n.kind != .TypeName || n.xs.is_empty() { return false }
+    let id = c.find_type(n.s)
+    if id == 0 {
+        if n.s == "Readonly" { return c.names_only(n.xs[0], name) }
+        if n.xs.len() != 2 || !one_of(n.s, "Pick Record") { return false }
+        let keys = c.n[if n.s == "Pick" { n.xs[1] } else { n.xs[0] }]
+        return keys.kind == .KeyOf && c.names_only(keys.a, name) && (n.s == "Record" || c.names_only(n.xs[0], name))
+    }
+    if c.syms[id].kind != .TypeAlias { return false }
+    let decl = c.node(c.syms[id].node)
+    if c.n[decl.a].kind != .MappedType { return false }
+    for i in 0..std.num.min(decl.ys.len(), n.xs.len()) {
+        if c.names_only(n.xs[i], name) && c.maps_parameter(decl.a, c.n[decl.ys[i]].s) { return true }
+    }
+    false
+}
+
+priv fn Checker.names_only(c: Checker, x: u64, name: str) -> bool {
+    c.n[x].kind == .TypeName && c.n[x].xs.is_empty() && c.n[x].s == name
+}
+
+/// Whether `t` is a signature like `(...args: any) => any`, which every function
+/// is assignable to without a comparison.
+priv fn Checker.any_signature(c: Checker, t: u64) -> bool {
+    let x = c.ty[t]
+    if x.kind != .Function || !x.xs.is_empty() || x.ret != ANY || x.ps.len() != 1 || !has(x.ps[0].fl, REST) { return false }
+    let rest = c.ty[x.ps[0].ty]
+    x.ps[0].ty == ANY || rest.kind == .Array && rest.xs[0] == ANY
+}
+
+/// Whether the reference at `x` applies a distributive condition on functions to
+/// an instance whose comparison nests too many instantiations.
+priv fn Checker.tests_growth(mut c: Checker, x: u64, known: Map<str, u64>, mut terms: Terms) -> bool {
+    let n = c.node(x)
+    let id = c.applied_alias(n)
+    if id == 0 { return false }
+    let symbol = c.syms[id].clone()
+    let decl = c.node(symbol.node)
+    let body = c.node(decl.a)
+    if body.kind != .ConditionalType || !c.infer_nodes(body).is_empty() { return false }
+    // A filter is simplified to what it lets through, which takes half the rounds.
+    if c.filters(body) { return false }
+    for i in 0..std.num.min(decl.ys.len(), n.xs.len()) {
+        if !c.names_only(body.a, c.n[decl.ys[i]].s) { continue }
+        let limit = c.with_args(symbol.scope, [], [], body.b)
+        return c.any_signature(limit) && (c.tests_growth(n.xs[i], known, mut terms) || c.outgrows_limit(n.xs[i], known, mut terms))
+    }
+    false
+}
+
+/// Whether the arguments of the recursive conditional alias that `x` refers to
+/// grow by enough levels in each round, while its condition stays undecided.
+priv fn Checker.outgrows_limit(mut c: Checker, x: u64, known: Map<str, u64>, mut terms: Terms) -> bool {
+    let n = c.node(x)
+    let id = c.applied_alias(n)
+    if id == 0 { return false }
+    let symbol = c.syms[id].clone()
+    let decl = c.node(symbol.node)
+    let body = c.node(decl.a)
+    if body.kind != .ConditionalType || !c.compares_signatures(body.a, symbol.scope) { return false }
+    let first = c.names_alias(body.c, decl.s)
+    if first == c.names_alias(body.xs[0], decl.s) { return false }
+    let next = c.node(if first { body.c } else { body.xs[0] })
+    let last = if first { body.xs[0] } else { body.c }
+    let equality = c.node(body.a)
+    let args = c.argument_terms(id, n, known, 0, mut terms)
+    let old = std.mem.replace(mut c.cur, symbol.scope)
+    defer { c.cur = old }
+    let levels: Vec<u64> = []
+    for _ in 0..4 {
+        if args.len() != decl.ys.len() { return false }
+        let bound: Map<str, u64> = Map.new()
+        for i in 0..args.len() { bound.insert(c.n[decl.ys[i]].s.clone(), args[i]) }
+        let sides = c.argument_terms(c.find_type(equality.s), equality, bound, 0, mut terms)
+        // The comparison only gets past the branch that ends the recursion if that
+        // is deferred too. The type parameter alone was tested already and settles it.
+        if !terms.undecided(sides) || !terms.stays_deferred(c.term(last, bound, 0, mut terms)) { return false }
+        args = c.argument_terms(id, next, bound, 0, mut terms)
+        let nested: u64 = 0
+        for arg in args {
+            let seen: Set<u64> = Set.new()
+            nested = std.num.max(nested, terms.levels(arg, mut seen))
+        }
+        levels.push(nested)
+    }
+    levels[3] == levels[2] + ROUND_LEVELS && levels[2] == levels[1] + ROUND_LEVELS
+}
+
+/// The alias that a type reference applies to arguments, or 0.
+priv fn Checker.applied_alias(c: Checker, n: Node) -> u64 {
+    if n.kind != .TypeName || n.xs.is_empty() { return 0 }
+    let id = c.find_type(n.s)
+    if id != 0 && c.syms[id].kind == .TypeAlias { id } else { 0 }
+}
+
+/// Whether a conditional type has a `never` branch.
+priv fn Checker.filters(c: Checker, n: Node) -> bool { c.names_alias(n.c, "never") || c.names_alias(n.xs[0], "never") }
+
+priv fn Checker.names_alias(c: Checker, x: u64, name: str) -> bool { c.n[x].kind == .TypeName && c.n[x].s == name }
+
+/// Whether the type at `x` applies an alias that compares two generic signatures,
+/// as an exact equality test does.
+priv fn Checker.compares_signatures(mut c: Checker, x: u64, scope: u64) -> bool {
+    let n = c.n[x]
+    if n.kind != .TypeName || n.xs.is_empty() { return false }
+    let old = std.mem.replace(mut c.cur, scope)
+    let id = c.find_type(n.s)
+    c.cur = old
+    if id == 0 || c.syms[id].kind != .TypeAlias { return false }
+    let body = c.n[c.n[c.syms[id].node].a]
+    body.kind == .ConditionalType && [body.a, body.b].all({ y => c.n[y].kind == .Function && !c.n[y].ys.is_empty() })
+}
+
+// The arguments of these references only matter by how they nest. Resolving them
+// would already simplify them, and only gives an approximation of deferred types.
+
+@derive(Copy, std.Eq)
+priv enum TermKind {
+    Parameter,
+    /// A conditional type that waits for its arguments.
+    Conditional,
+    /// Any other type that waits. A conditional type with a `never` branch counts
+    /// as one because it simplifies to the other branch.
+    Deferred,
+    /// A function type with the arguments that its type parameters are mapped to.
+    Function,
+    /// Any other object type with its mapped arguments.
+    Object,
+    Intersection,
+    /// Anything without a type parameter.
+    Closed,
+}
+priv struct Term { kind: TermKind, name: str, parts: Vec<u64> }
+priv struct Terms { items: Vec<Term> = [], ids: Map<str, u64> = Map.new() }
+
+priv fn Terms.add(mut t: Terms, kind: TermKind, name: str, parts: Vec<u64>) -> u64 {
+    // Without a type parameter there is nothing to instantiate.
+    let made = if kind != .Parameter && parts.all({ part => t.items[part].kind == .Closed }) { TermKind.Closed } else { kind }
+    let mark = match made { .Parameter => "p", .Conditional => "q", .Deferred => "d", .Function => "s", .Object => "o", .Intersection => "i", .Closed => "c" }
+    let key = "$mark$name"
+    for part in parts { key.push(" $part") }
+    if t.ids.lookup(key) is .Some(id) { return id }
+    let id = t.items.len()
+    t.items.push(Term { kind: made, name: name.clone(), parts: parts.clone() })
+    t.ids.insert(key, id)
+    id
+}
+
+/// The terms of the arguments of the reference `n`, with the defaults of those
+/// left out. Gives fewer than the alias `id` has parameters if one is missing.
+priv fn Checker.argument_terms(mut c: Checker, id: u64, n: Node, known: Map<str, u64>, depth: u64, mut terms: Terms) -> Vec<u64> {
+    let args: Vec<u64> = []
+    let params = c.n[c.syms[id].node].ys.clone()
+    let bound: Map<str, u64> = Map.new()
+    for i in 0..params.len() {
+        let param = c.node(params[i])
+        let arg = if i < n.xs.len() { c.term(n.xs[i], known, depth + 1, mut terms) }
+            else if param.b == 0 { return args }
+            else {
+                let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+                let fallback = c.term(param.b, bound, depth + 1, mut terms)
+                c.cur = old
+                fallback
+            }
+        bound.insert(param.s.clone(), arg)
+        args.push(arg)
+    }
+    args
+}
+
+/// The term of the type at `x`, where `known` has those of the type parameters.
+priv fn Checker.term(mut c: Checker, x: u64, known: Map<str, u64>, depth: u64, mut terms: Terms) -> u64 {
+    let n = c.node(x)
+    if n.kind == .TypeName && n.xs.is_empty() && known.lookup(n.s) is .Some(value) { return value }
+    if n.kind == .IntersectionType {
+        let parts: Vec<u64> = []
+        for y in n.xs {
+            let part = c.term(y, known, depth + 1, mut terms)
+            let flat: Vec<u64> = if terms.items[part].kind == .Intersection { terms.items[part].parts.clone() } else { [part] }
+            for item in flat { if !parts.contains(item) { parts.push(item) } }
+        }
+        return if parts.len() == 1 { parts[0] } else { terms.add(.Intersection, "", parts) }
+    }
+    let id = c.applied_alias(n)
+    if id != 0 && depth < 20 {
+        let decl = c.node(c.syms[id].node)
+        let args = c.argument_terms(id, n, known, depth, mut terms)
+        if args.len() < decl.ys.len() { return terms.add(.Closed, "$x", []) }
+        match c.n[decl.a].kind {
+            .Function => { return terms.add(.Function, "${decl.a}", args) }
+            .ConditionalType => { return terms.add(if c.filters(c.n[decl.a]) { .Deferred } else { .Conditional }, "${decl.a}", args) }
+            .ObjectType | .ArrayType | .TupleType => { return terms.add(.Object, "${decl.a}", args) }
+            .TypeName | .IntersectionType => {
+                let bound: Map<str, u64> = Map.new()
+                for i in 0..args.len() { bound.insert(c.n[decl.ys[i]].s.clone(), args[i]) }
+                let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+                let value = c.term(decl.a, bound, depth + 1, mut terms)
+                c.cur = old
+                return value
+            }
+            _ => { return terms.add(.Deferred, "${decl.a}", args) }
+        }
+    }
+    // Instantiating a type literal maps the type parameters that it mentions.
+    let parts: Vec<u64> = []
+    known.for_each({ name, value => if c.names_any(n, [name.clone()]) { parts.push(value) } })
+    let kind: TermKind = match n.kind {
+        .Function => .Function
+        .ObjectType | .ArrayType | .TupleType => .Object
+        .ConditionalType => if c.filters(n) { .Deferred } else { .Conditional }
+        _ => .Deferred
+    }
+    terms.add(kind, "$x", parts)
+}
+
+/// Whether the arguments of an equality test can still turn out the same or not.
+/// TypeScript first compares them with a wildcard for every type parameter.
+priv fn Terms.undecided(t: Terms, sides: Vec<u64>) -> bool {
+    if sides.len() != 2 || sides[0] == sides[1] { return false }
+    let first = t.wildcard_shape(sides[0])
+    let second = t.wildcard_shape(sides[1])
+    first == "*" || second == "*" || first == second
+}
+
+/// A wildcard absorbs an intersection and every type that waits for it.
+priv fn Terms.wildcard_shape(t: Terms, id: u64) -> str {
+    let x = t.items[id]
+    match x.kind {
+        .Closed => "#$id"
+        .Function | .Object => {
+            let shape = "(${x.name}"
+            for part in x.parts { shape.push(" ${t.wildcard_shape(part)}") }
+            "$shape)"
+        }
+        _ => "*"
+    }
+}
+
+/// Whether a term is a conditional type that does not grow, or combined with one. An
+/// object that is not a function settles a comparison with one.
+priv fn Terms.stays_deferred(t: Terms, id: u64) -> bool {
+    let x = t.items[id]
+    let parts: Vec<u64> = if x.kind == .Intersection { x.parts.clone() } else { [id] }
+    let waits = false
+    for part in parts {
+        let seen: Set<u64> = Set.new()
+        if t.mentions_object(part) { return false }
+        if t.items[part].kind == .Conditional && t.levels(part, mut seen) == 0 { waits = true }
+    }
+    waits
+}
+
+priv fn Terms.mentions_object(t: Terms, id: u64) -> bool {
+    t.items[id].kind == .Object || t.items[id].parts.any({ part => t.mentions_object(part) })
+}
+
+/// How deeply instantiating a term nests. A type that already occurred is not
+/// instantiated again, so this depends on the order of the parts.
+priv fn Terms.levels(t: Terms, id: u64, mut seen: Set<u64>) -> u64 {
+    let x = t.items[id]
+    if x.kind == .Closed || !seen.insert(id) { return 0 }
+    let inner: u64 = 0
+    for part in x.parts { inner = std.num.max(inner, t.levels(part, mut seen)) }
+    inner + if x.kind is .Function | .Object | .Intersection { 1 } else { 0 }
 }
 
 // ---------------------------------------------------------------- repetition
