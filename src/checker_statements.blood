@@ -77,6 +77,22 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> Vec<Narrow> {
             next = c.peek(n.b, 0)
         } else if n.s == "=" && rhs.kind == .Unary && one_of(rhs.s, "~ + - ! typeof") {
             next = c.peek(if awaits { c.n[n.b].a } else { n.b }, 0)
+        } else if n.s == "=" && rhs.kind == .Call && c.n[rhs.a].kind == .PropertyAccess &&
+            c.n[c.n[rhs.a].a].kind == .Identifier && c.find_val(c.n[c.n[rhs.a].a].s) == id {
+            // x = x.next() can change which method is called by the next
+            // iteration. Collect the possible non-generic return types.
+            let results: Vec<u64> = []
+            let name = c.n[rhs.a].s.clone()
+            for receiver in c.parts(if declared != 0 { declared } else { incoming }) {
+                if receiver == NULL || receiver == UNDEF { continue }
+                let .Some(member) = c.prop(receiver, name) else { results.clear(); break }
+                if !c.is_k(member.ty, .Function) || !c.ty[member.ty].xs.is_empty() { results.clear(); break }
+                results.push(c.ty[member.ty].ret)
+            }
+            if !results.is_empty() {
+                next = c.union(results)
+                if awaits { next = c.awaited(next) }
+            }
         } else if n.s == "=" && rhs.kind == .Call && c.n[rhs.a].kind == .Identifier {
             let callee = c.find_val(c.n[rhs.a].s)
             if callee != 0 {
@@ -109,6 +125,28 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> Vec<Narrow> {
     writes
 }
 
+/// A loop may run zero times. Join the incoming type with the values
+/// actually assigned in the loop, without reviving other constituents
+/// of the declared type. Writes still invalidate earlier property facts.
+priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narrow>) {
+    c.restore_narrow(mark)
+    let carried: Map<u64, u64> = Map.new()
+    for i in am..c.asg.len() {
+        let write = c.asg[i]
+        let id = write.symbol
+        if id == 0 || id >= c.syms.len() || !c.is_k(c.syms[id].ty, .Union) || write.evolving != 0 { continue }
+        let current = carried.lookup(id) ?? c.narrowed(write.key) ?? 0
+        if current == 0 { continue }
+        let next = if write.ty == ANY || write.ty == 0 { c.syms[id].ty } else { write.ty }
+        carried.insert(id, c.union([current, next]))
+    }
+    c.merge_paths(mark, am)
+    c.enter_loop(writes)
+    for id in carried.keys() {
+        if carried.lookup(id) is .Some(ty) { c.set_nar("#$id", ty) }
+    }
+}
+
 /// The body of a catch clause cannot declare the caught variable again.
 priv fn Checker.check_catch_names(mut c: Checker, clause: Node) {
     let names = c.bound_names(clause.xs)
@@ -134,6 +172,8 @@ priv fn Checker.check_catch_names(mut c: Checker, clause: Node) {
 priv fn Checker.enter_loop(mut c: Checker, writes: Vec<Narrow>) {
     for write in writes {
         let old = c.narrowed(write.key) ?? write.ty
+        // Writing a new receiver invalidates earlier property tests.
+        if old != ANY && write.ty != ANY { c.set_nar(write.key.clone(), ANY) }
         c.set_nar(write.key, c.union([old, write.ty]))
         c.nar[c.nar.len()-1].evolving = write.evolving
     }
@@ -1229,8 +1269,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         if c.options.check_order != .TypesFirst { c.flow_depth.branches = loop_depth }
         if k != .DoWhile { c.join_flow(before) }
         c.cur = old
-        c.merge_paths(mark, am)
-        c.enter_loop(writes)
+        c.leave_loop(mark, am, writes)
         if k == .For || k == .While {
             c.loop_exit_assignments(x, if k == .For { n.b } else { n.a })
         }
