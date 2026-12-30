@@ -218,7 +218,25 @@ priv fn Checker.dom_global(mut c: Checker, name: str) -> u64 {
     if one_of(name, "innerWidth innerHeight outerWidth outerHeight devicePixelRatio length scrollX scrollY screenX screenY pageXOffset pageYOffset") { return NUM }
     if one_of(name, "closed crossOriginIsolated isSecureContext") { return BOOL }
     if one_of(name, "origin status") { return STR }
-    ANY
+    c.web_constructor(name)
+}
+
+/// The constructor of a web interface that the tables list without its
+/// signatures. The instance is known, the arguments and statics are not.
+priv fn Checker.web_constructor(mut c: Checker, name: str) -> u64 {
+    let owner = match name {
+        "Image" => "HTMLImageElement",
+        "Audio" => "HTMLAudioElement",
+        "Option" => "HTMLOptionElement",
+        "NodeFilter" => return ANY,
+        _ => name.clone(),
+    }
+    if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' || !c.global_type(owner) || web_rows(tsbl.libindex.dom_members(owner), owner).is_empty() { return ANY }
+    let instance = c.platform_reference(owner)
+    if instance == ANY { return ANY }
+    let rest = Prop { name: "args", ty: c.arr(ANY), fl: REST }
+    let create = c.mk(Ty { kind: .Function, ps: [rest], ret: instance })
+    c.mk(Ty { kind: .Object, ps: [Prop { name: "prototype", ty: instance }, Prop { name: "new", ty: create }, Prop { name: "?", ty: ANY }] })
 }
 
 /// The constructor carries the ready states that its instances also expose.
@@ -454,6 +472,14 @@ pub fn Checker.library_member(mut c: Checker, owner: u64, name: str) -> u64 {
         }
         if map && name == "set" { return c.mk(Ty { kind: .Function, ps: [param, Prop { name: "value", ty: value }], ret: owner }) }
         if set && name == "add" { return c.mk(Ty { kind: .Function, ps: [param], ret: owner }) }
+        if name == "forEach" && !ty.name.starts_with("Weak") {
+            // The key of a set is the value again.
+            let callback = c.mk(Ty { kind: .Function, ps: [
+                Prop { name: "value", ty: value }, Prop { name: if map { "key" } else { "value2" }, ty: key },
+                Prop { name: if map { "map" } else { "set" }, ty: owner }
+            ], ret: VOID })
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "callbackfn", ty: callback }, Prop { name: "thisArg", ty: ANY, fl: OPT }], ret: VOID })
+        }
     }
     if (name == "[Symbol.asyncIterator]" && one_of(ty.name, "AsyncIterable AsyncIterableIterator AsyncIteratorObject") ||
         name == "[Symbol.iterator]" && one_of(ty.name, "Iterable IterableIterator IteratorObject")) && !ty.xs.is_empty() {
@@ -496,6 +522,17 @@ pub fn Checker.library_member(mut c: Checker, owner: u64, name: str) -> u64 {
         if ty.name.starts_with("Async") { result = c.mk(Ty { kind: .Library, name: "Promise", xs: [result] }) }
         return c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: next, fl: OPT }], ret: result })
     }
+    if one_of(name, "return throw") && one_of(ty.name, "Iterator AsyncIterator IterableIterator AsyncIterableIterator IteratorObject AsyncIteratorObject") {
+        let done = if ty.xs.len() > 1 { ty.xs[1] } else { ANY }
+        let result = c.aliased(c.iterator_result(key, done), "IteratorResult", [key, done])
+        let input = done
+        if ty.name.starts_with("Async") {
+            result = c.mk(Ty { kind: .Library, name: "Promise", xs: [result] })
+            input = c.union([done, c.mk(Ty { kind: .Library, name: "PromiseLike", xs: [done] })])
+        }
+        let p = if name == "throw" { Prop { name: "e", ty: ANY, fl: OPT } } else { Prop { name: "value", ty: input, fl: OPT } }
+        return c.mk(Ty { kind: .Function, ps: [p], ret: result })
+    }
     ANY
 }
 
@@ -535,7 +572,9 @@ pub fn Checker.promise_factory(mut c: Checker, n: Node, rejected: bool, context:
         let arg = n.xs[i]
         let value = if !rejected && explicit == 0 { c.contained_value(arg, hint) } else { c.ex(arg, if rejected { 0 } else { hint }) }
         if i == 0 && !rejected {
-            item = c.awaited(value)
+            // An interface with its own then method settles like a promise.
+            item = if c.parts(value).any({ part => c.ty[part].kind is .Reference | .Object }) { c.unwrap_await(value, c.n[arg].t, .Utility) }
+                else { c.awaited(value) }
             if explicit != 0 { c.assignable(arg, item, c.awaited(explicit), c.n[arg].t, true) }
             else if !c.is_k(value, .Library) && c.widening(arg) { item = c.contextual_widen(item, hint) }
         }
@@ -590,6 +629,9 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
         let signature = c.mk(Ty { kind: .Function, ps: [Prop { name: "keyframes", ty: frames }, Prop { name: "options", ty: options, fl: OPT }], ret: animation })
         return Prop { name: key.clone(), ty: signature, fl: METHOD }
     }
+    if owner == "Node" && one_of(key, "appendChild insertBefore removeChild replaceChild") {
+        return Prop { name: key.clone(), ty: c.node_method(key), fl: METHOD }
+    }
     // WindowProxy is the Window of the embedded browsing context.
     // It does not expose the current realm's global variables.
     if one_of(owner, "HTMLIFrameElement HTMLFrameElement HTMLObjectElement") {
@@ -605,12 +647,40 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
         _ => ANY,
     }
     if ty != ANY && code < 'a' { ty = c.union([ty, NULL]) }
+    // The index leaves the type of an event out, but its handler has a parameter.
+    // An error handler of the global scope also receives the place of the error.
+    if ty == ANY && flags < '2' && key.starts_with("on") && key.lower() == key && !(owner == "Window" && key == "onerror") {
+        let event = if key == "onerror" { Prop { name: "ev", ty: c.arr(ANY), fl: REST } } else { Prop { name: "ev", ty: ANY } }
+        let handler = c.mk(Ty { kind: .Function, ps: [event], ret: ANY })
+        ty = c.union([handler, NULL])
+    }
     let fl = if flags == '1' || flags == '3' { RO } else { 0 }
-    if flags >= '2' { fl = fl | OPT }
+    if flags >= '2' {
+        fl = fl | OPT
+        if ty != ANY && c.options.strict_nulls && !c.options.exact_optional { ty = c.union([ty, UNDEF]) }
+    }
     if key == "[number]" || key == "[string]" {
         return Prop { name: "[]", ty, fl, index_key: if key == "[number]" { NUM } else { STR }, index_name: "index" }
     }
     Prop { name: key.clone(), ty, fl }
+}
+
+/// The methods of Node that return the node they are given, with its type.
+priv fn Checker.node_method(mut c: Checker, key: str) -> u64 {
+    if c.node_methods.lookup(key) is .Some(known) { return known }
+    let node = c.platform_reference("Node")
+    let parameter = c.add(Node { kind: .TypeParameter, s: "T" })
+    c.bounds.insert(parameter, node)
+    let item = c.type_key(parameter)
+    let ps: Vec<Prop> = match key {
+        "insertBefore" => [Prop { name: "node", ty: item }, Prop { name: "child", ty: c.union([node, NULL]) }],
+        "replaceChild" => [Prop { name: "node", ty: node }, Prop { name: "child", ty: item }],
+        "removeChild" => [Prop { name: "child", ty: item }],
+        _ => [Prop { name: "node", ty: item }],
+    }
+    let signature = c.mk(Ty { kind: .Function, xs: [parameter], ps: move ps, ret: item })
+    c.node_methods.insert(key.clone(), signature)
+    signature
 }
 
 /// Materialize the structural type once per referenced element interface.
@@ -856,7 +926,10 @@ priv fn Checker.collection_context(mut c: Checker, name: str, width: u64, contex
     for part in c.parts(context) {
         let factors: Vec<u64> = if c.is_k(part, .Object) && !c.ty[part].xs.is_empty() { c.ty[part].xs.clone() } else { [part] }
         for item in factors {
-            let source = c.ty[item]
+            let source = c.t(item)
+            if name == "Set" && (source.kind is .Reference | .Object) && c.set_element(item) is .Some(element) {
+                source = Ty { kind: .Library, name: "Set", xs: [element] }
+            }
             if source.kind != .Library || source.xs.len() < width { continue }
             // The enclosing call has yet to infer its own type parameters.
             if source.xs.any({ arg => c.free_parameters(arg).any({ t => !c.names_parameter(t) }) }) { continue }
@@ -873,6 +946,17 @@ priv fn Checker.collection_context(mut c: Checker, name: str, width: u64, contex
         args.push(if column.len() == 1 { column[0] } else { c.reduced_union(column) })
     }
     args
+}
+
+/// The element that an interface with some of the methods of a set gives them.
+priv fn Checker.set_element(mut c: Checker, t: u64) -> Option<u64> {
+    for key in ["add", "has", "delete", "forEach"] {
+        let .Some(method) = c.prop(t, key) else { continue }
+        let signature = c.t(method.ty)
+        if key == "forEach" && signature.kind == .Function && !signature.ps.is_empty() { signature = c.t(signature.ps[0].ty) }
+        if signature.kind == .Function && !signature.ps.is_empty() { return .Some(signature.ps[0].ty) }
+    }
+    .None
 }
 
 /// Whether type parameter `t` belongs to a declaration around the current scope.

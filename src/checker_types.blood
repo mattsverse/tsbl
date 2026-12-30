@@ -671,6 +671,9 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
         let known = c.receiver_results.lookup(t) ?? 0
         return if known == 0 || path.contains(known) { c.left_out() } else { c.display_path(mut path, known, qualify) }
     }
+    // Written out at every level, the members of members would repeat the
+    // same declarations many times over, far past the length of a message.
+    if path.len() < 4 && c.settled_conditions.lookup(t) is .Some(known) { return c.display_path(mut path, known, qualify) }
     if c.is_reversal(t) {
         let known = c.reversal_result(t)
         return if known == 0 { c.left_out() } else { c.display_path(mut path, known, qualify) }
@@ -1694,7 +1697,9 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
             let optional = n.b
             if n.a != 0 {
                 let rest = c.resolve(n.a)
-                if rest == ANY && c.n[n.a].s == "any" { rest = c.arr(ANY) }
+                // An `infer` stands for any elements until it is matched, but the
+                // ones that are written before it still have to fit.
+                if rest == ANY && (c.n[n.a].s == "any" || c.n[n.a].kind == .InferType) { rest = c.arr(ANY) }
                 if c.is_k(rest, .Tuple) {
                     if c.excessive_tuple(r.len(), c.ty[rest].xs.len(), n.t, false) { return ANY }
                     for item in c.ty[rest].xs { r.push(item) }
@@ -2459,7 +2464,17 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     let array_field = c.n[d.a].kind == .ConditionalType && !previous.0.is_empty() && !args.is_empty() &&
         c.is_k(previous.0[0], .Reference) && c.is_k(args[0], .Array) &&
         c.ty[args[0]].xs[0] == previous.0[0] && !n.xs.is_empty() && c.n[n.xs[0]].kind == .IndexedAccessType
-    let nested = reduced != 0 || lookup || projected_member || array_field
+    // A property selected from an interface can be a primitive or a written
+    // object type, neither of which leads back to a declaration.
+    let member_value = c.n[d.a].kind == .ConditionalType && !previous.0.is_empty() && !args.is_empty() &&
+        c.selects_declared(previous.0[0]) && c.finite_member(args[0], 0) &&
+        !n.xs.is_empty() && c.n[n.xs[0]].kind == .IndexedAccessType
+    // The elements of an array of declared types are smaller than the array,
+    // but their members can hold such an array again. A member that waits
+    // itself has no size of its own either. Both are resolved on a read.
+    let element = reduced != 0 && c.n[d.a].kind == .ConditionalType && !previous.0.is_empty() &&
+        (c.is_k(previous.0[0], .Array) && c.selects_declared(args[0]) || c.holds_waiting(args[0])) && !args.any({ arg => arg == ANY || c.generic(arg) || c.deferred(arg) }) && c.maps_member(d.a, n)
+    let nested = reduced != 0 && !element || lookup || projected_member || array_field || member_value
     // Reuse the projection depth for a strictly smaller input, independent of how many
     // helper aliases were needed to project it from the parent.
     let depth = c.depth
@@ -2602,6 +2617,19 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         }
         return c.mk(Ty { kind: .ConditionalAlias, name: n.s.clone(), sym: id, xs: move args })
     }
+    // A conditional type tests the alternatives of an optional or nullable
+    // member separately, so only those that need it wait for a read.
+    if s.open != 0 && args.len() == d.ys.len() && !args.is_empty() && c.is_k(args[0], .Union) && c.n[d.a].kind == .ConditionalType &&
+        !previous.0.is_empty() && c.selects_waiting(previous.0[0], args[0]) && !args.any({ arg => c.generic(arg) || c.deferred(arg) }) &&
+        c.n[c.n[d.a].a].kind == .TypeName && c.n[c.n[d.a].a].s == c.n[d.ys[0]].s && c.maps_member(d.a, n) {
+        let choices: Vec<u64> = []
+        for part in c.parts(args[0]) {
+            let inputs = args.clone()
+            inputs[0] = part
+            choices.push(c.named_instance(n.clone(), id, true, inputs))
+        }
+        return c.union(choices)
+    }
     c.entered.push(id)
     if s.open != 0 && !nested {
         // What a name is inferred to be from any or from an array is only
@@ -2624,7 +2652,26 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         }
         // Each property of a mapped type is resolved when it is read, so
         // one that applies the same alias can refer back to the source.
-        if args.len() == d.ys.len() && !args.any({ arg => arg == ANY || c.generic(arg) }) && c.mapped_parameter(s.node).is_some() {
+        if args.len() == d.ys.len() && !args.any({ arg => arg == ANY || c.generic(arg) }) && c.mapped_parameter(s.node) is .Some(slot) {
+            // A homomorphic mapping applies to each alternative and leaves
+            // a primitive, null or undefined as it is.
+            if slot < args.len() && c.is_k(args[slot], .Union) {
+                let choices: Vec<u64> = []
+                for part in c.parts(args[slot]) {
+                    let inputs = args.clone()
+                    inputs[slot] = part
+                    choices.push(if (part is NULL | UNDEF | VOID) || c.scalar(part) { part }
+                        else { c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move inputs, sym: id }) })
+                }
+                return c.union(choices)
+            }
+            return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+        }
+        // So is each property that a branch of a conditional type maps. An
+        // interface can lead back to itself through other declarations.
+        if args.len() == d.ys.len() && c.n[d.a].kind == .ConditionalType && !args.is_empty() && !previous.0.is_empty() &&
+            c.selects_waiting(previous.0[0], args[0]) && !args.any({ arg => arg == ANY || c.generic(arg) || c.deferred(arg) }) &&
+            c.maps_member(d.a, n) {
             return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
         }
         // The array branch is lazy. Preserve the new arguments even if
@@ -2664,13 +2711,36 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
             if c.is_reversal(args[i]) || c.is_k(args[i], .Union) && c.parts(args[i]).any({ part => c.is_reversal(part) }) { args[i] = c.unfold(args[i]) }
         }
     }
+    // A condition tests the type that a waiting alias stands for, not the
+    // reference to it.
+    if c.n[d.a].kind == .ConditionalType {
+        for i in 0..args.len() {
+            if !c.parts(args[i]).any({ part => c.waiting_condition(part) }) { continue }
+            let choices: Vec<u64> = []
+            for part in c.parts(args[i]) { choices.push(if c.waiting_condition(part) { c.settled_condition(part) } else { part }) }
+            args[i] = c.union(choices)
+        }
+    }
     let key = Application { symbol: id, args: args.clone(), depth: ANY_DEPTH }
     for depth in [ANY_DEPTH, c.depth] {
         key.depth = depth
         let .Some(results) = c.applications.get_view(key) else { continue }
-        let .Some(known) = results.find({ known => c.reaches(known.reach) }) else { continue }
-        c.reuse(known.reach)
-        return known.ty
+        if results.find({ known => c.reaches(known.reach) }) is .Some(known) {
+            c.reuse(known.reach)
+            return known.ty
+        }
+        // The members of a mapped branch wait for a read, so an earlier result
+        // for the same input holds inside another application of the alias.
+        if s.open == 0 || c.n[d.a].kind != .ConditionalType || args.any({ arg => arg == ANY || c.generic(arg) || c.deferred(arg) }) || !c.maps_member(d.a, n) { continue }
+        let level = c.syms[id].open
+        c.syms[id].open = 0
+        let earlier = c.applications.lookup(key) ?? []
+        let found = earlier.find({ known => c.reaches(known.reach) })
+        c.syms[id].open = level
+        if found is .Some(known) {
+            c.reuse(known.reach)
+            return known.ty
+        }
     }
     let tracked = c.n[d.a].kind == .MappedType && !args.is_empty() && c.is_k(args[0], .Reference)
     if tracked {
@@ -3067,6 +3137,66 @@ pub fn Checker.same_recursion(c: Checker, a: u64, b: u64) -> bool {
     c.recursive_alias(a) && c.recursive_alias(b) && c.ty[a].sym == c.ty[b].sym && c.ty[a].xs == c.ty[b].xs
 }
 
+/// Whether `t` is an instance of a conditional alias that is resolved on a read.
+pub fn Checker.waiting_condition(c: Checker, t: u64) -> bool {
+    c.recursive_alias(t) && !c.ty[t].xs.is_empty() && c.n[c.n[c.syms[c.ty[t].sym].node].a].kind == .ConditionalType
+}
+
+/// Whether some alternative of `t` is a declared type, whose members can
+/// have been interned in any order.
+priv fn Checker.selects_declared(c: Checker, t: u64) -> bool { c.parts(t).any({ part => c.is_k(part, .Reference) }) }
+
+/// The type that `t`, a waiting conditional alias, stands for. It is a smaller
+/// application than the one that reads it, so it resolves on its own.
+priv fn Checker.settled_condition(mut c: Checker, t: u64) -> u64 {
+    let id = c.ty[t].sym
+    let open = c.syms[id].open
+    let inputs = c.alias_inputs.remove(id)
+    c.syms[id].open = 0
+    let result = c.unfold(t)
+    c.syms[id].open = open
+    if inputs is .Some(saved) { c.alias_inputs.insert(id, saved) }
+    result
+}
+
+/// Whether `member`, selected from `owner`, can lead back to a declaration.
+priv fn Checker.selects_waiting(c: Checker, owner: u64, member: u64) -> bool {
+    // The element of an array of declared types leads back just as well.
+    c.selects_declared(owner) || c.holds_waiting(member) ||
+        c.parts(owner).any({ part => c.ty[part].kind is .Array | .Tuple }) && c.selects_declared(member)
+}
+
+/// Whether some alternative of `t`, or an element of it, is a waiting alias.
+priv fn Checker.holds_waiting(c: Checker, t: u64) -> bool {
+    c.parts(t).any({ part =>
+        c.waiting_condition(part) || (c.ty[part].kind is .Array | .Tuple) &&
+            c.ty[part].xs.any({ item => c.parts(item).any({ choice => c.waiting_condition(choice) }) })
+    })
+}
+
+/// Whether `t` consists of primitives and written object types only.
+priv fn Checker.finite_member(c: Checker, t: u64, depth: u64) -> bool {
+    if depth > 4 { return false }
+    c.parts(t).all({ part =>
+        let ty = c.ty[part]
+        (part is NULL | UNDEF | VOID | UNKNOWN) || c.scalar(part) || (ty.kind is .Array | .Tuple) && ty.xs.all({ item => c.finite_member(item, depth+1) }) ||
+            ty.kind == .Object && ty.xs.is_empty() && ty.ps.all({ field => c.finite_member(field.ty, depth+1) })
+    })
+}
+
+/// Whether `reference` is the template of a mapped type in the conditional
+/// type `body`, applied to the member that the mapped type selects.
+priv fn Checker.maps_member(c: Checker, body: u64, reference: Node) -> bool {
+    if reference.xs.is_empty() || c.n[reference.xs[0]].kind != .IndexedAccessType { return false }
+    let branches: Vec<u64> = [body]
+    while !branches.is_empty() {
+        let n = c.n[branches.pop() ?? 0]
+        if n.kind == .ConditionalType { branches.push(n.c); branches.push(n.xs[0]) }
+        else if n.kind == .MappedType && c.n[n.b].kind == .TypeName && c.n[n.b].t == reference.t { return true }
+    }
+    false
+}
+
 /// Whether the alias name at `token` is read only after its declaration `body`
 /// has a type: as the object of an indexed access within an array or a tuple of
 /// known layout, or as the whole template of a nested mapped type.
@@ -3161,7 +3291,9 @@ pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
         c.quiet += 1
         let result = c.named_instance(Node { kind: .TypeName, s: name, t: token }, id, true, c.ty[t].xs.clone())
         c.quiet -= 1
-        return if c.is_k(result, .Recursive) { ANY } else { result }
+        if c.is_k(result, .Recursive) { return ANY }
+        if result != ANY && c.waiting_condition(t) { c.settled_conditions.insert(t, result) }
+        return result
     }
     let ty = c.syms[id].ty
     if ty == 0 && id == c.initializing_variable && c.n[c.n[c.syms[id].node].b].kind == .ObjectLiteral {
@@ -3532,10 +3664,25 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
     let results: Vec<u64> = []
     for t in c.parts(object_type) {
         if t == ANY || c.is_k(t, .TypeParameter) { return ANY }
-        let keys = c.parts(index)
+        let keys: Vec<u64> = []
+        for part in c.parts(index) { if c.is_k(part, .Enum) { for member in c.units(part) { keys.push(member) } } else { keys.push(part) } }
         if keys.len() > 1 { c.order_union(mut keys, false) }
-        for k in keys {
+        for written in keys {
+            let k = written
             if k == ANY || c.is_k(k, .TypeParameter) { return ANY }
+            // A computed enum name declares the property of its value.
+            if c.is_k(k, .EnumLiteral) {
+                let value = c.enum_value(k)
+                if !(c.ty[value].kind is .StringLiteral | .NumberLiteral) { return ANY }
+                if c.is_k(t, .Object) || c.is_k(t, .Reference) {
+                    let member = c.ty[value].name.clone()
+                    let .Some(p) = c.index_member(t, member) else { return ANY }
+                    let read = c.read_projection(t, p, token)
+                    results.push(if has(p.fl, OPT) { c.union([read, UNDEF]) } else { read })
+                    continue
+                }
+                k = value
+            }
             let key = c.t(k)
             let numeric = k == NUM || key.kind == .NumberLiteral || key.kind == .StringLiteral && tsbl.numeric.numeric_name(key.name)
             if numeric && c.string_index(t, k) {
@@ -4793,7 +4940,7 @@ pub fn Checker.check_argument_cycles(mut c: Checker, alias: Node) {
 /// Resolve type-level reads through the same library surface as heritage
 /// clauses, including the selected library's Promise.finally availability.
 priv fn Checker.indexed_library_method(mut c: Checker, owner: u64, name: str) -> Option<u64> {
-    if !c.is_k(owner, .Library) || !one_of(c.ty[owner].name, "Promise PromiseLike Generator AsyncGenerator Date") { return .None }
+    if !c.is_k(owner, .Library) || !one_of(c.ty[owner].name, "Promise PromiseLike Generator AsyncGenerator Date Iterator AsyncIterator IterableIterator AsyncIterableIterator") { return .None }
     for p in c.inherited_members(owner) {
         if p.name == name { return .Some(p.ty) }
     }

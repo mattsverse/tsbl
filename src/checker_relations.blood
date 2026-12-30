@@ -547,6 +547,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     }
     if c.comparable {
         if s == BOOL && (t == TRUE || t == FALSE) { return true }
+        if a.kind == .Enum && b.kind == .EnumLiteral && a.sym == b.sym { return true }
         if s == STR && (b.kind is .StringLiteral | .TemplateLiteral | .StringMapping) ||
             s == NUM && b.kind == .NumberLiteral || s == BIG && b.kind == .BigIntLiteral ||
             s == SYMB && b.kind == .UniqueSymbol { return true }
@@ -593,6 +594,8 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     if (a.kind is .TemplateLiteral | .StringMapping) && !(a.kind == .TemplateLiteral && b.kind == .TemplateLiteral) { return c.pattern_fits(s, t) }
     if b.kind is .TemplateLiteral | .StringMapping { return false }
     if s == UNDEF { return t == VOID }
+    // These aliases of the DOM stand for a function or null. The index has no signature for them.
+    if (s == NULL || a.kind == .Function) && c.is_k(t, .Library) && one_of(c.ty[t].name, "OnErrorEventHandler OnBeforeUnloadEventHandler") { return true }
     if s == NULL || s == VOID { return false }
     if b.kind == .EnumObject {
         if a.kind == .EnumObject && a.sym == b.sym { return true }
@@ -1082,6 +1085,12 @@ priv fn Checker.prototype_conflict(mut c: Checker, source: u64, target: u64) -> 
     .None
 }
 
+/// The first position of a tuple with only optional and rest elements.
+priv fn Checker.array_tuple_target(mut c: Checker, tuple: u64) -> u64 {
+    if c.ty[tuple].xs.is_empty() { return c.ty[tuple].tuple_rest }
+    if c.options.exact_optional { c.ty[tuple].xs[0] } else { c.tuple_item(tuple, 0) }
+}
+
 priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bool) -> bool {
     if (b.kind is .Keys | .Indexed | .Mapped) || b.kind == .SignatureUtility && one_of(b.name, "Awaited Exclude Extract NonNullable") { return false }
     if a.kind == .Object && b.kind == .Object && c.record_fits(a, b) { return true }
@@ -1122,6 +1131,11 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if a.kind == .Tuple && !b.xs.any({ x => c.ty[x].spread_element }) && c.variadic_constraint(s) is .Some(bound) { return c.ok(bound, t) }
         if (a.kind is .Tuple | .Array) && b.xs.any({ x => c.ty[x].spread_element }) {
             return c.spread_mismatch(s, t, "").is_none()
+        }
+        // A homogeneous array contributes one rest element. It cannot
+        // supply a required position or meet a finite length bound.
+        if a.kind == .Array && b.tuple_rest != 0 && b.xs.len() == b.tuple_optional {
+            return c.ok(a.xs[0], c.array_tuple_target(t))
         }
         if a.kind != .Tuple || a.xs.len()-a.tuple_optional < b.xs.len()-b.tuple_optional { return false }
         if b.tuple_rest == 0 && a.xs.any({ x => c.ty[x].spread_element }) { return false }
@@ -1199,6 +1213,9 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if a.kind == .Library && b.name == "ArrayBufferLike" && buffer_type(a.name) { return true }
         if a.kind == .Library && b.name == "ArrayBufferView" && buffer_view(a.name) {
             return b.xs.is_empty() || a.xs.is_empty() || c.ok(a.xs[0], b.xs[0])
+        }
+        if a.kind == .Library && b.name == "ArrayLike" && one_of(a.name, TYPED_ARRAYS) && !b.xs.is_empty() {
+            return c.ok(array_element(a.name), b.xs[0])
         }
         if a.kind != .Library || a.name != b.name && "Readonly${a.name}" != b.name && !(a.name == "Promise" && b.name == "PromiseLike") { return false }
         for i in 0..std.num.min(a.xs.len(), b.xs.len()) {
@@ -2361,6 +2378,11 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         if c.spread_mismatch(s, t, pad) is .Some(reason) { return "\n${pad}$reason" }
     }
     if c.is_k(t, .Tuple) && c.is_k(s, .Array) {
+        if c.ty[t].tuple_rest != 0 && c.ty[t].xs.len() == c.ty[t].tuple_optional {
+            let item = c.ty[s].xs[0]
+            let target = c.array_tuple_target(t)
+            return "\n${pad}Type at position 0 in source is not compatible with type at position 0 in target.${c.nested_detail(item, target, "${pad}  ")}"
+        }
         if c.ty[t].tuple_rest != 0 && c.ty[t].xs.len() > c.ty[t].tuple_optional { return "\n${pad}Source provides no match for required element at position 0 in target." }
         let need = c.ty[t].xs.len()
         let required = need - c.ty[t].tuple_optional
@@ -3087,8 +3109,30 @@ priv fn Checker.display_container(mut c: Checker, t: u64, depth: u64) -> u64 {
     t
 }
 
+/// Resolves the conditional aliases near the surface of `t` that wait for a
+/// read, since a message shows what they stand for. A long message is cut
+/// off, so at most `left` of them matter.
+priv fn Checker.settle_shown(mut c: Checker, t: u64, depth: u64, mut left: u64) {
+    if depth > 3 || left == 0 { return }
+    for part in c.parts(t) {
+        if c.waiting_condition(part) {
+            if left == 0 || c.settled_conditions.contains(part) { continue }
+            left -= 1
+            let known = c.unfold(part)
+            c.settle_shown(known, depth+1, mut left)
+            continue
+        }
+        let ty = c.t(part)
+        if ty.kind is .Array | .Tuple | .Library { for item in ty.xs { c.settle_shown(item, depth+1, mut left) } }
+        if ty.kind == .Object && ty.alias == 0 { for field in ty.ps { c.settle_shown(field.ty, depth+1, mut left) } }
+    }
+}
+
 /// Why `s` is not assignable to `t`, or to a parameter of type `t`.
 pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismatch {
+    let left: u64 = 40
+    c.settle_shown(s, 0, mut left)
+    c.settle_shown(target, 0, mut left)
     let method = c.read_method(s)
     if method != 0 { return c.explain(method, target, arg) }
     if arg && c.options.no_lib && c.quiet == 0 { c.check_await_hint(s, target) }

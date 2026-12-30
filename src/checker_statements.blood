@@ -188,6 +188,15 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
             next = c.without(declared, [NULL, UNDEF])
         } else if n.s == "=" && rhs.kind == .Unary && one_of(rhs.s, "~ + - ! typeof") {
             next = c.peek(if awaits { c.n[n.b].a } else { n.b }, 0)
+        } else if (n.kind == .Unary || one_of(n.s, "+= -= *= /= %= **= <<= >>= >>>= &= |= ^=")) &&
+            !c.parts(incoming).any({ part => part is UNDEF | NULL | VOID }) {
+            // An arithmetic write keeps the primitive that its target holds,
+            // so it cannot bring back other parts of the declared type.
+            next = c.widen(incoming)
+        } else if n.s == "=" && rhs.kind == .Binary && !awaits && declared != 0 && one_of(rhs.s, "+ - * / % ** << >> >>> & | ^") {
+            // So does an operator, whichever operands it turns out to have.
+            let results: Vec<u64> = if rhs.s == "+" { [STR, NUM, BIG] } else { [NUM, BIG] }
+            next = c.union(c.parts(declared).filter { part => results.contains(c.primitive_base(part)) })
         } else if n.s == "=" && rhs.kind == .Call && c.n[rhs.a].kind == .PropertyAccess &&
             c.n[c.n[rhs.a].a].kind == .Identifier && c.find_val(c.n[c.n[rhs.a].a].s) == id {
             // x = x.next() can change which method is called by the next
@@ -871,8 +880,8 @@ pub fn Checker.pattern_from(mut c: Checker, pat: u64, t: u64, mode: BindingMode,
 priv fn binding_path(path: str, array: bool, i: u64, name: str, dynamic: bool) -> str {
     if path.is_empty() || dynamic { "" }
     else if array { "$path.$i" }
-    else if name.is_empty() || name.contains(".") || name == "[]" { "" }
-    else { "$path.$name" }
+    else if name.is_empty() || name == "[]" { "" }
+    else { "$path.${path_step(name)}" }
 }
 
 /// A destructuring read follows the same stable property path as an
@@ -1459,7 +1468,18 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         if c.options.check_order != .TypesFirst { c.flow_depth.branches = loop_depth }
         if k != .DoWhile { c.join_flow(before) }
         c.cur = old
+        // The body of a do statement runs before its condition can end the
+        // loop, so what it wrote last is what follows without other exits.
+        let finals: Vec<Narrow> = []
+        if k == .DoWhile && !jumps {
+            for i in am..c.asg.len() {
+                let write = c.asg[i]
+                if write.symbol == 0 || write.evolving != 0 || finals.any({ item => item.key == write.key }) { continue }
+                if c.narrowed(write.key) is .Some(ty) && ty != ANY { finals.push(Narrow { key: write.key.clone(), ty }) }
+            }
+        }
         c.leave_loop(mark, am, writes, jumps)
+        for item in finals { c.set_nar(item.key.clone(), item.ty) }
         if k == .For || k == .While {
             c.loop_exit_assignments(x, if k == .For { n.b } else { n.a })
         }
@@ -1498,6 +1518,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         c.merge_paths(mark, am)
         if n.b != 0 {
             // An exception can precede the first assignment in the try block.
+            c.enter_catch(mark, am)
             let normal = std.mem.replace(mut c.unassigned, move before)
             let old = c.push_scope(0)
             c.sc[c.cur].catch_block = n.b
@@ -1905,7 +1926,14 @@ priv fn Checker.to_increment(mut c: Checker, loop_id: u64) {
 /// that test, so keep any binding that might still be unassigned there.
 priv fn Checker.loop_exit_assignments(mut c: Checker, loop_id: u64, condition: u64) {
     let exits = c.break_unassigned.remove(loop_id)
-    if condition == 0 { return }
+    if condition == 0 || c.n[c.unparenthesized(condition)].kind == .True {
+        // Only a break leaves an endless loop.
+        if exits is .Some(breaks) {
+            for id in c.unassigned.items() { if !breaks.contains(id) { c.unassigned.remove(id) } }
+            return
+        }
+        if condition == 0 { return }
+    }
     // With no break targeting the loop, the only way to reach the next
     // statement is for the condition to have evaluated to false.
     if exits.is_none() {

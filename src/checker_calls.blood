@@ -95,7 +95,7 @@ pub fn Checker.index_candidate(mut c: Checker, source: u64, key: u64) -> u64 {
     for field in c.members_of(source) {
         if field.name == "[]" {
             if field.index_key == key { return field.ty }
-            if key == NUM && field.index_key == STR || key == STR && c.valid_index_key(field.index_key) && c.ok(field.index_key, STR) { candidates.push(field.ty) }
+            if key == NUM && field.index_key == STR || inferable && key == STR && field.index_key == NUM || key == STR && c.valid_index_key(field.index_key) && c.ok(field.index_key, STR) { candidates.push(field.ty) }
             continue
         }
         if !inferable || one_of(field.name, "() new ?") { continue }
@@ -823,19 +823,19 @@ pub struct Receiver { actual: u64 = 0, expected: u64 = 0 }
 /// arguments that its result keeps.
 priv struct Arguments { types: Map<u64, u64>, adopted: Vec<u64> = [], denied: bool = false, regular: bool = false }
 
-pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64, receiver: Receiver = Receiver {}) -> Arguments {
+pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64, receiver: Receiver = Receiver {}, guard: u64 = 0) -> Arguments {
     let step = std.mem.replace(mut c.overload_step, .None)
     let m = m0.clone()
     let inference = Inferences.start([])
+    inference.guard = guard
     let adopted: Vec<u64> = []
     let from_return: Map<u64, u64> = Map.new()
     if n.ys.is_empty() {
         for y in ys { let key = c.type_key(y); if !m0.contains(key) { inference.slots.push(Inference { parameter: key }) } }
-        if !inference.slots.is_empty() && context != 0 && context != ANY && context != UNKNOWN && context != VOID && !c.ty[context].binding_pattern {
+        // An async function can return a promise of its declared result.
+        let promised = context != 0 && context == c.return_context && c.in_async() && c.is_k(result, .Library) && c.ty[result].name == "Promise"
+        if !inference.slots.is_empty() && context != 0 && context != ANY && context != UNKNOWN && (context != VOID || promised) && !c.ty[context].binding_pattern {
             inference.settled = true
-            // An async function can return a promise of its declared result.
-            let owner = c.sc[c.cur].func
-            let promised = context == c.return_context && owner != 0 && has(c.n[owner].fl, ASYNC) && c.is_k(result, .Library) && c.ty[result].name == "Promise"
             // The parameters of a generic context are types like any other here.
             let given = if promised { Ty { kind: .Library, name: "Promise", xs: [context] } } else { c.t(context) }
             if given.kind == .Function && !given.xs.is_empty() { given.xs = [] }
@@ -3034,7 +3034,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             }
         }
         c.overload_step = selection.step
-        let outcome = c.call_args(n, y.ps, y.xs, m, y.ret, context, Receiver { actual: receiver, expected: y.this_ty })
+        let outcome = c.call_args(n, y.ps, y.xs, m, y.ret, context, Receiver { actual: receiver, expected: y.this_ty }, y.guard)
         if selection.step == .Last && outcome.denied {
             let result = c.overload_result(n, overloads, receiver)
             return result
@@ -3917,6 +3917,16 @@ pub fn Checker.overload_arity(mut c: Checker, call: Node, signatures: Vec<u64>) 
     true
 }
 
+/// Whether what parameter `expected` accepts can supply the type arguments of
+/// argument `x`, a generic call. The first candidate that reaches a callback
+/// inside it fixes the parameters of that callback for the ones that follow.
+priv fn Checker.infers_from_context(mut c: Checker, x: u64, expected: u64, firsts: Vec<u64>, i: u64) -> bool {
+    let at = c.unparenthesized(x)
+    let call = c.node(at)
+    if !(call.kind is .New | .Call) || !call.ys.is_empty() || c.generic(expected) { return false }
+    !call.xs.any({ arg => c.has_callback(arg) }) || i < firsts.len() && firsts[i] == expected
+}
+
 // Probe the argument types once. Contextual typing is deferred until a
 // signature is selected, so a rejected candidate cannot issue diagnostics.
 pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>, context: u64, receiver: u64 = 0) -> Selection {
@@ -3953,6 +3963,8 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
     // Only this call's own candidates fix the parameters of its callbacks.
     for x in call.xs { let _ = c.overload_hints.remove(c.unparenthesized(x)) }
     let trial = !spread && c.needs_trial(call, signatures)
+    // What the first candidate expects of each argument.
+    let firsts: Vec<u64> = []
     for id in signatures {
         let f = c.t(id)
         if !c.takes_type_arguments(id, call.ys.len()) { continue }
@@ -4068,6 +4080,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                 // Match it against the full parameter type during selection.
                 if c.is_k(args[i], .Union) && c.ok(args[i], c.union([p, UNDEF])) { continue }
             }
+            if i == firsts.len() { firsts.push(p) }
             // The body needs a contextual signature, but the expression is
             // already known to be callable. It cannot supply an options
             // object with required fields just because peek deferred it.
@@ -4095,7 +4108,8 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                     if c.is_k(constraint, .Tuple) && c.n[call.xs[i]].kind == .ArrayLiteral { continue }
                     if !c.ok(args[i], constraint) { break false }
                 }
-            } else if !c.ok(args[i], p) && !(c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p)) {
+            } else if !c.ok(args[i], p) && !(c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p)) &&
+                !(c.infers_from_context(call.xs[i], p, firsts, i) && c.ok(c.peek(call.xs[i], p), p)) {
                 // Only the full inference below also uses the context.
                 if !open.any({ y => c.mentions(f.ps[j].ty, y, 0) }) { break false }
                 tentative = true
@@ -4362,6 +4376,8 @@ priv fn Checker.freeze(mut c: Checker, call: Node, context: u64) -> u64 {
     let x = call.xs[0]
     let hint = if call.ys.is_empty() { 0 } else { c.resolve(call.ys[0]) }
     if hint == 0 && c.n[x].kind == .ArrayLiteral && (c.ty[context].kind is .Array | .Tuple) { hint = context }
+    // A function is returned as it is, so what the result is used for types it.
+    if hint == 0 && context != 0 && c.n[c.unparenthesized(x)].kind == .Function { hint = context }
     if hint == 0 && c.n[x].kind == .ObjectLiteral {
         c.set_bound(x, c.union([STR, NUM, BOOL, BIG, SYMB]))
         let parameter = c.mk(Ty { kind: .TypeParameter, name: "U", sym: x })
