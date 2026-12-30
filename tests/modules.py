@@ -847,6 +847,43 @@ case('default identifier re-exports a type', {
 case('export lists distinguish global and unknown names', {
     'main.ts': 'export {string, X, undefined};export type {number}',
 }, BUNDLER, ['main.ts(1,9): TS2661', 'main.ts(1,17): TS2304', 'main.ts(1,20): TS2661', 'main.ts(1,44): TS2661'])
+# The last declaration file takes priority when calling an overloaded
+# function, in source order. ReturnType uses the last signature instead.
+DELAY_GLOBALS = {
+    'browser.d.ts': '''declare global {
+  interface BrowserToken { readonly browser: true }
+  function delay(callback: Function | string): BrowserToken;
+}
+export {};''',
+    'runtime.d.ts': '''declare global {
+  interface RuntimeToken { readonly runtime: true }
+  function delay(callback: () => void): RuntimeToken;
+  function delay(callback: (input: number) => void): number;
+}
+export {};''',
+    'main.ts': '''const browser: BrowserToken = delay("log()");
+const chosen: never = delay(() => {});
+const last: never = null! as ReturnType<typeof delay>;
+const numbered: never = delay((input: number) => {});''',
+}
+for first, last, expected_types in [
+    ('browser', 'runtime', ['RuntimeToken', 'number', 'number']),
+    ('runtime', 'browser', ['BrowserToken', 'BrowserToken', 'BrowserToken']),
+]:
+    case(f'global overload groups with {last} declared last', {
+        **DELAY_GLOBALS,
+        'tsconfig.json': json.dumps({'compilerOptions': {'strict': True, 'noEmit': True},
+                                     'files': [f'{first}.d.ts', f'{last}.d.ts', 'main.ts']}),
+    }, ['-p', '.'], [f'main.ts({line},7): TS2322' for line in range(2, 5)], roots=(),
+         prints=[f"main.ts({line},7): error TS2322: Type '{name}'" for line, name in enumerate(expected_types, 2)])
+case('global overload augments the DOM declaration', {
+    'extra.d.ts': 'declare global { function setInterval(cb: () => void, ms: number): "runtime"; }\nexport {};',
+    'main.ts': '''const fallback: number = setInterval("log()", 100);
+const call: "runtime" = setInterval(() => {}, 5);
+const last: "runtime" = null! as ReturnType<typeof setInterval>;
+const fail: "runtime" = setInterval("log()", 100);''',
+}, ['--strict'], ['main.ts(4,7): TS2322'], roots=('extra.d.ts', 'main.ts'))
+
 case('a reopened global interface resolves its base in the augmenting module', {
     'globals.d.ts': 'interface Shared {original:boolean}',
     'main.ts': 'export {}; interface Local {extra:string}\n'
