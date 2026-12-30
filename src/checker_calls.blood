@@ -173,6 +173,7 @@ pub fn Checker.capture_parameters(c: Checker, symbol: u64) -> Vec<u64> {
 
 priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool, mut seen: Substitution) -> u64 {
     let x = c.t(t)
+    if c.failed_condition(x, m) { return ANY }
     if x.kind == .Mapped { return c.subst_mapped(t, m, all) }
     if x.kind == .Conditional { return c.subst_conditional(t, m, all) }
     if x.kind == .Indexed && all {
@@ -1154,6 +1155,10 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 if last != 0 && c.nar[last-1].inference_source != 0 { candidate = c.nar[last-1].inference_source }
             }
             c.collect(mut inference, candidate, pt, DIRECT)
+            if at == ANY && args[i].ty == 0 && inference.slot(parameter) is .Some(slot) && c.error_value(a) { inference.slots[slot].failed = true }
+            // A callback that returns a failed read gives its result type the same failure.
+            if c.is_k(at, .Function) && c.ty[at].ret == ANY && c.is_k(pt, .Function) && c.n[inner].kind == .Function &&
+                c.returns_failure(c.node(inner), c.t(pt), m) && inference.slot(c.ty[pt].ret) is .Some(slot) { inference.slots[slot].failed = true }
             m = c.solution(inference, result, m0)
             if !direct_const && !reverse_const && inference.from_literal && ys.any({ y => c.n[y].t > 0 && c.at(c.n[y].t-1) == "const" }) {
                 // A `const` parameter keeps the literals that its constraint asks for.
@@ -2465,6 +2470,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             return result
         }
         let q = outcome.types
+        if c.is_k(y.ret, .TypeParameter) && q.lookup(y.ret) == .Some(ANY) && q.contains(c.failure_of(y.ret)) { c.failed_call_results.insert(n.c) }
         for param in y.xs { c.complete_argument(param, y.xs, mut q) }
         // Flow analysis needs the selected parameter position, which may
         // differ across overloads even when their return types agree.
@@ -2592,6 +2598,78 @@ pub fn Checker.untyped_callee(mut c: Checker, x: u64) -> bool {
         if receiver != ANY && c.prop(receiver, n.s) is .Some(field) { return field.ty == ANY }
     }
     false
+}
+
+/// Whether the `any` of an expression is an error that was already reported,
+/// or comes out of one. Such a value causes no further errors.
+pub fn Checker.error_value(mut c: Checker, x: u64) -> bool {
+    let n = c.node(x)
+    if n.kind is .Parenthesized | .NonNull { return c.error_value(n.a) }
+    if c.failed_lookup(x) || n.kind == .Call && c.failed_call_results.contains(n.c) { return true }
+    if n.kind is .PropertyAccess | .ElementAccess | .Call | .New {
+        if c.error_value(n.a) { return true }
+        if c.n[n.a].kind == .Identifier && c.element_names.contains(c.find_val(c.n[n.a].s)) { return true }
+        if !c.surely_any(n.a) && c.peek(n.a, 0) == ANY { return true }
+        return n.kind == .PropertyAccess && c.unresolved_union(c.written_annotation(x))
+    }
+    if n.kind != .Identifier { return false }
+    let id = c.find_val(n.s)
+    if id == 0 { return !c.global_value(n.s) }
+    if c.failed_names.contains(id) || c.unresolved_imports.contains(id) { return true }
+    let declaration = c.node(c.syms[id].node)
+    if !(declaration.kind is .Variable | .Parameter) { return false }
+    // An unresolved name alone is a type of its own. A union absorbs it.
+    if declaration.a != 0 { return c.unresolved_union(declaration.a) }
+    declaration.kind == .Variable && declaration.b != 0 && c.n[declaration.c].kind == .BindingIdentifier && c.error_value(declaration.b)
+}
+
+/// Whether an arrow function returns a read that failed, or one that starts
+/// from a parameter whose own type is an error under the bindings `m`.
+priv fn Checker.returns_failure(mut c: Checker, function: Node, expected: Ty, m: Map<u64, u64>) -> bool {
+    if c.failed_lookup(function.b) { return true }
+    let root = function.b
+    while c.n[root].kind is .Parenthesized | .NonNull | .PropertyAccess | .ElementAccess | .Call { root = c.n[root].a }
+    if c.n[root].kind != .Identifier { return false }
+    for i in 0..std.num.min(function.xs.len(), expected.ps.len()) {
+        let parameter = c.n[function.xs[i]]
+        if parameter.a == 0 && parameter.s == c.n[root].s { return c.failed_condition(c.t(expected.ps[i].ty), m) }
+    }
+    false
+}
+
+/// Whether a type is a name that is missing, or that a failed import declares.
+priv fn Checker.unresolved_name(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    c.unresolved_annotation(x) || n.kind == .TypeName && (c.unresolved_imports.contains(c.find_type(n.s)) || c.unresolved_imports.contains(c.find_val(n.s)))
+}
+
+priv fn Checker.unresolved_union(c: Checker, x: u64) -> bool {
+    c.n[x].kind == .UnionType && c.n[x].xs.any({ part => c.unresolved_name(part) })
+}
+
+/// The type written for a variable, or for a property reached from one, or 0.
+priv fn Checker.written_annotation(c: Checker, x: u64) -> u64 {
+    let n = c.n[x]
+    if n.kind == .Identifier {
+        let declaration = c.n[c.syms[c.find_val(n.s)].node]
+        return if declaration.kind is .Variable | .Parameter { declaration.a } else { 0 }
+    }
+    if n.kind != .PropertyAccess { return 0 }
+    let owner = c.written_annotation(n.a)
+    if c.n[owner].kind == .TypeName {
+        let declaration = c.syms[c.find_type(c.n[owner].s)].node
+        owner = if c.n[declaration].kind == .TypeAlias { c.n[declaration].a } else { declaration }
+    }
+    if !(c.n[owner].kind is .ObjectType | .Interface) { return 0 }
+    for member in c.n[owner].xs { if c.n[member].kind == .Property && c.n[member].s == n.s { return c.n[member].a } }
+    0
+}
+
+/// Records that the names in a pattern take their parts of a failed value.
+pub fn Checker.know_failed(mut c: Checker, pattern: u64) {
+    let p = c.node(pattern)
+    if p.kind == .BindingIdentifier { c.failed_names.insert(c.find_val(p.s)) }
+    for x in p.xs { if x != 0 { c.know_failed(c.n[x].a) } }
 }
 
 pub fn Checker.surely_any(c: Checker, x: u64) -> bool {

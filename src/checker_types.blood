@@ -3267,6 +3267,20 @@ priv fn Checker.match_middle_rest(mut c: Checker, n: Node, v: Ty) -> bool {
     true
 }
 
+/// The member of `value` that a property of an object pattern infers from.
+priv fn Checker.pattern_member(mut c: Checker, value: u64, property: Node) -> u64 {
+    if c.index_member(value, property.s) is .Some(found) { return found.ty }
+    if (c.ty[value].kind is .Array | .Tuple) && one_of(property.s, ARR_MEMBERS) && array_member(property.s, c.ty[value].readonly) {
+        return c.array_signature(value, property.s)
+    }
+    if c.indexed_library_method(value, property.s) is .Some(method) { return method }
+    // A library member without a declared signature accepts any call.
+    if c.is_k(value, .Library) && c.n[property.a].kind == .Function {
+        return c.mk(Ty { kind: .Function, ps: [Prop { name: "args", ty: ANY, fl: REST }], ret: ANY })
+    }
+    ANY
+}
+
 pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
     if x == 0 { return true }
     let n = c.node(x)
@@ -3307,17 +3321,36 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
         return c.match_pattern(n.a, selected)
     }
     if n.kind == .Function {
+        // Overloads infer from their last signature, a generic one from its constraints.
+        let source = if v.kind == .Overloads && !v.xs.is_empty() { v.xs[v.xs.len()-1] } else { value }
+        let f = c.t(c.base_signature(source))
+        // A `this` parameter is compared apart from the positional ones.
+        let receivers: u64 = if !n.xs.is_empty() && c.n[n.xs[0]].s == "this" { 1 } else { 0 }
         for i in 0..n.xs.len() {
             let p = c.node(n.xs[i])
-            let ty = if v.kind == .Function && i < v.ps.len() { v.ps[i].ty } else { ANY }
-            if v.kind == .Function && has(p.fl, REST) {
-                let rest: Vec<u64> = []
-                for j in i..v.ps.len() { rest.push(v.ps[j].ty) }
-                ty = c.mk(Ty { kind: .Tuple, xs: move rest })
+            // Positions that the source lacks infer nothing, so they stay unknown.
+            let missing = if has(p.fl, REST) { c.arr(UNKNOWN) } else { UNKNOWN }
+            let ty = if f.kind != .Function { missing } else if i < receivers { f.this_ty }
+                else if has(p.fl, REST) { c.argument_tuple(f, i-receivers) } else { c.parameter_context(f, i-receivers, false) }
+            let candidate = if ty == 0 { missing } else { ty }
+            // Parameters compare contravariantly. A candidate outside the
+            // written constraint gives way to it instead of failing the match.
+            let binder = c.node(p.a)
+            if binder.kind == .InferType && binder.a != 0 {
+                let limit = c.resolve(binder.a)
+                if !c.ok(candidate, limit) {
+                    let start = i-receivers
+                    let accepts = if !has(p.fl, REST) { c.ok(limit, candidate) } else {
+                        let given = Ty { kind: .Function, ps: f.ps.slice(std.num.min(start, f.ps.len()), f.ps.len()) }
+                        c.parameters_fit(given, Ty { kind: .Function, ps: [Prop { name: "rest", ty: limit, fl: REST }] })
+                    }
+                    if !accepts { return false }
+                    candidate = limit
+                }
             }
-            if !c.match_pattern(p.a, ty) { return false }
+            if !c.match_pattern(p.a, candidate) { return false }
         }
-        return c.match_pattern(n.a, if v.kind == .Function { v.ret } else { ANY })
+        return c.match_pattern(n.a, if f.kind == .Function { f.ret } else { UNKNOWN })
     }
     // An iterable pattern projects the yielded value. Its first type
     // argument need not be the first argument of the source container.
@@ -3360,17 +3393,14 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
     if n.kind == .ObjectType {
         for member in n.xs {
             let p = c.node(member)
-            let ty = if c.index_member(value, p.s) is .Some(q) { q.ty } else { ANY }
-            if !c.match_pattern(p.a, ty) { return false }
+            if !c.match_pattern(p.a, c.pattern_member(value, p)) { return false }
         }
     } else if (n.kind is .TypeName | .TupleType | .OtherType | .UnionType | .IntersectionType) {
         if n.kind == .TupleType && n.a != 0 {
             let tail = ANY
             if v.kind == .Tuple {
                 if v.xs.len() < n.xs.len() && v.tuple_rest == 0 { return false }
-                let items: Vec<u64> = []
-                for i in n.xs.len()..v.xs.len() { items.push(v.xs[i]) }
-                tail = c.mk(Ty { kind: .Tuple, xs: move items, tuple_rest: v.tuple_rest })
+                tail = c.tuple_tail(value, n.xs.len())
             } else if v.kind == .Array { tail = value }
             if !c.match_pattern(n.a, tail) { return false }
         } else if n.kind == .OtherType && c.at(n.t) == "[" {
@@ -3706,6 +3736,15 @@ pub fn Checker.tuple_item(mut c: Checker, t: u64, i: u64) -> u64 {
     let element = c.ty[t].xs[i]
     if i < c.ty[t].xs.len()-c.ty[t].tuple_optional { return element }
     c.union([element, UNDEF])
+}
+/// The elements of a tuple from `start` on, which stay optional and labeled.
+priv fn Checker.tuple_tail(mut c: Checker, t: u64, start: u64) -> u64 {
+    let tuple = c.t(t)
+    let from = std.num.min(start, tuple.xs.len())
+    if from == tuple.xs.len() && tuple.tuple_rest != 0 { return c.arr(tuple.tuple_rest) }
+    let labels = std.num.min(start, tuple.ps.len())
+    let optional = std.num.min(tuple.tuple_optional, tuple.xs.len() - from)
+    c.mk(Ty { kind: .Tuple, xs: tuple.xs.slice(from, tuple.xs.len()), ps: tuple.ps.slice(labels, tuple.ps.len()), tuple_optional: optional, tuple_rest: tuple.tuple_rest })
 }
 pub fn Checker.sequence_length(mut c: Checker, t: u64) -> u64 {
     if !c.is_k(t, .Tuple) || c.ty[t].tuple_rest != 0 || c.ty[t].xs.any({ x => c.ty[x].spread_element }) { return NUM }
@@ -4099,7 +4138,7 @@ pub fn Checker.check_argument_cycles(mut c: Checker, alias: Node) {
 /// Resolve type-level reads through the same library surface as heritage
 /// clauses, including the selected library's Promise.finally availability.
 priv fn Checker.indexed_library_method(mut c: Checker, owner: u64, name: str) -> Option<u64> {
-    if !c.is_k(owner, .Library) || !one_of(c.ty[owner].name, "Promise PromiseLike Generator AsyncGenerator") { return .None }
+    if !c.is_k(owner, .Library) || !one_of(c.ty[owner].name, "Promise PromiseLike Generator AsyncGenerator Date") { return .None }
     for p in c.inherited_members(owner) {
         if p.name == name { return .Some(p.ty) }
     }
