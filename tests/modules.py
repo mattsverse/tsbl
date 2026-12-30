@@ -2048,6 +2048,25 @@ case('lib config errors point at invalid names and preserve valid libraries', {
     'tsconfig.json': '{"compilerOptions":{"lib":["esnext","bad","DOM","lib.es5.d.ts"]}}',
 }, ['-p', 'tsconfig.json'], ['tsconfig.json(1,37): TS6046', 'tsconfig.json(1,49): TS6046'], roots=())
 
+for exact, instantiated in [(False, 'number | undefined'), (True, 'number')]:
+    case(f'optional spread annotations and their read types (exact = {exact})', {
+        'main.ts': """declare const a: {a: number; b?: string; c?: boolean | undefined};
+declare const b: {b?: string; z?: number};
+const copy = { ...a, ...b };
+const wrong: never = copy;
+const bad: string = copy.b;
+const replace: never = { ...a, c: 1, a: 'x' };
+function clone<T>(x: {a?: T}) { return {...x}; }
+const instantiated: never = clone<number>({});
+""",
+    }, ['--target', 'esnext', '--exactOptionalPropertyTypes', str(exact).lower()],
+         [f'main.ts({line},7): TS2322' for line in (4, 5, 6, 8)],
+         prints=["Type '{ a: number; b?: string; c?: boolean | undefined; z?: number; }'",
+                 "Type 'string | undefined' is not assignable to type 'string'",
+                 "Type '{ b?: string; c: number; a: string; }'",
+                 f"Type '{{ a?: {instantiated}; }}'"])
+
+
 case('import.meta exposes host members and narrowed global extensions', {
     'main.ts': 'export {}; declare global { interface ImportMeta {foo?:()=>void} }\n'
                'if(import.meta.foo) import.meta.foo();\nconst api: ImportMeta = import.meta;\n'
