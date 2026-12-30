@@ -302,7 +302,7 @@ def interface_requirements(out):
     paths = [lib / 'lib.es5.d.ts', *sorted(lib.glob('lib.es*.d.ts')), lib / 'lib.scripthost.d.ts']
     for path in dict.fromkeys(paths):
         file = path.name[4:-5]
-        for owner, body in re.findall(r'^interface (Array|ReadonlyArray|String|Number|Function|Error|RegExp|Date|ObjectConstructor|Map|ReadonlyMap|Set|ReadonlySet)\b[^\n{]*\{\n(.*?)^\}', global_source(file), re.M | re.S):
+        for owner, body in re.findall(r'^interface (Array|ReadonlyArray|String|Number|Function|Error|RegExp|Date|ObjectConstructor|Map|ReadonlyMap|Set|ReadonlySet|DataView|(?:Uint|Int|Float|BigInt|BigUint)[0-9]+(?:Clamped)?Array)\b[^\n{]*\{\n(.*?)^\}', global_source(file), re.M | re.S):
             names = re.findall(r'^    (?:readonly )?(\w+|\[Symbol\.\w+\])[:(<]', body, re.M)
             if names:
                 groups[owner].append((file, ' '.join(dict.fromkeys(names))))
