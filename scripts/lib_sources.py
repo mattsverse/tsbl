@@ -116,6 +116,25 @@ loads.append("    c.bind_library(declarations)\n}\n")
 write("checker_intl.blood", *intl, "\n".join(loads))
 
 
+# Both web hosts declare this namespace. Preserve each file's source
+# locations while sharing the declaration text.
+def wasm_namespace(edition):
+    source = library(edition)
+    namespace = re.search(r"^declare namespace WebAssembly \{.*?^\}", source, re.S | re.M)
+    assert namespace, edition
+    return compact(namespace.group(), source.count("\n", 0, namespace.start()) + 1)
+
+
+wasm, worker_wasm = wasm_namespace("dom"), wasm_namespace("webworker")
+assert text(wasm) == text(worker_wasm)
+write(
+    "checker_webassembly.blood",
+    constant("WEBASSEMBLY_LIBRARY", text(wasm)),
+    f'const WEBASSEMBLY_DOM_LINES: str = "{numbers(wasm)}"\n',
+    f'const WEBASSEMBLY_WORKER_LINES: str = "{numbers(worker_wasm)}"\n',
+)
+
+
 proxy = compact(library("es2015.proxy"))
 assert proxy[0][1] == "interface ProxyHandler<T extends object> {"
 write(

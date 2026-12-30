@@ -965,6 +965,21 @@ const q: up.down.Info={name:5};""",
     'main.ts(5,21): TS2322', 'main.ts(6,24): TS2322',
 ], roots=('globals.d.ts', 'main.ts'))
 
+for host in ('dom', 'webworker'):
+    case(f'WebAssembly augmentation preserves the {host} namespace', {
+        'augment.d.ts': """export {};
+declare global { namespace WebAssembly { interface Module {} } }""",
+        'main.ts': """const imports: WebAssembly.Imports = {};
+imports.env = { seed: 1 };
+const invalid: WebAssembly.ModuleImports = { text: 'bad' };
+const mod: WebAssembly.Module = new WebAssembly.Module(new Uint8Array());""",
+    }, ['--strict', '--target', 'esnext', '--lib', f'esnext,{host}', '--skipLibCheck'],
+       ['main.ts(3,46): TS2322'], roots=('augment.d.ts', 'main.ts'))
+
+case('WebAssembly types require a web host library', {
+    'main.ts': 'type Missing = WebAssembly.Imports;',
+}, ['--strict', '--target', 'esnext', '--lib', 'esnext'], ['main.ts(1,16): TS2503'])
+
 case('an unresolved imported callee supplies no parameter types to callbacks', {
     'main.ts': """import { fn, type Input } from 'missing-types';
 fn(x => x);
