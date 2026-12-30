@@ -209,6 +209,39 @@ case('skipLibCheck omits the library side of a conflict', {
     'main.ts': 'var parseInt;',
 }, ['--skipLibCheck'], ['main.ts(1,5): TS2300'])
 
+case('skipped declaration namespaces resolve functions on demand and when copied', {
+    'api.d.ts': """export declare function map<T>(value: T): { value: T };
+export declare function parse(value: string): number;
+export declare function parse(value: number): string;
+export type Only = string;
+""",
+    'reexport.d.ts': 'export * as Tools from "./api.js";',
+    'main.ts': """import * as ns from "./api.js";
+import { Tools } from "./reexport.js";
+const a: string = ns.map(1).value;
+const b: number = ns.parse(2);
+const c: boolean = ns.parse("x");
+ns.map("hello").value.toUpperCase();
+const method = ns.map;
+const d: number = method(true).value;
+const e: number = Tools.parse(1);
+const copy = { ...Tools };
+const f: boolean = copy.parse(1);
+const g: { map: <T>(x: T) => { value: number } } = ns;
+const h: typeof ns["parse"] = 1;
+const i = ns.Only;
+const { parse } = ns;
+const j: boolean = parse(1);
+type M = { [K in keyof typeof ns]: (typeof ns)[K] };
+declare const other: M;
+const k: number = other.map("x").value;
+""",
+}, [*BUNDLER, '--strict', '--target', 'esnext', '--skipLibCheck'], [
+    *(f'main.ts({line},7): TS2322' for line in (3, 4, 5, 8, 9, 11, 12, 13, 16, 19)),
+    'main.ts(14,14): TS2339',
+], prints=["Type 'boolean' is not assignable to type 'number'.",
+           "Property 'Only' does not exist on type 'typeof import("])
+
 case('an array assignment contextualizes numeric properties through its rest element', {
     'main.ts': 'let a:string,b:boolean[];\n[a,...b]={0:"",1:true};',
 }, [], ['main.ts(2,1): TS2488'], prints=['{ 0: string; 1: true; }'])
