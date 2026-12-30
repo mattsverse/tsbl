@@ -47,17 +47,124 @@ pub fn emit_portable(files: Vec<tsbl.modules.File>, move layout: tsbl.modules.La
     for at in order { if files[at].esm { c.modules.node_formats = true }; c.add_unit(files[at], at, place) }
     c.link()
     if options.maps { c.mark_sign = unused_sign(c.source_text) }
+    // A cycle through the members of a module gives what the first question about it leaves. Without
+    // a check before, the first questions come from emitting files, which starts with the last one.
+    let cyclic = options.unchecked && c.has_cyclic_exports()
+    c.modules.cyclic_exports = cyclic
+    for _ in files { out.push(Written {}) }
     i = 0
     while i < files.len() {
-        if emits_declarations(files[i].path) {
-            c.enter_unit(place[i])
-            let (text, marks) = split_marks(c.print_file(), c.mark_sign)
-            c.check_whole_exports()
-            out.push(Written { text, issues: c.printer.issues.clone(), marks })
-        } else { out.push(Written {}) }
+        let at = if cyclic { order[files.len() - 1 - i] } else { i }
         i += 1
+        if options.only_file != "" && files[at].path != options.only_file { continue }
+        if !emits_declarations(files[at].path) { continue }
+        c.enter_unit(place[at])
+        if cyclic { c.ask_imports() }
+        let (text, marks) = split_marks(c.print_file(), c.mark_sign)
+        c.check_whole_exports()
+        out[at] = Written { text, issues: c.printer.issues.clone(), marks }
     }
     out
+}
+
+/// Whether a module passes on a member of an `export =` value whose own file leads back to the module.
+fn Checker.has_cyclic_exports(mut c: Checker) -> bool {
+    if c.modules.export_equals.len() == 0 { return false }
+    let reached: Map<u64, Set<u64>> = Map.new()
+    for f in 0..c.files.len() {
+        let m = c.files[f].symbol
+        if m == 0 { continue }
+        for e in c.symbols[m].exports.values_view().to_vec() {
+            if c.symbols[e].meaning & ALIAS == 0 { continue }
+            let from = c.whole_source(e)
+            if from >= c.files.len() { continue }
+            if !reached.contains(from) { reached.insert(from, c.units_behind(from)) }
+            if (reached.lookup(from) ?? Set.new()).contains(f) { return true }
+        }
+    }
+    false
+}
+/// The unit whose `export =` value has the member that `alias` ends at, or no unit.
+fn Checker.whole_source(mut c: Checker, alias: u64) -> u64 {
+    let last = c.follow(alias)
+    let none = c.files.len()
+    if last == 0 || c.symbols[last].declarations.is_empty() { return none }
+    let nd = c.symbols[last].declarations[0]
+    if c.kind(nd) != .Specifier || has(c.nodes[nd].flags, STAR) { return none }
+    let decl = c.nodes[nd].parent
+    if !(c.kind(decl) is .Import | .ExportDecl) || c.nodes[decl].first == 0 { return none }
+    let m = c.module_at(decl, c.nodes[decl].first)
+    if m == 0 || !c.modules.export_equals.contains(m) { none } else { c.unit_of(c.symbols[m].declarations[0]) }
+}
+/// Whether finding what `alias` stands for takes the type of an `export =` value. In a cycle that has to
+/// happen before the module with the alias has members, because the module looks empty until then.
+fn Checker.passes_whole(mut c: Checker, alias: u64) -> bool {
+    c.modules.cyclic_exports && c.symbols[alias].meaning & ALIAS != 0 && c.whole_source(alias) < c.files.len()
+}
+/// The units that `from` leads to, over any number of imports.
+fn Checker.units_behind(c: Checker, from: u64) -> Set<u64> {
+    let seen: Set<u64> = Set.new()
+    let waiting: Vec<u64> = [from]
+    while !waiting.is_empty() {
+        let f = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let next = c.files[f].links.values_view().to_vec()
+        for to in c.files[f].overrides.values_view() { next.push(to) }
+        for to in next { if to < c.files.len() && seen.insert(to) { waiting.push(to) } }
+    }
+    seen
+}
+
+/// Asks for the imports that the current file uses, in the order of their uses. The compiler does so to
+/// find the imports that JavaScript output needs, before it writes declarations.
+fn Checker.ask_imports(mut c: Checker) {
+    c.steps = 0
+    let js = c.file.js
+    let waiting: Vec<u64> = [c.file.file_node]
+    while !waiting.is_empty() {
+        let i = waiting[waiting.len() - 1]
+        waiting.truncate(waiting.len() - 1)
+        let n = c.nodes[i].clone()
+        let next: Vec<u64> = []
+        match n.kind {
+            .Import | .ImportEq | .ImportType => continue,
+            .Identifier => { let sym = c.find(c.name_of(i), n.scope, VALUE); if c.asks_at(i, sym) { c.ask_import(sym) }; continue }
+            .Specifier => {
+                if c.nodes[n.parent].first != 0 { if !js { c.ask_import(n.symbol) } }
+                else { let sym = c.find(c.key(if n.first != 0 { n.first } else { n.name }), c.nodes[n.parent].scope, VALUE); if c.asks_at(i, sym) { c.ask_import(sym) } }
+                continue
+            }
+            .ShorthandProperty => { let sym = c.find(c.key(n.name), n.scope, VALUE); if c.asks_at(i, sym) { c.ask_import(sym) } }
+            // Names of types don't need an import, but `typeof` asks for a value.
+            .TypeReference | .Implements => {}
+            _ => next = c.children(i),
+        }
+        if has(n.flags, DECLARE) { continue }
+        next.append_cloned(n.params)
+        if !js {
+            next.append_cloned(n.type_params)
+            if n.type_node != 0 { next.push(n.type_node) }
+        }
+        if n.name != 0 && c.kind(n.name) == .Computed { next.push(n.name) }
+        next.sort_by { a, b => c.nodes[b].first_token.cmp(c.nodes[a].first_token) }
+        for x in next { waiting.push(x) }
+    }
+}
+/// Whether the use `i` of `sym` needs its import. JavaScript keeps all imports, but in CommonJS output a
+/// use of an `import` is rewritten. What `require` gives only matters where a member is read from it.
+fn Checker.asks_at(c: Checker, i: u64, sym: u64) -> bool {
+    if sym == 0 || c.symbols[sym].declarations.is_empty() { return false }
+    if !c.file.js { return true }
+    let up = c.nodes[i].parent
+    let nd = c.symbols[sym].declarations[0]
+    c.kind(nd) == .Specifier && c.kind(c.nodes[nd].parent) == .Import && !c.is_esm(c.current_file) || c.kind(up) is .Member | .Index && c.nodes[up].first == i
+}
+fn Checker.ask_import(mut c: Checker, sym: u64) {
+    if sym == 0 || c.symbols[sym].meaning & ALIAS == 0 || c.symbols[sym].meaning & VALUE != 0 { return }
+    let nd = c.symbols[sym].declarations[0]
+    // A namespace is checked for signatures, which takes its members.
+    if c.kind(nd) == .Specifier && has(c.nodes[nd].flags, STAR) { let whole = c.value_of(sym); let _ = c.props(whole) }
+    else if c.passes_whole(sym) { let _ = c.value_of(sym) }
 }
 
 fn is_declaration_path(path: str) -> bool {
@@ -86,7 +193,7 @@ fn visit_file(files: Vec<tsbl.modules.File>, at: u64, mut seen: Set<u64>, mut or
 fn Checker.add_unit(mut c: Checker, file: tsbl.modules.File, at: u64, place: Vec<u64>) {
     let json = file.path.ends_with(".json")
     c.file = SourceFile { js: tsbl.modules.javascript(file.path), jsx: !json && (tsbl.modules.javascript(file.path) || file.path.ends_with(".tsx")), declaration: is_declaration_path(file.path) }
-    c.forced_module = !is_declaration_path(file.path) && (file.path.ends_with(".mts") || file.path.ends_with(".cts") || file.path.ends_with(".mjs") || file.path.ends_with(".cjs"))
+    c.forced_module = !is_declaration_path(file.path) && (file.esm || file.path.ends_with(".mts") || file.path.ends_with(".cts") || file.path.ends_with(".mjs") || file.path.ends_with(".cjs"))
     let base = c.source_text.len()
     if !c.files.is_empty() { c.source_text.push("\n"); base += 1 }
     c.source_text.push(file.text)

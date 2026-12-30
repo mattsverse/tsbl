@@ -84,9 +84,11 @@ fn alone(path: str, text: str, options: tsbl.declarations.Options) -> str {
 
 /// Prints the path and the declarations of every file of a program.
 fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
-    let options = tsbl.declarations.Options { missing_imports: true }
+    // Upstream's harness emits from a program of its own, before it asks for diagnostics.
+    let options = tsbl.declarations.Options { missing_imports: true, unchecked: true }
     let how = tsbl.modules.Resolution { root: "", node: false, allow_js: false, aliases: Map.new(), paths_dir: "", no_resolve: false }
     let paths: Vec<str> = []
+    let isolated = false
     let bom = ""
     let i: u64 = 0
     while i < args.len() {
@@ -95,6 +97,7 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         if arg == "--no-strict-nulls" { options.strict_nulls = false }
         else if arg == "--exact-optional" { options.exact_optional = true }
         else if arg == "--strip-internal" { options.strip_internal = true }
+        else if arg == "--isolated" { isolated = true }
         else if arg == "--bom" { bom = "\\u{FEFF}" }
         else if arg == "--no-lib" { options.library = [] }
         else if arg == "--target" { options.library = [tsbl.libindex.default_library(std.num.parse_u64(args[i]) ?? 0)]; i += 1 }
@@ -139,6 +142,14 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
     how.emit_declarations = true
     let program = tsbl.modules.load_program(paths, how)?
     let files = program.files
+    if isolated {
+        for at in 0..files.len() {
+            options.only_file = files[at].path.clone()
+            let output = tsbl.declarations.emit_portable(files, program.layout.clone(), options)
+            std.sys.Stdio.write_out("${files[at].path}\n${bom}${output[at].text}$MARK")?
+        }
+        return
+    }
     let made = tsbl.declarations.emit_portable(files, move program.layout, options)
     let at: u64 = 0
     while at < files.len() { std.sys.Stdio.write_out("${files[at].path}\n${bom}${made[at].text}$MARK")?; at += 1 }
@@ -477,6 +488,8 @@ def lay_out(rows, work):
     roots = [rooted(name, test.directory) for name, _ in compiled.roots] + ['/.lib/' + f for f in compiled.lib_files]
     roots = [disk(r) for r in dict.fromkeys(roots) if re.search(r'\.[cm]?[tj]sx?$', r)]
     arguments = ['--root', work, *program_flags(test, compiled.options, disk), *roots]
+    if str(settings.get('checkorder', '')).lower() == 'isolated':
+        arguments.insert(0, '--isolated')
     if not roots or any('\n' in a or not a for a in arguments):
         return None
     units = [(os.path.basename(name.replace('\\', '/')), content.replace('\r\n', '\n').strip(), disk(rooted(name, test.directory)))
