@@ -55,6 +55,11 @@ pub fn Checker.parts(c: Checker, t: u64) -> Vec<u64> { if c.is_k(t, .Union) { c.
 /// diagnostics observe both literals in the compiler's canonical order.
 pub fn Checker.distributive_parts(c: Checker, t: u64) -> Vec<u64> {
     let parts = c.parts(t)
+    // Signature intersections observe the order of distribution. TypeScript
+    // orders literal alternatives by value before evaluating each branch.
+    if parts.len() > 1 && parts.all({ part => c.ty[part].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral }) {
+        c.order_union(mut parts, false)
+    }
     if !parts.contains(BOOL) { return parts }
     let expanded: Vec<u64> = []
     for part in parts {
@@ -2491,6 +2496,16 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
                 if input != args[i] && c.smaller_input(outer, input, 0) { reduced = input }
             }
             if c.smaller_input(previous.0[i], args[i], 0) { reduced = args[i] }
+            // Excluding a constituent is progress even when the remaining
+            // union was interned later. The empty remainder is never.
+            if c.n[d.a].kind == .ConditionalType && c.proper_subset(previous.0[i], args[i]) {
+                if i == 0 && args.len() == d.ys.len() && c.is_k(previous.0[i], .Union) &&
+                    c.n[c.n[d.a].c].t == n.t && c.union_tail(d) {
+                    // The surrounding conditional will evaluate this application.
+                    return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+                }
+                reduced = args[i]
+            }
             // Splitting a string leaves a shorter one on every recursive step.
             // Members mapped that way stay open, as tsc stops comparing them
             // after a few levels of the same declaration.
@@ -2952,6 +2967,16 @@ pub fn Checker.object_body(c: Checker, x: u64) -> u64 {
     body
 }
 
+/// A direct recursive branch can be evaluated iteratively unless
+/// distribution may need to combine its result with another branch.
+priv fn Checker.union_tail(c: Checker, d: Node) -> bool {
+    let n = c.n[d.a]
+    let branch = c.n[n.c]
+    let subject = c.n[n.a]
+    branch.kind == .TypeName && branch.s == d.s && branch.xs.len() == d.ys.len() &&
+        !(subject.kind == .TypeName && subject.xs.is_empty()) && subject.kind != .InferType
+}
+
 /// Evaluate a direct tail call without growing the native call stack.
 /// For a literal test whose next input depends only on the current input,
 /// repeating an input proves nontermination even if accumulators grow.
@@ -2959,6 +2984,20 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, i
     let condition = c.node(d.a)
     let recursive = c.node(condition.xs[0])
     let subject = c.node(condition.a)
+    if !initial.is_empty() && c.is_k(initial[0], .Union) && c.union_tail(d) {
+        let args = initial.clone()
+        defer { c.alias_inputs.insert(id, (initial.clone(), c.depth)) }
+        for step in 0..1000 {
+            let result = c.with_args(scope, d.ys, args, d.a)
+            if !c.is_k(result, .Recursive) || c.ty[result].sym != id || c.ty[result].xs.is_empty() ||
+                !c.proper_subset(args[0], c.ty[result].xs[0]) { return result }
+            args = c.ty[result].xs.clone()
+            c.alias_inputs.insert(id, (args.clone(), c.depth))
+        }
+        c.provisional += 1
+        c.tail_overflows += 1
+        return ANY
+    }
     if subject.kind == .IndexedAccessType && unquote(c.n[subject.b].s) == "length" && recursive.kind == .IndexedAccessType {
         if c.tuple_mapping(id, scope, d, initial, tok) is .Some(value) { return value }
     }
@@ -4760,6 +4799,15 @@ pub fn Checker.mapping_source(c: Checker, id: u64, t: u64) -> u64 {
         source = c.ty[alias].xs[0]
     }
     source
+}
+
+priv fn Checker.proper_subset(c: Checker, outer: u64, inner: u64) -> bool {
+    if inner == NEVER { return outer != NEVER && outer != ANY && outer != UNKNOWN && !c.deferred(outer) }
+    if !c.is_k(outer, .Union) { return false }
+    if !c.is_k(inner, .Union) { return c.ty[outer].xs.contains(inner) }
+    let prior = c.ty[outer].xs
+    let next = c.ty[inner].xs
+    next.len() < prior.len() && next.all({ part => prior.contains(part) })
 }
 
 /// Reapplying a projection to a nested field is not a cycle. Follow only
