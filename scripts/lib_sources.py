@@ -13,10 +13,24 @@ libraries = next((modules / "@typescript").glob("typescript-*/lib"))
 # checker models on its own.
 WEB_ROOTS = (
     "Request Response Headers FormData AbortController AbortSignal fetch "
-    "ReadableStream WritableStream TransformStream TextDecoderStream TextEncoderStream "
+    "ReadableStream WritableStream TransformStream TextDecoderStream TextEncoderStream TextEncoder TextDecoder "
     "CompressionStream DecompressionStream ByteLengthQueuingStrategy CountQueuingStrategy"
 ).split()
-MODELED = set("Event MediaSource HTMLFormElement HTMLElement".split())
+WEB_EVENTS = (
+    "MouseEvent KeyboardEvent FocusEvent TouchEvent PointerEvent DragEvent WheelEvent "
+    "CompositionEvent InputEvent UIEvent AnimationEvent ClipboardEvent CustomEvent "
+    "MessageEvent ProgressEvent ErrorEvent HashChangeEvent PopStateEvent StorageEvent "
+    "TransitionEvent SubmitEvent PageTransitionEvent BeforeUnloadEvent PromiseRejectionEvent "
+    "IntersectionObserver ResizeObserver MutationObserver"
+).split()
+MODELED = set((
+    "Event MediaSource HTMLFormElement HTMLElement Node Element Document DocumentFragment "
+    "Window WindowProxy WindowProxyOrWorkerGlobalScope SVGElement HTMLInputElement Storage "
+    "HTMLImageElement HTMLCanvasElement HTMLVideoElement HTMLBodyElement DocumentType "
+    "ShadowRoot OffscreenCanvas ImageBitmap CanvasRenderingContext2D CSSStyleDeclaration "
+    "HTMLAnchorElement DocumentOrShadowRoot CSSStyleSheet EventInit "
+    "VideoFrame AudioData RTCDataChannel MediaSourceHandle Animation CSSAnimation CSSTransition"
+).split())
 
 
 def library(name):
@@ -71,7 +85,7 @@ def web_declarations(name):
         line = source.count("\n", 0, match.start()) + 1
         lines = compact(match.group(0), line)
         declared.setdefault(next(filter(None, match.groups())), []).append(lines)
-    reached, pending = set(), list(WEB_ROOTS)
+    reached, pending = set(), WEB_ROOTS + WEB_EVENTS
     while pending:
         item = pending.pop()
         if item in reached or item in MODELED or item not in declared:
@@ -130,7 +144,7 @@ dom, worker = web_declarations("dom"), web_declarations("webworker")
 # Only the document can construct FormData from a form element, and only it
 # has media sources to make URLs for.
 dom_text, worker_text = ([(item, text(lines)) for item, lines in part] for part in (dom, worker))
-assert {item for item, _ in dom} == {item for item, _ in worker}
+assert {item for item, _ in dom}.issuperset(WEB_EVENTS)
 shared = [entry for entry in dom_text if entry in worker_text]
 
 
@@ -145,7 +159,7 @@ def split(part):
 assert text(both) == text(worker_both) and len(set(shared)) == len(shared)
 def names_by_initial():
     groups = {}
-    for item, _ in dom_text:
+    for item, _ in dom_text + worker_text:
         if item[0].isupper():
             groups.setdefault(item[0], set()).add(item)
     rows = ["priv fn web_name(name: str) -> bool {", "    match name.byte(0) {"]
