@@ -300,18 +300,27 @@ case('a module class can shadow the library constructor', {
     'main.ts': 'export class Promise<T>{}',
 }, ['--target', 'es2015', '--lib', 'es2015', '--skipLibCheck'])
 
+case('resolved module names in diagnostics are absolute and omit extensions', {
+    'main.ts': 'import value from "./item";\nimport pkg from "pkg";\nimport * as p from "pkg";\nimport * as v from "./item";\nv.abc; p.abc;',
+    'item.ts': 'export const item=1;',
+    'node_modules/pkg/package.json': package(type='module', types='index.d.ts'),
+    'node_modules/pkg/index.d.ts': 'export declare const obj:string;',
+}, BUNDLER, ['main.ts(1,8): TS1192', 'main.ts(2,8): TS1192', 'main.ts(5,3): TS2339', 'main.ts(5,10): TS2339'],
+     prints=["Module '\"$PWD/item\"' has no default export.", "Module '\"$PWD/node_modules/pkg/index\"' has no default export.",
+             'typeof import("$PWD/item")', 'typeof import("$PWD/node_modules/pkg/index")'])
+
 case('private members from separate default exports identify both modules', {
     'a.ts': 'export default class X {private x=1}',
     'b.ts': 'export default class X {private x=1}',
     'main.ts': 'import A from "./a"; import B from "./b";\nfunction take(a:A){}\ntake(new B());',
 }, BUNDLER, ['main.ts(3,6): TS2345'],
-     prints=['import("b").default', 'import("a").default', "Types have separate declarations of a private property 'x'."])
+     prints=['import("$PWD/b").default', 'import("$PWD/a").default', "Types have separate declarations of a private property 'x'."])
 
 case('implicit namespace members inherit their exported module path', {
     'a.d.ts': 'export namespace View { namespace UI { interface Item { brand: void } } } export function draw(): View.UI.Item',
     'b.d.ts': 'export namespace View { namespace UI { interface Item { value: number } } } export function draw(): View.UI.Item',
     'main.ts': 'import {draw as left} from "./a"; import {draw as right} from "./b";\nlet item=left();\nitem=right();',
-}, BUNDLER, ['main.ts(3,1): TS2741'], prints=['import("a").View.UI.Item', 'import("b").View.UI.Item'])
+}, BUNDLER, ['main.ts(3,1): TS2741'], prints=['import("$PWD/a").View.UI.Item', 'import("$PWD/b").View.UI.Item'])
 
 case('a named import combines an ambient namespace type with the exported value property', {
     'api.d.ts': 'declare module "api" { namespace api { interface Item { refresh():this } interface Client extends Item { Item:number } } const api:api.Client; export = api; }',
@@ -348,7 +357,7 @@ case('equality comparisons distinguish identically named interfaces from differe
     'a.ts': 'export interface F { a: number }',
     'b.ts': 'export interface F { b: number }',
     'main.ts': 'import * as A from "./a"; import * as B from "./b";\ndeclare let a:A.F, b:B.F;\nif (a === b) {}',
-}, BUNDLER, ['main.ts(3,5): TS2367'], prints=['import("a").F', 'import("b").F'])
+}, BUNDLER, ['main.ts(3,5): TS2367'], prints=['import("$PWD/a").F', 'import("$PWD/b").F'])
 
 case('path references supply namespace members before aliases are checked', {
     'internal.ts': 'namespace My.Internal { export const enum Flag { Off, On } }',
@@ -576,7 +585,7 @@ case('a misplaced hashbang leaves the following regex intact', {
 case('only exported namespace errors include the module name', {
     'main.ts': 'export namespace N { export interface A{} }\nnamespace Local { export interface A{} }\ntype X=N.Missing;\ntype Y=Local.Missing;',
 }, BUNDLER, ['main.ts(3,10): TS2694', 'main.ts(4,14): TS2694'],
-     prints=["Namespace '\"main\".N' has no exported member 'Missing'.", "Namespace 'Local' has no exported member 'Missing'."])
+     prints=["Namespace '\"$PWD/main\".N' has no exported member 'Missing'.", "Namespace 'Local' has no exported member 'Missing'."])
 
 case('invalid dynamic type arguments still resolve the module', {
     'main.ts': 'import<>("./other");\nimport<Promise<any>>("./missing");',
