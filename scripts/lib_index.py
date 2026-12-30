@@ -264,6 +264,11 @@ def built_in_names(out):
     for path in [*sorted(lib.glob('lib.es*.d.ts')), lib / 'lib.dom.d.ts', lib / 'lib.webworker.d.ts']:
         for owner, body in re.findall(r'^interface (Console|Function|Date|RegExp|Error|Promise|PromiseLike|Map|ReadonlyMap|WeakMap|Set|ReadonlySet|WeakSet|Symbol)\b[^\n{]*\{\n(.*?)^\}', path.read_text(), re.M | re.S):
             members[owner].update(re.findall(r'^    (?:readonly )?(\w+)\??[:(<]', body, re.M))
+    # Views keep their built-in signatures when packages extend them.
+    # Later editions may add methods in a module's global augmentation.
+    for path in sorted(lib.glob('lib.es*.d.ts')):
+        for owner, body in re.findall(r'^interface (DataView|(?:Uint|Int|Float|BigInt|BigUint)[0-9]+(?:Clamped)?Array)\b[^\n{]*\{\n(.*?)^\}', global_source(path.name[4:-5]), re.M | re.S):
+            members[owner].update(re.findall(r'^    (?:readonly )?(\w+)\??[:(<]', body, re.M))
     # Temporal lives in a namespace. Its factory return types are checked
     # natively, with the instance and constructor surfaces taken from the lib.
     temporal = (lib / 'lib.esnext.temporal.d.ts').read_text()
