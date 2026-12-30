@@ -220,10 +220,23 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
             c.err(n.t, 17013, "Meta-property 'new.target' is only allowed in the body of a function declaration, function expression, or constructor.")
             return ANY
         }
-        if has(function.fl, CLASS_METHOD) && c.cls != 0 { return c.sym_type(c.cls) }
+        if has(function.fl, CLASS_METHOD) && c.cls != 0 {
+            return c.mk(Ty { kind: .Constructor, name: c.syms[c.cls].name.clone(), sym: c.cls })
+        }
         let id = c.find_val(function.s)
         if id != 0 && c.n[c.syms[id].node].a == owner { return c.sym_type(id) }
-        return c.fn_type(owner)
+        let signature = c.fn_type(owner)
+        if function.a != 0 || !c.is_k(signature, .Function) || c.ty[signature].ret != ANY || has(function.fl, GEN | ASYNC) { return signature }
+        // The enclosing expression may still be inferring its result.
+        // Returns of a parameter have the type already in its signature.
+        let returns = c.returned(function.b)
+        let result = c.t(signature)
+        if returns.is_empty() { result.ret = VOID }
+        else if returns.all({ expr => c.n[expr].kind == .Identifier && c.n[expr].s == c.n[returns[0]].s }) {
+            let name = c.n[returns[0]].s.clone()
+            if result.ps.find({ p => p.name == name }) is .Some(parameter) { result.ret = parameter.ty }
+        }
+        return c.mk(move result)
     }
     if c.n[n.a].kind == .Unknown && c.at(c.n[n.a].t) == "import" {
         if n.s != "meta" { c.check_import_property(n) }
@@ -894,7 +907,54 @@ priv fn Checker.fallback_context(mut c: Checker, n: Node, left: u64, want: u64) 
 /// A fresh fallback such as [] contributes no extra array alternative when
 /// one branch already covers it. Do this at the join, leaving written unions
 /// unchanged (a union of array types can restrict the arguments of push).
+/// Widening a fresh empty literal when its value is stored can absorb
+/// other alternatives. A direct property read keeps the fresh union.
+pub fn Checker.widen_empty_fallback(mut c: Checker, expr: u64, value: u64) -> u64 {
+    if !c.is_k(value, .Union) { return value }
+    let choice = c.n[c.unparenthesized(expr)]
+    if choice.kind != .Conditional && !(choice.kind == .Binary && one_of(choice.s, "|| ??")) { return value }
+    let parts = c.parts(value)
+    let .Some(empty) = parts.find({ t => c.ty[t].object_literal && c.empty_shape(t) }) else { return value }
+    if parts.any({ t => t != empty && c.ty[t].object_literal }) { return value }
+    let keep = parts.filter { t => !c.ok(t, empty) }
+    keep.push(empty)
+    c.union(keep)
+}
+
+/// Reduce a fresh fallback against the declared alternatives before
+/// widening its properties. A fresh literal can omit optional members,
+/// whereas a variable of type {} contributes the whole empty object type.
+priv fn Checker.object_fallback(mut c: Checker, value: u64, fallback: u64) -> Option<u64> {
+    if !c.is_k(fallback, .Object) || c.ty[value].object_literal || value == NEVER { return .None }
+    let empty = c.empty_shape(fallback)
+    let fresh = c.ty[fallback].object_literal
+    if !empty && !fresh {
+        if c.ty[fallback].xs.is_empty() && c.ty[fallback].alias == 0 &&
+            (c.is_k(value, .Reference) || c.is_k(value, .Object) && c.ty[value].alias != 0) &&
+            c.subtype(fallback, value) { return .Some(value) }
+        return .None
+    }
+    let values = c.parts(value)
+    if values.any({ part => c.ty[part].object_literal }) { return .None }
+    if fresh {
+        let fields = c.ty[fallback].ps.clone()
+        for part in values {
+            if !(c.ty[part].kind is .Reference | .Object) { continue }
+            if fields.all({ p => c.prop(part, p.name).is_some() }) && c.ok(fallback, part) { return .Some(value) }
+        }
+    }
+    if empty && fresh && value == OBJECT { return .Some(OBJECT) }
+    if empty && !fresh {
+        let keep = values.filter { part => !c.ok(part, fallback) }
+        keep.push(fallback)
+        return .Some(c.union(keep))
+    }
+    .None
+}
+
 priv fn Checker.expression_union(mut c: Checker, left: u64, right: u64, infer: bool) -> u64 {
+    if c.object_fallback(left, right) is .Some(reduced) { return reduced }
+    if infer && c.object_fallback(right, left) is .Some(reduced) { return reduced }
     if (c.is_k(left, .Array) || c.is_k(right, .Array)) &&
         (c.ty[left].kind is .Array | .Union) && (c.ty[right].kind is .Array | .Union) {
         let parts = c.parts(c.union([left, right]))
@@ -3680,6 +3740,8 @@ pub fn Checker.check_truth_test(mut c: Checker, x: u64, ty: u64, body: u64) {
     if n.kind == .PropertyAccess {
         let base = n.a
         while c.n[base].kind == .Parenthesized { base = c.n[base].a }
+        // An ordinary call can enter a function without constructing it.
+        if c.n[base].kind == .Unknown && c.at(c.n[base].t) == "new" { return }
         if c.n[base].kind == .As { return }
         if c.is_k(ty, .EnumLiteral) && c.is_k(c.peek(base, 0), .EnumObject) {
             let value = c.enum_value(ty)
