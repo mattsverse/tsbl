@@ -18,7 +18,7 @@ from pathlib import Path
 import argparse, base64, collections, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 
 import emit
-from emit import ROOT, TSC, FLAGS
+from emit import ROOT, TSC, FLAGS, SOURCE_FLAGS
 
 CACHE = ROOT / '.cache/sourcemaps-reference'
 CACHE_FORMAT = '1'
@@ -251,7 +251,7 @@ def emitted_maps(emitter, work, roots):
     # Match the reference layout so the entire map, including the relative
     # source path, is comparable byte for byte. All files here are scratch.
     try:
-        proc = subprocess.run([emitter, *FLAGS[1:7], '--noCheck', '--sourceMap', *('./' + n for n in roots)],
+        proc = subprocess.run([emitter, *SOURCE_FLAGS, '--sourceMap', *('./' + n for n in roots)],
                               cwd=work, capture_output=True, timeout=30)
     except subprocess.TimeoutExpired:
         return {}, 'timeout'
