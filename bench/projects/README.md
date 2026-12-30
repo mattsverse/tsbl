@@ -49,7 +49,9 @@ python3 bench/projects/boat.py --ref HEAD bench
 python3 bench/projects/boat.py check
 ```
 
-The runner archives committed files only. `compare` checks complete diagnostic text and first-party files for the ten timed projects and three additional correctness projects. `bench` measures only the original ten to preserve comparability. Both accept individual project names. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
+The runner archives committed files only. It checks the SHA-256 digest of the compressed archive on the machine before extraction. It logs Blood's source import and type check separately so a failure can be traced to the transfer, source store or compiler.
+
+`compare` checks complete diagnostic text and first-party files for the ten timed projects and three additional correctness projects. `bench` measures only the original ten to preserve comparability. Both accept individual project names. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
 
 Each invocation creates one machine with `--no-env --no-snapshots`. It saves the revision, sandbox ID, commands, log and available project results under `.cache/boat-*/`, then stops the machine even on failure or interruption. Stopping erases this machine. The source snapshot stays available. A five-hour TTL limits abandoned runs if the client loses connectivity. Set `--ttl` in seconds for longer runs.
 

@@ -2,9 +2,11 @@
 
 from argparse import Namespace
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -42,6 +44,7 @@ class SandboxTest(unittest.TestCase):
         return contextlib.nullcontext(process)
 
     def invoke(self):
+        (self.output / "source.tar.gz").write_bytes(b"test archive")
         with patch.object(boat, "boat", self.transfer), \
                 patch.object(subprocess, "check_output", return_value="abc\n"), \
                 patch.object(subprocess, "run"), patch.object(subprocess, "Popen", self.process), \
@@ -58,6 +61,10 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(self.invoke(), 0)
         self.assertEqual((self.output / "run.log").read_text(), "running\n")
         self.assertEqual((self.output / "revision.txt").read_text(), "abc\n")
+        script = (self.output / "run.sh").read_text()
+        digest = hashlib.sha256(b"test archive").hexdigest()
+        self.assertIn(f"'{digest}  source.tar.gz' | sha256sum -c -", script)
+        self.assertLess(script.index("sha256sum -c -"), script.index("tar -C compiler"))
         self.assertIn("vitest", json.loads((self.output / "result.json").read_text()))
         self.assert_stopped()
 
@@ -67,6 +74,20 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(self.invoke(), 1)
         self.assertTrue((self.output / "result.json").exists())
         self.assert_stopped()
+
+    @unittest.skipUnless(shutil.which("sha256sum"), "requires the Boat image's checksum command")
+    def test_rejects_a_damaged_archive_before_starting_the_compiler(self):
+        source = self.output / "source.tar.gz"
+        source.write_bytes(b"test archive")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        script = boat.job("check", [], 10, digest)
+        verify = script.split("./verify-blood.sh", 1)[0]
+        command = ["bash", "-c", verify]
+        subprocess.run(command, cwd=self.output, check=True, capture_output=True)
+        source.write_bytes(b"incomplete")
+        result = subprocess.run(command, cwd=self.output, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.output / "compiler").exists())
 
     def test_failed_upload(self):
         transfer = self.transfer
@@ -110,8 +131,8 @@ class SandboxTest(unittest.TestCase):
 
 
     def test_comparison_includes_schema_projects_without_changing_benchmarks(self):
-        compare = boat.job("compare", [], 10)
-        bench = boat.job("bench", [], 10)
+        compare = boat.job("compare", [], 10, "a" * 64)
+        bench = boat.job("bench", [], 10, "a" * 64)
         for slug in ("zod", "valibot", "arktype"):
             self.assertIn(slug, compare)
             self.assertNotIn(slug, bench)
@@ -127,14 +148,14 @@ class SandboxTest(unittest.TestCase):
             create.assert_not_called()
 
     def test_consumers_use_the_published_packages_without_source_checkouts(self):
-        script = boat.job("consumers", [], 90)
+        script = boat.job("consumers", [], 90, "a" * 64)
         self.assertIn("npm ci --prefix consumers --ignore-scripts", script)
         self.assertIn("compare.py --consumers --timeout 90", script)
         self.assertNotIn("setup.py", script)
         for package in ("arktype", "zod", "valibot"):
             self.assertIn(package, script)
         self.assertNotIn("vitest", script)
-        self.assertNotIn("arktype", boat.job("consumers", ["zod"], 10))
+        self.assertNotIn("arktype", boat.job("consumers", ["zod"], 10, "a" * 64))
 
 
 if __name__ == "__main__":

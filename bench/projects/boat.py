@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -60,23 +61,25 @@ def suite(mode):
     return {"bench": TIMED, "compare": PROJECTS, "consumers": CORRECTNESS}[mode]
 
 
-def job(mode, projects, timeout):
-    prepare = """set -eu
+def job(mode, projects, timeout, digest):
+    prepare = f"""set -eu
+echo '{digest}  source.tar.gz' | sha256sum -c -
 export PATH="$HOME/.local/bin:$PATH"
 export BLOOD_TOOLCHAIN=local
 ./verify-blood.sh
 mkdir compiler
-tar -C compiler -xf source.tar
+tar -C compiler -xzf source.tar.gz
 cd compiler
 mkdir .cache
 ln -s "$HOME/reference/upstream" .cache/upstream
 ln -s "$HOME/project" .cache/reference
 blood --version
-blood load .
 uname -a
 nproc
 head -2 /proc/meminfo
 ulimit -s
+blood load --stage-only . --json
+blood check --json
 """
     if mode == "check":
         return prepare + "bash scripts/check.sh\n"
@@ -107,7 +110,7 @@ def run(args, output):
         ["git", "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"], cwd=ROOT, text=True
     ).strip()
     (output / "revision.txt").write_text(revision + "\n")
-    source = output / "source.tar"
+    source = output / "source.tar.gz"
     subprocess.run(
         ["git", "archive", "-o", str(source), revision, "package.blood", "src", "tests", "scripts",
          "bench/measure.c", "bench/projects/*.py", "bench/projects/*.json",
@@ -115,7 +118,8 @@ def run(args, output):
         cwd=ROOT, check=True
     )
     script = output / "run.sh"
-    script.write_text(job(args.mode, args.projects, args.timeout))
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    script.write_text(job(args.mode, args.projects, args.timeout, digest))
     with sandbox(args.snapshot, args.ttl, output) as machine:
         for path in (source, script):
             boat("scp", str(path), f"{machine}:/home/user/{path.name}")
