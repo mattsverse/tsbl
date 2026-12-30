@@ -1,5 +1,6 @@
 """Render the pinned project measurements. Never rank unsuccessful runs."""
 
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -17,8 +18,12 @@ METRICS = {
     "cpu_ms": "CPU time · ms",
     "rss_kib": "Peak RSS · MiB",
 }
-COLORS = ("#4384cf", "#a67713", "#9369bb", "#009977")
-ROWS = json.loads((BASE / "results.json").read_text())
+COLORS = ("var(--chart-1,#4384cf)", "var(--chart-2,#a67713)", "var(--chart-3,#9369bb)", "var(--chart-4,#009977)")
+SAMPLES = (BASE / "results.json").read_bytes()
+META = json.loads((BASE / "results.meta.json").read_text())
+PUBLISHED = hashlib.sha256(SAMPLES).hexdigest() == META["results_sha256"]
+REVISION = f"TSBL revision {html.escape(META['revision'][:7])}." if PUBLISHED else "Local run."
+ROWS = json.loads(SAMPLES)
 PINS = json.loads((BASE / "repos.json").read_text())
 assert len(ROWS) == len(PINS)
 for row, pin in zip(ROWS, PINS):
@@ -68,20 +73,20 @@ doc = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TypeScript project checks on Boat</title>
 <style>
-*{box-sizing:border-box}body{font:14px/1.45 system-ui;color:var(--foreground,#242831);margin:0}
+*{box-sizing:border-box}body{font:14px/1.45 var(--font-sans,system-ui);color:var(--foreground,#242831);margin:0}
 h2{font-size:16px;margin:18px 0 4px}h1{font-size:21px;letter-spacing:-.4px;margin:0}p{margin:6px 0 14px;max-width:90ch}
 table{width:100%;min-width:700px;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:12px}
 th,td{text-align:right;padding:3px 4px}th:first-child{text-align:left}
-thead th,tr.first>*{border-top:1px solid #8885}th[scope=rowgroup]{width:17%;vertical-align:top;padding-top:7px}
+thead th,tr.first>*{border-top:1px solid var(--border,#8885)}th[scope=rowgroup]{width:17%;vertical-align:top;padding-top:7px}
 th[scope=row]{text-align:left;font-weight:500;white-space:nowrap}td.metric{width:15%}
 a{color:inherit}small{font-weight:400;opacity:.8}i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}
 span{display:block;position:relative;padding-right:3px}
 span:before{content:'';position:absolute;inset:1px auto 1px 0;width:var(--w);background:var(--c);opacity:.24}
-div{overflow:auto}td.failed{text-align:left;color:#c46732}td.diff{font-weight:700}
+div{overflow:auto}td.failed{text-align:left;color:var(--warning,#c46732)}td.diff{font-weight:700}
 </style><body><h1>TypeScript project checks on Boat</h1>
-<p>Four native compilers, one project per repository. TSBL revision e0abc6e. Each bar shows a median of four runs. Compare bars within the same project and metric. Different diagnostics indicate different work.</p>""" + summary() + """
+<p>Four native compilers, one project per repository. """ + REVISION + """ Each bar shows a median of four runs. Compare bars within the same project and metric. Different diagnostics indicate different work.</p>""" + summary() + """
 <div><table><thead><tr><th>Project</th><th>Compiler</th><th>Shared files</th>"""
-doc += "".join(f"<th>{m}</th>" for m in METRICS)
+doc += "".join(f"<th>{m}</th>" for m in METRICS.values())
 doc += "<th>Errors</th><th>Matched</th></tr></thead><tbody>"
 for row in ROWS:
     name = html.escape(row["name"])
@@ -119,6 +124,12 @@ for row in ROWS:
             else ""
         )
         doc += f'<td class="{cls}">{errors:,}</td><td>{shared:,}</td></tr>'
-doc += """</tbody></table></div>
-<p><small>Ubuntu 24.04 · 4 AMD EPYC vCPUs · 8 GiB RAM. TypeScript 7.1.2, tsrs 7.1.0, tsc-rs 0.9.1 and TSBL built with Blood 0.0.25. CPU adds user and system time across threads. Shared files counts matching project paths, plus extras. A dash means no usable listing. Matched counts matching error headers during warm-up. File counts come from TypeScript. T3 Code and VS Code were repeated with a 720-second limit after initial timeouts. Terminated runs have no timing bars.</small></p></body></html>"""
+doc += "</tbody></table></div>\n<p><small>"
+if PUBLISHED:
+    doc += html.escape(
+        f"{META['platform']} · {META['vcpus']} {META['cpu']} vCPUs · {META['memory_gib']} GiB RAM. "
+        f"TypeScript {META['typescript']}, tsrs {META['tsrs']}, tsc-rs {META['tsc-rs']} "
+        f"and TSBL built with Blood {META['blood']}. Each process had a {META['timeout_s']:,}-second limit. "
+    )
+doc += """CPU adds user and system time across threads. Shared files counts matching project paths, plus extras. A dash means no usable listing. Matched counts matching error headers during warm-up. File counts come from TypeScript. Terminated runs have no timing bars.</small></p></body></html>"""
 (BASE / "report.html").write_text(doc)

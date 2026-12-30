@@ -1,6 +1,6 @@
 # Project type checks on Boat
 
-[Chart](report.html) · [Raw samples](results.json) · [Initial attempts](initial.json) · [Revisions and entry points](repos.json) · [Earlier GitHub size ranking](../README.md)
+[Chart](report.html) · [Raw samples](results.json) · [Run metadata](results.meta.json) · [Initial attempts](initial.json) · [Revisions and entry points](repos.json) · [Earlier GitHub size ranking](../README.md)
 
 This suite checks one project per checkout with its dependencies installed. [Microsoft's native port announcement](https://devblogs.microsoft.com/typescript/typescript-native-port/) includes VS Code, Playwright and TypeORM. We took those three plus T3 Code, Drizzle ORM, date-fns and XState from [Oxc's tsrs project list](https://github.com/oxc-project/tsrs/blob/4e41eb73ea829ccc69af899fa52b660dc48e3ae6/bench/projects.json). The tRPC and Excalidraw pins come from [pingdotgg's benchmark apps](https://github.com/pingdotgg/ts-rust/tree/8ff1f8db21d4bd6d0aea28e3b28da1c7883b3fe5/scripts/bench-apps). Vitest's core package is an additional workload. Our machine, software versions and setup differ from published runs.
 
@@ -16,20 +16,24 @@ The file counts come from TypeScript's `--listFilesOnly`. Project files exclude 
 
 Both Rust ports matched all 433 TypeScript error headers across the ten projects. On the first T3 Code run, pingdotgg's CLI also reported 31 Effect diagnostics. The recorded run disables the plugin in both the server config and its shared base for every compiler. No diagnostics were filtered out to achieve this match.
 
-All four compilers listed the same 18,739 first-party paths across the ten projects. Their dependency lists differ. TSBL uses a generated library index and models only some standard library members. This run measures compiler revision `e0abc6e`. Later checker fixes are outside the timed comparison.
+All four compilers listed the same 18,739 first-party paths across the ten projects. Their dependency lists differ. TSBL uses a generated library index and models only some standard library members. The timed revision was `2198a8f`. Later checker fixes are outside the timed comparison.
 
-**Eight projects finished on all four compilers.** On those eight, TSBL matched 342 of TypeScript's 423 error headers and reported 12,446 errors. It differed on every project. On T3 Code, it matched five of six and reported 536. On Vitest it matched all three and reported 369. The three reference compilers also finished Drizzle ORM and VS Code. Together those two contributed ten additional reference errors.
+**All ten projects finished on all four compilers.** TSBL matched 430 of TypeScript's 433 error headers. It emitted 1,397 errors, including 967 extras. Its headers agreed exactly on Vitest, TypeORM, tRPC, Drizzle ORM and date-fns. It missed one error on T3 Code and two on XState. VS Code accounted for 746 of the extra errors.
 
 | Compiler | Wall seconds | CPU seconds | Highest median peak RSS in MiB |
 | --- | ---: | ---: | ---: |
-| TypeScript 7.1.2 | 28.107 | 91.309 | 2,797 |
-| Oxc tsrs 7.1.0 | 8.124 | 25.043 | 1,108 |
-| pingdotgg tsc-rs 0.9.1 | 4.772 | 15.627 | 1,351 |
-| TSBL built with Blood 0.0.25 | 811.241 | 811.031 | 2,770 |
+| TypeScript 7.1.2 | 35.165 | 122.779 | 4,379 |
+| Oxc tsrs 7.1.0 | 11.151 | 36.408 | 1,703 |
+| pingdotgg tsc-rs 0.9.1 | 7.532 | 25.702 | 2,260 |
+| TSBL built with Blood 0.0.28 | 1,004.676 | 1,004.418 | 4,875 |
 
-Wall and CPU totals sum the eight project medians. Memory is the maximum of the eight median high-water marks. The report retains individual results for every project.
+Wall and CPU totals sum the ten project medians. Memory is the maximum of the ten median high-water marks. Each process had a 1,200-second limit. The report retains individual results for every project.
 
-The [initial run](initial.json) used a 180-second process limit. The outer Boat command expired during XState, so XState restarted from its warm-up. T3 Code and VS Code exceeded 180 seconds in TSBL. We repeated each whole project with a 720-second limit for all four tools. T3 Code completed. VS Code timed out again. The [published results](results.json) use the longer runs for both projects. Drizzle ORM failed with signal 11 and [failed again with a 64 MiB stack](drizzle-stack.json). A timeout records no partial timing or error count. The zero in its raw error field is a placeholder.
+## Earlier runs
+
+On revision `e0abc6e`, eight projects completed on every compiler. TSBL matched 342 of 423 error headers for those projects. The previous report and samples are available in commit `0a62f05`.
+
+The [initial run](initial.json) used a 180-second process limit. The outer Boat command expired during XState, so XState restarted from its warm-up. T3 Code and VS Code exceeded 180 seconds in TSBL. We repeated each whole project with a 720-second limit for all four tools. T3 Code completed. VS Code timed out again. Drizzle ORM failed with signal 11 and [failed again with a 64 MiB stack](drizzle-stack.json). A timeout records no partial timing or error count. The zero in its raw error field is a placeholder.
 
 The [post-fix Drizzle preflight](drizzle-check.json) used `bc8fd41` and the default stack limit on the same machine and checkout. It listed the same 449 first-party files and exceeded 180 seconds without reproducing the earlier crash. This was a warm-up only and contributes no timed samples. To repeat it, build that compiler revision in a separate directory, replace the scratch `tsbl` executable, then run `python3 run.py --preflight --output drizzle-check.json drizzle-orm` from the scratch benchmark directory.
 
@@ -62,13 +66,15 @@ Valibot's checked-in `moduleResolution: node` produces TS5108 in TypeScript 7. T
 
 ## Reproduce
 
-Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources. The runner revision includes the retry and reporting commands for assembling the separately measured projects.
+Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node 24.22.1, npm and Blood 0.0.28. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources.
 
 ```bash
 scratch=$(mktemp -d)
 mkdir "$scratch/compiler"
-git archive e0abc6e63bbd5660c6a7a5a23558d54103e04bb1 package.blood src | tar -xf - -C "$scratch/compiler"
-git archive 0a62f05 bench/measure.c bench/projects/{setup.py,repos.json,configure.py,run.py,report.py} | tar -xf - -C "$scratch"
+revision=2198a8fe63ae58fa146960f2a2b26e2c462d1ae0
+git archive "$revision" package.blood src | tar -xf - -C "$scratch/compiler"
+git archive "$revision" bench/measure.c bench/projects/{setup.py,repos.json,configure.py,run.py} | tar -xf - -C "$scratch"
+git archive HEAD bench/projects/{report.py,results.meta.json} | tar -xf - -C "$scratch"
 cd "$scratch/compiler"
 blood load .
 blood build --release -o tsbl
@@ -79,10 +85,8 @@ cc -O2 -Wall -o bench/measure bench/measure.c
 cd bench/projects
 python3 setup.py
 python3 configure.py
-python3 run.py --output initial.json
-python3 run.py --retry-from initial.json --timeout 720 --output results.json
+python3 run.py --timeout 1200 --output results.json
 python3 report.py
-(ulimit -s 65536 && python3 run.py --output drizzle-stack.json drizzle-orm)
 ```
 
 Setup installs the pinned lockfiles with lifecycle scripts disabled. It generates Playwright's injected sources, builds three prerequisite date-fns packages and supplies VS Code's Electron typings. The configuration step applies TypeScript 7 compatibility settings in the temporary clones. The benchmark includes projects with reference errors, particularly XState where workspace imports are unresolved. Inspect warm-up logs before comparing different setups.
@@ -97,7 +101,7 @@ python3 bench/projects/compare.py --output .cache/projects.json
 python3 bench/projects/compare.py --output .cache/subset.json t3code vitest
 ```
 
-The check uses the projects in [repos.json](repos.json) and looks for their checkouts under `bench/projects/inputs`. Repeat `--inputs PATH` to search other prepared directories. Use `--tsc PATH`, `--tsbl PATH` and `--timeout SECONDS` to override the binaries and the per-process time limit.
+The check uses the projects in [repos.json](repos.json) and [correctness.json](correctness.json) and looks for their checkouts under `bench/projects/inputs`. Repeat `--inputs PATH` to search other prepared directories. Use `--tsc PATH`, `--tsbl PATH` and `--timeout SECONDS` to override the binaries and the per-process time limit.
 
 A project passes when both processes finish with valid exit codes, list the same first-party paths and report identical diagnostics, including locations, messages, indented explanations and duplicate counts. The check ignores differences in diagnostic order and line endings. The JSON file records missing and extra diagnostics and paths after each project. A timeout, crash, configuration failure, unexpected output or difference fails the command. Matching headers are reported separately for comparison with the Boat samples.
 
