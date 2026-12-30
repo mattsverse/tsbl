@@ -84,6 +84,14 @@ def web_declarations(name):
     return sorted(found, key=lambda entry: entry[1][0][0])
 
 
+reflect = compact(library("es2015.reflect"))
+assert reflect[0][1] == "declare namespace Reflect {"
+write(
+    "checker_reflect.blood",
+    constant("REFLECT_LIBRARY", text(reflect)),
+    f'const REFLECT_LINES: str = "{numbers(reflect)}"\n',
+)
+
 temporal = compact(library("esnext.temporal"))
 assert temporal[0][1] == "declare namespace Temporal {"
 write(
