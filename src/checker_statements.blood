@@ -250,7 +250,8 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
         // A later assignment in the loop does not supply an element type
         // on the first iteration, or after a loop that may never run.
         let empty = c.evolving_element(id) == NEVER && c.n[loop_node].kind != .DoWhile
-        writes.push(Narrow { key, ty: result, symbol: id, evolving: if empty { NEVER } else { 0 } })
+        let pending = !automatic && c.is_k(declared, .Union) && incoming != ANY && incoming != declared
+        writes.push(Narrow { key, ty: result, symbol: id, pending, evolving: if empty { NEVER } else { 0 } })
     }
     if !appends.is_empty() {
         appends.retain { call =>
@@ -305,6 +306,132 @@ priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narro
         if carried.lookup(id) is .Some(ty) { c.set_nar("#$id", ty) }
     }
     for item in saved { c.set_nar(item.key, item.ty) }
+}
+
+/// What a loop writes can depend on the types that its variables have at its
+/// entry, and the other way around. Start from the incoming types and check
+/// the loop without reporting until the next iteration adds no alternative.
+priv fn Checker.settle_loop(mut c: Checker, x: u64, writes: Vec<Narrow>) {
+    if !c.options.strict_nulls || c.loop_probes >= 2 { return }
+    let head: Map<u64,u64> = Map.new()
+    for write in writes {
+        if !write.pending || write.evolving != 0 || head.contains(write.symbol) { continue }
+        head.insert(write.symbol, c.narrowed(write.key) ?? c.syms[write.symbol].ty)
+    }
+    if head.is_empty() { return }
+    let mark = c.nar.len()
+    let am = c.asg.len()
+    let scope = c.cur
+    let depth = c.flow_depth
+    let unassigned = c.unassigned.clone()
+    let returned = c.rets.len()
+    let empty = c.empty_returns.len()
+    let yielded = c.yields.len()
+    let inputs = c.yield_inputs.len()
+    let implicit = c.implicit_yields
+    let widens = c.widen_return
+    let implies = c.implicit_return
+    c.loop_probes += 1
+    c.quiet += 1
+    let settled = false
+    for _ in 0..4 {
+        c.loop_heads.insert(x, head.clone())
+        c.loop_edges.insert(x, Map.new())
+        c.st(x)
+        let edges = c.loop_edges.remove(x) ?? Map.new()
+        c.cur = scope
+        c.restore_narrow(mark)
+        c.asg.truncate(am)
+        c.flow_depth = depth
+        c.unassigned = unassigned.clone()
+        c.rets.truncate(returned)
+        c.empty_returns.truncate(empty)
+        c.yields.truncate(yielded)
+        c.yield_inputs.truncate(inputs)
+        c.implicit_yields = implicit
+        c.widen_return = widens
+        c.implicit_return = implies
+        settled = true
+        for id in head.keys() {
+            let before = head.lookup(id) ?? NEVER
+            let next = edges.lookup(id) ?? before
+            // A value of unknown type does not say what the entry can hold.
+            if next == ANY || c.untyped_writes.contains(id) { head.remove(id); settled = false; continue }
+            let after = c.union([before, next])
+            if after != before { head.insert(id, after); settled = false }
+        }
+        if settled || head.is_empty() { break }
+    }
+    c.quiet -= 1
+    c.loop_probes -= 1
+    if settled && !head.is_empty() { c.loop_heads.insert(x, head) } else { let _ = c.loop_heads.remove(x) }
+}
+
+/// Whether the value that a loop assigns to variable `id` comes from a variable
+/// without annotation whose own type depends on `id`. Such a cycle leaves the
+/// declared type of `id`.
+pub fn Checker.assigns_cycle(mut c: Checker, value: u64, id: u64) -> bool {
+    if c.loop_heads.is_empty() { return false }
+    let n = c.n[c.unparenthesized(value)]
+    if n.kind != .Identifier { return false }
+    let source = c.find_val(n.s)
+    if source == 0 || source == id { return false }
+    let declaration = c.n[c.syms[source].node]
+    if declaration.kind != .Variable || declaration.a != 0 || declaration.b == 0 { return false }
+    // The return type of a plain function does not depend on its arguments.
+    let start = c.unparenthesized(declaration.b)
+    if c.n[start].kind == .Call {
+        let callee = c.peek(c.n[start].a, 0)
+        if c.is_k(callee, .Function) && c.ty[callee].xs.is_empty() { start = c.n[start].a }
+    }
+    let todo: Vec<u64> = [start]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        let y = c.node(x)
+        if y.kind is .Function | .Class { continue }
+        if y.kind == .Identifier && c.find_val(y.s) == id { return true }
+        for child in c.children(x) { todo.push(child) }
+    }
+    false
+}
+
+/// Adds the current types to what the next iteration of a loop can start from.
+priv fn Checker.note_back_edge(mut c: Checker, x: u64) {
+    let .Some(edges) = c.loop_edges.lookup(x) else { return }
+    c.join_loop_types(x, mut edges)
+    c.loop_edges.insert(x, move edges)
+}
+
+/// Adds the current types to what holds after a loop.
+priv fn Checker.note_loop_exit(mut c: Checker, x: u64) {
+    let .Some(exits) = c.loop_exits.lookup(x) else { return }
+    c.join_loop_types(x, mut exits)
+    c.loop_exits.insert(x, move exits)
+}
+
+/// The condition of a do statement also runs after a jump to it.
+priv fn Checker.note_continue(mut c: Checker, x: u64) {
+    c.note_back_edge(x)
+    if c.n[x].kind == .DoWhile { c.note_loop_exit(x) }
+}
+
+priv fn Checker.join_loop_types(mut c: Checker, x: u64, mut types: Map<u64,u64>) {
+    for id in (c.loop_heads.lookup(x) ?? Map.new()).keys() {
+        let ty = c.narrowed("#$id") ?? c.syms[id].ty
+        let before = types.lookup(id) ?? NEVER
+        types.insert(id, if before == ANY || ty == ANY { ANY } else { c.union([before, ty]) })
+    }
+}
+
+/// An incrementor or a do condition runs on every way to the next iteration,
+/// so a variable written there starts with that value.
+priv fn Checker.replace_back_edge(mut c: Checker, x: u64, step: u64) {
+    let .Some(edges) = c.loop_edges.lookup(x) else { return }
+    for i in step..c.asg.len() {
+        let id = c.asg[i].symbol
+        if edges.contains(id) { edges.insert(id, c.narrowed("#$id") ?? c.syms[id].ty) }
+    }
+    c.loop_edges.insert(x, move edges)
 }
 
 /// The body of a catch clause cannot declare the caught variable again.
@@ -1305,6 +1432,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         let yes = std.mem.replace(mut c.unassigned, move before)
         let stops = c.exits(n.b)
         let first = c.branch_state(branch, stops)
+        let live = c.live_facts(first)
         // A compound condition can narrow the same key several times
         // before the body runs. Only record refinements from the body.
         let refined: Set<str> = Set.new()
@@ -1343,11 +1471,18 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             c.merge(branch, writes)
             if other_stops { c.narrow(n.a, true) }
             c.apply_join(joined)
+            if other_stops { c.resume_facts(live, joined) }
         }
     } else if (k is .While | .DoWhile | .For | .ForOf) {
         let before = c.unassigned.clone()
         let old = c.push_scope(0)
         let (writes, appends, jumps) = c.loop_writes(x)
+        if !c.loop_heads.contains(x) { c.settle_loop(x, writes) }
+        let head = c.loop_heads.lookup(x) ?? Map.new()
+        if !head.is_empty() { c.loop_exits.insert(x, Map.new()) }
+        for i in 0..writes.len() {
+            if head.lookup(writes[i].symbol) is .Some(ty) { writes[i].ty = ty }
+        }
         let loop_depth = c.flow_depth.branches
         c.enter_loop(writes)
         c.open_breaks(x, mark)
@@ -1362,12 +1497,14 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             let m = c.nar.len()
             c.narrow(n.b, true)
             c.loop_body(n.c, appends)
-            if !c.exits(n.c) { c.to_increment(x) }
+            if !c.exits(n.c) { c.to_increment(x); c.note_back_edge(x) }
             if jumps { c.merge(m, am) }
             if c.increment_inputs.remove(x) is .Some(inputs) {
                 for input in inputs { c.set_nar(input.key, input.ty) }
             }
+            let step = c.asg.len()
             c.ex(n.xs[0], 0)
+            c.replace_back_edge(x, step)
         } else if k == .ForOf {
             if c.at(n.t + 1) == "await" && c.in_static_block() {
                 c.grammar_error(n.t + 1, 18038, "'for await' loops cannot be used inside a class static block.")
@@ -1483,12 +1620,25 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             }
             let added = symbol != 0 && c.numeric_loop_keys.insert(symbol)
             c.loop_body(n.c, appends)
+            if !c.exits(n.c) { c.note_back_edge(x) }
             if added { c.numeric_loop_keys.remove(symbol) }
         } else {
             if k == .DoWhile { c.loop_body(n.b, appends) }
+            let step = c.asg.len()
             c.check_condition(n.a)
             c.check_void_test(n.a, c.ex(n.a, 0))
-            if k == .While { c.narrow(n.a, true); c.loop_body(n.b, appends) }
+            if k == .While {
+                c.narrow(n.a, true)
+                c.loop_body(n.b, appends)
+                if !c.exits(n.b) { c.note_back_edge(x) }
+            } else if c.loop_edges.contains(x) {
+                let tested = c.nar.len()
+                c.narrow(n.a, true)
+                if !c.exits(n.b) { c.note_back_edge(x) }
+                c.replace_back_edge(x, step)
+                c.restore_narrow(tested)
+            }
+            if k == .DoWhile { c.note_loop_exit(x) }
         }
         // Forward checking has already visited the loop's back edge.
         // Reverse type queries reach the exit with that edge still pending.
@@ -1506,6 +1656,15 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             }
         }
         c.leave_loop(mark, am, writes, jumps)
+        // Other loops can end at their entry, before their body runs. The
+        // breaks of a for-of loop are joined here and those of others below.
+        let exits = c.loop_exits.remove(x) ?? Map.new()
+        for id in head.keys() {
+            let left = exits.lookup(id) ?? NEVER
+            let entry = if k == .DoWhile { NEVER } else { head.lookup(id) ?? NEVER }
+            c.set_nar("#$id", if left == ANY { c.syms[id].ty } else { c.union([entry, left]) })
+        }
+        if !c.loop_edges.contains(x) { let _ = c.loop_heads.remove(x) }
         for item in finals { c.set_nar(item.key.clone(), item.ty) }
         let states = c.close_breaks(x)
         if k != .ForOf {
@@ -1558,6 +1717,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         let before = c.unassigned.clone()
         c.st(n.a)
         let success = c.branch_state(mark, false)
+        let live = c.live_facts(success)
         c.merge_exceptions(mark, am)
         if n.b != 0 {
             // An exception can precede the first assignment in the try block.
@@ -1612,7 +1772,11 @@ pub fn Checker.st(mut c: Checker, x: u64) {
                 c.invocation_returns = .Some(move exits)
             }
         } else { c.st(n.c) }
-        if n.c == 0 { c.apply_join(joined) }
+        if n.c == 0 {
+            c.apply_join(joined)
+            // Only the try block completes, along with what it tested.
+            if n.b != 0 && !c.exits(n.a) && c.exits(n.b) { c.resume_facts(live, joined) }
+        }
         else { c.resume_try(joined, final_writes, final_mark) }
     } else if k == .Switch {
         let t = c.ex(n.a, 0)
@@ -2095,6 +2259,7 @@ priv fn Checker.join_breaks(mut c: Checker, states: Vec<Map<str,u64>>) {
 }
 
 priv fn Checker.record_break(mut c: Checker, loop_id: u64) {
+    if c.n[loop_id].kind == .ForOf { c.note_loop_exit(loop_id) }
     if !(c.n[loop_id].kind is .While | .For | .DoWhile | .Label | .Switch) { return }
     if c.break_marks.lookup(loop_id) is .Some(start) {
         let states = c.break_states.remove(loop_id) ?? []
@@ -2125,12 +2290,14 @@ priv fn Checker.check_jump(mut c: Checker, n: Node) {
         if n.kind == .Return { continue }
         if n.s.is_empty() {
             if n.kind == .Continue && p.kind == .For { c.to_increment(c.jump_stack[i]) }
-            if n.kind == .Break && (p.kind is .For | .While | .DoWhile | .Switch) { c.record_break(c.jump_stack[i]) }
+            if n.kind == .Continue { c.note_continue(c.jump_stack[i]) }
+            if n.kind == .Break && (p.kind is .For | .ForOf | .While | .DoWhile | .Switch) { c.record_break(c.jump_stack[i]) }
             if (p.kind is .For | .ForOf | .DoWhile | .While) || p.kind == .Switch && n.kind == .Break { return }
         } else if p.kind == .Label && p.s == n.s {
             let child = p.a
             while c.n[child].kind == .Label { child = c.n[child].a }
             if n.kind == .Break { c.record_break(if c.n[child].kind is .For | .ForOf | .DoWhile | .While { child } else { c.jump_stack[i] }) }
+            if n.kind == .Continue { c.note_continue(child) }
             // The binder targets the loop header directly for a labelled continue.
             if n.kind == .Break || (c.n[child].kind is .For | .ForOf | .DoWhile | .While) { return }
             break

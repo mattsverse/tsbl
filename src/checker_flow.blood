@@ -315,7 +315,8 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         if n.kind == .Identifier { c.bound_condition(x, yes) }
     }
     if n.kind == .Call {
-        if yes && c.in_chain(x) { c.defined_on_path(x) }
+        let unknown = std.mem.replace(mut c.chain_unknown, false)
+        if yes && !unknown && c.in_chain(x) { c.defined_on_path(x) }
         let signature = c.guard_signature(c.predicate_overloads.lookup(n.c) ?? c.peek(n.a, 0))
         if signature.guarded != 0 && signature.guarded <= n.xs.len() && signature.ret == BOOL {
             let argument = n.xs[signature.guarded-1]
@@ -549,7 +550,12 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         let positive = eq == (c.n[n.b].kind == .True)
         if l.kind == .Identifier { c.bound_condition(n.a, positive) }
         else if !(l.kind is .PropertyAccess | .ElementAccess) {
+            // Only a call that ran can return a boolean. A result other than
+            // that boolean can also come from a chain that stopped early.
+            let call = c.unparenthesized(n.a)
+            if c.n[call].kind == .Call && c.in_chain(call) { c.chain_unknown = !eq }
             c.narrow(n.a, positive)
+            if eq && c.in_chain(n.a) { c.defined_on_path(n.a) }
             return
         }
     }
@@ -651,7 +657,15 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 if always == eq { r.push(p) }
                 continue
             }
-            if c.is_k(w, .TypeParameter) || c.is_k(w, .Enum) || c.is_k(w, .Indexed) && s == "function" { r.push(ANY) }
+            if c.is_k(w, .Enum) {
+                // An enum can mix strings with numbers. A computed member
+                // without a known value is a number.
+                let members: Vec<u64> = if c.is_k(p, .EnumLiteral) { [p] } else { c.units(w) }
+                let kept = members.filter { member => ((if c.is_k(c.enum_value(member), .StringLiteral) { "string" } else { "number" }) == s) == eq }
+                if kept.len() == members.len() { r.push(p) } else { for member in kept { r.push(member) } }
+                continue
+            }
+            if c.is_k(w, .TypeParameter) || c.is_k(w, .Indexed) && s == "function" { r.push(ANY) }
             if w == VOID && s == "undefined" {
                 if eq { r.push(UNDEF) }
                 continue
@@ -720,7 +734,9 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         // Equality keeps void on the undefined arm. A typeof guard
         // above instead observes the runtime tag as undefined.
         if drop.contains(UNDEF) && c.parts(cur).contains(VOID) { drop.push(VOID) }
-        if !eq && drop.contains(UNDEF) { c.defined_on_path(n.a) }
+        // A chain that stopped early would yield undefined. A strict
+        // match against null proves the access ran, just like != null.
+        if drop.contains(UNDEF) != eq { c.defined_on_path(n.a) }
         if l.kind == .PropertyAccess && c.options.strict_nulls && n.s.len() == 3 { c.discriminate(l, rt, eq) }
         if l.kind == .Identifier && c.options.strict_nulls && n.s.len() == 3 { c.narrow_binding(c.find_val(l.s), rt, eq) }
         if !eq && c.options.strict_nulls && n.s.len() == 2 {
@@ -1101,7 +1117,7 @@ priv fn Checker.admits_tag(mut c: Checker, tag: u64, literal: u64) -> bool {
 }
 
 /// Filters the union that owns member access `m` by the member's type.
-priv fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
+pub fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     // A short-circuited lookup also yields undefined, independently of
     // the discriminant property on any actual object.
     if lit == UNDEF && eq && has(m.fl, OPT) { return }
@@ -1113,6 +1129,11 @@ priv fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
         if lit == 0 || c.n[m.a].kind != .Identifier { return }
         let id = c.find_val(c.n[m.a].s)
         if id == 0 || !c.is_k(c.syms[id].ty, .Union) { return }
+    } else {
+        // A tag tells objects apart. With one object and a nullish value
+        // there is nothing to choose, and the member can still be falsy.
+        let objects = c.without(u, [NULL, UNDEF])
+        if objects != u && !c.is_k(objects, .Union) && !c.declares_choice(m.a) { return }
     }
     let r: Vec<u64> = []
     let domain: u64 = 0
@@ -1145,8 +1166,23 @@ priv fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     c.set_discriminated(m.a, source, c.union(r))
 }
 
+/// Whether the declared type of a reference has several alternatives besides
+/// null and undefined.
+priv fn Checker.declares_choice(mut c: Checker, x: u64) -> bool {
+    let n = c.member_access(c.unparenthesized(x))
+    let declared: u64 = 0
+    if n.kind == .Identifier {
+        let id = c.find_val(n.s)
+        if id != 0 { declared = c.syms[id].ty }
+    } else if n.kind == .PropertyAccess {
+        let owner = c.apparent_receiver(c.without(c.peek(n.a, 0), [NULL, UNDEF]))
+        if c.prop(owner, n.s) is .Some(field) { declared = field.ty }
+    }
+    declared != 0 && c.is_k(c.without(declared, [NULL, UNDEF]), .Union)
+}
+
 /// The property that `x` reads, also through a literal or constant index.
-priv fn Checker.member_access(mut c: Checker, x: u64) -> Node {
+pub fn Checker.member_access(mut c: Checker, x: u64) -> Node {
     let n = c.node(x)
     if n.kind == .ElementAccess {
         let key = c.computed_name(n.b)
@@ -1163,7 +1199,7 @@ priv fn Checker.unit_type(c: Checker, t: u64) -> bool {
 /// Keeps the alternatives of the union that owns member access `m` whose tag
 /// can equal one of several literals. A single literal has its own rules, and
 /// a wide type rules out no alternative.
-priv fn Checker.discriminate_any(mut c: Checker, m: Node, other: u64) {
+pub fn Checker.discriminate_any(mut c: Checker, m: Node, other: u64) {
     if other == 0 || other == ANY || other == UNKNOWN { return }
     let bound = if c.is_k(other, .TypeParameter) { c.base_constraint(other) } else { other }
     if bound == 0 || bound == ANY || bound == UNKNOWN { return }
@@ -2097,6 +2133,31 @@ pub fn Checker.join_tests(mut c: Checker, mark: u64, writes: u64, success: Map<s
             state.ty = c.union([state.ty, c.nar[last-1].ty])
         }
         joined.insert(key.clone(), move state)
+    }
+}
+
+/// The facts that hold at the end of the current path, after dropping those
+/// about an object that a later write replaced.
+pub fn Checker.live_facts(c: Checker, state: Map<str,Narrow>) -> Map<str,Narrow> {
+    let live: Map<str,Narrow> = Map.new()
+    for key in state.keys_view() {
+        let .Some(fact) = state.lookup(key) else { continue }
+        if fact.ty == ANY || fact.evolving != 0 || c.narrowed(key) != .Some(fact.ty) { continue }
+        live.insert(key.clone(), move fact)
+    }
+    live
+}
+
+/// Restores the facts of the only path that completes. The joins have already
+/// typed the variables and members that it writes.
+pub fn Checker.resume_facts(mut c: Checker, live: Map<str,Narrow>, joined: Map<str,Narrow>) {
+    for key in live.keys_view() {
+        if joined.contains(key) { continue }
+        let .Some(fact) = live.lookup(key) else { continue }
+        c.set_nar(key, fact.ty)
+        let slot = c.nar.len()-1
+        c.nar[slot].query_type = fact.query_type
+        c.nar[slot].inference_source = fact.inference_source
     }
 }
 
