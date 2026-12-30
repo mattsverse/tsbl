@@ -1,0 +1,113 @@
+"""Exercise the Boat runner lifecycle without creating a real machine."""
+
+from argparse import Namespace
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch, Mock
+
+import boat
+
+
+class SandboxTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name)
+        self.args = Namespace(snapshot="private", ref="HEAD", mode="compare",
+                              ttl=60, timeout=10, projects=["vitest"])
+        self.commands = []
+        self.provision = '{"id":"box","state":"starting"}\n{"id":"box","state":"ready"}\n'
+        self.events = '{"data":"running\\n"}\n{"exitCode":0}\n'
+        self.executor = Mock()
+        self.executor.wait.return_value = 0
+
+    def transfer(self, *args, **kwargs):
+        self.commands.append(args)
+        if args[:2] == ("scp", "box:/home/user/result.json"):
+            Path(args[2]).write_text('{"vitest": {"passed": true}}')
+
+    def process(self, command, **kwargs):
+        self.commands.append(tuple(command[1:]))
+        process = Mock() if command[1] == "new" else self.executor
+        if command[1] == "new":
+            process.wait.return_value = 0
+            process.stdout = io.StringIO(self.provision)
+        else:
+            process.stdout = io.StringIO(self.events)
+        return contextlib.nullcontext(process)
+
+    def invoke(self):
+        with patch.object(boat, "boat", self.transfer), \
+                patch.object(subprocess, "check_output", return_value="abc\n"), \
+                patch.object(subprocess, "run"), patch.object(subprocess, "Popen", self.process), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return boat.run(self.args, self.output)
+
+    def assert_stopped(self):
+        self.assertIn("--no-env", self.commands[0])
+        self.assertIn("--no-snapshots", self.commands[0])
+        self.assertEqual([cmd for cmd in self.commands if cmd[0] == "stop"], [("stop", "box", "--json")])
+        self.assertEqual(self.commands[-1][0], "stop")
+
+    def test_saves_evidence_then_stops(self):
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual((self.output / "run.log").read_text(), "running\n")
+        self.assertEqual((self.output / "revision.txt").read_text(), "abc\n")
+        self.assertIn("vitest", json.loads((self.output / "result.json").read_text()))
+        self.assert_stopped()
+
+    def test_failed_comparison_preserves_exit_code_and_results(self):
+        self.events = '{"exitCode":1}\n'
+        self.executor.wait.return_value = 1
+        self.assertEqual(self.invoke(), 1)
+        self.assertTrue((self.output / "result.json").exists())
+        self.assert_stopped()
+
+    def test_failed_upload(self):
+        transfer = self.transfer
+
+        def fail(*args, **kwargs):
+            if args[0] == "scp":
+                raise subprocess.CalledProcessError(1, args)
+            transfer(*args, **kwargs)
+
+        self.transfer = fail
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke()
+        self.assert_stopped()
+
+    def test_interruption_after_allocation(self):
+        self.provision = '{"id":"box"}\nnot-json\n'
+        with self.assertRaises(json.JSONDecodeError):
+            self.invoke()
+        self.assert_stopped()
+
+    def test_interrupted_remote_execution(self):
+        self.executor.poll.return_value = None
+        self.executor.wait.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.invoke()
+        self.executor.terminate.assert_called_once()
+        self.assert_stopped()
+
+    def test_no_exit_frame_is_a_failure(self):
+        self.events = '{"data":"running"}\n'
+        with self.assertRaises(RuntimeError):
+            self.invoke()
+        self.assert_stopped()
+
+    def test_rejects_an_unknown_slug_before_allocation(self):
+        with patch("sys.argv", ["boat.py", "--snapshot", "private", "bench", "unknown"]), \
+                contextlib.redirect_stderr(io.StringIO()), patch.object(boat, "sandbox") as create:
+            with self.assertRaises(SystemExit):
+                boat.main()
+            create.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

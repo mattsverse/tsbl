@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -39,5 +40,9 @@ def configure(slug, config):
 
 
 if __name__ == "__main__":
-    for p in json.loads((BASE / "repos.json").read_text()):
-        configure(p["name"].split("/")[-1], p["config"])
+    projects = {p["name"].split("/")[-1]: p["config"] for p in json.loads((BASE / "repos.json").read_text())}
+    unknown = set(sys.argv[1:]) - projects.keys()
+    if unknown:
+        raise SystemExit(f"unknown projects: {sorted(unknown)}")
+    for slug in sys.argv[1:] or projects:
+        configure(slug, projects[slug])

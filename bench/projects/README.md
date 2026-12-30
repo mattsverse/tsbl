@@ -33,6 +33,20 @@ The [initial run](initial.json) used a 180-second process limit. The outer Boat 
 
 The [post-fix Drizzle preflight](drizzle-check.json) used `bc8fd41` and the default stack limit on the same machine and checkout. It listed the same 449 first-party files and exceeded 180 seconds without reproducing the earlier crash. This was a warm-up only and contributes no timed samples. To repeat it, build that compiler revision in a separate directory, replace the scratch `tsbl` executable, then run `python3 run.py --preflight --output drizzle-check.json drizzle-orm` from the scratch benchmark directory.
 
+## Run a revision on a disposable Boat sandbox
+
+Set `TSBL_BOAT_SNAPSHOT` to a private, clean toolchain snapshot or pass `--snapshot NAME`. The snapshot needs Blood in `~/.local/bin`, the pinned TypeScript checkout at `~/reference/upstream`, `typescript@7.1.2`, `tsrs@7.1.0` and `tsc-rs@0.9.1` under `~/project/node_modules`, and an executable `~/verify-blood.sh` that checks the installation. Use a Linux x64 image with Node, a C compiler, Git and Python. Keep project checkouts out of the snapshot so each run starts with a fresh install.
+
+```bash
+python3 bench/projects/boat.py compare vitest t3code
+python3 bench/projects/boat.py --ref HEAD bench
+python3 bench/projects/boat.py check
+```
+
+The runner archives committed files only. Both `compare` and `bench` accept project names and default to all ten. The first checks complete diagnostic text and first-party files. The second runs the measurement protocol below. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
+
+Each invocation creates one machine with `--no-env --no-snapshots`. It saves the revision, sandbox ID, commands, log and available project results under `.cache/boat-*/`, then stops the machine even on failure or interruption. Stopping erases this machine. The source snapshot stays available. A five-hour TTL limits abandoned runs if the client loses connectivity. Set `--ttl` in seconds for longer runs.
+
 ## Reproduce
 
 Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources. The runner revision includes the retry and reporting commands for assembling the separately measured projects.

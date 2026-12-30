@@ -1,0 +1,168 @@
+"""Run a committed TSBL revision on a fresh machine restored from a private Boat snapshot."""
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+BASE = ROOT / "bench/projects"
+PROJECTS = {p["name"].split("/")[-1] for p in json.loads((BASE / "repos.json").read_text())}
+
+
+def boat(*args, capture=False):
+    return subprocess.run(["boat", *args], check=True, text=True, stdout=subprocess.PIPE if capture else None).stdout
+
+
+@contextlib.contextmanager
+def stream(*args):
+    with subprocess.Popen(["boat", *args], stdout=subprocess.PIPE, text=True) as child:
+        try:
+            yield child
+        except BaseException:
+            # The remote job can outlive an interrupted CLI. Release the pipe
+            # immediately so the sandbox cleanup below can cancel the job.
+            if child.poll() is None:
+                child.terminate()
+            raise
+
+
+@contextlib.contextmanager
+def sandbox(snapshot, ttl, output):
+    machine = None
+    try:
+        # A restore may print several progress frames before becoming ready.
+        with stream("new", "--no-env", "--no-snapshots", "--from", snapshot,
+                    "--ttl", str(ttl), "--json") as child:
+            for line in child.stdout:
+                event = json.loads(line)
+                if machine is None and event.get("id"):
+                    machine = event["id"]
+                    print(f"Using {machine}, results in {output}", flush=True)
+                    (output / "sandbox.txt").write_text(machine + "\n")
+            if child.wait() or not machine:
+                raise RuntimeError("Could not restore the Boat sandbox")
+        yield machine
+    finally:
+        # Only the instance we just created is disposable. Never stop its source.
+        if machine:
+            print(f"Stopping {machine}", flush=True)
+            boat("stop", machine, "--json", capture=True)
+
+
+def job(mode, projects, timeout):
+    prepare = """set -eu
+export PATH="$HOME/.local/bin:$PATH"
+export BLOOD_TOOLCHAIN=local
+./verify-blood.sh
+mkdir compiler
+tar -C compiler -xf source.tar
+cd compiler
+mkdir .cache
+ln -s "$HOME/reference/upstream" .cache/upstream
+ln -s "$HOME/project" .cache/reference
+blood --version
+blood load .
+uname -a
+nproc
+head -2 /proc/meminfo
+ulimit -s
+"""
+    if mode == "check":
+        return prepare + "bash scripts/check.sh\n"
+    args = shlex.join(projects)
+    # Keep the release build and installation outside every measured sample.
+    prepare += f"""blood build --release -o .cache/tsbl
+sha256sum .cache/tsbl
+ln -s .cache/tsbl tsbl
+ln -s "$HOME/project/node_modules" node_modules
+cc -O2 -Wall -o bench/measure bench/measure.c
+cd bench/projects
+python3 setup.py {args}
+python3 configure.py {args}
+"""
+    script = "compare.py" if mode == "compare" else "run.py"
+    return prepare + f'python3 -u {script} --timeout {timeout} --output "$HOME/result.json" {args}\n'
+
+
+def run(args, output):
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}"], cwd=ROOT, text=True
+    ).strip()
+    (output / "revision.txt").write_text(revision + "\n")
+    source = output / "source.tar"
+    subprocess.run(
+        ["git", "archive", "-o", str(source), revision, "package.blood", "src", "tests", "scripts",
+         "bench/measure.c", "bench/projects/*.py", "bench/projects/repos.json"], cwd=ROOT, check=True
+    )
+    script = output / "run.sh"
+    script.write_text(job(args.mode, args.projects, args.timeout))
+    with sandbox(args.snapshot, args.ttl, output) as machine:
+        for path in (source, script):
+            boat("scp", str(path), f"{machine}:/home/user/{path.name}")
+        status = None
+        # Preserve the log and the exit code, including a failed comparison.
+        with (output / "run.log").open("w", buffering=1) as log, stream(
+            "exec", "--timeout", "0", "--json", machine, "bash run.sh"
+        ) as child:
+            for line in child.stdout:
+                event = json.loads(line)
+                data = event.get("data", "") + event.get("stdout", "") + event.get("stderr", "")
+                log.write(data)
+                print(data, end="", flush=True)
+                if event.get("exitCode") is not None:
+                    status = event["exitCode"]
+            if (child.wait() and status == 0) or status is None:
+                raise RuntimeError("Boat connection ended without a reliable exit status")
+        if args.mode != "check":
+            result = output / "result.json"
+            try:
+                boat("scp", f"{machine}:/home/user/result.json", str(result))
+            except subprocess.CalledProcessError:
+                if status == 0:
+                    raise
+                print("No project results retrieved. See run.log for the failure.", file=sys.stderr)
+            else:
+                rows = json.loads(result.read_text())
+                seen = set(rows) if args.mode == "compare" else {row["name"].split("/")[-1] for row in rows}
+                if not seen or (status == 0 and seen != set(args.projects or PROJECTS)):
+                    raise RuntimeError("Boat returned incomplete project results")
+        return status
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", default=os.environ.get("TSBL_BOAT_SNAPSHOT"), help="private toolchain snapshot")
+    parser.add_argument("--ref", default="HEAD", help="committed source to test (default HEAD)")
+    parser.add_argument("--ttl", type=int, default=18000, help="sandbox lifetime limit in seconds")
+    parser.add_argument("--timeout", type=int, default=1200, help="per project process, in seconds")
+    parser.add_argument("mode", choices=["check", "compare", "bench"])
+    parser.add_argument("projects", nargs="*", help="project slugs, defaults to all ten")
+    args = parser.parse_args()
+    if not args.snapshot:
+        parser.error("set TSBL_BOAT_SNAPSHOT or pass --snapshot")
+    if args.ttl <= 0 or args.timeout <= 0:
+        parser.error("time limits must be positive")
+    if args.mode == "check" and args.projects:
+        parser.error("check runs the entire release suite and takes no project names")
+    if set(args.projects) - PROJECTS:
+        parser.error(f"unknown projects: {sorted(set(args.projects) - PROJECTS)}")
+    cache = ROOT / ".cache"
+    cache.mkdir(exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix=f"boat-{args.mode}-", dir=cache))
+    return run(args, output)
+
+
+if __name__ == "__main__":
+    def interrupt(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    sys.exit(main())
