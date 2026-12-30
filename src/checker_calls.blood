@@ -112,7 +112,7 @@ pub fn Checker.index_candidate(mut c: Checker, source: u64, key: u64) -> u64 {
 pub fn Checker.index_again(mut c: Checker, object: u64, index: u64, token: u64) -> u64 {
     c.quiet += 1
     defer { c.quiet -= 1 }
-    if object == SILENT_NEVER || index == SILENT_NEVER { return ANY }
+    if object == SILENT_NEVER || index == SILENT_NEVER { return SILENT_NEVER }
     let value = c.index_type(object, index, token)
     if value != ANY && c.open_projection(object, index) { return c.mk(Ty { kind: .Indexed, xs: [object, index], sym: token }) }
     value
@@ -843,12 +843,18 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 let bound = c.index_constraint(context)
                 if bound != 0 && bound != ANY && bound != UNKNOWN { wanted = bound }
             }
-            // The parameters of a generic context are types like any other here.
-            let given = if promised { Ty { kind: .Library, name: "Promise", xs: [wanted] } } else { c.t(wanted) }
-            if given.kind == .Function && !given.xs.is_empty() { given.xs = [] }
-            c.collect(mut inference, c.mk(move given), result, FROM_RETURN)
+            let source = c.closed_context(wanted)
+            c.infer_result(mut inference, source, result, promised)
             m = c.solution(inference, result, m0)
             from_return = m.clone()
+            if source != wanted {
+                // What the calls around this one still infer cannot decide its
+                // type arguments, but does tell which literals to keep.
+                let written = Inferences.start(inference.slots.map { slot => slot.parameter })
+                written.settled = true
+                c.infer_result(mut written, wanted, result, promised)
+                from_return = c.solution(written, result, m0)
+            }
         }
         // The receiver alone can settle every type argument. The context is
         // still related to the declared result.
@@ -861,6 +867,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             m = c.solution(inference, result, m0)
         }
     }
+    let surrounding = c.inferred_parameters.len()
+    defer { c.inferred_parameters.truncate(surrounding) }
+    for slot in inference.slots { c.inferred_parameters.push(slot.parameter) }
     let min: u64 = 0
     let rest = false
     for i in 0..ps.len() {
@@ -1047,6 +1056,12 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         if i < ps.len() && has(ps[i].fl, OPT) { pt = c.union([pt, UNDEF]) }
         let known = if inference.slots.is_empty() { m.clone() } else if c.is_conditional(pt) || c.is_k(pt, .Mapped) && c.ty[pt].xs.len() > 4 && c.ty[pt].xs[0] != 0 { c.closed_bindings(ys, m) } else { c.open_bindings(ys, m) }
         c.keep_enclosing(pt, ys, mut known)
+        if inference.slots.any({ slot => !m.contains(slot.parameter) && from_return.contains(slot.parameter) }) && !c.has_callback(a) {
+            for slot in inference.slots {
+                if m.contains(slot.parameter) { continue }
+                if from_return.lookup(slot.parameter) is .Some(wanted) { known.insert(slot.parameter, wanted) }
+            }
+        }
         // Mapping over T only tells an array literal to be a tuple while T is open.
         let positional = false
         if c.n[c.unparenthesized(a)].kind == .ArrayLiteral {
@@ -1416,7 +1431,8 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             c.describe_argument(mut inference, args[i])
             // A direct argument supersedes return-position candidates,
             // but their literal context still determines widening.
-            if !inference.settled && inference.slot(pt) is .Some(slot) && inference.slots[slot].priority == FROM_RETURN &&
+            if !inference.settled && inference.slot(pt) is .Some(slot) &&
+                (inference.slots[slot].priority == FROM_RETURN || !inference.slots[slot].found() && from_return.contains(pt)) &&
                 hint != BOOL && !c.is_k(hint, .Enum) && c.widen(value) != value && c.contextual_widen(value, hint) == value {
                 inference.settled = true
             }
@@ -2519,9 +2535,37 @@ priv fn Checker.keep_visible(mut c: Checker, t: u64, ys: Vec<u64>, mut m: Map<u6
     if c.fixed[t] { return }
     for p in c.free_parameters(t) {
         if m.contains(p) || ys.any({ y => c.type_key(y) == p }) { continue }
-        let id = c.find_type(c.ty[p].name)
-        if id != 0 && c.syms[id].kind == .TypeParameter && c.syms[id].node == c.ty[p].sym { m.insert(p, p) }
+        if c.visible_parameter(p) { m.insert(p, p) }
     }
+}
+
+/// `context` as a source of inferences for a call inside the arguments of
+/// others. A type parameter that those calls have yet to infer says nothing,
+/// and neither does its constraint, which can mention their other parameters.
+priv fn Checker.closed_context(mut c: Checker, context: u64) -> u64 {
+    if c.fixed[context] || c.inferred_parameters.is_empty() { return context }
+    let silent: Map<u64, u64> = Map.new()
+    for p in c.free_parameters(context) {
+        // Inside its own declaration, a parameter is a type like any other.
+        if c.inferred_parameters.contains(p) && !c.visible_parameter(p) { silent.insert(p, SILENT_NEVER) }
+    }
+    if silent.is_empty() { return context }
+    let closed = c.subst(context, silent, false)
+    if c.is_k(closed, .Union) { c.without(closed, [SILENT_NEVER]) } else { closed }
+}
+
+/// Infers from what the context of a call expects of its result.
+priv fn Checker.infer_result(mut c: Checker, mut n: Inferences, context: u64, result: u64, promised: bool) {
+    // The parameters of a generic context are types like any other here.
+    let given = if promised { Ty { kind: .Library, name: "Promise", xs: [context] } } else { c.t(context) }
+    if given.kind == .Function && !given.xs.is_empty() { given.xs = [] }
+    c.collect(mut n, c.mk(move given), result, FROM_RETURN)
+}
+
+/// Whether the code around the current expression can name type parameter `p`.
+priv fn Checker.visible_parameter(mut c: Checker, p: u64) -> bool {
+    let id = c.find_type(c.ty[p].name)
+    id != 0 && c.syms[id].kind == .TypeParameter && c.syms[id].node == c.ty[p].sym
 }
 
 /// `m` with the type parameters it lacks standing for nothing to infer from.
@@ -4392,7 +4436,11 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             } else if !c.ok(args[i], p) && !((c.has_literal(call.xs[i]) || c.takes_callback(call.xs[i])) && c.ok(c.peek(call.xs[i], p), p)) &&
                 !(c.infers_from_context(call.xs[i], p, firsts, i) && c.ok(c.peek(call.xs[i], p), p)) {
                 // Only the full inference below also uses the context.
-                if !open.any({ y => c.mentions(f.ps[j].ty, y, 0) }) { break false }
+                // A constraint such as `F extends (x: T) => void` can wait for it too.
+                let declared = f.ps[j].ty
+                let limit = if c.is_k(declared, .TypeParameter) { c.bounds.lookup(c.ty[declared].sym) ?? 0 } else { 0 }
+                if !open.any({ y => c.mentions(declared, y, 0) || c.mentions(limit, y, 0) }) &&
+                    (!explicit.is_empty() || f.xs.is_empty() || c.fixed[declared] || !c.awaits_inference(call, i)) { break false }
                 tentative = true
             }
         } else { true }
@@ -4425,6 +4473,26 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
     }
     let last = arity_matches[arity_matches.len() - 1]
     Selection { signature: last, step: if arity_matches.len() == 1 { .Chosen } else { .Last } }
+}
+
+/// Whether argument `last` of `call` or one before it is a generic call whose
+/// type arguments its context can determine. Such an argument was typed on its
+/// own first, so a mismatch with it does not rule a generic signature out yet.
+priv fn Checker.awaits_inference(mut c: Checker, call: Node, last: u64) -> bool {
+    if c.overload_depth >= 3 { return false }
+    for i in 0..=last {
+        let inner = c.node(c.unparenthesized(call.xs[i]))
+        if inner.kind != .Call || !inner.ys.is_empty() { continue }
+        let callee = c.peek(inner.a, 0)
+        for id in c.call_signatures(callee, "()") {
+            let result = c.ty[id].ret
+            for param in c.ty[id].xs.clone() {
+                let key = c.type_key(param)
+                if c.mentions(result, key, 0) { return true }
+            }
+        }
+    }
+    false
 }
 
 /// Whether `x` calls a function with a callback, whose return type the
