@@ -1420,7 +1420,9 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             // A shared property may consume this directly or through a
             // generic wrapper. Compare it with each receiver substituted.
             let dependent = q.ty == p.ty && a.kind == .Reference && b.kind == .Reference &&
-                (c.merged_interface(p.owner) || c.is_k(q.ty, .Function) && !has(p.fl, METHOD) && !c.ty[q.ty].ps.is_empty() ||
+                (c.merged_interface(p.owner) ||
+                 c.is_k(q.ty, .Function) && (!has(p.fl, METHOD) && !c.ty[q.ty].ps.is_empty() ||
+                    c.is_conditional(c.ty[q.ty].ret) && c.measuring_receiver(a)) ||
                  c.is_k(q.ty, .Reference) && !c.fixed[q.ty] && !c.ty[q.ty].xs.is_empty())
             if dependent || !c.ok(q.ty, p.ty) {
                 let left = c.receiver_member(s, q)
@@ -1949,6 +1951,48 @@ priv fn Checker.mapped_detail(mut c: Checker, pair: Relation, problem: MappedMis
         .Template(value, wanted) => c.nested_detail(value, wanted, pad),
         .Index(index) => c.index_failure(c.mapped_shape(pair.source), index) ?? "",
     }
+}
+
+/// A callback can ask us to compare the receivers we are already
+/// explaining. Check the rest of the signature before skipping that edge.
+priv fn Checker.repeated_callback(mut c: Checker, s: u64, t: u64, a: u64, b: u64) -> bool {
+    if !c.is_k(a, .Function) || !c.is_k(b, .Function) || c.ty[a].ps.len() != c.ty[b].ps.len() { return false }
+    for i in 0..c.ty[a].ps.len() {
+        let from = c.ty[a].ps[i].ty
+        let to = c.ty[b].ps[i].ty
+        if !c.is_k(from, .Function) || !c.is_k(to, .Function) { continue }
+        if c.ty[from].ps.len() != 1 || c.ty[to].ps.len() != 1 || c.ty[from].ps[0].ty != s || c.ty[to].ps[0].ty != t { continue }
+        let callback = c.t(from)
+        callback.ps[0].ty = t
+        let method = c.t(a)
+        method.ps[i].ty = c.mk(move callback)
+        return c.ok(c.mk(move method), b)
+    }
+    false
+}
+
+/// Check the identity under a result alias. A chain of projections
+/// can revisit the same receiver with successively more keys omitted.
+priv fn Checker.repeated_member(mut c: Checker, s: u64, t: u64, a: u64, b: u64, mut projections: Vec<Relation>) -> bool {
+    if !c.is_k(a, .Function) || !c.is_k(b, .Function) { return false }
+    if c.repeated_callback(s, t, a, b) { return true }
+    if !c.is_k(s, .Reference) || !c.is_k(t, .Reference) || c.ty[s].sym != c.ty[t].sym { return false }
+    let x = c.ty[a].ret
+    let y = c.ty[b].ret
+    if !c.is_k(x, .Reference) || !c.is_k(y, .Reference) || c.ty[x].sym != c.ty[s].sym || c.ty[y].sym != c.ty[t].sym { return false }
+    if c.ty[x].omitted != 0 && c.ty[y].omitted != 0 {
+        projections.push(Relation { source: x, target: y })
+        return false
+    }
+    if c.ty[x].xs == c.ty[s].xs && c.ty[y].xs == c.ty[t].xs { return c.result_mismatch(a, b) }
+    if projections.len() < 2 { return false }
+    let u = c.ty[x].alias
+    let v = c.ty[y].alias
+    if c.is_k(u, .Tuple) && c.is_k(v, .Tuple) && c.ty[u].sym == c.ty[v].sym &&
+        c.ty[u].xs == [s] && c.ty[v].xs == [t] && c.result_mismatch(a, b) { return true }
+    let .Some(outer) = c.unrelated_argument(s, t) else { return false }
+    let .Some(inner) = c.unrelated_argument(x, y) else { return false }
+    outer.invariant && inner.source == outer.source && inner.target == outer.target && c.result_mismatch(a, b)
 }
 
 /// Why the structure of `s` does not fit `t`.
@@ -2485,6 +2529,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
     if c.is_k(s, .Mapped) && !(c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.deferred(part) })) {
         return if c.mapped_mismatch(s, t, members) is .Some(problem) { c.mapped_detail(Relation { source: s, target: t }, problem, pad) } else { "" }
     }
+    let projections: Vec<Relation> = []
     for p in members {
         if p.name == "new" && !c.is_k(s, .Constructor) && !c.primitive_operand(s) && c.prop(s, "new") is .None {
             return c.missing_signature(s, p.ty, true, pad)
@@ -2514,6 +2559,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         // Skip a recursive property already being explained and continue
         // to the member that actually made the two types incompatible.
         if c.detail_path.contains(Relation { source: a, target: b }) { continue }
+        if c.repeated_member(s, t, a, b, mut projections) { continue }
         if c.is_k(a, .Function) && c.is_k(b, .Function) && c.ty[a].this_ty == s && c.ty[b].this_ty == t &&
             c.detail_path.contains(Relation { source: t, target: s }) { continue }
         // A method returning this receiver or a compatible alternative
@@ -2736,6 +2782,14 @@ pub fn Checker.property_detail(mut c: Checker, owner: Relation, member: Prop, so
             let call = if c.ty[from].ps.is_empty() && c.ty[to].ps.is_empty() { "" } else { "..." }
             if seen.len() == 2 { returned = true }
             path = if construct { "new $path($call)" } else { "$path($call)" }
+            if !c.ty[from].xs.is_empty() && !c.ty[to].xs.is_empty() {
+                let left = c.without_parameters(from)
+                let right = c.without_parameters(to)
+                if !c.ok(c.ty[left].ret, c.ty[right].ret) {
+                    from = left
+                    to = right
+                }
+            }
             a = if c.ty[from].xs.is_empty() { c.ty[from].ret } else { c.contextual_signature(from, c.t(to)).ret }
             b = c.ty[to].ret
         }
@@ -2762,16 +2816,22 @@ pub fn Checker.property_detail(mut c: Checker, owner: Relation, member: Prop, so
             immediate.append_cloned(nested)
             fields = move immediate
         }
+        let projections: Vec<Relation> = []
         let advanced = for p in fields {
             if one_of(p.name, "new () [] ?") { break false }
             let .Some(q) = (if c.is_k(a, .Array) { c.sequence_method(a, p) } else { c.prop(a, p.name) }) else { continue }
-            if has(p.fl | q.fl, PRIV | PROT) || p.name.starts_with("#") || has(q.fl, OPT) && !has(p.fl, OPT) { break false }
+            if has(p.fl | q.fl, PRIV | PROT) || p.name.starts_with("#") {
+                if p.owner == q.owner && c.ok(q.ty, p.ty) { continue }
+                break false
+            }
+            if has(q.fl, OPT) && !has(p.fl, OPT) { break false }
             let left = c.receiver_member(a, q)
             let right = c.receiver_member(b, p)
             if has(q.fl, OPT) && !c.options.exact_optional { left = c.union([left, UNDEF]) }
             if has(p.fl, OPT) && !c.options.exact_optional { right = c.union([right, UNDEF]) }
             if c.is_k(a, .Array) && c.repeated_array_method(left, right) { continue }
             if seen.contains(Relation { source: left, target: right }) { continue }
+            if c.repeated_member(a, b, left, right, mut projections) { continue }
             if seen.len() >= 2 && c.expanding(seen, left, true) && c.expanding(seen, right, false) { continue }
             if c.ok(left, right) { continue }
             let key = c.display_key(p.name)
