@@ -109,5 +109,23 @@ class SandboxTest(unittest.TestCase):
             create.assert_not_called()
 
 
+    def test_comparison_includes_schema_projects_without_changing_benchmarks(self):
+        compare = boat.job("compare", [], 10)
+        bench = boat.job("bench", [], 10)
+        for slug in ("zod", "valibot", "arktype"):
+            self.assertIn(slug, compare)
+            self.assertNotIn(slug, bench)
+        for slug in ("t3code", "vitest"):
+            self.assertIn(slug, bench)
+            self.assertIn(slug, compare)
+
+    def test_cannot_accidentally_time_a_correctness_only_project(self):
+        with patch("sys.argv", ["boat.py", "--snapshot", "private", "bench", "zod"]), \
+                contextlib.redirect_stderr(io.StringIO()), patch.object(boat, "sandbox") as create:
+            with self.assertRaises(SystemExit):
+                boat.main()
+            create.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

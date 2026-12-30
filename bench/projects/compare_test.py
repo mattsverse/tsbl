@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import diagnostics, difference, invoke, project_files
+from compare import diagnostics, difference, invoke, project_files, type_tests
+from pins import CORRECTNESS, TIMED
 
 
 class CompareTest(unittest.TestCase):
@@ -38,6 +39,7 @@ class CompareTest(unittest.TestCase):
             ("", 1), ("", 2), ("", -11), (self.message, 0), (self.message, 1),
             ("panic", 2), ("  orphan\n" + self.message, 2),
             (self.message + "\nextra log", 2), ("error TS5023: Unknown option.", 2),
+            ("tsconfig.json(3,5): error TS5108: Removed option.", 2),
         ]:
             with self.subTest(output=output, code=code), self.assertRaises(ValueError):
                 diagnostics(output, code)
@@ -64,6 +66,29 @@ class CompareTest(unittest.TestCase):
                 run.return_value.stdout = f"{dependency}\n"
                 with self.assertRaises(ValueError):
                     project_files([], root, 1)
+
+
+    def test_schema_projects_are_separate_from_timing_pins(self):
+        self.assertEqual(len(TIMED), 10)
+        self.assertFalse(CORRECTNESS.keys() & TIMED.keys())
+        self.assertTrue({"zod", "valibot", "arktype"} <= CORRECTNESS.keys())
+        for item in CORRECTNESS.values():
+            self.assertRegex(item["sha"], "^[0-9a-f]{40}$")
+            self.assertTrue(item["type_tests"].endswith(".ts"))
+
+    def test_a_missing_type_test_cannot_silently_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pattern = "src/**/*.test-d.ts"
+            with self.assertRaisesRegex(ValueError, "no type tests"):
+                type_tests(root, pattern, set())
+            files = {"src/first.test-d.ts", "src/other/second.test-d.ts"}
+            for name in files:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+            with self.assertRaisesRegex(ValueError, "excludes 1 type tests"):
+                type_tests(root, pattern, {"src/first.test-d.ts"})
+            self.assertEqual(type_tests(root, pattern, files | {"src/index.ts"}), files)
 
 
 if __name__ == "__main__":

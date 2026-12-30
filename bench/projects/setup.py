@@ -1,15 +1,15 @@
 """Install the pinned benchmark projects in a disposable Linux sandbox."""
 
 import concurrent.futures
-import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+from pins import PROJECTS
+
 BASE = Path(__file__).resolve().parent
-PROJECTS = json.loads((BASE / "repos.json").read_text())
 
 
 def prepare(p):
@@ -62,13 +62,14 @@ def prepare(p):
                 )
                 run("git", "checkout", "-q", "--detach", "FETCH_HEAD")
             assert (root / p["config"]).exists()
-            if p["manager"].startswith("pnpm"):
+            if p["manager"].startswith(("pnpm@", "@nubjs/nub@")):
                 filters = {
                     "t3code": ["t3...", "@t3tools/scripts..."],
                     "vitest": ["vitest..."],
                     "typeorm": ["typeorm..."],
                     "trpc": ["@trpc/server..."],
                     "drizzle-orm": ["drizzle-orm..."],
+                    "valibot": ["valibot..."],
                 }.get(slug, [])
                 run(
                     "npm",
@@ -79,7 +80,7 @@ def prepare(p):
                     "--package",
                     p["manager"],
                     "--",
-                    "pnpm",
+                    "nub" if p["manager"].startswith("@nubjs/nub@") else "pnpm",
                     "install",
                     "--ignore-scripts",
                     "--frozen-lockfile",
@@ -135,15 +136,9 @@ def prepare(p):
 
 
 if __name__ == "__main__":
+    unknown = set(sys.argv[1:]) - PROJECTS.keys()
+    if unknown:
+        raise SystemExit(f"unknown projects: {sorted(unknown)}")
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        ok = list(
-            pool.map(
-                prepare,
-                [
-                    p
-                    for p in PROJECTS
-                    if not sys.argv[1:] or p["name"].split("/")[-1] in sys.argv[1:]
-                ],
-            )
-        )
+        ok = list(pool.map(prepare, [PROJECTS[slug] for slug in sys.argv[1:] or PROJECTS]))
     sys.exit(not all(ok))

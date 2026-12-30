@@ -5,6 +5,8 @@ import re
 import sys
 from pathlib import Path
 
+from pins import PROJECTS
+
 BASE = Path(__file__).resolve().parent
 
 
@@ -13,7 +15,7 @@ def configure(slug, config):
     spec = root / config
     if slug == "drizzle-orm":
         spec = spec.with_name("tsconfig.json")
-    if slug not in ("drizzle-orm", "typeorm", "date-fns", "excalidraw", "t3code"):
+    if slug not in ("drizzle-orm", "typeorm", "date-fns", "excalidraw", "t3code", "valibot"):
         return
     text = spec.read_text()
     if slug == "excalidraw":
@@ -30,6 +32,9 @@ def configure(slug, config):
             opt["plugins"] = []
         if slug == "typeorm":
             opt.update(module="esnext", moduleResolution="bundler")
+        if slug == "valibot":
+            # TypeScript 7 removed the legacy node (node10) resolver.
+            opt["moduleResolution"] = "bundler"
         if slug == "drizzle-orm":
             opt.pop("baseUrl", None)
             opt["paths"] = {"~/*": ["./src/*"], "*": ["./*"]}
@@ -40,9 +45,8 @@ def configure(slug, config):
 
 
 if __name__ == "__main__":
-    projects = {p["name"].split("/")[-1]: p["config"] for p in json.loads((BASE / "repos.json").read_text())}
-    unknown = set(sys.argv[1:]) - projects.keys()
+    unknown = set(sys.argv[1:]) - PROJECTS.keys()
     if unknown:
         raise SystemExit(f"unknown projects: {sorted(unknown)}")
-    for slug in sys.argv[1:] or projects:
-        configure(slug, projects[slug])
+    for slug in sys.argv[1:] or PROJECTS:
+        configure(slug, PROJECTS[slug]["config"])

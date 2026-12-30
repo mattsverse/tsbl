@@ -39,13 +39,26 @@ Set `TSBL_BOAT_SNAPSHOT` to a private, clean toolchain snapshot or pass `--snaps
 
 ```bash
 python3 bench/projects/boat.py compare vitest t3code
+python3 bench/projects/boat.py compare zod valibot arktype
 python3 bench/projects/boat.py --ref HEAD bench
 python3 bench/projects/boat.py check
 ```
 
-The runner archives committed files only. Both `compare` and `bench` accept project names and default to all ten. The first checks complete diagnostic text and first-party files. The second runs the measurement protocol below. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
+The runner archives committed files only. `compare` checks complete diagnostic text and first-party files for the ten timed projects and three additional correctness projects. `bench` measures only the original ten to preserve comparability. Both accept individual project names. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
 
 Each invocation creates one machine with `--no-env --no-snapshots`. It saves the revision, sandbox ID, commands, log and available project results under `.cache/boat-*/`, then stops the machine even on failure or interruption. Stopping erases this machine. The source snapshot stays available. A five-hour TTL limits abandoned runs if the client loses connectivity. Set `--ttl` in seconds for longer runs.
+
+### Schema library correctness
+
+[The three additional pins](correctness.json) include the packages' own type tests. Installations use each repository's frozen lockfile with lifecycle scripts disabled. The comparison fails if the type-test pattern finds no files or if TypeScript omits any of them. TSBL must list the same first-party paths and match all diagnostics, including nested explanations and duplicates. These checks do not execute the packages' runtime tests.
+
+| Project | Entry point | First-party files | Required type test files | TypeScript 7.1.2 errors |
+|---|---|---:|---:|---:|
+| Zod | `packages/zod/tsconfig.test.json` | 338 | 198 | 0 |
+| Valibot | `library/tsconfig.json` | 1,124 | 253 | 30 |
+| ArkType | `tsconfig.json` | 1,093 | 124 | 0 |
+
+Valibot's checked-in `moduleResolution: node` produces TS5108 in TypeScript 7. The scratch configuration selects `bundler` for both compilers. Its 30 reference errors occur in type assertions, including four TS2344 diagnostics in the `keyof` tests. A clean run on that package would miss those errors. Zod and ArkType use the checked-in configurations unchanged.
 
 ## Reproduce
 

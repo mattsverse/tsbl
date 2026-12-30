@@ -8,11 +8,12 @@ import re
 import subprocess
 import tempfile
 
+from pins import PROJECTS
+
 BASE = Path(__file__).resolve().parent
 CACHE = BASE.parents[1] / ".cache"
-ITEMS = json.loads((BASE / "repos.json").read_text())
 HEADER = re.compile(r"^(?:.+\(\d+,\d+\): )?error TS(\d+):")
-LOAD_ERRORS = {"18002", "18003", "5023", "5042", "5058", "5083"}
+LOAD_ERRORS = {"18002", "18003", "5023", "5042", "5058", "5083", "5108"}
 
 
 def diagnostics(text, status):
@@ -77,6 +78,17 @@ def project_files(command, root, timeout):
     return paths
 
 
+def type_tests(root, pattern, reference_files):
+    """A config that silently drops a package's type tests cannot pass."""
+    tests = {str(path.relative_to(root)) for path in root.glob(pattern) if path.is_file()}
+    if not tests:
+        raise ValueError(f"no type tests found for {pattern}")
+    missing = tests - reference_files
+    if missing:
+        raise ValueError(f"reference project excludes {len(missing)} type tests, including {min(missing)}")
+    return tests
+
+
 def compare(item, args):
     slug = item["name"].split("/")[-1]
     root = next((base / slug for base in args.inputs if (base / slug).is_dir()), None)
@@ -92,6 +104,7 @@ def compare(item, args):
     tsc = [args.tsc, "--noEmit", *config, "--pretty", "false"]
     tsbl = [args.tsbl, "--noEmit", *config]
     reference_files = project_files(tsc, root, args.timeout)
+    tests = type_tests(root, item["type_tests"], reference_files) if "type_tests" in item else set()
     actual_files = project_files(tsbl, root, args.timeout)
     with tempfile.TemporaryDirectory() as tmp:
         if options.get("incremental", options.get("composite", False)):
@@ -103,6 +116,9 @@ def compare(item, args):
         diagnostics(actual.stdout, actual.returncode),
     )
     result["project_files"] = len(reference_files)
+    if tests:
+        result["type_test_files"] = len(tests)
+        result["loaded_type_test_files"] = len(tests & actual_files)
     result["missing_files"] = sorted(reference_files - actual_files)
     result["extra_files"] = sorted(actual_files - reference_files)
     result["passed"] = not (result["missing"] or result["extra"] or reference_files != actual_files)
@@ -121,14 +137,13 @@ def main():
     args.tsc = args.tsc.absolute()
     args.tsbl = args.tsbl.absolute()
     args.inputs = args.inputs or [BASE / "inputs"]
-    projects = {item["name"].split("/")[-1]: item for item in ITEMS}
-    if set(args.projects) - set(projects):
-        parser.error("available projects: " + ", ".join(projects))
+    if set(args.projects) - PROJECTS.keys():
+        parser.error("available projects: " + ", ".join(PROJECTS))
     if args.timeout <= 0:
         parser.error("timeout must be positive")
     results = {}
-    for slug in args.projects or projects:
-        item = projects[slug]
+    for slug in args.projects or PROJECTS:
+        item = PROJECTS[slug]
         try:
             row = compare(item, args)
         except (OSError, ValueError, KeyError) as exc:
@@ -136,10 +151,13 @@ def main():
             print(f"FAIL {slug}  {exc}", flush=True)
         else:
             status = "PASS" if row["passed"] else "FAIL"
+            coverage = ""
+            if "type_test_files" in row:
+                coverage = f", {row['loaded_type_test_files']}/{row['type_test_files']} type test files"
             print(
                 f"{status} {slug}  {row['matching_diagnostics']}/{row['expected']} complete, "
                 f"{row['matching_headers']} headers, {len(row['extra'])} extra, "
-                f"{len(row['missing_files'])} missing files, {len(row['extra_files'])} extra files",
+                f"{len(row['missing_files'])} missing files, {len(row['extra_files'])} extra files{coverage}",
                 flush=True,
             )
         results[slug] = {"project": item["name"], "sha": item["sha"], "config": item["config"], **row}
