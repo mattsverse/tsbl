@@ -447,7 +447,7 @@ def program_flags(test, options, disk):
     for option, flag in (('outDir', '--out-dir'), ('declarationDir', '--declaration-dir'), ('rootDir', '--source-dir')):
         if options.get(option):
             result += [flag, disk(rooted(options[option], base))]
-    if test.config:
+    if test.config or options.get('types'):
         result += ['--config-dir', disk(base)]
     paths = options.get('paths')
     if isinstance(paths, dict):
