@@ -58,6 +58,21 @@ python3 tests/upstream_test.py
 python3 tests/upstream.py --jobs 8
 ```
 
+### Verified coverage
+
+`JOBS=4 ./scripts/check.sh` passed on compiler revision `bc8fd41` with Blood 0.0.25. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed as well as the comparisons below.
+
+| Check | Matched or passed | Scope |
+| --- | ---: | --- |
+| Blood tests | 2,436 / 2,436 | Includes recursive mapped receiver regression |
+| Diagnostics | 14,133 / 14,133 | Active configurations, none with ignored options |
+| Declaration text | 3,002 / 3,002 | Upstream baselines |
+| Declaration text | 9,988 / 9,988 | Single-file npm comparisons |
+| JavaScript | 14,659 / 14,659 | One additional case had no reference output |
+| CommonJS | 14,660 / 14,660 | Output and source map |
+| ESNext source maps | 14,660 / 14,660 | 1,268,517 mapping points using TSBL output |
+| Declaration maps | 12,489 / 12,489 | CLI output trees |
+
 The pinned compiler and conformance corpus includes 13,213 source fixtures. The diagnostic runner compares 14,133 active configurations from 12,947 fixtures. Upstream skips another 1,763 configurations, including all configurations of 266 fixtures. The declaration runner compares 3,002 outputs in upstream baselines and separately checks 9,988 single-file outputs against the npm compiler. These counts overlap and should not be added together.
 
 The diagnostic runner materializes virtual projects and runs each active compiler and conformance configuration in its own process. It compares the file, line, UTF-16 column, category, code and message chain against the reference baselines. It writes one JSON record per fixture to `.cache/diagnostics.jsonl` and exits nonzero while any active configuration differs. The log identifies ignored options, skipped configurations, and harness and execution failures. An exact match can include two empty diagnostic lists.
