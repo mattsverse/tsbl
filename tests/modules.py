@@ -884,6 +884,28 @@ const last: "runtime" = null! as ReturnType<typeof setInterval>;
 const fail: "runtime" = setInterval("log()", 100);''',
 }, ['--strict'], ['main.ts(4,7): TS2322'], roots=('extra.d.ts', 'main.ts'))
 
+case('an imported constructor value preserves the global instance type', {
+    'runtime.ts': """export const WeakRef: WeakRefConstructor = globalThis.WeakRef;
+export const FinalizationRegistry: FinalizationRegistryConstructor = globalThis.FinalizationRegistry;
+export const read = WeakRef.prototype.deref;""",
+    'main.ts': """import { WeakRef, FinalizationRegistry } from "./runtime";
+type Ref = WeakRef<() => void>;
+const create = (): Ref => new WeakRef(() => 1);
+const registry = new FinalizationRegistry<Ref>(r => r.deref());
+const bad = new WeakRef(123);
+const wrong: string = new WeakRef({}).deref();""",
+}, ['--strict', '--target', 'esnext'], ['main.ts(5,25): TS2345', 'main.ts(6,7): TS2322'])
+
+case('a value import leaves global types visible without inventing types for other values', {
+    'runtime.ts': """export const Local = 1, Other = 42, Array = 'text';
+declare global { interface Local { value: string } }""",
+    'main.ts': """import { Local, Other, Array } from "./runtime";
+const list: Array<string> = [1];
+const local: Local = { value: 7 };
+const value: 1 = Local;
+type Bad = Other;""",
+}, ['--strict'], ['main.ts(2,30): TS2322', 'main.ts(3,24): TS2322', 'main.ts(5,12): TS2749'])
+
 case('an augmented interface resolves its base in the declaring module', {
     'runtime.d.ts': """export {};
 type Fallback = typeof globalThis extends { onmessage: any } ? {} : AddEventListenerOptions;
