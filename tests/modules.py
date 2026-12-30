@@ -1674,6 +1674,25 @@ const get: Choice = it => it.absent;""",
     'lib.ts': """export interface Item { name: string; value: number; }""",
 }, ['--strict', '--module', 'preserve'], ['main.ts(3,7): TS2322', 'main.ts(9,7): TS2322', 'main.ts(11,30): TS2339'])
 
+case('a cycle reads enum values from an exported namespace before its body', {
+    'main.ts': '''import { test } from "./worker";
+export interface API { state: API.State }
+export namespace API {
+    export const enum Kind { Waiting = "waiting", Done = "done" }
+    export interface Waiting {type: Kind.Waiting; cancel(): void}
+    export interface Done { type: Kind.Done; value: string }
+    export type State = Waiting | Done;
+}
+export function run(state: API.State) { test(state); }''',
+    'worker.ts': '''import { API } from "./main";
+export function test(state: API.State) {
+  if (state.type !== API.Kind.Done) return;
+  const n: number = state.value;
+  state.cancel();
+  const bad: number = API.Kind.Done;
+}''',
+}, ['--strict', '--module', 'preserve'], ['worker.ts(4,9): TS2322', 'worker.ts(5,9): TS2339', 'worker.ts(6,9): TS2322'])
+
 case('inline namespace and value queries visit the referenced module first', {
     'lib.ts': 'export namespace N { export interface I {x:number}; export const name="a" } export const x=1;',
     'main.ts': 'const a:import("./lib").N.I={x:"x"};\n'
