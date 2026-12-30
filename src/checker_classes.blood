@@ -1,6 +1,19 @@
 namespace tsbl.checker
 
-priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
+/// The fields of class `id` that take their types from the constructor, for a
+/// read before the class itself is checked. What is not known yet stays `any`.
+pub fn Checker.forward_writes(mut c: Checker, id: u64, field: u64) {
+    let owner = c.syms[id].clone()
+    let decl = c.node(owner.node)
+    if c.js || owner.kind != .Class || c.cls == id || c.enclosing_classes.contains(id) || c.open >= 16 || c.forward_fields.contains(field) ||
+        !decl.xs.contains(field) || has(decl.fl | c.n[field].fl, AMBIENT) { return }
+    for member in decl.xs { if c.n[member].kind == .Property && c.n[member].a == 0 && c.n[member].b == 0 { c.forward_fields.insert(member, ANY) } }
+    let outer = c.enter_class(id, false)
+    c.infer_fields(decl, c.this_ty, true)
+    c.leave_class(outer)
+}
+
+priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64, forward: bool) {
     for m in n.xs {
         let q = c.node(m)
         let stat = q.kind == .StaticBlock
@@ -18,8 +31,10 @@ priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64) {
             }
         }
         let fields: Map<u64,FieldWrite> = Map.new()
+        let mark = c.nar.len()
         c.field_writes(body, n, stat, mut fields)
-        for (field, write) in fields.entries() { c.record_inferred(field, write.ty) }
+        c.restore_narrow(mark)
+        for (field, write) in fields.entries() { if !forward || write.ty != ANY { c.record_inferred(field, write.ty) } }
         c.quiet -= 1
         c.this_ty = previous
         c.cur = old
@@ -114,8 +129,11 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
     }
     if stmt.kind == .If {
         let yes = fields.clone()
+        let mark = c.nar.len()
         c.field_writes(stmt.b, owner, stat, mut yes)
+        c.restore_narrow(mark)
         if stmt.c != 0 { c.field_writes(stmt.c, owner, stat, mut fields) }
+        c.restore_narrow(mark)
         for field in owner.xs {
             if !yes.contains(field) && !fields.contains(field) { continue }
             let a = yes.lookup(field) ?? FieldWrite { ty: UNDEF }
@@ -162,6 +180,11 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
         let value = c.peek(a.b, 0)
         if !c.options.strict_nulls || c.widening(a.b) { value = c.widen(value) }
         fields.insert(field, FieldWrite { ty: value, evolving: if empty { NEVER } else { 0 } })
+        // The next assignment can read this one, also from a closure.
+        if !c.js {
+            c.set_nar(c.key(a.a), value)
+            c.forward_fields.insert(field, value)
+        }
     }
 }
 
@@ -703,7 +726,7 @@ pub fn Checker.class_check(mut c: Checker, x: u64, sym: u64, context: u64, site:
     c.this_ty = ot
     c.check_member_names(n.xs, 0)
     c.check_overrides(n)
-    c.infer_fields(n, me)
+    c.infer_fields(n, me, false)
     if n.a != 0 && c.js { c.check_doc_extends(n); c.check_base_arguments(n) }
     if me != ANY && n.a != 0 && !has(n.fl, ABS) {
         c.missing_abstract(n, me, c.base_of(n, false), site)
@@ -881,7 +904,7 @@ pub fn Checker.class_check(mut c: Checker, x: u64, sym: u64, context: u64, site:
     c.static_context = false
     if c.js && n.xs.any({ field => has(c.n[field].fl, JS_ASSIGNMENT) && c.rcache.lookup(field) == .Some(ANY) }) {
         c.forget_types()
-        c.infer_fields(n, me)
+        c.infer_fields(n, me, false)
         c.forget_types()
     }
     // Inferred method and getter return types become available after
@@ -1733,17 +1756,104 @@ pub fn Checker.forward_methods(mut c: Checker, id: u64) {
     }
 }
 
-/// Infer the result of the method or getter `name` when a read precedes the
-/// check of its body. Reports whether a result became known.
+/// Infer the result of the method or getter `name`, or the type of the field,
+/// when a read precedes its own check. Reports whether a type became known.
 pub fn Checker.infer_member_result(mut c: Checker, owner: u64, name: str, stat: bool) -> bool {
     if c.syms[owner].kind != .Class { return false }
     let found = false
     for member in c.n[c.syms[owner].node].xs.clone() {
         let item = c.node(member)
-        if item.kind != .Method || has(item.fl, STATIC) != stat || c.bound_name(item) != name { continue }
+        if has(item.fl, STATIC) != stat || c.bound_name(item) != name { continue }
+        if item.kind == .Property && item.a == 0 && !c.rcache.contains(member) {
+            if item.b != 0 { found = c.infer_field(owner, member) != ANY }
+            else if !stat { c.forward_writes(owner, member); found = c.rcache.contains(member) }
+        }
+        if item.kind != .Method { continue }
         if c.infer_method(owner, member) { found = true }
     }
     found
+}
+
+/// What a class declaration that is entered early sets aside.
+priv struct ClassContext {
+    scope: u64
+    types: TypeScope
+    cls: u64
+    receiver: u64
+    function: u64
+    static_context: bool
+    initializing: u64
+    type_context: u64
+    computed_depth: u64
+    narrowed: u64
+}
+
+/// Enters the declaration of class `id` to infer one of its members quietly,
+/// with the instance or for a static member the class value as the receiver.
+priv fn Checker.enter_class(mut c: Checker, id: u64, stat: bool) -> ClassContext {
+    let owner = c.syms[id].clone()
+    let decl = c.node(owner.node)
+    c.inferring_methods += 1
+    c.quiet += 1
+    let scope = std.mem.replace(mut c.cur, owner.scope)
+    let outer = ClassContext {
+        scope,
+        types: c.enter_types(0),
+        cls: std.mem.replace(mut c.cls, id),
+        receiver: c.this_ty,
+        function: std.mem.replace(mut c.this_function, 0),
+        static_context: std.mem.replace(mut c.static_context, stat),
+        initializing: std.mem.replace(mut c.initializing, 0),
+        type_context: std.mem.replace(mut c.type_context, 0),
+        computed_depth: std.mem.replace(mut c.computed_depth, 0),
+        narrowed: c.nar.len(),
+    }
+    c.merged_bounds(id, decl.ys)
+    c.bind_tparams(decl.ys, [])
+    let params: Vec<u64> = []
+    for param in decl.ys { params.push(c.type_key(param)) }
+    c.this_ty = if !stat { c.mk(Ty { kind: .Reference, name: owner.name.clone(), sym: id, xs: move params }) }
+        else if c.is_k(owner.ty, .Constructor) { owner.ty }
+        else { c.mk(Ty { kind: .Constructor, sym: id, name: owner.name.clone() }) }
+    outer
+}
+
+priv fn Checker.leave_class(mut c: Checker, outer: ClassContext) {
+    c.restore_narrow(outer.narrowed)
+    c.leave_types(outer.types)
+    c.this_function = outer.function
+    c.static_context = outer.static_context
+    c.initialize(outer.initializing)
+    c.type_context = outer.type_context
+    c.computed_depth = outer.computed_depth
+    c.cur = outer.scope
+    c.cls = outer.cls
+    c.this_ty = outer.receiver
+    c.quiet -= 1
+    c.inferring_methods -= 1
+}
+
+/// The type of the unannotated field `member` of class `id` from its
+/// initializer, for a read before the class itself is checked.
+pub fn Checker.infer_field(mut c: Checker, id: u64, member: u64) -> u64 {
+    if c.forward_fields.lookup(member) is .Some(known) { return known }
+    let field = c.node(member)
+    let owner = c.syms[id].clone()
+    if c.js || owner.kind != .Class || !c.n[owner.node].xs.contains(member) || c.inferring_methods >= 16 || c.initializing == member { return ANY }
+    if c.unlinked_methods.lookup(member) == .Some(c.links) { c.unlinked_reads += 1; return ANY }
+    let outer = c.enter_class(id, has(field.fl, STATIC))
+    let unlinked = c.unlinked + c.unlinked_reads
+    c.forward_fields.insert(member, ANY)
+    let value = c.peek(field.b, 0)
+    let ty = if has(field.fl, RO) || !c.widening(field.b) { value } else { c.widen(value) }
+    // An import that is not linked yet reads as any, which holds only for now.
+    if c.unlinked + c.unlinked_reads != unlinked {
+        c.forward_fields.remove(member)
+        c.unlinked_methods.insert(member, c.links)
+    } else { c.forward_fields.insert(member, ty) }
+    if ty != ANY { c.drafts += 1 }
+    c.leave_class(outer)
+    ty
 }
 
 /// Check the body of an unannotated method in the scope of its class, with
@@ -1759,25 +1869,7 @@ priv fn Checker.infer_method(mut c: Checker, id: u64, member: u64) -> bool {
     let decl = c.node(owner.node)
     if has(item.fl, GET) && c.setter_annotation(decl.xs, item) != 0 { return false }
     let stat = has(item.fl, STATIC)
-    c.inferring_methods += 1
-    c.quiet += 1
-    let old = std.mem.replace(mut c.cur, owner.scope)
-    let scope = c.enter_types(0)
-    let cls = std.mem.replace(mut c.cls, id)
-    let receiver = c.this_ty
-    let function = std.mem.replace(mut c.this_function, 0)
-    let static_context = std.mem.replace(mut c.static_context, stat)
-    let initializing = std.mem.replace(mut c.initializing, 0)
-    let type_context = std.mem.replace(mut c.type_context, 0)
-    let computed_depth = std.mem.replace(mut c.computed_depth, 0)
-    let mark = c.nar.len()
-    c.merged_bounds(id, decl.ys)
-    c.bind_tparams(decl.ys, [])
-    let params: Vec<u64> = []
-    for param in decl.ys { params.push(c.type_key(param)) }
-    c.this_ty = if !stat { c.mk(Ty { kind: .Reference, name: owner.name.clone(), sym: id, xs: move params }) }
-        else if c.is_k(owner.ty, .Constructor) { owner.ty }
-        else { c.mk(Ty { kind: .Constructor, sym: id, name: owner.name.clone() }) }
+    let outer = c.enter_class(id, stat)
     let unlinked = c.unlinked + c.unlinked_reads
     let any_writes = c.any_writes
     c.record_inferred(item.a, ANY)
@@ -1789,18 +1881,7 @@ priv fn Checker.infer_method(mut c: Checker, id: u64, member: u64) -> bool {
         c.drafts += 1
         c.unlinked_methods.insert(item.a, c.links)
     }
-    c.restore_narrow(mark)
-    c.leave_types(scope)
-    c.this_function = function
-    c.static_context = static_context
-    c.initialize(initializing)
-    c.type_context = type_context
-    c.computed_depth = computed_depth
-    c.cur = old
-    c.cls = cls
-    c.this_ty = receiver
-    c.quiet -= 1
-    c.inferring_methods -= 1
+    c.leave_class(outer)
     (c.rcache.lookup(item.a) ?? ANY) != ANY
 }
 

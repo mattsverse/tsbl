@@ -2284,6 +2284,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         if c.library.dom && one_of(n.s, "Document Node Window Storage") { return c.platform_type(n.s) }
         if c.library.dom && n.s == "BufferSource" { return c.buffer_source() }
         if (c.library.dom || c.library.worker) && one_of(n.s, "TimerHandler FrameRequestCallback IdleRequestCallback") && c.global_type(n.s) { return c.timer_callback(n.s) }
+        if c.library.dom && n.s == "NodeFilter" && c.global_type(n.s) { return c.node_filter() }
         if c.library.dom && one_of(n.s, "IdleDeadline IdleRequestOptions") { return c.platform_type(n.s) }
         if c.library.dom && one_of(n.s, "WebSocket Blob CacheStorage Crypto IDBFactory Performance Scheduler Animation") { return c.platform_type(n.s) }
         if (c.library.dom || c.library.worker) && one_of(n.s, "XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload") { return c.platform_type(n.s) }
@@ -3031,18 +3032,18 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, i
             }
             args = move next
         }
-        return c.with_args(scope, d.ys, args, d.a)
+        return c.tail_steps(id, scope, d, args)
     }
     if recursive.kind != .TypeName || recursive.s != d.s || recursive.xs.len() != d.ys.len() ||
         c.n[condition.b].kind != .LiteralType || subject.kind != .TypeName || !subject.xs.is_empty() {
-        return c.with_args(scope, d.ys, initial, d.a)
+        return c.tail_steps(id, scope, d, initial)
     }
     let slot = for i in 0..d.ys.len() {
         if c.n[d.ys[i]].s == subject.s { break i }
-    } else { return c.with_args(scope, d.ys, initial, d.a) }
+    } else { return c.tail_steps(id, scope, d, initial) }
     let step = c.node(recursive.xs[slot])
     for i in step.t..step.e {
-        if d.ys.any({ p => c.n[p].s != subject.s && c.n[p].s == c.at(i) }) { return c.with_args(scope, d.ys, initial, d.a) }
+        if d.ys.any({ p => c.n[p].s != subject.s && c.n[p].s == c.at(i) }) { return c.tail_steps(id, scope, d, initial) }
     }
     let stop = c.with_args(scope, d.ys, initial, condition.b)
     let args = initial.clone()
@@ -3050,13 +3051,13 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, i
     for _ in 0..1000 {
         let value = args[slot]
         if value == NEVER { return NEVER }
-        if value == BOOL || c.deferred(value) || c.is_k(value, .Union) { return c.with_args(scope, d.ys, args, d.a) }
+        if value == BOOL || c.deferred(value) || c.is_k(value, .Union) { return c.tail_steps(id, scope, d, args) }
         if value != ANY && c.ok(value, stop) { return c.with_args(scope, d.ys, args, condition.c) }
         if !seen.insert(value) { break }
         if args.any({ arg => c.ty[arg].name.len() >= 100000 || c.ty[arg].xs.len() >= 10000 }) { break }
         let next: Vec<u64> = []
         for argument in recursive.xs { next.push(c.with_args(scope, d.ys, args, argument)) }
-        if value == ANY && next[slot] != ANY { return c.with_args(scope, d.ys, args, d.a) }
+        if value == ANY && next[slot] != ANY { return c.tail_steps(id, scope, d, args) }
         args = move next
     }
     // When the test reaches any, both branches contribute. The failed
@@ -3066,6 +3067,23 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, i
         if !c.failed_conditionals.insert(Application { symbol: id, args: initial.clone(), depth: ANY_DEPTH }) { return ANY }
     } else { c.provisional += 1 }
     c.instantiation_limit(tok)
+}
+
+/// Evaluates the body of a conditional alias. A branch that applies the alias
+/// again is the next step, so it needs neither the native stack nor the depth
+/// that other nested types share.
+priv fn Checker.tail_steps(mut c: Checker, id: u64, scope: u64, d: Node, initial: Vec<u64>) -> u64 {
+    let args = initial.clone()
+    for _ in 0..1000 {
+        let outer = std.mem.replace(mut c.tail_call, TailCall { site: d.a, symbol: id, args: args.clone() })
+        let r = c.with_args(scope, d.ys, args, d.a)
+        let call = std.mem.replace(mut c.tail_call, move outer)
+        let .Some(next) = call.next else { return r }
+        args = next
+    }
+    c.provisional += 1
+    c.tail_overflows += 1
+    ANY
 }
 
 pub fn Checker.instantiation_limit(mut c: Checker, tok: u64) -> u64 {
@@ -3173,7 +3191,9 @@ priv fn Checker.resolve_alias_part(mut c: Checker, id: u64, args: Vec<u64>, x: u
     // as a direct application can. Record them so that such a step is progress.
     let tracked = c.n[x].kind == .ConditionalType && !c.alias_inputs.contains(id) && !args.is_empty()
     if tracked { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
-    let r = c.with_args(s.scope, ys, args, x)
+    let body = c.node(s.node)
+    let r = if x == body.a && c.n[x].kind == .ConditionalType && !args.is_empty() { c.tail_steps(id, s.scope, body, args) }
+        else { c.with_args(s.scope, ys, args, x) }
     if tracked { c.alias_inputs.remove(id) }
     c.syms[id].open = 0
     c.finish(outer)
@@ -3951,11 +3971,19 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         if !params_to_bind.is_empty() {
             if name == "ReturnType" || name == "InstanceType" { c.expand_returned(f) } else { c.expand_inputs(f) }
             let bindings: Map<u64,u64> = Map.new()
+            // The conditional type accepts any arguments, so parameters that
+            // they supply are any when the inferred result is checked.
+            let supplied: Map<u64,u64> = Map.new()
             for param in params_to_bind {
                 let bound = c.bounds.lookup(param) ?? UNKNOWN
-                bindings.insert(c.type_key(param), c.subst(bound, bindings, false))
+                let key = c.type_key(param)
+                let known = c.subst(bound, bindings, false)
+                bindings.insert(key, known)
+                supplied.insert(key, if c.ty[f].ps.any({ p => c.mentions(p.ty, key, 0) }) { ANY } else { known })
             }
+            let open = f
             f = c.subst(f, bindings, false)
+            if name == "ReturnType" && !c.ok(c.subst(c.ty[open].ret, supplied, false), c.ty[f].ret) { return ANY }
         }
         if name == "ReturnType" || name == "InstanceType" { return c.ty[f].ret }
         return c.argument_tuple(c.t(f), 0)
@@ -4026,7 +4054,7 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
     if name == "Readonly" && c.is_k(t, .Library) && one_of(c.ty[t].name, "Map ReadonlyMap Set ReadonlySet WeakMap WeakSet") {
         return c.aliased(t, name, args)
     }
-    if !one_of(name, "Partial Required Readonly Pick Omit") || !(c.ty[t].kind is .Object | .Reference | .Constructor) { return ANY }
+    if !one_of(name, "Partial Required Readonly Pick Omit") || !(c.ty[t].kind is .Object | .Reference | .Constructor) && !c.is_platform(t) && !c.window_object(t) { return ANY }
     // An interface can return Omit<Self, K> through any number of overloads.
     // Keep the projection symbolic until the caller requests the members.
     if name == "Omit" && args.len() == 2 && c.is_k(t, .Reference) {
@@ -4047,7 +4075,14 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
     }
     // A mapped view of a class value exposes its public static
     // properties and prototype, but is no longer constructible.
-    let fields = if c.is_k(t, .Constructor) { c.interface_members(t) } else { c.members_of(t) }
+    let fields: Vec<Prop> = if c.window_object(t) { [] } else if c.is_k(t, .Constructor) { c.interface_members(t) } else { c.members_of(t) }
+    let windows: Vec<u64> = if c.window_object(t) { [t] } else if c.is_k(t, .Object) { c.ty[t].xs.filter { part => c.window_object(part) } } else { [] }
+    for window in windows {
+        let own = c.window_members(window)
+        // A member that only the window declares has no type in the merged list.
+        fields.retain { p => p.ty != ANY || !own.any({ field => field.name == p.name }) }
+        for field in own { if !fields.any({ p => p.name == field.name }) { fields.push(field.clone()) } }
+    }
     for p in fields {
         if has(p.fl, PRIVATE_NAME) { continue }
         if c.is_k(t, .Constructor) && (has(p.fl, PRIV | PROT) || p.name == "()" ||
@@ -4841,15 +4876,17 @@ priv fn Checker.contains_input(c: Checker, outer: u64, inner: u64, depth: u64) -
     if depth == 0 && outer == UNKNOWN && c.options.strict_nulls && c.empty_shape(inner) { return true }
     // A tuple slice may have been interned after its parent. A strict
     // prefix or suffix still makes progress on every recursive step.
-    if depth == 0 && c.is_k(outer, .Tuple) && c.is_k(inner, .Tuple) &&
-        c.ty[outer].tuple_rest == 0 && c.ty[inner].tuple_rest == 0 &&
-        c.ty[inner].xs.len() < c.ty[outer].xs.len() {
+    // The outer input can still list each tuple of a distributed union.
+    if depth == 0 && c.is_k(inner, .Tuple) && c.ty[inner].tuple_rest == 0 {
         let count = c.ty[inner].xs.len()
-        for offset in [0u64, c.ty[outer].xs.len() - count] {
-            let same = for i in 0..count {
-                if c.ty[inner].xs[i] != c.ty[outer].xs[i + offset] { break false }
-            } else { true }
-            if same { return true }
+        for whole in c.parts(outer) {
+            if !c.is_k(whole, .Tuple) || c.ty[whole].tuple_rest != 0 || c.ty[whole].xs.len() <= count { continue }
+            for offset in [0u64, c.ty[whole].xs.len() - count] {
+                let same = for i in 0..count {
+                    if c.ty[inner].xs[i] != c.ty[whole].xs[i + offset] { break false }
+                } else { true }
+                if same { return true }
+            }
         }
     }
     if inner >= outer || depth >= 8 { return false }

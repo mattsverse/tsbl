@@ -918,11 +918,17 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         let hint = if c.n[c.unparenthesized(inner)].kind == .ArrayLiteral { c.mk(Ty { kind: .Tuple }) } else { 0 }
         let source = c.ex(inner, hint)
         c.check_iterator_input(source, c.n[inner].t, .Spread, UNDEF, false)
+        let parts: Vec<Argument> = []
         if c.is_k(source, .Tuple) {
-            for i in 0..c.ty[source].xs.len() { args.push(Argument { node: a, ty: c.tuple_item(source, i) }) }
-            if c.ty[source].tuple_rest == 0 { continue }
-        }
-        {
+            for i in 0..c.ty[source].xs.len() {
+                let item = c.t(c.ty[source].xs[i])
+                parts.push(if item.spread_element && c.is_k(item.xs[0], .Array) { Argument { node: a, variable: true, source: item.xs[0], ty: c.ty[item.xs[0]].xs[0] } }
+                    else { Argument { node: a, ty: c.tuple_item(source, i) } })
+            }
+            if c.ty[source].tuple_rest != 0 { parts.push(Argument { node: a, variable: true, source, ty: c.ty[source].tuple_rest }) }
+        } else { parts.push(Argument { node: a, variable: true, source }) }
+        for part in parts {
+            if !part.variable { args.push(part); continue }
             // An array might supply no arguments. It may start at an
             // optional parameter once the required prefix is satisfied.
             let optional = args.len() >= min && args.len() < ps.len() && has(ps[args.len()].fl, OPT | COMBINED_SLOT)
@@ -937,7 +943,8 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 return Arguments { types: m, denied: true }
             }
             variable = true
-            args.push(Argument { node: a, variable: true, source, ty: if c.is_k(source, .Tuple) { c.ty[source].tuple_rest } else { c.iterated_type(source, c.n[inner].t) } })
+            let ty = if part.ty != 0 { part.ty } else { c.iterated_type(source, c.n[inner].t) }
+            args.push(Argument { node: a, ty, variable: true, source: part.source })
         }
     }
     let got = args.len()
@@ -1145,7 +1152,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         }
         if args[i].ty == 0 && !inference.slots.is_empty() && c.has_callback(a) {
             let ahead = c.look_ahead(inference, args, ps, i, result, context)
-            let place = pt
+            let place = if alternatives != 0 { alternatives } else { pt }
             // Whether nothing else can add candidates. A context of `any` can stand
             // for a recursive type that is not known yet.
             let complete = if context == ANY { false } else { for j in i+1..got {
@@ -1213,7 +1220,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                     c.literal_this.insert(inner, c.subst(marker, bindings, true))
                 }
                 if projection != 0 { bindings.insert(c.ty[pt].xs[0], projection) }
-                let wanted = c.subst(pt, bindings, true)
+                let wanted = c.subst(place, bindings, true)
                 if wanted == ANY || wanted == UNKNOWN {
                     let bound = if inference.slot(pt).is_some() { c.bounds.lookup(c.ty[pt].sym) ?? 0 } else { 0 }
                     if bound != 0 { wanted = c.subst(bound, c.closed_bindings(ys, candidates), true) }
@@ -1367,7 +1374,8 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         c.inferring = inferring
         if capture != 0 && i + 1 >= ps.len() {
             let item = if c.const_parameter(capture) || c.scalar(hint) { at } else { c.contextual_widen(at, hint) }
-            if args[i].variable { tail = item }
+            if args[i].variable && i + 1 < got { collected.push(c.tuple_spread(c.arr(item))) }
+            else if args[i].variable { tail = item }
             else if tail != 0 { tail = c.union([tail, item]) }
             else { collected.push(item) }
         }
@@ -1465,7 +1473,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         m = c.solution(inference, result, m0)
     }
     if capture != 0 {
-        c.collect(mut inference, c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail }), capture, DIRECT)
+        let supplied = if collected.any({ x => c.ty[x].spread_element }) { c.concrete_tuple(collected, false, tail) }
+            else { c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail }) }
+        c.collect(mut inference, supplied, capture, DIRECT)
         m = c.solution(inference, result, m0)
     }
     // The rest arguments as a whole are candidates for a conditional tuple
@@ -1902,7 +1912,14 @@ priv fn Checker.look_ahead(mut c: Checker, known: Inferences, args: Vec<Argument
     for j in i+1..args.len() {
         if j >= ps.len() || has(ps[j].fl, REST) { break }
         let later = args[j]
-        if later.ty == 0 && !c.independent_argument(later.node) { continue }
+        if later.ty == 0 && !c.independent_argument(later.node) {
+            // Inferring the whole function needs its result as well.
+            if c.annotated_signature(later.node) is .Some(signature) {
+                let value = if c.is_k(ps[j].ty, .TypeParameter) { c.quiet_type(later.node) } else { signature }
+                c.collect(mut ahead, value, ps[j].ty, DIRECT)
+            }
+            continue
+        }
         // A tuple return context can shape a literal passed for the same
         // parameter without fixing its type from the binding pattern.
         let hint = if ps[j].ty == result && c.is_k(context, .Tuple) && c.n[later.node].kind == .ArrayLiteral { context } else { 0 }
@@ -1973,6 +1990,31 @@ priv fn Checker.independent_argument(c: Checker, x: u64) -> bool {
     if !(n.kind is .Parenthesized | .As | .Satisfies | .NonNull | .PropertyAccess | .ElementAccess | .Unary | .Binary | .Conditional |
         .Template | .Await | .Call | .New | .ArrayLiteral | .ObjectLiteral | .PropertyAssignment | .Spread) { return false }
     c.children(x).all({ y => c.independent_argument(y) })
+}
+
+/// The type of an argument that needs no context, functions included, without
+/// reporting what its body does.
+priv fn Checker.quiet_type(mut c: Checker, x: u64) -> u64 {
+    let denied = c.denied
+    c.quiet += 1
+    let ty = c.ex(x, 0)
+    c.quiet -= 1
+    c.denied = denied
+    ty
+}
+
+/// The signature of a function that declares all of its parameters. It takes
+/// nothing from its context, so what it accepts is known before its body is.
+priv fn Checker.annotated_signature(mut c: Checker, x: u64) -> Option<u64> {
+    let at = c.unparenthesized(x)
+    let n = c.node(at)
+    if n.kind != .Function || n.xs.is_empty() || !n.ys.is_empty() || !n.xs.all({ p => c.n[p].a != 0 }) || c.takes_context_types(at) { return .None }
+    let ps: Vec<Prop> = []
+    for parameter in n.xs {
+        let p = c.node(parameter)
+        if p.s != "this" { ps.push(Prop { name: p.s.clone(), ty: c.resolve(p.a), fl: p.fl & (OPT | REST) }) }
+    }
+    .Some(c.mk(Ty { kind: .Function, ps: move ps, ret: SILENT_NEVER }))
 }
 
 /// A generic call returning a type parameter must type its callback before
@@ -2867,6 +2909,13 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             let mode: PromiseSequence = if callee.s == "all" { .All } else if callee.s == "allSettled" { .Settled } else { .First }
             return c.promise_sequence(n.xs[0], mode, context)
         }
+        if n.xs.len() == 1 && n.ys.len() == 1 && c.library.files.contains("es2015.iterable") && tsbl.libindex.required_year("PromiseConstructor", callee.s, c.library.files) == 0 {
+            // An array type argument selects the signature that maps positions.
+            let item = c.resolve(n.ys[0])
+            if item != ANY && !c.ok(item, c.mk(Ty { kind: .Array, xs: [UNKNOWN], readonly: true })) {
+                return c.promise_iterable(n, item, if callee.s == "all" { .All } else if callee.s == "allSettled" { .Settled } else { .First })
+            }
+        }
     }
     if callee.kind == .PropertyAccess && callee.s == "freeze" && c.n[callee.a].kind == .Identifier &&
         c.n[callee.a].s == "Object" && c.find_val("Object") == 0 && !c.options.no_lib &&
@@ -3589,6 +3638,17 @@ priv fn Checker.constructor_arity(mut c: Checker, call: Node, class_: u64) -> bo
     false
 }
 
+/// The class that the heritage clause of `declaration` names in the current
+/// scope, on its own or as a member of a namespace. Other bases give 0.
+pub fn Checker.named_base(mut c: Checker, declaration: Node) -> u64 {
+    if declaration.a == 0 { return 0 }
+    let base = c.node(declaration.a)
+    if base.kind == .Identifier { return c.find_type(base.s) }
+    if base.kind != .PropertyAccess || c.js { return 0 }
+    let value = c.base_of(declaration, true)
+    if c.is_k(value, .Constructor) && c.ty[value].captures == 0 { c.ty[value].sym } else { 0 }
+}
+
 /// Resolve an inherited constructor in the scope that declared it. The same
 /// signature describes both a new expression and a constructor assignment.
 pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 {
@@ -3617,7 +3677,7 @@ pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 {
         }
         // A cyclic base contributes no inherited constructor. Preserve
         // the derived class parameters for ordinary inference and defaults.
-        let parent = if cur.a == 0 || c.n[cur.a].kind != .Identifier { 0 } else { c.find_type(c.n[cur.a].s) }
+        let parent = c.named_base(cur)
         // A JavaScript factory can return a generic class. The @extends
         // arguments specialize the inherited constructor just as they do
         // the instance members of the derived class.
