@@ -1,0 +1,133 @@
+namespace tsbl.checker
+
+// Members of type aliases that are still being resolved.
+//
+// An alias such as `type B = A & { x: C["id"] }` can reach itself through the
+// indexed access. TypeScript resolves the members of an object type one at a
+// time, so only a member that needs its own type is circular. The aliases of
+// this checker are resolved as a whole. While one is unfinished, an indexed
+// access reads the selected member from the declarations instead.
+
+/// What the declarations say about one member of a type.
+priv enum DeclaredMember {
+    /// Only the whole type can tell.
+    Unknown,
+    Absent,
+    Found(Prop),
+}
+
+/// The type of an indexed access with literal keys into an alias, if it is
+/// read while a type alias is unfinished and the declarations give each key.
+pub fn Checker.unfinished_access(mut c: Checker, n: Node) -> Option<u64> {
+    let object = c.n[n.a]
+    if c.open == 0 || object.kind != .TypeName || !object.xs.is_empty() || !(c.n[n.b].kind is .LiteralType | .UnionType) { return .None }
+    let id = c.find_type(object.s)
+    if !c.untyped_alias(id) { return .None }
+    c.quiet += 1
+    defer { c.quiet -= 1 }
+    let results: Vec<u64> = []
+    for key in c.parts(c.resolve(n.b)) {
+        if !(c.ty[key].kind is .StringLiteral | .NumberLiteral) { return .None }
+        let .Found(field) = c.alias_member(id, c.ty[key].name.clone(), 0) else { return .None }
+        results.push(field.ty)
+    }
+    if results.is_empty() { .None } else { .Some(c.union(results)) }
+}
+
+/// Whether `id` is an alias without parameters that has no type yet.
+priv fn Checker.untyped_alias(c: Checker, id: u64) -> bool {
+    id != 0 && c.syms[id].kind == .TypeAlias && c.syms[id].ty == 0 && !c.failed_aliases.contains(id) && c.n[c.syms[id].node].ys.is_empty()
+}
+
+priv fn Checker.alias_member(mut c: Checker, id: u64, key: str, steps: u64) -> DeclaredMember {
+    // An alias that names itself has no members, which its declaration reports.
+    if steps > 40 || c.depth > 20 { return .Unknown }
+    let old = c.cur
+    let mode = std.mem.replace(mut c.infer_mode, 0)
+    c.cur = c.syms[id].scope
+    c.deepen()
+    let mark = c.enter_types(0)
+    let member = c.declared_type_member(c.n[c.syms[id].node].a, id, key, steps + 1)
+    c.leave_types(mark)
+    c.depth -= 1
+    c.cur = old
+    c.infer_mode = mode
+    member
+}
+
+priv fn Checker.declared_type_member(mut c: Checker, x: u64, id: u64, key: str, steps: u64) -> DeclaredMember {
+    let n = c.node(x)
+    match n.kind {
+        .ObjectType => c.literal_member(n, id, key),
+        .IntersectionType => {
+            let fields: Vec<Prop> = []
+            for part in n.xs {
+                match c.declared_type_member(part, id, key, steps) {
+                    .Unknown => return .Unknown,
+                    .Absent => {},
+                    .Found(field) => c.intersect_member(mut fields, field),
+                }
+            }
+            if fields.len() == 1 { .Found(fields[0].clone()) } else if fields.is_empty() { .Absent } else { .Unknown }
+        },
+        .UnionType => {
+            let types: Vec<u64> = []
+            let shared: Option<Prop> = .None
+            for part in n.xs {
+                // A key that some alternative lacks is an error for the caller.
+                let .Found(field) = c.declared_type_member(part, id, key, steps) else { return .Unknown }
+                types.push(field.ty)
+                shared = .Some(field)
+            }
+            let .Some(field) = shared else { return .Unknown }
+            field.ty = c.union(types)
+            .Found(field)
+        },
+        .TypeName => c.named_type_member(n, id, key, steps),
+        _ => .Unknown,
+    }
+}
+
+priv fn Checker.named_type_member(mut c: Checker, n: Node, id: u64, key: str, steps: u64) -> DeclaredMember {
+    let target = c.find_type(n.s)
+    if target == 0 {
+        // These library mappings change the modifiers of a member only.
+        if n.xs.len() != 1 || !one_of(n.s, "Readonly Partial Required") || !c.global_type(n.s) { return .Unknown }
+        let .Found(field) = c.declared_type_member(n.xs[0], id, key, steps) else { return .Unknown }
+        if n.s == "Readonly" { field.fl = field.fl | RO }
+        else if n.s == "Partial" {
+            field.fl = field.fl | OPT
+            if !c.options.exact_optional { field.ty = c.union([field.ty, UNDEF]) }
+        } else if has(field.fl, OPT) {
+            field.fl -= OPT
+            if !c.options.exact_optional { field.ty = c.without(field.ty, [UNDEF]) }
+        }
+        return .Found(field)
+    }
+    if !n.xs.is_empty() { return .Unknown }
+    if c.untyped_alias(target) { return c.alias_member(target, key, steps) }
+    let ty = c.named_type(n.clone(), target, false)
+    if !(c.ty[ty].kind is .Object | .Reference) { return .Unknown }
+    let .Some(field) = c.index_member(ty, key) else { return .Absent }
+    if field.name != key { .Unknown } else { .Found(field) }
+}
+
+/// The member of an object type literal, whose siblings stay unresolved.
+priv fn Checker.literal_member(mut c: Checker, n: Node, id: u64, key: str) -> DeclaredMember {
+    let selected: Vec<u64> = []
+    for x in n.xs {
+        let member = c.node(x)
+        if member.kind == .IndexSignature || member.c != 0 { return .Unknown }
+        if member.s == key { selected.push(x) }
+    }
+    if selected.is_empty() { return .Absent }
+    let first = selected[0]
+    if !c.selecting_members.insert(first) {
+        // The member needs its own type, as in `type A = { x: A["x"] }`.
+        if c.syms[id].open != 0 { c.depend_on(c.syms[id].open, id) } else { c.provisional += 1 }
+        return .Found(Prop { name: key.clone(), ty: ANY })
+    }
+    let fields = c.member_types(selected, 0, false)
+    c.selecting_members.remove(first)
+    if fields.len() == 1 { .Found(fields[0].clone()) } else { .Unknown }
+}
