@@ -174,11 +174,28 @@ def run(item, preflight, *, timeout=180):
     return row
 
 
+def retry_timeouts(rows, timeout):
+    """Keep the original order and replace whole projects, never individual samples."""
+    if len(rows) != len(ITEMS) or any(
+        any(row.get(k) != v for k, v in pin.items()) or "runs" not in row
+        for row, pin in zip(rows, ITEMS)
+    ):
+        raise ValueError("expected a full run with the pinned projects in order")
+    for row, pin in zip(rows, ITEMS):
+        if any("timeout" in sample.get("failure", "") for sample in row["preflight"].values()):
+            if timeout <= row["timeout_seconds"]:
+                raise ValueError(f"increase the timeout for {pin['name']}")
+            row = run(pin, False, timeout=timeout)
+            row["timeout_seconds"] = timeout
+        yield row
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", action="store_true")
     parser.add_argument("--timeout", type=int, default=180, help="seconds per measured process")
     parser.add_argument("--output", type=Path, help="write this run separately from the published results")
+    parser.add_argument("--retry-from", type=Path, help="repeat timed-out projects from a complete run")
     parser.add_argument("projects", nargs="*", metavar="PROJECT")
     args = parser.parse_args()
     if args.timeout <= 0:
@@ -187,6 +204,12 @@ if __name__ == "__main__":
     if unknown:
         parser.error(f"unknown projects: {sorted(unknown)}")
     output = args.output or BASE / ("preflight.json" if args.preflight else "results.json")
+    if args.retry_from:
+        if args.preflight or args.projects or args.retry_from.resolve() == output.resolve():
+            parser.error("--retry-from needs a separate output and no project or preflight filters")
+        retries = list(retry_timeouts(json.loads(args.retry_from.read_text()), args.timeout))
+        output.write_text(json.dumps(retries, indent=2) + "\n")
+        raise SystemExit
     results = []
     for item in ITEMS:
         if args.projects and item["name"].split("/")[-1] not in args.projects:
