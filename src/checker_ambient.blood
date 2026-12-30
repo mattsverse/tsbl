@@ -1,11 +1,19 @@
 namespace tsbl.checker
 
+/// A name that an ambient module exports with `export =` or `export default`.
+priv struct AmbientAssignment {
+    scope: u64
+    name: str
+    equals: bool
+}
+
 /// Ambient modules with the same specifier share a declaration space.
 /// Bind every module before resolving imports so file order is immaterial.
 pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
     let old = c.cur
     let imports: Vec<u64> = []
     let scopes: Vec<u64> = []
+    let assignments: Vec<AmbientAssignment> = []
     c.quiet += 1
     for i in 0..units.len() {
         let unit = units[i]
@@ -21,22 +29,12 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
             }
         }
         c.cur = unit.scope
-        c.bind_ambient_blocks(unit.statements, mut imports, mut scopes)
+        c.bind_ambient_blocks(unit.statements, mut imports, mut scopes, mut assignments)
     }
     c.link_ambient_stars(units)
     // Reading a namespace value can instantiate every exported signature.
     // Bind imported types in all modules first, including across cycles.
-    for i in 0..imports.len() {
-        let n = c.node(imports[i])
-        let .Some(scope) = c.ambient_scopes.lookup(unquote(c.at(n.a))) else { continue }
-        for binding in n.xs {
-            let item = c.node(binding)
-            let key = if item.a == 0 { "default" } else { unquote(c.at(item.a)) }
-            if c.sc[scope].types.lookup(key) is .Some(id) && c.syms[id].kind != .Import {
-                c.sc[scopes[i]].types.insert(item.s.clone(), id)
-            }
-        }
-    }
+    c.link_ambient_types(imports, scopes, assignments)
     c.link_inline_ambient(units)
     for i in 0..imports.len() {
         let n = c.node(imports[i])
@@ -45,6 +43,46 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
     }
     c.quiet -= 1
     c.cur = old
+}
+
+/// Whether a type that a module binds still stands for an unlinked import.
+/// Hoisting an import declares such a type parameter for each of its names.
+priv fn Checker.awaits_link(c: Checker, id: u64) -> bool { c.syms[id].kind is .Import | .TypeParameter }
+
+/// Lets `name` in `scope` stand for the declared type `id`, and gives whether
+/// that is new. A type that the scope already declares or imports stays.
+priv fn Checker.publish_type(mut c: Checker, scope: u64, name: str, id: u64) -> bool {
+    if c.awaits_link(id) { return false }
+    if c.sc[scope].types.lookup(name) is .Some(known) && !c.awaits_link(known) { return false }
+    c.sc[scope].types.insert(name.clone(), id)
+    true
+}
+
+/// A module can assign an import to its exports, and the module that it
+/// imports can lead back to it. Repeat until no name gains a type, so that
+/// the order of the declarations does not matter.
+priv fn Checker.link_ambient_types(mut c: Checker, imports: Vec<u64>, scopes: Vec<u64>, assignments: Vec<AmbientAssignment>) {
+    loop {
+        let changed = false
+        for i in 0..imports.len() {
+            let n = c.node(imports[i])
+            let .Some(scope) = c.ambient_scopes.lookup(unquote(c.at(n.a))) else { continue }
+            let require = c.require_specifier(n.a)
+            for binding in n.xs {
+                let item = c.node(binding)
+                let key = if item.a == 0 { "default" } else { unquote(c.at(item.a)) }
+                if require || one_of(key, "default *") && c.sc[scope].types.contains("export=") { key = "export=" }
+                let .Some(id) = c.sc[scope].types.lookup(key) else { continue }
+                if c.publish_type(scopes[i], item.s, id) { changed = true }
+            }
+        }
+        for item in assignments {
+            let .Some(id) = c.sc[item.scope].types.lookup(item.name) else { continue }
+            if c.publish_type(item.scope, "default", id) { changed = true }
+            if item.equals && c.publish_type(item.scope, "export=", id) { changed = true }
+        }
+        if !changed { break }
+    }
 }
 
 /// An inline import can name a declared module without a file-system
@@ -142,7 +180,7 @@ pub fn Checker.explicit_exports(c: Checker, members: Vec<u64>) -> bool {
         (c.n[d].kind == .ExpressionStatement && c.at(c.n[d].t) == "export") })
 }
 
-priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut imports: Vec<u64>, mut scopes: Vec<u64>) {
+priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut imports: Vec<u64>, mut scopes: Vec<u64>, mut assignments: Vec<AmbientAssignment>) {
     for x in statements {
         if c.n[x].kind != .AmbientModule { continue }
         let block = c.node(x)
@@ -199,6 +237,7 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
             let default_export = item.kind == .ExpressionStatement && c.at(item.t) == "export" && c.at(item.t+1) == "default"
             if !default_export && item.kind != .ExportAssignment || c.n[item.a].kind != .Identifier { continue }
             let name = c.n[c.n[d].a].s.clone()
+            assignments.push(AmbientAssignment { scope: c.cur, name: name.clone(), equals: item.kind == .ExportAssignment })
             if c.sc[c.cur].vals.lookup(name) is .Some(id) { c.sc[c.cur].vals.insert("default", id) }
             if c.sc[c.cur].types.lookup(name) is .Some(id) { c.sc[c.cur].types.insert("default", id) }
             // Bind an export assignment before inline import queries are linked.
@@ -212,7 +251,7 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         for d in members {
             if c.n[d].kind == .Augmentation && c.at(c.n[d].t) == "global" { c.publish_global(c.node(d)) }
         }
-        c.bind_ambient_blocks(members, mut imports, mut scopes)
+        c.bind_ambient_blocks(members, mut imports, mut scopes, mut assignments)
         c.cur = enclosing
     }
 }
