@@ -1,5 +1,6 @@
 """Measure four native CLIs in separate processes, from each project's own root."""
 
+import argparse
 import collections
 import json
 import os
@@ -7,7 +8,6 @@ import re
 import signal
 import statistics
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -23,7 +23,7 @@ MEASURE = BASE.parent / "measure"
 ITEMS = json.loads((BASE / "repos.json").read_text())
 
 
-def measure(tool, root, config, incremental, headers=None):
+def measure(tool, root, config, incremental, headers=None, *, timeout=180):
     cmd = [str(MEASURE), str(BIN[tool]), "--noEmit", "-p", config]
     if tool != "tsbl":
         cmd += ["--pretty", "false"]
@@ -36,11 +36,11 @@ def measure(tool, root, config, incremental, headers=None):
             cmd, cwd=root, stdout=output, stderr=subprocess.PIPE, start_new_session=True
         ) as child:
             try:
-                _, metrics = child.communicate(timeout=180)
+                _, metrics = child.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
-                return {"failure": "180 second timeout", "exit": 124, "errors": 0}
+                return {"failure": f"{timeout} second timeout", "exit": 124, "errors": 0}
         wall, cpu, rss = metrics.split()
         output.seek(0)
         data = output.read()
@@ -67,7 +67,7 @@ def measure(tool, root, config, incremental, headers=None):
     return sample
 
 
-def run(item, preflight):
+def run(item, preflight, *, timeout=180):
     root = BASE / "inputs" / item["name"].split("/")[-1]
     config = item["config"]
     assert (
@@ -131,7 +131,7 @@ def run(item, preflight):
     diagnostics = {key: collections.Counter() for key in BIN}
     warm = {}
     for key in BIN:
-        warm[key] = measure(key, root, config, incremental, diagnostics[key])
+        warm[key] = measure(key, root, config, incremental, diagnostics[key], timeout=timeout)
         print(root.name, key, warm[key], flush=True)
     shared = {
         key: sum((counter & diagnostics["tsc"]).values())
@@ -156,7 +156,7 @@ def run(item, preflight):
             if "failure" in warm[key]:
                 continue
             verified = collections.Counter()
-            result = measure(key, root, config, incremental, verified)
+            result = measure(key, root, config, incremental, verified, timeout=timeout)
             if (
                 verified != diagnostics[key]
                 or "failure" in result
@@ -175,13 +175,23 @@ def run(item, preflight):
 
 
 if __name__ == "__main__":
-    probe = "--preflight" in sys.argv
-    targets = [a for a in sys.argv[1:] if not a.startswith("--")]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--timeout", type=int, default=180, help="seconds per measured process")
+    parser.add_argument("--output", type=Path, help="write this run separately from the published results")
+    parser.add_argument("projects", nargs="*", metavar="PROJECT")
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    unknown = set(args.projects) - {item["name"].split("/")[-1] for item in ITEMS}
+    if unknown:
+        parser.error(f"unknown projects: {sorted(unknown)}")
+    output = args.output or BASE / ("preflight.json" if args.preflight else "results.json")
     results = []
     for item in ITEMS:
-        if targets and item["name"].split("/")[-1] not in targets:
+        if args.projects and item["name"].split("/")[-1] not in args.projects:
             continue
-        results.append(run(item, probe))
-        (BASE / ("preflight.json" if probe else "results.json")).write_text(
-            json.dumps(results, indent=2) + "\n"
-        )
+        row = run(item, args.preflight, timeout=args.timeout)
+        row["timeout_seconds"] = args.timeout
+        results.append(row)
+        output.write_text(json.dumps(results, indent=2) + "\n")
