@@ -159,7 +159,13 @@ def interface_lines(name, keep=None, declared=None):
 tags = "ElementCreationOptions HTMLElementTagNameMap HTMLElementDeprecatedTagNameMap SVGElementTagNameMap MathMLElementTagNameMap"
 parts = [interface_lines(name) for name in tags.split()]
 parts.append(interface_lines("Document", ("createElement", "createElementNS", "getElementById")))
-parts.append(interface_lines("ParentNode", ("querySelector",), "Document"))
+parts.append(interface_lines("ParentNode", ("querySelector", "querySelectorAll")))
+parts.append(interface_lines("Element", ("closest",)))
+# NodeListOf preserves the selected element in numeric reads, iteration,
+# and callback parameters. Both interfaces have a second iterable block.
+source = library("dom")
+for block in re.finditer(r"^interface NodeList(?:Of)?\b[^\n]*\{\n.*?^\}", source, re.M | re.S):
+    parts.append(compact(block.group(), source.count("\n", 0, block.start()) + 1))
 document = sum(sorted(parts), [])
 write(
     "checker_document.blood",
