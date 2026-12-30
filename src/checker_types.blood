@@ -1077,6 +1077,7 @@ priv fn Checker.use_constraints(mut c: Checker, ys: Vec<u64>) {
     // The types themselves are unused, so the caller depends on nothing here.
     c.provisional = outer.provisional
     c.unlinked = outer.unlinked
+    c.unsettled = outer.unsettled
     c.stops.truncate(outer.stops)
     c.limited = outer.limited
     c.lowest = outer.lowest
@@ -2845,7 +2846,94 @@ pub fn Checker.instantiation_limit(mut c: Checker, tok: u64) -> u64 {
 }
 
 /// Resolves `x`, a part of the alias `id`, while the alias counts as unfinished.
+/// Deferred conditionals ask for the same parts each time something reads them.
 pub fn Checker.alias_part(mut c: Checker, id: u64, args: Vec<u64>, x: u64) -> u64 {
+    if !c.repeatable_part(id) { return c.resolve_alias_part(id, args, x) }
+    let key = AliasPartAt {
+        symbol: id, node: x, args: args.clone(), bounds: c.bounds_within(args), depth: ANY_DEPTH,
+        quiet: c.quiet > 0, comparable: c.comparable, querying: c.querying_types, measuring: !c.variance_stack.is_empty(),
+    }
+    for depth in [ANY_DEPTH, c.depth] {
+        key.depth = depth
+        let .Some(results) = c.alias_parts.get_view(key) else { continue }
+        let .Some(known) = results.find({ known => c.reaches(known.reach) }) else { continue }
+        c.reuse(known.reach)
+        c.denied += known.denied
+        c.reliability = c.reliability | known.reliability
+        return known.ty
+    }
+    let reports = c.out.len()
+    let denied = c.denied
+    let overflows = c.tail_overflows
+    let endless = c.endless.len()
+    let ended = c.endless_expansion.is_some()
+    let array_stops = c.array_stops
+    let reliability = std.mem.replace(mut c.reliability, 0)
+    let outer = c.begin()
+    let ty = c.resolve_alias_part(id, args, x)
+    let reach = c.conclude(outer)
+    let found = c.reliability
+    c.reliability = found | reliability
+    // A report or a comparison that relies on its path belongs to this use only.
+    if reach is .Some(known) && c.out.len() == reports && c.tail_overflows == overflows && c.endless.len() == endless &&
+        c.endless_expansion.is_some() == ended && c.array_stops == array_stops && c.tentative.is_empty() && c.denied >= denied {
+        key.depth = depth_key(known)
+        let results = c.alias_parts.remove(key) ?? []
+        results.retain { other => !replaces(known, other.reach) }
+        results.push(AliasPart { ty, reach: known, denied: c.denied - denied, reliability: found })
+        c.alias_parts.insert(move key, move results)
+    }
+    ty
+}
+
+/// Whether the parts of an alias depend on nothing but its arguments and what
+/// `Reach` records. A local alias can also name parameters of its function.
+priv fn Checker.repeatable_part(c: Checker, id: u64) -> bool {
+    c.syms[id].open == 0 && c.reversing == 0 && c.pending_infer_bound == 0 && c.tentative.is_empty() &&
+        !c.alias_inputs.contains(id) && c.capture_parameters(id).is_empty()
+}
+
+/// The bounds of the type parameters that `types` mention, and of those that
+/// these bounds mention in turn, in a fixed order.
+pub fn Checker.bounds_within(mut c: Checker, types: Vec<u64>) -> Vec<u64> {
+    let bounds: Vec<u64> = []
+    let pending: Vec<u64> = []
+    for t in types { if !c.fixed[t] { pending.push(t) } }
+    if pending.is_empty() { return bounds }
+    let seen: Set<u64> = Set.new()
+    let i: u64 = 0
+    while i < pending.len() {
+        for parameter in c.parameters_within(pending[i]) {
+            if !seen.insert(parameter) { continue }
+            let bound = c.bounds.lookup(parameter) ?? 0
+            bounds.push(bound)
+            if bound != 0 && !c.fixed[bound] { pending.push(bound) }
+        }
+        i += 1
+    }
+    bounds
+}
+
+/// The declarations of the type parameters that `t` mentions.
+priv fn Checker.parameters_within(mut c: Checker, t: u64) -> Vec<u64> {
+    if t == 0 || c.fixed[t] { return [] }
+    if c.mentioned.lookup(t) is .Some(known) { return known }
+    let x = c.t(t)
+    let found: Vec<u64> = []
+    if x.kind == .TypeParameter { found.push(x.sym) }
+    let inner: Vec<u64> = [x.ret, x.alias, x.captures, x.omitted, x.tuple_rest, x.this_ty, x.guard, x.guarded, x.statics, x.mapped_origin]
+    // The `xs` of a function are the declarations of its type parameters.
+    if x.kind == .Function { for parameter in x.xs { found.push(parameter) } }
+    else { inner.append_cloned(x.xs) }
+    for p in x.ps { inner.push(p.ty); inner.push(p.write_ty) }
+    for part in inner {
+        for parameter in c.parameters_within(part) { if !found.contains(parameter) { found.push(parameter) } }
+    }
+    c.mentioned.insert(t, found.clone())
+    found
+}
+
+priv fn Checker.resolve_alias_part(mut c: Checker, id: u64, args: Vec<u64>, x: u64) -> u64 {
     let s = c.syms[id].clone()
     let ys = c.n[s.node].ys.clone()
     let outer = c.begin()
