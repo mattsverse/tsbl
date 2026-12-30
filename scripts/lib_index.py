@@ -184,8 +184,9 @@ def platform_shapes(out, group):
                 fields[key] = f'{key}:a0{event}'
         if '[Symbol.iterator](' in body:
             iterable.add(name)
-        for key, value in re.findall(r'^    \[\w+: (number|string)\]: (string(?: \| undefined)?);$', body, re.M):
-            fields['[' + key + ']'] = f'[{key}]:{"u" if "undefined" in value else "s"}0'
+        for key, value in re.findall(r'^    \[\w+: (number|string)\]: (any|string(?: \| undefined)?);$', body, re.M):
+            code = 'x' if value == 'any' else 'u' if 'undefined' in value else 's'
+            fields['[' + key + ']'] = f'[{key}]:{code}0'
         row = name + '|' + ' '.join(bases) + '| ' + ' '.join(fields.values())
         groups[name[0]].append(row)
     print(f'\npub fn {group}_iterable(s: str) -> bool {{', file=out)

@@ -5,7 +5,8 @@ namespace tsbl.checker
 /// How the library declares one member, next to the type that stands for it.
 /// Methods and declared `any` both read as `any`, although only one is a function.
 /// Its rank puts the members of an interface before those of its bases.
-priv struct PlatformField { field: Prop, code: u8, position: u64, rank: u64 }
+/// Fields that `inherited` marks come from its bases.
+priv struct PlatformField { field: Prop, code: u8, position: u64, rank: u64, inherited: bool }
 
 /// The global interface `name` as the library declares it. Its members are
 /// listed when something reads them, since these interfaces refer to each other.
@@ -14,8 +15,69 @@ pub fn Checker.platform_type(mut c: Checker, name: str) -> u64 {
     c.mk(Ty { kind: .Library, name: name.clone() })
 }
 
+/// Elements have a structural shape unless the program reopens them.
+pub fn web_element(name: str) -> bool {
+    name == "Element" || name.ends_with("Element") && (name.starts_with("HTML") || name.starts_with("SVG") || name == "MathMLElement")
+}
+
+/// Library types whose members keep the types that the tables spell out.
+pub fn listed_platform(name: str) -> bool {
+    one_of(name, "Document XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload")
+}
+
 pub fn Checker.is_platform(c: Checker, t: u64) -> bool {
     c.is_k(t, .Library) && !c.platform_names.is_empty() && c.platform_names.contains(c.ty[t].name)
+}
+
+/// The global interface with which a program reopens a web interface, or 0.
+pub fn Checker.web_augmentation(c: Checker, name: str) -> u64 {
+    if !c.library.dom && !c.library.worker || !c.global_type(name) { return 0 }
+    let id = c.sc[0].types.lookup(name) ?? return 0
+    if c.syms[id].kind == .Interface && !web_rows(c.web_table(name), name).is_empty() { id } else { 0 }
+}
+
+priv fn Checker.web_table(c: Checker, owner: str) -> str {
+    if c.library.dom { tsbl.libindex.dom_members(owner) } else { tsbl.libindex.webworker_members(owner) }
+}
+
+/// Where a table lists the bases and members of a web interface. An interface
+/// that a second library file adds to, such as `dom.iterable`, has two rows.
+pub fn web_rows(table: str, owner: str) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    let key = "\n$owner|"
+    let from: u64 = 0
+    loop {
+        let start = (table.find_from(key, from) ?? break) + key.len()
+        let end = table.find_from("\n", start) ?? break
+        rows.push((start, end))
+        from = end
+    }
+    rows
+}
+
+/// Whether a program reopens a web interface or one of its bases.
+pub fn Checker.web_reopened(mut c: Checker, name: str) -> bool {
+    if name.is_empty() { return false }
+    if c.reopened_web.lookup(name) is .Some(known) { return known }
+    let reopened = c.web_augmentation(name) != 0
+    let table = c.web_table(name)
+    for (start, end) in web_rows(table, name) {
+        let split = table.find_from("|", start) ?? end
+        for base in table[start..split].clone().split(" ") { if !reopened { reopened = c.web_reopened(base) } }
+    }
+    c.reopened_web.insert(name.clone(), reopened)
+    reopened
+}
+
+/// The members that a program adds to a web interface, with those of any
+/// bases that it adds. Members from the library have no owner.
+priv fn Checker.web_additions(mut c: Checker, name: str) -> Vec<Prop> {
+    let id = c.web_augmentation(name)
+    if id == 0 { return [] }
+    let owner = c.mk(Ty { kind: .Reference, sym: id, name: name.clone() })
+    let added = c.members_of(owner)
+    added.retain { p => p.owner != 0 }
+    added
 }
 
 /// The type that a declaration of the library names.
@@ -37,38 +99,63 @@ pub fn Checker.platform_reference(mut c: Checker, name: str) -> u64 {
 }
 
 /// Members of a platform interface and its bases, where the first declaration
-/// of a name wins, in the order in which the library declares them.
+/// of a name wins, in the order in which the library declares them. Reopening
+/// an interface keeps the types of its other members, `detailed` or not.
 pub fn Checker.platform_fields(mut c: Checker, name: str) -> Vec<PlatformField> {
+    let detailed = !web_element(name) && (c.web_augmentation(name) == 0 || listed_platform(name) || name.ends_with("EventMap"))
     let fields: Vec<PlatformField> = []
     let seen: Set<str> = Set.new()
     let pending: Vec<str> = [name.clone()]
     while !pending.is_empty() {
         let owner = pending.pop() ?? ""
         if owner.is_empty() || !seen.insert(owner.clone()) { continue }
-        let table = if c.library.dom { tsbl.libindex.dom_members(owner) } else { tsbl.libindex.webworker_members(owner) }
-        let at = table.find("\n$owner|") ?? continue
-        let start = at + owner.len() + 2
-        let end = table.find_from("\n", start) ?? continue
-        let split = table.find_from("|", start) ?? continue
-        let bases: Vec<str> = []
-        for base in table[start..split].clone().split(" ") { bases.push(base.clone()) }
-        while !bases.is_empty() { pending.push(bases.pop() ?? "") }
-        // Tables hold the interfaces with one first letter, in source order.
-        let position = owner.byte(0).to_u64() * 16777216 + split
-        for item in table[split+1..end].clone().split(" ") {
-            position += item.len() + 1
-            let sep = item.find(":") ?? continue
-            let key = item[0..sep].clone()
-            if sep + 2 >= item.len() || !seen.insert(".$key") { continue }
-            let code = item.byte(sep+1)
-            let field = c.web_property(owner, key, code, item.byte(sep+2))
-            let ty = c.platform_detail(code, item[sep+3..item.len()].clone())
-            if ty != ANY { field.ty = ty }
-            fields.push(PlatformField { field: move field, code, position, rank: fields.len() })
+        // Some interfaces extend a collection that is not a web interface.
+        if one_of(owner, "Map ReadonlyMap Set ReadonlySet") {
+            let args: Vec<u64> = if owner.ends_with("Map") { [ANY, ANY] } else { [ANY] }
+            let base = c.mk(Ty { kind: .Library, name: owner.clone(), xs: move args })
+            for key in c.builtin_requirements(base) {
+                if !seen.insert(".$key") { continue }
+                let field = Prop { name: key.clone(), ty: c.library_member(base, key), fl: if key == "size" { RO } else { METHOD } }
+                fields.push(PlatformField { field: move field, code: 0, position: std.u64.MAX, rank: fields.len(), inherited: owner != name })
+            }
+            continue
         }
+        let table = c.web_table(owner)
+        let first = fields.len()
+        let position: u64 = 0
+        let bases: Vec<str> = []
+        for (start, end) in web_rows(table, owner) {
+            let split = table.find_from("|", start) ?? continue
+            for base in table[start..split].clone().split(" ") { bases.push(base.clone()) }
+            // Tables hold the interfaces with one first letter, in source order.
+            position = owner.byte(0).to_u64() * 16777216 + split
+            for item in table[split+1..end].clone().split(" ") {
+                position += item.len() + 1
+                let sep = item.find(":") ?? continue
+                let key = item[0..sep].clone()
+                if sep + 2 >= item.len() || !seen.insert(".$key") { continue }
+                let code = item.byte(sep+1)
+                let field = c.web_property(owner, key, code, item.byte(sep+2))
+                let ty = if detailed { c.platform_detail(code, item[sep+3..item.len()].clone()) } else { ANY }
+                if ty != ANY { field.ty = ty }
+                fields.push(PlatformField { field: move field, code, position, rank: fields.len(), inherited: owner != name })
+            }
+        }
+        while !bases.is_empty() { pending.push(bases.pop() ?? "") }
         let iterable = if c.library.dom { tsbl.libindex.dom_iterable(owner) } else { tsbl.libindex.webworker_iterable(owner) }
         if iterable && seen.insert(".[Symbol.iterator]") {
-            fields.push(PlatformField { field: Prop { name: "[Symbol.iterator]", ty: ANY }, code: 'm', position: position + 1, rank: fields.len() })
+            fields.push(PlatformField { field: Prop { name: "[Symbol.iterator]", ty: ANY }, code: 'm', position: position + 1, rank: fields.len(), inherited: owner != name })
+        }
+        // The interface itself merges its own declarations in members_of.
+        if owner == name { continue }
+        for added in c.web_additions(owner) {
+            if !seen.insert(".${added.name}") {
+                // The merged declaration replaces what the library lists here.
+                for i in first..fields.len() { if fields[i].field.name == added.name { fields[i].field = added.clone() } }
+                continue
+            }
+            // Declarations of the program follow those of the library.
+            fields.push(PlatformField { field: added.clone(), code: 0, position: std.u64.MAX, rank: fields.len(), inherited: true })
         }
     }
     fields.sort_by { a, b => std.Ord.cmp(a.position, b.position) }
@@ -96,6 +183,35 @@ priv fn Checker.platform_detail(mut c: Checker, code: u8, detail: str) -> u64 {
         _ => ANY,
     }
     if ty != ANY && code < 'a' { c.union([ty, NULL]) } else { ty }
+}
+
+/// The members that the library gives an interface which the program reopens,
+/// its own or those of its bases. Own members come first in missing-property errors.
+pub fn Checker.reopened_members(mut c: Checker, name: str, inherited: bool) -> Vec<Prop> {
+    let fields = c.platform_fields(name)
+    fields.sort_by { a, b => std.Ord.cmp(a.rank, b.rank) }
+    let members: Vec<Prop> = []
+    for entry in fields { if entry.inherited == inherited { members.push(entry.field.clone()) } }
+    members
+}
+
+/// Merges a member that the program declares into those of the library. The
+/// tables omit method signatures, so an added overload precedes an open one
+/// unless a fragment of the library declares the signatures of `owner`.
+pub fn Checker.merge_reopened(mut c: Checker, mut members: Vec<Prop>, incoming: Prop, owner: str) {
+    for i in 0..members.len() {
+        if members[i].name != incoming.name || members[i].owner != 0 || incoming.name == "[]" { continue }
+        let field = incoming.clone()
+        if members[i].ty == ANY && (c.ty[field.ty].kind is .Function | .Overloads) && !c.typed_methods.contains("$owner.${field.name}") {
+            let rest = Prop { name: "args", ty: c.arr(ANY), fl: REST }
+            let signatures: Vec<u64> = if c.is_k(field.ty, .Overloads) { c.ty[field.ty].xs.clone() } else { [field.ty] }
+            signatures.push(c.mk(Ty { kind: .Function, ps: [rest], ret: ANY }))
+            field.ty = c.mk(Ty { kind: .Overloads, xs: move signatures })
+        }
+        members[i] = move field
+        return
+    }
+    c.merge_member(mut members, incoming, false)
 }
 
 pub fn Checker.platform_members(mut c: Checker, t: u64) -> Vec<Prop> {

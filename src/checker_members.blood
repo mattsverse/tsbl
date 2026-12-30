@@ -400,7 +400,7 @@ priv fn Checker.check_index_fields(mut c: Checker, xs: Vec<u64>, props: Vec<Prop
 /// The members of `t` if they need no further resolution.
 pub fn Checker.known_members(c: Checker, t: u64) -> Option<view Vec<Prop>> {
     if c.ty[t].statics != 0 { return .Some(c.ty[c.ty[t].statics].ps) }
-    if c.ty[t].kind == .EnumObject || c.ty[t].kind == .Object && c.ty[t].xs.is_empty() && !c.element_bases.contains(t) { return .Some(c.ty[t].ps) }
+    if c.ty[t].kind == .EnumObject || c.ty[t].kind == .Object && c.ty[t].xs.is_empty() { return .Some(c.ty[t].ps) }
     for depth in [ANY_DEPTH, c.depth] {
         let .Some(results) = c.members.get_view(MembersAt { ty: t, depth }) else { continue }
         for known in results { if c.reaches(known.reach) { return .Some(known.props) } }
@@ -659,7 +659,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         }
         return fields
     }
-    if !(c.ty[t].kind is .Reference | .Constructor) && !c.element_bases.contains(t) { return [] }
+    if !(c.ty[t].kind is .Reference | .Constructor) { return [] }
     if c.depth > 20 { c.limited += 1; return [] }
     // A recursive indexed access may depend on the very members being built.
     if c.resolving_members.lookup(t) is .Some(level) {
@@ -705,6 +705,8 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     if y.kind == .Constructor {
         for field in c.merged_statics(t) { if !r.any({ known => known.name == field.name }) { r.push(field.clone()) } }
     }
+    let web = y.kind == .Reference && y.xs.is_empty() && c.web_augmentation(y.name) == y.sym
+    if web { r.append_move(c.reopened_members(y.name, false)) }
     let old = c.cur
     c.quiet += 1
     c.deepen()
@@ -734,7 +736,9 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         }
         if y.kind == .Reference { c.sc[c.cur].member_owner = t }
         else if y.kind == .Constructor { c.sc[c.cur].static_owner = t }
-        for p in c.member_types(n.xs, y.sym, y.kind == .Constructor) { c.merge_member(mut r, p, false) }
+        for p in c.member_types(n.xs, y.sym, y.kind == .Constructor) {
+            if web { c.merge_reopened(mut r, p, y.name) } else { c.merge_member(mut r, p, false) }
+        }
         if y.kind == .Constructor {
             for p in c.class_expandos.lookup(d) ?? [] { c.merge_member(mut r, p, false) }
         }
@@ -779,28 +783,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         for method in c.iterator_members(base) { c.merge_member(mut r, method, false) }
     }
     for p in inherited { c.merge_member(mut r, p, true) }
-    if c.library.dom && y.kind == .Reference && s.kind == .Interface && element_interface(y.name) &&
-        c.sc[0].types.lookup(y.name) == .Some(y.sym) {
-        // Global declarations contribute to the built-in interface.
-        // Include its full shape for structural comparisons and keyof.
-        let shape = c.element_shape(y.name)
-        let declared: Set<str> = Set.new()
-        for p in r { declared.insert(p.name.clone()) }
-        let own = std.mem.replace(mut r, [])
-        for field in c.members_of(shape) {
-            if !declared.contains(field.name) { r.push(field.clone()) }
-        }
-        r.append_move(own)
-    }
-    if y.kind == .Object && c.element_bases.lookup(t) is .Some(bases) {
-        let known: Set<str> = Set.new()
-        for p in r { known.insert(p.name.clone()) }
-        for base in bases {
-            for field in c.members_of(base) {
-                if known.insert(field.name.clone()) { r.push(field.clone()) }
-            }
-        }
-    }
+    if web { for p in c.reopened_members(y.name, true) { c.merge_member(mut r, p, true) } }
     c.depth -= 1
     c.quiet -= 1
     c.cur = old
@@ -1701,8 +1684,7 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         if member != 0 { return .Some(Prop { name: key.clone(), ty: c.enum_literal(owner, member), fl: RO }) }
     }
     if !c.is_k(t, .Reference) || c.ty[t].omitted != 0 || c.depth > 20 || c.resolving_members.contains(t) { return c.prop(t, key) }
-    if c.listed(t) || (one_of(c.ty[t].name, "Error ErrorConstructor RawJSON Promise") || c.library.dom && element_interface(c.ty[t].name)) &&
-        c.sc[0].types.lookup(c.ty[t].name) == .Some(c.ty[t].sym) { return c.prop(t, key) }
+    if c.listed(t) || one_of(c.ty[t].name, "Error ErrorConstructor RawJSON Promise") && c.sc[0].types.lookup(c.ty[t].name) == .Some(c.ty[t].sym) { return c.prop(t, key) }
     let id = c.ty[t].sym
     if c.syms[id].decls.len() != 1 || !c.ty[t].ps.is_empty() { return c.prop(t, key) }
     let decl = c.syms[id].decls[0]
@@ -1722,6 +1704,8 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         if field != 0 || !(n.kind is .Property | .Method) || n.c != 0 || has(n.fl, REST | GET) { return c.prop(t, key) }
         field = x
     }
+    // A method can add an overload to one that the library declares.
+    if field != 0 && c.n[field].kind == .Method && c.web_augmentation(c.ty[t].name) == id && c.platform_field(t, key).is_some() { return c.prop(t, key) }
     let bases = c.n[c.n[decl].b].xs.clone()
     if !class && !bases.is_empty() && c.circular_root(id) && field == 0 { return .None }
     if field == 0 {
@@ -1914,7 +1898,7 @@ priv fn Checker.plain_interface(c: Checker, t: u64) -> u64 {
     let id = c.ty[t].sym
     if c.syms[id].decls.len() != 1 { return 0 }
     let decl = c.syms[id].decls[0]
-    if c.n[decl].kind != .Interface || !c.n[c.n[decl].b].xs.is_empty() { return 0 }
+    if c.n[decl].kind != .Interface || !c.n[c.n[decl].b].xs.is_empty() || c.web_augmentation(c.syms[id].name) == id { return 0 }
     for x in c.n[decl].xs {
         if c.n[x].c != 0 || c.n[x].kind != .Property { return 0 }
     }
@@ -1947,11 +1931,13 @@ priv fn Checker.index_needs_keys(mut c: Checker, x: u64, owner: u64, mut visitin
 priv fn Checker.collect_keys(mut c: Checker, id: u64, stat: bool, mut seen: Set<u64>, mut fields: Vec<Prop>) -> bool {
     if id == 0 || !(c.syms[id].kind is .Class | .Interface) { return false }
     if !seen.insert(id) { return true }
-    // A global augmentation lists only the extra keys in its source.
-    if c.library.dom && element_interface(c.syms[id].name) && c.sc[0].types.lookup(c.syms[id].name) == .Some(id) { return false }
     let old = c.cur
     c.cur = c.syms[id].scope
     defer { c.cur = old }
+    let name = c.syms[id].name.clone()
+    let web = !stat && c.web_augmentation(name) == id
+    if web { fields.append_move(c.reopened_members(name, false)) }
+    defer { if web { fields.append_move(c.reopened_members(name, true)) } }
     for d in c.syms[id].decls.clone() {
         let n = c.node(d)
         if !(n.kind is .Class | .Interface) { return false }
