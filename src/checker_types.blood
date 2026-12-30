@@ -484,14 +484,33 @@ pub fn Checker.signature_result(c: Checker, mut path: Vec<u64>, y: Ty) -> str {
     result
 }
 
-/// The named members of a type, each followed by "; ".
-priv fn Checker.show_members(c: Checker, mut path: Vec<u64>, members: Vec<Prop>) -> str {
+/// Whether a member prints as a signature rather than under a name.
+priv fn Checker.unnamed_member(c: Checker, p: Prop) -> bool {
+    (p.name == "()" || p.name == "new") && (c.ty[p.ty].kind is .Function | .Overloads) || p.name == "[]" && p.index_key != 0
+}
+
+/// The named members of a type, each followed by "; ". The display has already
+/// cost `length`. Past the limit, only the last of many members is printed.
+priv fn Checker.show_members(c: Checker, mut path: Vec<u64>, members: Vec<Prop>, length: u64) -> str {
     let s = ""
+    let limit = c.display_limit()
+    let spent = length
+    let left = members.filter({ p => !c.unnamed_member(p) }).len()
+    let elided = false
     for x in members {
-        if (x.name == "()" || x.name == "new") && (c.ty[x.ty].kind is .Function | .Overloads) || x.name == "[]" && x.index_key != 0 { continue }
+        if c.unnamed_member(x) { continue }
+        left -= 1
+        if elided && left != 0 { continue }
+        if spent > limit && left > 3 {
+            s.push("... $left more ...; ")
+            elided = true
+            continue
+        }
         if !has(x.fl, MODULE_BINDING) && (has(x.fl, RO) || has(x.fl, GET) && x.write_ty == 0) { s.push("readonly ") }
         s.push(c.show_key(x))
         if has(x.fl, OPT) { s.push("?") }
+        let start = spent + x.name.len() + 1 + (if has(x.fl, RO) { 9 } else { 0 })
+        if !elided { spent += c.member_cost(mut path, x) }
         if has(x.fl, METHOD) {
             let signatures = c.parts(x.ty).filter { t => t != UNDEF }
             if signatures.len() == 1 && c.is_k(signatures[0], .Overloads) {
@@ -512,9 +531,18 @@ priv fn Checker.show_members(c: Checker, mut path: Vec<u64>, members: Vec<Prop>)
         }
         let shown = if x.spread_annotation != 0 && has(x.fl, OPT) { x.spread_annotation }
             else if x.first_ty != 0 && x.ty == ANY { x.first_ty } else { x.ty }
-        s.push(": ${c.show_path(mut path, shown)}; ")
+        // An object written in place continues the count of the outer one.
+        let text = if start > limit { c.show_cut(mut path, shown) }
+            else if c.written_object(shown) && !path.contains(shown) && !c.is_reversal(shown) && c.reversals_named.is_empty() { c.show_object(mut path, shown, start) }
+            else { c.show_path(mut path, shown) }
+        s.push(": $text; ")
     }
     s
+}
+
+priv fn Checker.written_object(c: Checker, t: u64) -> bool {
+    let y = c.ty[t]
+    y.kind == .Object && y.alias == 0 && y.xs.is_empty() && y.name.is_empty() && y.this_ty == 0 && y.omitted == 0 && y.statics == 0 && !y.ps.is_empty()
 }
 
 priv fn Checker.arrow_type(c: Checker, t: u64) -> bool {
@@ -537,19 +565,114 @@ pub fn Checker.display_type(c: Checker, t: u64, qualify: bool) -> str {
     "${text[0..end]}..."
 }
 
-/// TypeScript estimates the size of type nodes before printing their
-/// punctuation. A property costs its name, a separator and its type.
-priv fn Checker.display_cost(c: Checker, t: u64, text: str) -> u64 {
+/// TypeScript estimates the length of a type before printing it, and leaves
+/// parts out once the estimate passes a limit. The estimate counts names and
+/// types but little of the punctuation, so it differs from the text.
+priv fn Checker.display_cost(c: Checker, mut path: Vec<u64>, t: u64) -> u64 {
+    if t == UNKNOWN { return 0 }
+    if path.len() > 8 || path.contains(t) { return 3 }
+    if path.len() < 4 && c.settled_conditions.lookup(t) is .Some(known) { return c.display_cost(mut path, known) }
     let v = c.ty[t]
-    if v.kind != .Object || !v.name.is_empty() || v.alias != 0 || !v.xs.is_empty() { return text.len() }
-    let cost: u64 = 2
-    for p in v.ps {
-        let field = c.ty[p.ty]
-        if !(field.kind is .StringLiteral | .NumberLiteral | .Primitive) { return text.len() }
-        cost += p.name.len() + 1 + field.name.len()
-        if field.kind == .StringLiteral { cost += 2 }
+    if v.alias == 0 && !(v.kind is .Reference | .Library | .Recursive | .ConditionalAlias | .TypeParameter | .Array | .Union | .Tuple | .Function | .StringLiteral | .Object | .TemplateLiteral | .Enum | .EnumLiteral | .Constructor) { return c.show_path(mut path, t).len() }
+    path.push(t)
+    defer { let _ = path.pop() ?? 0 }
+    if v.alias != 0 && (c.ty[v.alias].origin || (c.ty[v.alias].kind is .Keys | .Object)) { return c.display_cost(mut path, v.alias) }
+    if v.alias != 0 && c.is_k(v.alias, .Tuple) { return c.reference_cost(mut path, c.ty[v.alias].name, c.ty[v.alias].xs) }
+    match v.kind {
+        .Reference | .Library | .Recursive | .ConditionalAlias => c.reference_cost(mut path, v.name, v.xs),
+        .TypeParameter | .Enum | .Constructor => c.reference_cost(mut path, v.name, []),
+        .EnumLiteral => c.reference_cost(mut path, c.syms[v.sym].name, []),
+        .TemplateLiteral => {
+            let cost: u64 = 2
+            for i in 0..v.xs.len() { if i % 2 != 0 { cost += c.display_cost(mut path, v.xs[i]) } }
+            cost
+        }
+        .Array => c.display_cost(mut path, v.xs[0]),
+        .Union => c.items_cost(mut path, v.xs),
+        .Tuple => {
+            let cost = c.items_cost(mut path, v.xs)
+            for i in v.xs.len()-v.tuple_optional..v.xs.len() { cost += c.absent_cost(v.xs[i]) }
+            if v.tuple_rest != 0 { cost += 2 + c.display_cost(mut path, v.tuple_rest) }
+            cost
+        }
+        .Function => c.signature_cost(mut path, v),
+        .StringLiteral => v.name.len() + 2,
+        .Object => {
+            if !v.xs.is_empty() { return c.items_cost(mut path, v.xs) }
+            if c.arrow_type(t) { return c.member_cost(mut path, v.ps[0]) }
+            if !v.name.is_empty() { return v.name.len() }
+            let cost: u64 = 2
+            for p in v.ps { cost += c.member_cost(mut path, p) }
+            cost
+        }
+        _ => v.name.len(),
     }
+}
+
+/// A name costs its length twice: once for the reference, once for the symbol.
+priv fn Checker.reference_cost(c: Checker, mut path: Vec<u64>, name: str, args: Vec<u64>) -> u64 {
+    2 * (name.len() + 1) + c.items_cost(mut path, args)
+}
+
+priv fn Checker.items_cost(c: Checker, mut path: Vec<u64>, items: Vec<u64>) -> u64 {
+    let cost: u64 = 0
+    for item in items { cost += 2 + c.display_cost(mut path, item) }
     cost
+}
+
+priv fn Checker.signature_cost(c: Checker, mut path: Vec<u64>, y: Ty) -> u64 {
+    let cost = 3 + c.display_cost(mut path, if y.guard != 0 { y.guard } else { y.ret })
+    for p in y.ps { cost += p.name.len() + 3 + c.display_cost(mut path, p.ty) + (if has(p.fl, OPT) { c.absent_cost(p.ty) } else { 0 }) }
+    cost
+}
+
+/// What the `| undefined` of an optional element or parameter adds. A type
+/// that is no union yet becomes one, so its own part costs a separator too.
+priv fn Checker.absent_cost(c: Checker, t: u64) -> u64 {
+    if c.options.exact_optional || !c.options.strict_nulls || t == ANY || t == UNKNOWN || c.parts(t).contains(UNDEF) { return 0 }
+    if c.is_k(t, .Union) { 11 } else { 13 }
+}
+
+/// The cost of one member: a property, a method with its overloads, a call or
+/// construct signature, or an index signature.
+priv fn Checker.member_cost(c: Checker, mut path: Vec<u64>, p: Prop) -> u64 {
+    let readonly: u64 = if has(p.fl, RO) { 9 } else { 0 }
+    if p.name == "[]" && p.index_key != 0 { return readonly + p.index_name.len() + 4 + c.display_cost(mut path, p.index_key) + c.display_cost(mut path, p.ty) }
+    let unnamed = p.name == "()" || p.name == "new"
+    let name = if unnamed { 0 } else { p.name.len() + 1 }
+    if (unnamed || has(p.fl, METHOD)) && c.is_k(p.ty, .Overloads) {
+        let cost: u64 = 0
+        for id in c.ty[p.ty].xs { cost += name + c.signature_cost(mut path, c.ty[id]) }
+        return cost
+    }
+    readonly + name + c.display_cost(mut path, p.ty)
+}
+
+priv fn Checker.display_limit(c: Checker) -> u64 { if c.options.no_error_truncation { 1000000 } else { 160 } }
+
+/// Prints a type after the limit has passed. Names, primitives and literals
+/// remain, but nothing is written out in full.
+priv fn Checker.show_cut(c: Checker, mut path: Vec<u64>, t: u64) -> str {
+    if c.settled_conditions.lookup(t) is .Some(known) { return c.show_cut(mut path, known) }
+    let y = c.ty[t]
+    if y.alias != 0 && (c.ty[y.alias].origin || (c.ty[y.alias].kind is .Keys | .Object)) { return c.show_cut(mut path, y.alias) }
+    let named = if y.alias != 0 { c.ty[y.alias] } else { y }
+    if y.alias != 0 || (y.kind is .Reference | .Library) && y.omitted == 0 {
+        return if named.xs.is_empty() { c.show_path(mut path, t) } else { "${named.name}<...>" }
+    }
+    if y.kind is .Array | .Tuple | .Function | .Overloads | .Mapped { return "..." }
+    let joined = y.kind == .Union || y.kind == .Object && !y.xs.is_empty()
+    if !joined { return if y.kind == .Object && y.name.is_empty() && !y.ps.is_empty() { "..." } else { c.show_path(mut path, t) } }
+    let items = y.xs.filter { part => y.kind != .Union || part != NULL && part != UNDEF }
+    if y.kind == .Union {
+        c.order_union(mut items, false)
+        for part in [NULL, UNDEF] { if y.xs.contains(part) { items.push(part) } }
+    }
+    let separator = if y.kind == .Union { " | " } else { " & " }
+    let first = c.show_cut(mut path, items[0])
+    let last = c.show_cut(mut path, items[items.len()-1])
+    if items.len() == 2 { return "$first$separator$last" }
+    "$first$separator... ${items.len()-2} more ...$separator$last"
 }
 
 /// The name that orders an object type among the alternatives of a union.
@@ -732,6 +855,55 @@ priv fn Checker.expand_alias_in_message(c: Checker, t: u64, alias: u64) -> bool 
 /// What a message shows for a type that it leaves out.
 priv fn Checker.left_out(c: Checker) -> str { if c.options.no_error_truncation { "any" } else { "..." } }
 
+/// Prints an object type written in place, whose outer types cost `length`.
+priv fn Checker.show_object(c: Checker, mut path: Vec<u64>, t: u64, length: u64) -> str {
+    path.push(t)
+    defer { let _ = path.pop() ?? 0 }
+    c.show_shape(mut path, c.ty[t], length)
+}
+
+priv fn Checker.show_shape(c: Checker, mut path: Vec<u64>, y: Ty, length: u64) -> str {
+    let s = "{ "
+    for name in ["()", "new"] {
+        for x in y.ps {
+            if x.name != name { continue }
+            if c.is_k(x.ty, .Overloads) {
+                for sig in c.ty[x.ty].xs {
+                    if name == "new" { s.push("new ") }
+                    s.push(c.show_signature(mut path, c.ty[sig], true))
+                    s.push("; ")
+                }
+            } else if c.is_k(x.ty, .Function) {
+                if name == "new" { s.push("new ") }
+                s.push(c.show_signature(mut path, c.ty[x.ty], true))
+                s.push("; ")
+            }
+        }
+    }
+    for x in y.ps {
+        if x.name == "[]" && x.index_key != 0 {
+            if has(x.fl, RO) { s.push("readonly ") }
+            if y.computed_keys != 0 {
+                let keys = c.ty[y.computed_keys].ps
+                if keys.all({ p => p.index_key != x.index_key || !p.name.is_empty() }) {
+                    for p in keys {
+                        if p.index_key == x.index_key || x.index_key == STR && p.index_key == NUM {
+                            s.push("[${p.name}]: ${c.show_path(mut path, p.ty)}; ")
+                        }
+                    }
+                    continue
+                }
+            }
+            s.push("[${x.index_name}: ${c.show_path(mut path, x.index_key)}]: ${c.show_path(mut path, x.ty)}; ")
+        }
+    }
+    let spent = length
+    for x in y.ps { if c.unnamed_member(x) { spent += c.member_cost(mut path, x) } }
+    s.push(c.show_members(mut path, y.ps, spent))
+    s.push("}")
+    s
+}
+
 priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bool) -> str {
     if c.is_k(t, .Recursive) && c.ty[t].sym == 0 && !c.is_reversal(t) {
         let known = c.receiver_results.lookup(t) ?? 0
@@ -761,7 +933,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
             return "$text}"
         }
         path.push(t)
-        text.push("${c.show_members(mut path, members)}}")
+        text.push("${c.show_members(mut path, members, 0)}}")
         let _ = path.pop() ?? 0
         return text
     }
@@ -893,7 +1065,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
         }
         let ambiguous = c.ambiguous_names(items)
         let length: u64 = 0
-        let limit: u64 = if c.options.no_error_truncation { 1000000 } else { 160 }
+        let limit = c.display_limit()
         for i in 0..items.len() {
             let x = items[i]
             if y.kind == .Union && length > limit && i + 4 < items.len() {
@@ -904,7 +1076,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
             }
             let s = if y.kind == .Union && c.is_k(x, .UniqueSymbol) { "unique symbol" }
                 else if length > limit && (c.is_k(x, .Object) || c.is_k(x, .Tuple)) && c.ty[x].alias == 0 { "..." } else { c.display_path(mut path, x, qualify || !ambiguous.is_empty() && ambiguous.contains(c.display_symbol(x))) }
-            if y.kind == .Union { length += 2 + c.display_cost(x, s) }
+            if y.kind is .Union | .Tuple { length += 2 + c.display_cost(mut path, x) }
             if y.kind != .Union || x != NULL && x != UNDEF {
                 let origin = c.ty[x].alias
                 let intersection = c.is_k(origin, .Object) && !c.ty[origin].xs.is_empty()
@@ -953,7 +1125,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
     if y.statics != 0 && !c.ty[y.statics].name.is_empty() { return c.ty[y.statics].name.clone() }
     if y.kind == .Function && y.statics != 0 {
         let members = c.ty[y.statics].ps.clone()
-        if !members.is_empty() { return "{ ${c.show_signature(mut path, y, true)}; ${c.show_members(mut path, members)}}" }
+        if !members.is_empty() { return "{ ${c.show_signature(mut path, y, true)}; ${c.show_members(mut path, members, 0)}}" }
     }
     if y.kind == .Function { return c.show_signature(mut path, y, false) }
     if y.kind == .Overloads {
@@ -968,43 +1140,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
     if y.kind == .Object {
         if !y.name.is_empty() { return y.name.clone() }
         if y.ps.is_empty() { return "{}" }
-        let s = "{ "
-        for name in ["()", "new"] {
-            for x in y.ps {
-                if x.name != name { continue }
-                if c.is_k(x.ty, .Overloads) {
-                    for sig in c.ty[x.ty].xs {
-                        if name == "new" { s.push("new ") }
-                        s.push(c.show_signature(mut path, c.ty[sig], true))
-                        s.push("; ")
-                    }
-                } else if c.is_k(x.ty, .Function) {
-                    if name == "new" { s.push("new ") }
-                    s.push(c.show_signature(mut path, c.ty[x.ty], true))
-                    s.push("; ")
-                }
-            }
-        }
-        for x in y.ps {
-            if x.name == "[]" && x.index_key != 0 {
-                if has(x.fl, RO) { s.push("readonly ") }
-                if y.computed_keys != 0 {
-                    let keys = c.ty[y.computed_keys].ps
-                    if keys.all({ p => p.index_key != x.index_key || !p.name.is_empty() }) {
-                        for p in keys {
-                            if p.index_key == x.index_key || x.index_key == STR && p.index_key == NUM {
-                                s.push("[${p.name}]: ${c.show_path(mut path, p.ty)}; ")
-                            }
-                        }
-                        continue
-                    }
-                }
-                s.push("[${x.index_name}: ${c.show_path(mut path, x.index_key)}]: ${c.show_path(mut path, x.ty)}; ")
-            }
-        }
-        s.push(c.show_members(mut path, y.ps))
-        s.push("}")
-        return s
+        return c.show_shape(mut path, y, 0)
     }
     if y.kind is .Constructor | .EnumObject { return "typeof ${y.name}" }
     y.name.clone()
@@ -2100,6 +2236,12 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         // A computed selector can reduce to a single key. Its property
         // keeps the same name as if the key had been written as a literal.
         if c.ty[k].kind is .StringLiteral | .NumberLiteral | .UniqueSymbol { reduced = true }
+        // Once no alias is in progress, an instance that waited for a read
+        // can be read. Its member must not wait again under a longer path.
+        if c.open == 0 && c.recursive_alias(t) && !c.generic(t) && !c.deferred(k) {
+            let settled = c.unfold(t)
+            if settled != ANY { t = settled }
+        }
         if c.is_k(t, .Reference) && c.resolving_members.contains(t) && c.syms[c.ty[t].sym].kind == .TypeAlias &&
             c.n[n.b].kind == .TypeName && c.parts(k).all({ part => c.is_k(part, .StringLiteral) }) {
             return c.mk(Ty { kind: .Indexed, xs: [t, k] })
@@ -2653,18 +2795,18 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // later than its parent. Track active applications to break graph cycles.
     let projected_member = if c.n[d.a].kind == .MappedType && !previous.0.is_empty() && !args.is_empty() &&
         c.is_k(previous.0[0], .Reference) && c.is_k(args[0], .Reference) && previous.0[0] != args[0] &&
-        !n.xs.is_empty() { c.n[n.xs[0]].kind == .IndexedAccessType } else { false }
+        !n.xs.is_empty() { c.selects_member(n.xs[0]) } else { false }
     // A mapped member can expose an array containing its parent.
     // Evaluate the conditional's array branch once. The result is a
     // reference, whose element type is only resolved when accessed.
     let array_field = c.n[d.a].kind == .ConditionalType && !previous.0.is_empty() && !args.is_empty() &&
         c.is_k(previous.0[0], .Reference) && c.is_k(args[0], .Array) &&
-        c.ty[args[0]].xs[0] == previous.0[0] && !n.xs.is_empty() && c.n[n.xs[0]].kind == .IndexedAccessType
+        c.ty[args[0]].xs[0] == previous.0[0] && !n.xs.is_empty() && c.selects_member(n.xs[0])
     // A property selected from an interface can be a primitive or a written
     // object type, neither of which leads back to a declaration.
     let member_value = c.n[d.a].kind == .ConditionalType && !previous.0.is_empty() && !args.is_empty() &&
         c.selects_declared(previous.0[0]) && c.finite_member(args[0], 0) &&
-        !n.xs.is_empty() && c.n[n.xs[0]].kind == .IndexedAccessType
+        !n.xs.is_empty() && c.selects_member(n.xs[0])
     // The elements of an array of declared types are smaller than the array,
     // but their members can hold such an array again. A member that waits
     // itself has no size of its own either. Both are resolved on a read.
@@ -3491,15 +3633,27 @@ priv fn Checker.finite_member(c: Checker, t: u64, depth: u64) -> bool {
     })
 }
 
+/// Whether the type argument `x` reads a member of another type: `T[K]`, or
+/// `K extends keyof T ? T[K] : never`, which gives the same member or nothing.
+priv fn Checker.selects_member(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if n.kind == .IndexedAccessType { return true }
+    if n.kind != .ConditionalType { return false }
+    let no = c.n[n.xs[0]]
+    c.n[n.c].kind == .IndexedAccessType && no.kind == .TypeName && no.s == "never"
+}
+
 /// Whether `reference` is the template of a mapped type in the conditional
 /// type `body`, applied to the member that the mapped type selects.
 priv fn Checker.maps_member(c: Checker, body: u64, reference: Node) -> bool {
-    if reference.xs.is_empty() || c.n[reference.xs[0]].kind != .IndexedAccessType { return false }
+    if reference.xs.is_empty() || !c.selects_member(reference.xs[0]) { return false }
     let branches: Vec<u64> = [body]
     while !branches.is_empty() {
         let n = c.n[branches.pop() ?? 0]
         if n.kind == .ConditionalType { branches.push(n.c); branches.push(n.xs[0]) }
         else if n.kind == .MappedType && c.n[n.b].kind == .TypeName && c.n[n.b].t == reference.t { return true }
+        // A branch can pass the mapped type on to another alias.
+        else if n.kind == .TypeName { branches.append_cloned(n.xs) }
     }
     false
 }
@@ -4224,6 +4378,7 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         let names = c.key_parts(t)
         if t != NEVER && !c.enumerable_keys(names) { return ANY }
         for key in names { if key != NEVER { c.mapped_property(mut props, 0, key, key, args[1], 0) } }
+        c.order_mapped(mut props, 0)
         return c.aliased(c.mk(Ty { kind: .Object, ps: move props, key_source: .Explicit(args[0]) }), name, args)
     }
     if args.len() == 2 && (one_of(name, "Pick Omit") && (c.is_k(t, .Union) ||
@@ -4235,6 +4390,7 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         for key in c.key_parts(keys) {
             if key != NEVER { c.mapped_property(mut props, t, key, key, c.index_type(t, key, 0), 0) }
         }
+        c.order_mapped(mut props, t)
         return c.aliased(c.mk(Ty { kind: .Object, ps: move props, key_source: .Explicit(keys) }), name, args)
     }
     // A mapped view of a collection has every member of the collection. Only
@@ -4624,6 +4780,7 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
         mapped_origin = c.mk(Ty { kind: .Mapped, sym: n.fl, xs: [source, key, value, key, keys] })
     }
     c.inherit_index(mut props, keys, n.c != 0)
+    c.order_mapped(mut props, source)
     let key_source: KeySource = if source != 0 { .Properties(source) } else { .Explicit(keys) }
     c.mk(Ty { kind: .Object, ps: move props, mapped_origin, key_source })
 }
@@ -5064,9 +5221,20 @@ pub fn Checker.smaller_input(mut c: Checker, outer: u64, inner: u64, depth: u64)
         c.contains_input(outer, c.ty[alias].xs[0], 0) { return true }
     let key = Relation { source: outer, target: inner }
     if c.smaller_inputs.lookup(key) is .Some(known) { return known }
-    let smaller = c.contains_input(outer, inner, 0)
+    let smaller = c.contains_input(outer, inner, 0) || c.smaller_union(outer, inner)
     c.smaller_inputs.insert(key, smaller)
     smaller
+}
+
+/// Whether every part that the union `inner` adds lies inside a part of
+/// `outer` that it drops. Such a step replaces inputs by strictly smaller
+/// ones, as `T[keyof T]` does, so a finite input cannot repeat it forever.
+priv fn Checker.smaller_union(c: Checker, outer: u64, inner: u64) -> bool {
+    if !c.is_k(inner, .Union) || inner == outer { return false }
+    let prior = c.parts(outer)
+    let next = c.parts(inner)
+    let dropped = prior.filter { part => !next.contains(part) }
+    next.all({ part => prior.contains(part) || dropped.any({ whole => c.contains_input(whole, part, 1) }) }) && !dropped.is_empty()
 }
 /// Whether the strings of `inner` are all shorter than the longest of `outer`.
 /// The outer input can still list each string of a distributed union.
