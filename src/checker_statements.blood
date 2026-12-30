@@ -46,10 +46,63 @@ pub fn Checker.exits_switch(c: Checker, n: Node) -> bool {
     for q in n.xs { for y in c.n[q].xs { if c.breaks_case(y) { ok = false } } }
     ok
 }
+/// A call used as a flow predicate needs its receiver before the back
+/// edge is available. Comparisons with e.g. numeric return values do not.
+priv fn Checker.predicate_receiver(c: Checker, guard: u64, name: str) -> bool {
+    let n = c.n[guard]
+    if n.kind == .Parenthesized || n.kind == .Unary && n.s == "!" { return c.predicate_receiver(n.a, name) }
+    if n.kind == .Binary {
+        if n.s == "&&" || n.s == "||" { return c.predicate_receiver(n.a, name) || c.predicate_receiver(n.b, name) }
+        if (c.n[n.b].kind is .True | .False) && one_of(n.s, "== != === !==") { return c.predicate_receiver(n.a, name) }
+    }
+    if n.kind != .Call || c.n[n.a].kind != .PropertyAccess { return false }
+    let receiver = c.n[c.n[n.a].a]
+    receiver.kind == .Identifier && receiver.s == name
+}
+
+/// At a loop entry a read of an evolving array can see values appended
+/// on an earlier iteration. Resolve the arguments in body scope so a
+/// loop binding or a block-local initializer can supply their types.
+priv fn Checker.loop_elements(mut c: Checker, calls: Vec<u64>) {
+    if calls.is_empty() || c.quiet != 0 { return }
+    // Resolve local variables from their initializers, without recording
+    // a permanent type before the ordinary statement check.
+    let scope = c.cur
+    let added = c.forward_scopes.insert(scope)
+    defer { if added { c.forward_scopes.remove(scope) } }
+    let elements: Map<u64,u64> = Map.new()
+    for x in calls {
+        let call = c.node(x)
+        let receiver = c.n[c.n[call.a].a]
+        let id = c.find_val(receiver.s)
+        let start = c.evolving_element(id)
+        if start == 0 { continue }
+        let types: Vec<u64> = [elements.lookup(id) ?? start]
+        for arg in call.xs {
+            if c.n[arg].kind == .Spread { types.push(c.element_type(c.peek(c.n[arg].a, 0)) ?? ANY) }
+            else {
+                let v = c.peek(arg, 0)
+                types.push(if c.widening(arg) { c.widen(v) } else { v })
+            }
+        }
+        elements.insert(id, c.inferred_union(types))
+    }
+    for id in elements.keys_view() { c.evolve_array(id, elements.lookup(id) ?? NEVER) }
+}
+
+priv fn Checker.loop_body(mut c: Checker, x: u64, calls: Vec<u64>) {
+    if calls.is_empty() { c.st(x); return }
+    if c.n[x].kind == .Block { c.body(c.n[x].xs.clone(), calls); return }
+    c.loop_elements(calls)
+    c.st(x)
+}
+
 /// Collect possible writes reaching the next iteration. Walk expressions
 /// instead of scanning tokens so property names and nested functions are
 /// kept separate from assignments to the enclosing function's locals.
-priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> Vec<Narrow> {
+priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec<u64>) {
+    let appends: Vec<u64> = []
+    let tests: Vec<u64> = []
     let todo: Vec<u64> = [loop_node]
     let writes: Vec<Narrow> = []
     while !todo.is_empty() {
@@ -57,6 +110,11 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> Vec<Narrow> {
         let n = c.node(x)
         if n.kind is .Function | .FunctionDeclaration | .Class { continue }
         for child in c.children(x) { todo.push(child) }
+        if n.kind == .Call && !n.xs.is_empty() && c.n[n.a].kind == .PropertyAccess && one_of(c.n[n.a].s, "push unshift") {
+            let base = c.n[c.n[n.a].a]
+            if base.kind == .Identifier && c.evolving_element(c.find_val(base.s)) != 0 { appends.push(x) }
+        }
+        if n.kind == .If { tests.push(n.a) }
         if n.kind != .Assignment && !(n.kind == .Unary && one_of(n.s, "++ --")) { continue }
         if c.n[n.a].kind != .Identifier { continue }
         let id = c.find_val(c.n[n.a].s)
@@ -122,7 +180,14 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> Vec<Narrow> {
         let empty = c.evolving_element(id) == NEVER && c.n[loop_node].kind != .DoWhile
         writes.push(Narrow { key, ty: result, symbol: id, evolving: if empty { NEVER } else { 0 } })
     }
-    writes
+    if !appends.is_empty() {
+        appends.retain { call =>
+            let base = c.n[c.n[c.n[call].a].a]
+            let id = c.find_val(base.s)
+            !writes.any({ w => w.symbol == id }) && !tests.any({ guard => c.predicate_receiver(guard, base.s) })
+        }
+    }
+    (move writes, move appends)
 }
 
 /// A loop may run zero times. Join the incoming type with the values
@@ -866,9 +931,10 @@ priv fn Checker.bind_path(mut c: Checker, pat: u64, input: u64, mode: BindingMod
         c.bind_path(e.a, et, child_mode, child, if e.b == 0 { key } else { "" }, var_decl)
     }
 }
-priv fn Checker.body(mut c: Checker, xs: Vec<u64>) {
+priv fn Checker.body(mut c: Checker, xs: Vec<u64>, appends: Vec<u64>) {
     let old = c.push_scope(0)
     c.hoist(xs)
+    c.loop_elements(appends)
     c.query_types(xs)
     c.check_reachability(xs)
     for y in xs { c.st(y) }
@@ -971,7 +1037,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             c.decl(d, n.s, 0, 0)
             c.report_endless(c.n[d].t)
         }
-    } else if k == .Block { c.body(n.xs) } else if k == .FunctionDeclaration {
+    } else if k == .Block { c.body(n.xs, []) } else if k == .FunctionDeclaration {
         let ambient = c.ambient_scope
         if has(n.fl, AMBIENT) { c.ambient_scope = true }
         if c.ambient_scope && has(n.fl, ASYNC) {
@@ -1136,7 +1202,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
     } else if (k is .While | .DoWhile | .For | .ForOf) {
         let before = c.unassigned.clone()
         let old = c.push_scope(0)
-        let writes = c.loop_writes(x)
+        let (writes, appends) = c.loop_writes(x)
         let loop_depth = c.flow_depth.branches
         c.enter_loop(writes)
         if k == .For || k == .ForOf { if c.n[n.a].kind == .VariableStatement { c.hoist([n.a]) } }
@@ -1149,7 +1215,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             before = c.unassigned.clone()
             let m = c.nar.len()
             c.narrow(n.b, true)
-            c.st(n.c)
+            c.loop_body(n.c, appends)
             if !c.exits(n.c) { c.to_increment(x) }
             c.merge(m, am)
             if c.increment_inputs.remove(x) is .Some(inputs) {
@@ -1260,13 +1326,13 @@ pub fn Checker.st(mut c: Checker, x: u64) {
                 else if left.kind == .VariableStatement && !left.xs.is_empty() { symbol = c.find_val(c.n[left.xs[0]].s) }
             }
             let added = symbol != 0 && c.numeric_loop_keys.insert(symbol)
-            c.st(n.c)
+            c.loop_body(n.c, appends)
             if added { c.numeric_loop_keys.remove(symbol) }
         } else {
-            if k == .DoWhile { c.st(n.b) }
+            if k == .DoWhile { c.loop_body(n.b, appends) }
             c.check_condition(n.a)
             c.check_void_test(n.a, c.ex(n.a, 0))
-            if k == .While { c.narrow(n.a, true); c.st(n.b) }
+            if k == .While { c.narrow(n.a, true); c.loop_body(n.b, appends) }
         }
         // Forward checking has already visited the loop's back edge.
         // Reverse type queries reach the exit with that edge still pending.
