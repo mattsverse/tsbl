@@ -884,6 +884,20 @@ const last: "runtime" = null! as ReturnType<typeof setInterval>;
 const fail: "runtime" = setInterval("log()", 100);''',
 }, ['--strict'], ['main.ts(4,7): TS2322'], roots=('extra.d.ts', 'main.ts'))
 
+case('an augmented interface resolves its base in the declaring module', {
+    'runtime.d.ts': """export {};
+type Fallback = typeof globalThis extends { onmessage: any } ? {} : AddEventListenerOptions;
+interface AddEventListenerOptions { signal?: AbortSignal }
+declare global { interface AddEventListenerOptions extends Fallback {} }""",
+    'main.ts': """function subscribe(options?: AddEventListenerOptions | boolean) {
+    if (typeof options === 'object' && options?.signal != null) {
+        const { signal, ...rest } = options;
+        const valid: AbortSignal = signal;
+        const bad: never = options;
+    }
+}""",
+}, ['--strict'], ['main.ts(5,15): TS2322'], roots=('runtime.d.ts', 'main.ts'))
+
 case('a local import cannot take ownership of a merged global namespace', {
     'globals.d.ts': """declare module "task" {
     export function delay(name: string): Promise<number>;
