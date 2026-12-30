@@ -68,6 +68,23 @@ priv fn Checker.predicate_receiver(c: Checker, guard: u64, name: str) -> bool {
     receiver.kind == .Identifier && receiver.s == name
 }
 
+/// The type of a variable without an annotation, from its initializer.
+priv fn Checker.widened_initializer(mut c: Checker, x: u64, value: u64) -> u64 {
+    let n = c.node(c.unparenthesized(x))
+    if n.kind != .Binary || n.s != "&&" || !c.options.strict_nulls || !c.is_k(value, .Union) { return c.widen(value) }
+    // The falsy part of a wider type such as boolean is not a fresh
+    // literal. Only literals written in the operands widen.
+    let wide = c.parts(c.peek(n.a, 0)).filter { part => part == BOOL || part == NUM || part == STR || part == BIG }
+    let regular = c.parts(c.falsy(c.union(wide)))
+    if c.n[c.unparenthesized(n.b)].kind is .False | .StringLiteral | .NumberLiteral {
+        let written = c.peek(n.b, 0)
+        regular = regular.filter { part => part != written }
+    }
+    let parts: Vec<u64> = []
+    for part in c.parts(value) { parts.push(if regular.contains(part) { part } else { c.widen(part) }) }
+    c.union(parts)
+}
+
 /// At a loop entry a read of an evolving array can see values appended
 /// on an earlier iteration. Resolve the arguments in body scope so a
 /// loop binding or a block-local initializer can supply their types.
@@ -158,9 +175,14 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
             let name = c.n[rhs.a].s.clone()
             for receiver in c.parts(if declared != 0 { declared } else { incoming }) {
                 if receiver == NULL || receiver == UNDEF { continue }
-                let .Some(member) = c.prop(receiver, name) else { results.clear(); break }
-                if !c.is_k(member.ty, .Function) || !c.ty[member.ty].xs.is_empty() { results.clear(); break }
-                results.push(c.ty[member.ty].ret)
+                let method = c.builtin_method(receiver, name)
+                if method == 0 {
+                    let .Some(member) = c.prop(receiver, name) else { results.clear(); break }
+                    method = member.ty
+                }
+                let signatures: Vec<u64> = if c.is_k(method, .Overloads) { c.ty[method].xs.clone() } else { [method] }
+                if signatures.any({ id => !c.is_k(id, .Function) || !c.ty[id].xs.is_empty() }) { results.clear(); break }
+                for id in signatures { results.push(c.ty[id].ret) }
             }
             if !results.is_empty() {
                 next = c.union(results)
@@ -501,7 +523,7 @@ priv fn Checker.decl(mut c: Checker, x: u64, kind: str, elem: u64, element_sourc
     if c.options.implicit_any && t == 0 && v == 0 && has(n.fl, AMBIENT) && !n.s.is_empty() {
         c.err(n.t, 7005, "Variable '${n.s}' implicitly has an 'any' type.")
     }
-    let ty = if t != 0 { t } else if v == 0 { ANY } else if elem != 0 || kind == "const" || n.b != 0 && !c.widening(n.b) { v } else { c.widen(v) }
+    let ty = if t != 0 { t } else if v == 0 { ANY } else if elem != 0 || kind == "const" || n.b != 0 && !c.widening(n.b) { v } else { c.widened_initializer(n.b, v) }
     if t == 0 && (v == NULL || v == UNDEF) && (kind != "const" || !c.options.strict_nulls) {
         // A declared nullish result is already a regular type, unlike the
         // widening null or undefined initializer of an evolving variable.
@@ -1536,6 +1558,10 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         let exit_guards: Vec<u64> = []
         let can_leave = false
         let has_default = false
+        // The states that leave the switch, if every exit is at the end of a clause.
+        let leaving: Vec<Map<str,Narrow>> = []
+        let plain_exits = !guarded
+        let entered = false
         for q in n.xs {
             let s = c.node(q)
             if s.a == 0 {
@@ -1633,9 +1659,16 @@ pub fn Checker.st(mut c: Checker, x: u64) {
                 has_default = false
             }
             if !s.xs.is_empty() || s.a == 0 { pending_cases.clear() }
+            let last = c.last_statement(s.xs)
+            let breaks = last != 0 && c.n[last].kind == .Break && c.n[last].s.is_empty()
+            let falls = s.xs.is_empty() || !c.exits(s.xs[s.xs.len() - 1])
+            if s.xs.any({ y => c.breaks_early(y, last) }) { plain_exits = false }
+            if breaks || falls && q == n.xs[n.xs.len()-1] { leaving.push(c.branch_state(mark, false)) }
             // A case that falls through shares its body with the next label.
-            c.merge_paths(mark, am)
-            if s.xs.is_empty() || !c.exits(s.xs[s.xs.len() - 1]) {
+            // Otherwise the next clause starts with the state at the switch.
+            if falls && (entered || !s.xs.is_empty()) { c.merge_paths(mark, am); entered = true }
+            else { c.restore_narrow(mark); entered = false }
+            if falls {
                 if pending_cases.is_empty() { c.set_nar(c.key(n.a), ANY) }
                 if c.n[n.a].kind == .PropertyAccess { c.set_nar(c.key(c.n[n.a].a), ANY) }
             }
@@ -1652,7 +1685,9 @@ pub fn Checker.st(mut c: Checker, x: u64) {
                 domain.any({ v => !covered.any({ item => c.same_tag(v, item) }) }) { c.partial_switches.insert(x) }
         }
         c.cur = old
+        let states = if plain_exits { c.join_clauses(mark, am, c.key(n.a), leaving, defaults == 0) } else { Map.new() }
         c.merge_paths(mark, am)
+        c.apply_join(states)
         // A label cannot reach the following statement if it returns,
         // throws or falls through to another terminating clause.
         if !guarded && defaults == 0 {
@@ -1675,6 +1710,46 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         }
         for guard in exit_guards { c.narrow(guard, false) }
     }
+}
+
+/// The last statement of a clause, whose body can be a block.
+priv fn Checker.last_statement(c: Checker, xs: Vec<u64>) -> u64 {
+    if xs.is_empty() { return 0 }
+    let last = xs[xs.len()-1]
+    while c.n[last].kind == .Block && !c.n[last].xs.is_empty() { last = c.n[last].xs[c.n[last].xs.len()-1] }
+    last
+}
+
+/// Whether `x` can leave the switch anywhere but at `last`.
+priv fn Checker.breaks_early(c: Checker, x: u64, last: u64) -> bool {
+    if x == last { return c.n[x].kind != .Break && c.breaks_to(x, "") }
+    if c.n[x].kind == .Block { return c.n[x].xs.any({ y => c.breaks_early(y, last) }) }
+    c.breaks_to(x, "")
+}
+
+/// Joins what the clauses of a switch assign to variables. A clause that
+/// leaves a variable alone keeps its type at the start of the switch.
+priv fn Checker.join_clauses(mut c: Checker, mark: u64, am: u64, subject: str, leaving: Vec<Map<str,Narrow>>, skips: bool) -> Map<str,Narrow> {
+    let joined: Map<str,Narrow> = Map.new()
+    if leaving.is_empty() { return joined }
+    c.restore_narrow(mark)
+    for i in am..c.asg.len() {
+        let id = c.asg[i].symbol
+        let key = c.asg[i].key.clone()
+        if id == 0 || id >= c.syms.len() || c.syms[id].ty == 0 || c.syms[id].ty == ANY || key == subject || joined.contains(key) { continue }
+        let incoming = c.narrowed(key) ?? c.syms[id].ty
+        let types: Vec<u64> = if skips { [incoming] } else { [] }
+        let precise = true
+        for state in leaving {
+            if state.lookup(key) is .Some(after) {
+                if after.evolving != 0 { precise = false }
+                types.push(after.ty)
+            } else { types.push(incoming) }
+        }
+        if !precise || types.contains(ANY) { continue }
+        joined.insert(key.clone(), Narrow { key, ty: c.union(types) })
+    }
+    joined
 }
 
 pub fn Checker.case_literal(c: Checker, t: u64) -> bool {

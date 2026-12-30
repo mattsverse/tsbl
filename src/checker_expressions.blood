@@ -304,6 +304,7 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         }
         if n.s == "assign" && c.library.files.contains("es2015.core") { return c.assign_signatures(n.c) }
         if n.s == "defineProperty" { return c.define_property() }
+        if n.s == "defineProperties" { return c.define_properties() }
         if n.s == "create" { return c.create_object() }
         if c.quiet == 0 && !one_of(n.s, OBJ_MEMBERS) && c.find_type("ObjectConstructor") == 0 {
             let owner = c.mk(Ty { kind: .Library, name: "ObjectConstructor" })
@@ -681,6 +682,17 @@ priv fn Checker.project_discriminant(mut c: Checker, owner: u64, name: str, valu
     if bound != 0 && bound != ANY && c.ok(bound, values) { candidate } else { values }
 }
 
+/// A method that every string or array has, or 0.
+pub fn Checker.builtin_method(mut c: Checker, t: u64, name: str) -> u64 {
+    let string = c.widen(t) == STR
+    if !string && !(c.ty[t].kind is .Array | .Tuple) || name == "length" { return 0 }
+    if string {
+        let method = c.primitive_method("String", name)
+        if method != 0 { return method }
+    } else if !array_member(name, c.ty[t].readonly) { return 0 }
+    if one_of(name, if string { STR_MEMBERS } else { ARR_MEMBERS }) { c.lib_method(t, name) } else { 0 }
+}
+
 pub fn Checker.lib_method(mut c: Checker, t: u64, s: str) -> u64 {
     let ret = ANY
     if c.widen(t) == STR {
@@ -701,21 +713,21 @@ pub fn Checker.lib_method(mut c: Checker, t: u64, s: str) -> u64 {
         if s == "flat" { return c.mk(Ty { kind: .Callback, name: s.clone(), xs: [e, t] }) }
         if one_of(s, "reduce reduceRight") { return c.mk(Ty { kind: .Callback, name: s.clone(), xs: [e], readonly: c.ty[t].readonly }) }
         if one_of(s, "entries keys values") { return c.iterator_method("ArrayIterator", s, NUM, e) }
-        if s == "push" || s == "unshift" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "items", ty: c.arr(e), fl: REST }], ret: NUM }) }
+        if s == "push" || s == "unshift" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "items", ty: c.arr(e), fl: REST }], ret: NUM, bivariant: true }) }
         if one_of(s, "includes indexOf lastIndexOf") {
-            return c.mk(Ty { kind: .Function, ps: [Prop { name: "searchElement", ty: e }, Prop { name: "fromIndex", ty: NUM, fl: OPT }], ret: if s == "includes" { BOOL } else { NUM } })
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "searchElement", ty: e }, Prop { name: "fromIndex", ty: NUM, fl: OPT }], ret: if s == "includes" { BOOL } else { NUM }, bivariant: true })
         }
         if s == "at" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "index", ty: NUM }], ret: c.union([e, UNDEF]) }) }
-        if s == "with" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "index", ty: NUM }, Prop { name: "value", ty: e }], ret: c.arr(e) }) }
+        if s == "with" { return c.mk(Ty { kind: .Function, ps: [Prop { name: "index", ty: NUM }, Prop { name: "value", ty: e }], ret: c.arr(e), bivariant: true }) }
         if s == "toReversed" { return c.mk(Ty { kind: .Function, ret: c.arr(e) }) }
         if s == "sort" || s == "toSorted" {
             let compare = c.mk(Ty { kind: .Function, ps: [Prop { name: "a", ty: e }, Prop { name: "b", ty: e }], ret: NUM })
-            return c.mk(Ty { kind: .Function, ps: [Prop { name: "compareFn", ty: compare, fl: OPT }], ret: if s == "sort" { t } else { c.arr(e) } })
+            return c.mk(Ty { kind: .Function, ps: [Prop { name: "compareFn", ty: compare, fl: OPT }], ret: if s == "sort" { t } else { c.arr(e) }, bivariant: true })
         }
         if s == "splice" || s == "toSpliced" {
             let position = Prop { name: "start", ty: NUM }
             let remove = c.mk(Ty { kind: .Function, ps: [position.clone(), Prop { name: "deleteCount", ty: NUM, fl: OPT }], ret: c.arr(e) })
-            let replace = c.mk(Ty { kind: .Function, ps: [position, Prop { name: "deleteCount", ty: NUM }, Prop { name: "items", ty: c.arr(e), fl: REST }], ret: c.arr(e) })
+            let replace = c.mk(Ty { kind: .Function, ps: [position, Prop { name: "deleteCount", ty: NUM }, Prop { name: "items", ty: c.arr(e), fl: REST }], ret: c.arr(e), bivariant: true })
             return c.mk(Ty { kind: .Overloads, xs: [remove, replace] })
         }
         if one_of(s, "findIndex findLastIndex") { ret = NUM }
@@ -981,6 +993,14 @@ priv fn Checker.object_fallback(mut c: Checker, value: u64, fallback: u64) -> Op
 }
 
 priv fn Checker.expression_union(mut c: Checker, left: u64, right: u64, infer: bool) -> u64 {
+    // Any value that is not nullish fits the empty object, so a generic
+    // operand without its nullish part adds nothing to it.
+    if c.options.strict_nulls && c.empty_shape(right) {
+        let present = c.parts(left)
+        let kept = present.filter { part => !(c.is_k(part, .SignatureUtility) && c.ty[part].name == "NonNullable") }
+        if kept.is_empty() { return right }
+        if kept.len() < present.len() { return c.expression_union(c.union(kept), right, infer) }
+    }
     if c.object_fallback(left, right) is .Some(reduced) { return reduced }
     if infer && c.object_fallback(right, left) is .Some(reduced) { return reduced }
     if (c.is_k(left, .Array) || c.is_k(right, .Array)) &&
@@ -1048,7 +1068,14 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
             else { c.report_span(start, end, 2871, "This expression is always nullish.") }
         }
         if c.options.strict_nulls && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() && want == 0 { b = c.arr(NEVER) }
+        // A left operand that is never nullish always supplies the result.
+        if c.options.strict_nulls && a != ANY && a != UNKNOWN && c.parts(a).all({ part => !c.may_be_nullish(part) }) { return a }
         let present = if a == UNKNOWN && c.options.strict_nulls { c.non_null_unknown() } else { c.without(c.partial_read(a) ?? a, [NULL, UNDEF]) }
+        if c.options.strict_nulls {
+            let parts: Vec<u64> = []
+            for part in c.parts(present) { parts.push(if c.ty[part].kind is .TypeParameter | .Indexed { c.present_parameter(part) } else { part }) }
+            if parts != c.parts(present) { present = c.union(parts) }
+        }
         if c.is_k(present, .Reference) && c.is_k(b, .Reference) && c.ty[present].sym == c.ty[b].sym {
             return c.reduced_union([present, b])
         }
@@ -2200,6 +2227,20 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
             if c.augmented_member(o, key.name) is .Some(extra) { return extra }
         }
         if key.kind == .StringLiteral && one_of(key.name, if c.widen(o) == STR { STR_MEMBERS } else { ARR_MEMBERS }) { return c.lib_method(o, key.name) }
+        if !writing && c.is_k(i, .Union) {
+            let names = c.parts(i)
+            let known = if c.widen(o) == STR { STR_MEMBERS } else { ARR_MEMBERS }
+            if names.all({ part => c.is_k(part, .StringLiteral) && one_of(c.ty[part].name, known) }) {
+                let methods: Vec<u64> = []
+                for part in names {
+                    // In a union, `every` contributes the plain predicate
+                    // signature that it shares with `some`.
+                    let name = if c.ty[part].name == "every" { "some" } else { c.ty[part].name.clone() }
+                    methods.push(if c.widen(o) == STR { c.lib_method(o, name) } else { c.array_signature(o, name) })
+                }
+                return c.union(methods)
+            }
+        }
         if c.options.implicit_any && c.widen(i) == STR { c.err(at, 7015, "Element implicitly has an 'any' type because index expression is not of type 'number'.") }
         return ANY
     }
@@ -3174,6 +3215,8 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
             r.all({ t => c.is_k(t, .Function) })) {
             return c.arr(c.reduced_union(r))
         }
+        // Branded tuples relate by their elements, so one can cover another.
+        if r.len() > 1 && r.all({ t => c.sequence_intersection(t) }) { return c.arr(c.reduced_union(r)) }
         let item = c.inferred_union(r)
         if hint == 0 && c.is_k(want, .Reference) {
             return c.mk(Ty { kind: .Array, xs: [item], array_literal: true })
@@ -3507,7 +3550,7 @@ pub fn Checker.computed_context(mut c: Checker, context: u64, key: u64, name: st
         for field in c.members_of(part) {
             if field.name != "[]" {
                 if field.name == name { hint = field.ty; break }
-            } else if field.index_key == kind || hint == 0 && kind == NUM && field.index_key == STR {
+            } else if field.index_key == kind || hint == 0 && (kind == ANY || kind == NUM && field.index_key == STR) {
                 hint = field.ty
             }
         }
@@ -3622,6 +3665,15 @@ pub fn Checker.spreadable(mut c: Checker, ty: u64) -> bool {
         return bound == ty || c.is_k(bound, .Indexed) || c.spreadable(bound)
     }
     ty != UNKNOWN && !c.primitive_operand(ty) && !(c.ty[ty].kind is .Keys | .StringMapping)
+}
+
+/// Whether a member of a union includes null or undefined, or could once
+/// its type arguments are known.
+priv fn Checker.may_be_nullish(c: Checker, t: u64) -> bool {
+    t == ANY || t == UNKNOWN || t == NULL || t == UNDEF || t == VOID || t == NEVER || c.deferred(t) && !c.scalar_intersection(t) ||
+        !(t == STR || t == NUM || t == BOOL || t == BIG || t == SYMB || t == OBJECT || t == TRUE || t == FALSE ||
+            (c.ty[t].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral | .EnumLiteral | .Enum | .UniqueSymbol | .Object | .Reference | .Array | .Tuple | .Function | .Library | .Constructor)) ||
+        c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.deferred(part) || part == UNKNOWN })
 }
 
 priv fn Checker.missing_read(mut c: Checker, x: u64) -> bool {

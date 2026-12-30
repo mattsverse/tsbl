@@ -320,6 +320,12 @@ priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool,
         if c.options.strict_nulls && (x.xs.contains(NULL) || x.xs.contains(UNDEF)) && x.xs.any({ item => c.empty_shape(item) }) { return NEVER }
         if c.reduce_scalars(x.xs) is .Some(reduced) { return reduced }
         x.xs = x.xs.filter { item => item != UNKNOWN }
+        // An argument can rule out the literal tag of another constituent.
+        if x.ps.is_empty() && x.xs != c.ty[t].xs {
+            for i in 1..x.xs.len() {
+                if c.conflicting_tags(x.xs.slice(0, i), x.xs[i]) is .Some(_) { return NEVER }
+            }
+        }
         // A product of inferred parameters can now be reduced. Keep
         // partially substituted return types intact for contextual inference.
         if c.ty[t].xs.all({ item => c.is_k(item, .TypeParameter) && m.contains(item) || c.empty_shape(item) }) {
@@ -1124,6 +1130,11 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 if c.implementation_context(n, i, checks) is .Some(recovery) { hint = c.direct_hint(inner, recovery) }
                 break
             }
+        }
+        // An earlier argument can determine the whole tuple of a captured rest.
+        if capture != 0 && i + 1 >= ps.len() && args[i].ty == 0 && (hint == ANY || hint == UNKNOWN) && m.lookup(capture) is .Some(known) {
+            let slot = i + 1 - ps.len()
+            if c.is_k(known, .Tuple) && slot < c.ty[known].xs.len() && !c.ty[known].xs.any({ x => c.ty[x].spread_element }) { hint = c.tuple_item(known, slot) }
         }
         let inferring = std.mem.replace(mut c.inferring, !inference.slots.is_empty() && !c.fixed[pt])
         let previous_callback = c.inferred_callback
@@ -2069,10 +2080,15 @@ priv fn Checker.array_from(mut c: Checker, n: Node, context: u64) -> u64 {
     let item = if n.ys.is_empty() { c.union(choices) } else { c.resolve(n.ys[0]) }
     if n.xs.len() == 1 { return c.arr(item) }
     let result = if n.ys.len() > 1 { c.resolve(n.ys[1]) } else { ANY }
-    let callback = c.mk(Ty { kind: .Function, ps: [Prop { name: "v", ty: item }, Prop { name: "k", ty: NUM }], ret: result })
+    // The expected array supplies the context of what the callback returns.
+    let expected = if n.ys.is_empty() && c.is_k(context, .Array) && !c.deferred(context) { c.ty[context].xs[0] } else { result }
+    let callback = c.mk(Ty { kind: .Function, ps: [Prop { name: "v", ty: item }, Prop { name: "k", ty: NUM }], ret: expected })
     let mapper = c.ex(n.xs[1], callback)
     for i in 2..n.xs.len() { c.ex(n.xs[i], 0) }
-    if result == ANY && c.is_k(mapper, .Function) { result = c.widen(c.ty[mapper].ret) }
+    if result == ANY && c.is_k(mapper, .Function) {
+        result = c.ty[mapper].ret
+        if expected == ANY || !c.ok(result, expected) { result = c.widen(result) }
+    }
     c.arr(result)
 }
 
@@ -4144,7 +4160,7 @@ pub fn Checker.flat_result(mut c: Checker, source: u64, depth: u64, token: u64) 
     }
     let first: Vec<u64> = []
     for part in c.parts(source) {
-        first.push(if c.ty[part].kind is .Array | .Tuple { c.element_type(part) ?? part } else { part })
+        first.push(if (c.ty[part].kind is .Array | .Tuple) || c.sequence_intersection(part) { c.element_type(part) ?? part } else { part })
     }
     let item = c.union(first)
     let candidates: Vec<u64> = []
@@ -4158,7 +4174,7 @@ pub fn Checker.flat_result(mut c: Checker, source: u64, depth: u64, token: u64) 
         if !counts.any({ depth => depth > i }) { break }
         let values: Vec<u64> = []
         for part in c.parts(item) {
-            if !(c.ty[part].kind is .Array | .Tuple | .TypeParameter) { values.push(part); continue }
+            if !(c.ty[part].kind is .Array | .Tuple | .TypeParameter) && !c.sequence_intersection(part) { values.push(part); continue }
             let inner = c.element_type(part) ?? part
             if dynamic && inner == part && c.is_k(part, .Array) {
                 if token < c.tok.len() { c.err(token, 5114, "Instantiations of type 'FlatArray' appear infinitely circular.") }

@@ -199,6 +199,43 @@ priv fn find_prop(members: Vec<Prop>, name: str) -> Option<Prop> {
     }
     fallback
 }
+
+/// Whether `t` is the library's Pick or Omit of string types. It selects
+/// members that every string has.
+priv fn Checker.string_projection(c: Checker, t: u64) -> bool {
+    let alias = c.ty[c.ty[t].alias]
+    alias.sym == 0 && one_of(alias.name, "Pick Omit") && alias.xs.len() == 2 &&
+        c.parts(alias.xs[0]).all({ part => part == STR || c.is_k(part, .StringLiteral) })
+}
+
+/// The branded array or tuple whose members `t` copies one by one, or 0.
+priv fn Checker.copied_sequence(c: Checker, t: u64) -> u64 {
+    let alias = c.ty[c.ty[t].alias]
+    if alias.xs.len() != 1 || !c.sequence_intersection(alias.xs[0]) { return 0 }
+    if alias.sym == 0 { return if one_of(alias.name, "Readonly Required") { alias.xs[0] } else { 0 } }
+    let origin = c.ty[t].mapped_origin
+    if origin != 0 && c.ty[origin].xs[0] == alias.xs[0] && c.copies_members(origin) { alias.xs[0] } else { 0 }
+}
+
+/// Whether a mapped type is `{ [K in keyof T]: T[K] }`, with any modifiers.
+priv fn Checker.copies_members(c: Checker, t: u64) -> bool {
+    let mapping = c.ty[t]
+    let value = c.ty[mapping.xs[2]]
+    mapping.xs[0] != 0 && mapping.xs[1] == mapping.xs[3] && value.kind == .Indexed && value.xs[0] == mapping.xs[0] && value.xs[1] == mapping.xs[1] &&
+        (mapping.xs.len() <= 4 || c.is_k(mapping.xs[4], .Keys) && c.ty[mapping.xs[4]].xs[0] == mapping.xs[0])
+}
+
+/// Whether the only argument of the alias of `t` is what it maps over.
+priv fn Checker.copies_argument(c: Checker, t: u64) -> bool {
+    let alias = c.ty[t].alias
+    alias != 0 && c.ty[alias].xs.len() == 1 && c.ty[alias].xs[0] == c.ty[t].xs[0] && c.copies_members(t)
+}
+
+/// Whether an intersection has an array or a tuple among its parts.
+pub fn Checker.sequence_intersection(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.ty[part].kind is .Array | .Tuple })
+}
+
 pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     if t == STR && c.large_products.contains(s) { return true }
     if t == SILENT_NEVER { return s == SILENT_NEVER || c.ok(s, NEVER) }
@@ -273,6 +310,13 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         let parts = c.ty[t].xs.clone()
         if parts.all({ part => c.ok(s, part) }) { return true }
     }
+    // An array or a tuple has its own element relation. Its flattened
+    // methods would compare the element types in both directions.
+    if c.sequence_intersection(s) && c.sequence_intersection(t) && c.ty[t].ps.is_empty() {
+        let given = c.ty[s].xs.clone()
+        let wanted = c.ty[t].xs.clone()
+        if wanted.all({ part => given.any({ own => c.ok(own, part) }) }) { return true }
+    }
     // What is not known of an intersection has to fit on its own.
     if c.is_k(t, .Object) && !c.is_k(s, .Union) && c.ty[t].xs.any({ part => c.is_conditional(part) || c.is_k(part, .Indexed) && c.recursive_alias(c.ty[part].xs[0]) }) {
         for part in c.ty[t].xs.clone() { if !c.ok(s, part) { return false } }
@@ -285,6 +329,17 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         for part in c.ty[s].xs.clone() {
             if c.is_k(part, .Reference) && c.ty[part].sym == c.ty[t].sym && c.ok(part, t) { return true }
         }
+    }
+    if c.is_k(t, .Object) && c.ty[t].alias != 0 && c.widen(s) == STR && c.string_projection(t) { return true }
+    if (c.ty[t].kind is .Array | .Tuple) && c.is_k(s, .Object) && c.ty[s].alias != 0 {
+        let source = c.copied_sequence(s)
+        if source != 0 && c.ok(source, t) { return true }
+    }
+    if c.is_k(s, .Mapped) && c.copies_argument(s) && c.ty[t].alias != 0 {
+        // A mapped type that copies its argument is covariant in it.
+        let from = c.t(c.ty[s].alias)
+        let into = c.t(c.ty[t].alias)
+        if from.sym == into.sym && from.name == into.name && from.xs.len() == 1 && into.xs.len() == 1 && c.ok(from.xs[0], into.xs[0]) { return true }
     }
     // Two plain shapes have no rule before the structural comparison.
     if c.shape(s) && c.shape(t) { return c.ok_shape(s, t, false) }
@@ -394,6 +449,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         if value != 0 && c.ok(value, t) { return true }
     }
     if a.kind == .SignatureUtility && one_of(a.name, "Exclude Extract NonNullable") {
+        if b.kind == .Union && b.xs.contains(s) { return true }
         if c.ok(a.xs[0], t) || a.name == "Extract" && c.ok(a.xs[1], t) { return true }
         let limit = c.apparent(s)
         // NonNullable<T> is T & {}. When T has no usable constraint,

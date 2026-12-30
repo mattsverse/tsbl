@@ -72,7 +72,8 @@ pub fn Checker.key(c: Checker, x: u64) -> str {
                 if c.is_k(ty, .EnumLiteral) { ty = c.enum_value(ty) }
                 if c.is_k(ty, .UniqueSymbol) { c.symbol_property(ty) }
                 else if c.ty[ty].kind is .StringLiteral | .NumberLiteral { c.ty[ty].name.clone() }
-                else { return "" }
+                // The same constant selects the same element in every read.
+                else { "[#$id]" }
             } else if index.kind == .PropertyAccess && c.n[index.a].kind == .Identifier {
                 let id = c.find_val(c.n[index.a].s)
                 if id == 0 { return "" }
@@ -425,6 +426,15 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         if current == ANY || current == NEVER { return }
         let parts: Vec<u64> = []
         for t in c.parts(current) {
+            // A mapped type over a type parameter has no known keys.
+            if c.is_k(t, .Mapped) && c.is_k(c.mapped_keys(c.t(t)), .TypeParameter) {
+                if !yes { parts.push(t) }
+                continue
+            }
+            if (c.ty[t].kind is .Array | .Tuple) && c.builtin_method(t, key) != 0 {
+                if yes { parts.push(t) }
+                continue
+            }
             if c.prop(c.apparent_receiver(t), key) is .Some(p) {
                 if yes || has(p.fl, OPT) || p.index_key != 0 || p.name == "?" { parts.push(t) }
             } else if !yes { parts.push(t) }
@@ -530,6 +540,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 continue
             }
             if !eq && c.is_k(w, .TypeParameter) && c.constraint_of(w) == 0 { r.push(p); continue }
+            if c.is_k(w, .TypeParameter) && c.constrained_typeof(w, s) is .Some(always) {
+                if always == eq { r.push(p) }
+                continue
+            }
             if c.is_k(w, .TypeParameter) || c.is_k(w, .Enum) || c.is_k(w, .Indexed) && s == "function" { r.push(ANY) }
             if w == VOID && s == "undefined" {
                 if eq { r.push(UNDEF) }
@@ -591,6 +605,17 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         if !eq && drop.contains(UNDEF) { c.defined_on_path(n.a) }
         if l.kind == .PropertyAccess && c.options.strict_nulls && n.s.len() == 3 { c.discriminate(l, rt, eq) }
         if l.kind == .Identifier && c.options.strict_nulls && n.s.len() == 3 { c.narrow_binding(c.find_val(l.s), rt, eq) }
+        if !eq && c.options.strict_nulls && n.s.len() == 2 {
+            // A loose inequality rules out both nullish tags.
+            for tag in drop {
+                if l.kind == .PropertyAccess { c.discriminate(l, tag, false) }
+                if l.kind == .Identifier {
+                    c.narrow_binding(c.find_val(l.s), tag, false)
+                    // The second tag refines the variants the first one left.
+                    if c.is_k(cur, .Union) { c.set_nar(k, c.without(cur, [tag])) }
+                }
+            }
+        }
         if cur == UNKNOWN && c.options.strict_nulls {
             // Unknown covers all non-nullish values plus both nullish
             // primitives. A strict comparison removes only one of them.
@@ -650,6 +675,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 for member in c.units(p) { if !c.ok(member, rt) { r.push(member) } }
                 continue
             }
+            if !eq && c.literal_remainder(p, rt) is .Some(rest) {
+                if rest != NEVER { r.push(rest) }
+                continue
+            }
             let brand = c.tag(p)
             if brand != p {
                 if (brand == rt) == eq { r.push(p) }
@@ -679,6 +708,21 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
     } else if eq && (rt == STR || rt == NUM || rt == BOOL) {
         c.equal_reference(n.a, c.peek(n.a, 0), rt, n.s.len() == 3)
     } else if eq { c.set_nar(k, ANY) }
+}
+
+/// Excluding one literal from a type parameter bounded by a literal union
+/// leaves the parameter together with the remaining literals.
+priv fn Checker.literal_remainder(mut c: Checker, p: u64, excluded: u64) -> Option<u64> {
+    let ty = c.ty[p].clone()
+    let param = if ty.kind == .TypeParameter { p }
+        else if ty.kind == .Object && ty.ps.is_empty() && ty.xs.len() == 2 && c.is_k(ty.xs[0], .TypeParameter) { ty.xs[0] }
+        else { return .None }
+    let domain = if param == p { c.base_constraint(p) } else { ty.xs[1] }
+    if domain == 0 { return .None }
+    let units = c.parts(domain)
+    if !units.contains(excluded) || !units.all({ part => c.ty[part].kind is .StringLiteral | .NumberLiteral | .EnumLiteral }) { return .None }
+    let rest = c.without(domain, [excluded])
+    .Some(if units.len() == 1 { NEVER } else { c.mk(Ty { kind: .Object, xs: [param, rest] }) })
 }
 
 /// Each operand is checked against the other's type before either is narrowed.
@@ -862,6 +906,21 @@ priv fn Checker.typeof_name(c: Checker, w: u64) -> str {
     if w == NULL { "object" } else if c.is_k(w, .Primitive) { c.show(w) } else if (c.ty[w].kind is .Function | .Constructor | .Overloads | .Callback) || c.is_k(w, .Library) && one_of(c.ty[w].name, "Function CallableFunction NewableFunction") { "function" } else { "object" }
 }
 
+/// Whether `typeof` always or never gives `label` for a parameter that is
+/// limited to primitives. Gives nothing if that depends on its argument.
+priv fn Checker.constrained_typeof(mut c: Checker, param: u64, label: str) -> Option<bool> {
+    let bound = c.base_constraint(param)
+    if bound == 0 { return .None }
+    let matching: u64 = 0
+    let parts = c.parts(bound)
+    for part in parts {
+        let base = c.primitive_base(part)
+        if !(base == STR || base == NUM || base == BOOL || base == BIG || base == SYMB || base == NULL || base == UNDEF) { return .None }
+        if c.typeof_name(base) == label { matching += 1 }
+    }
+    if matching == 0 { .Some(false) } else if matching == parts.len() { .Some(true) } else { .None }
+}
+
 /// The constraint supplies the possible runtime tags for a generic input.
 pub fn Checker.covered_typeof(mut c: Checker, input: u64, labels: Set<str>, depth: u64) -> bool {
     if depth > 12 || input == ANY || input == UNKNOWN || input == 0 { return false }
@@ -1042,11 +1101,13 @@ pub fn Checker.stable_local(mut c: Checker, id: u64) -> bool {
 /// A closure created after the last assignment can use the flow type
 /// at its creation site. Writes in nested functions can run at any time.
 pub fn Checker.stable_capture(mut c: Checker, id: u64, site: u64) -> bool {
-    if !(c.syms[id].kind is .Let | .Parameter) || c.syms[id].func == 0 { return false }
+    // The variables of a script are shared with other files.
+    if !(c.syms[id].kind is .Let | .Parameter) || c.syms[id].func == 0 && !c.external { return false }
     if c.stable_local(id) { return true }
     let symbol = c.syms[id]
     let body = c.binding_body(id)
     let .Some(writes) = c.condition_writes.get_view(symbol.name) else { return true }
+    if body == 0 { return false }
     for pos in writes {
         if pos < c.n[body].t || pos >= c.n[body].e { continue }
         if pos >= site { return false }
@@ -1158,9 +1219,12 @@ priv fn Checker.narrow_binding(mut c: Checker, sym: u64, literal: u64, equal: bo
             }
             return
         }
+        // Earlier tests of the same binding already excluded some variants.
+        let known = c.narrowed("#$sym") ?? ANY
         let variants: Vec<u64> = []
         for variant in c.parts(source.ty) {
             if c.prop(variant, source.key) is .Some(tag) {
+                if known != ANY && !has(tag.fl, OPT) && c.case_literal(tag.ty) && !c.parts(known).any({ part => c.same_tag(part, tag.ty) || c.ok(tag.ty, part) }) { continue }
                 let keep = if literal == 0 { if equal { c.truthy(tag.ty) != NEVER } else { has(tag.fl, OPT) || c.falsy(tag.ty) != NEVER } }
                     else if equal { c.same_tag(tag.ty, literal) || c.ok(literal, tag.ty) } else { !c.same_tag(tag.ty, literal) }
                 if keep { variants.push(variant) }
