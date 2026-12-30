@@ -84,7 +84,7 @@ def compile_with(command, files, flags):
         roots = ['./' + n for n in files if INPUTS.search(n) and 'node_modules/' not in n]
         env = dict(os.environ, PWD=work)
         try:
-            proc = subprocess.run([*command, *flags, '--noCheck', '--allowJs', '--rootDir', '.', '--outDir', 'out', *roots],
+            proc = subprocess.run([*command, '--ignoreConfig', *flags, '--noCheck', '--allowJs', '--rootDir', '.', '--outDir', 'out', *roots],
                                   cwd=work, env=env, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             return {'js': {}, 'failure': 'timeout'}
@@ -101,7 +101,7 @@ def reference(cache, files, flags):
     entry = cache / key[:2] / (key + '.json')
     if entry.exists():
         return json.loads(entry.read_text())
-    ref = compile_with([TSC, '--ignoreConfig', '--singleThreaded', '--pretty', 'false'], files, flags)
+    ref = compile_with([TSC, '--singleThreaded', '--pretty', 'false'], files, flags)
     if not ref['failure']:
         entry.parent.mkdir(parents=True, exist_ok=True)
         partial = entry.with_suffix(f'.{os.getpid()}-{threading.get_ident()}.tmp')

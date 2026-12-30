@@ -37,7 +37,8 @@ def execute(command, files, args):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         try:
-            run = subprocess.run([*map(str, command), *args], cwd=work, capture_output=True, timeout=60)
+            config = [] if '-p' in args or '--project' in args else ['--ignoreConfig']
+            run = subprocess.run([*map(str, command), *config, *args], cwd=work, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             return {'status': 'timeout', 'text': '', 'files': {}}
         written = {}
@@ -54,7 +55,7 @@ def reference(files, args):
     entry = CACHE / f'{key}.json'
     if entry.exists():
         return json.loads(entry.read_text())
-    command = [TSC, '--pretty', 'false', *([] if '-p' in args else ['--ignoreConfig'])]
+    command = [TSC, '--pretty', 'false']
     result = execute(command, files, args)
     if result['status'] != 'timeout':
         CACHE.mkdir(parents=True, exist_ok=True)

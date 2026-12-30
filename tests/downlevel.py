@@ -1471,7 +1471,7 @@ def compile_with(command, files, flags):
     with tempfile.TemporaryDirectory() as work:
         emit.write(work, files)
         try:
-            proc = subprocess.run([*command, *flags, '--noCheck', '--rootDir', '.', '--outDir', '.out', *('./' + n for n in roots)],
+            proc = subprocess.run([*command, '--ignoreConfig', *flags, '--noCheck', '--rootDir', '.', '--outDir', '.out', *('./' + n for n in roots)],
                                   cwd=work, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
         except subprocess.TimeoutExpired:
             return {}, 'timeout'
@@ -1488,7 +1488,7 @@ def reference(files, flags):
     entry = ROOT / '.cache/downlevel-reference' / key[:2] / (key + '.json')
     if entry.exists():
         return json.loads(entry.read_text())
-    js, log = compile_with([TSC, '--ignoreConfig', '--pretty', 'false'], files, flags)
+    js, log = compile_with([TSC, '--pretty', 'false'], files, flags)
     if log == 'timeout':
         return {}
     entry.parent.mkdir(parents=True, exist_ok=True)

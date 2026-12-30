@@ -68,7 +68,7 @@ def outputs(command, files, extra):
     with tempfile.TemporaryDirectory() as work:
         emit.write(work, files)
         try:
-            proc = subprocess.run([*command, *FLAGS, *extra, '--rootDir', '.', '--outDir', '.out', *('./' + n for n in roots)],
+            proc = subprocess.run([*command, '--ignoreConfig', *FLAGS, *extra, '--rootDir', '.', '--outDir', '.out', *('./' + n for n in roots)],
                                   cwd=work, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             return {}, 'timeout'
@@ -87,7 +87,7 @@ def reference(files, extra=()):
     entry = CACHE / key[:2] / (key + '.json')
     if entry.exists():
         return json.loads(entry.read_text())
-    found, log = outputs([TSC, '--ignoreConfig', '--pretty', 'false'], files, extra)
+    found, log = outputs([TSC, '--pretty', 'false'], files, extra)
     ref = {'out': found, 'syntax': bool(re.search(r'error TS(1\d{3}|17\d{3}):', log))}
     if log != 'timeout':
         entry.parent.mkdir(parents=True, exist_ok=True)

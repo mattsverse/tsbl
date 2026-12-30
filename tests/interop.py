@@ -89,7 +89,7 @@ def outputs(command, files, flags):
     with tempfile.TemporaryDirectory() as work:
         emit.write(work, files)
         try:
-            proc = subprocess.run([*command, *flags, '--rootDir', '.', '--outDir', '.out', *('./' + n for n in roots)],
+            proc = subprocess.run([*command, '--ignoreConfig', *flags, '--rootDir', '.', '--outDir', '.out', *('./' + n for n in roots)],
                                   cwd=work, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f'compiler timed out on {roots}')
@@ -110,7 +110,7 @@ def reference(files, flags):
     entry = CACHE / key[:2] / (key + '.json')
     if entry.exists():
         return json.loads(entry.read_text())
-    found, _ = outputs([TSC, '--ignoreConfig', '--pretty', 'false'], files, flags)
+    found, _ = outputs([TSC, '--pretty', 'false'], files, flags)
     entry.parent.mkdir(parents=True, exist_ok=True)
     partial = entry.with_suffix(f'.{os.getpid()}-{os.urandom(4).hex()}.tmp')
     partial.write_text(json.dumps(found))

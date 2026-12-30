@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 TSC = ROOT / '.cache/reference/node_modules/.bin/tsc'
 UPSTREAM = ROOT / '.cache/upstream'
 REVISION = '715a8bf8d11b6ffac48be74167ea8caefa09e7a7'
-FLAGS = ['--ignoreConfig', '--module', 'esnext', '--target', 'esnext', '--jsx', 'preserve', '--noCheck', '--pretty', 'false']
+# These cases supply explicit roots, even when a fixture includes tsconfig.json.
+SOURCE_FLAGS = ['--ignoreConfig', '--module', 'esnext', '--target', 'esnext', '--jsx', 'preserve', '--noCheck']
+FLAGS = [*SOURCE_FLAGS, '--pretty', 'false']
 CACHE_FORMAT = '1'
 OUTPUTS = {'.ts': '.js', '.tsx': '.jsx', '.mts': '.mjs', '.cts': '.cjs'}
 OPTION = re.compile(r'^//\s*@(\w+)\s*:\s*([^\r\n]*)')
@@ -94,7 +96,8 @@ def emitted(binary, work, roots):
     """Emit a program with TSBL. Returns outputs by source name, and why any are missing."""
     with tempfile.TemporaryDirectory() as out:
         try:
-            proc = subprocess.run([binary, '--module', 'esnext', '--target', 'esnext', '--jsx', 'preserve', '--noCheck', '--rootDir', '.', '--outDir', out, *roots], cwd=work, capture_output=True, timeout=20)
+            proc = subprocess.run([binary, *SOURCE_FLAGS, '--rootDir', '.', '--outDir', out, *('./' + n for n in roots)],
+                                  cwd=work, capture_output=True, timeout=20)
         except subprocess.TimeoutExpired:
             return {}, 'timeout'
         js = {}
