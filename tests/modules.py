@@ -999,6 +999,15 @@ case('WebAssembly types require a web host library', {
     'main.ts': 'type Missing = WebAssembly.Imports;',
 }, ['--strict', '--target', 'esnext', '--lib', 'esnext'], ['main.ts(1,16): TS2503'])
 
+case('an unresolved union bound cannot establish a conditional iterator', {
+    'main.ts': """import type {AnyStore,Input, Config} from 'not-a-real-store';
+type Base = Config | AnyStore;
+type Params<T extends Base> = T extends AnyStore ? undefined extends Input<T> ? [value:T, input?: Input<T>] : [value:T,input:Input<T>] : [value:T];
+function f<T extends Base>(...[a,b]:Params<T>) {
+  if ("load" in a) a.load(b);
+}""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(1,43): TS2307', 'main.ts(4,31): TS2488'])
+
 case('an unresolved imported callee supplies no parameter types to callbacks', {
     'main.ts': """import { fn, type Input } from 'missing-types';
 fn(x => x);

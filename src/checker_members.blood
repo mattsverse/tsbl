@@ -48,6 +48,19 @@ priv fn Checker.forward_field(mut c: Checker, x: u64, id: u64) -> u64 {
     ty
 }
 
+/// The inferred type `t` of a field of class `owner`, for the instance whose
+/// type arguments are in scope.
+priv fn Checker.instance_field(mut c: Checker, t: u64, owner: u64) -> u64 {
+    let bindings: Map<u64, u64> = Map.new()
+    for param in c.n[c.syms[owner].node].ys.clone() {
+        let slot = c.find_type(c.n[param].s)
+        if slot == 0 || c.syms[slot].kind != .TypeParameter || c.syms[slot].node != param { continue }
+        let key = c.type_key(param)
+        if c.syms[slot].ty != key { bindings.insert(key, c.syms[slot].ty) }
+    }
+    if bindings.is_empty() { t } else { c.subst(t, bindings, false) }
+}
+
 /// The type of an initializer that needs no inference: a literal, a member of
 /// an enum or an assertion. A field has it before its class is checked.
 priv fn Checker.settled_value(mut c: Checker, x: u64) -> Option<u64> {
@@ -68,6 +81,17 @@ priv fn Checker.settled_value(mut c: Checker, x: u64) -> Option<u64> {
             if id == 0 || !(c.syms[id].kind is .Enum | .Namespace | .Import) { return .None }
             let value = c.peek(x, 0)
             if c.is_k(value, .EnumLiteral) { .Some(value) } else { .None }
+        }
+        .ObjectLiteral => {
+            // A table of assertions, such as { Name: Name as typeof Name }.
+            // Its names can key other declarations before its class is checked.
+            for entry in n.xs {
+                let field = c.node(entry)
+                if field.kind != .PropertyAssignment || field.s == "[]" || c.n[field.a].kind != .As { return .None }
+                let .Some(value) = c.settled_value(field.a) else { return .None }
+                if value == ANY { return .None }
+            }
+            if n.xs.is_empty() { .None } else { .Some(c.peek(x, 0)) }
         }
         _ => .None
     }
@@ -300,7 +324,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         if n.kind == .Property && n.a == 0 && c.is_k(ty, .TypeParameter) {
             let slot = c.find_type(c.ty[ty].name)
             if slot != 0 && c.syms[slot].kind == .TypeParameter && c.syms[slot].node == c.ty[ty].sym { ty = c.syms[slot].ty }
-        }
+        } else if n.kind == .Property && n.a == 0 && n.b != 0 && owner != 0 && !stat && ty != ANY && !c.fixed[ty] { ty = c.instance_field(ty, owner) }
         if owner != 0 && !stat && n.kind == .Property && n.a == 0 && c.n[n.b].kind == .Class && c.is_k(ty, .Constructor) {
             if c.field_owners.contains(c.ty[ty].sym) {
                 let args: Vec<u64> = []
@@ -784,7 +808,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     // properties remain available even if an augmentation has an open base.
     if y.kind == .Reference && y.name == "ErrorConstructor" && !c.options.no_lib && s.kind == .Interface &&
         c.sc[0].types.lookup(y.name) == .Some(y.sym) {
-        let error = c.mk(Ty { kind: .Library, name: "Error" })
+        let error = c.error_instance("Error")
         let signature = c.mk(Ty { kind: .Function, ps: [Prop { name: "message", ty: STR, fl: OPT }], ret: error })
         r.push(Prop { name: "new", ty: signature })
         r.push(Prop { name: "()", ty: signature })
@@ -1201,17 +1225,28 @@ pub fn Checker.check_base_arguments(mut c: Checker, class_: Node) {
 
 /// A static unique symbol declares one computed property. Resolve the
 /// annotation directly so asking for its name cannot re-enter the class.
-priv fn Checker.resolved_member_name(mut c: Checker, member: Node) -> str {
+pub fn Checker.resolved_member_name(mut c: Checker, member: Node) -> str {
     let name = c.bound_name(member)
     if name != "[]" || member.kind == .IndexSignature { return name }
     let access = c.node(member.c)
+    if access.kind == .Identifier {
+        // The declaration identifies a unique symbol before it is checked.
+        let key = c.find_val(access.s)
+        let source = c.import_source(key) ?? key
+        let declared = c.n[c.syms[source].node]
+        if key == 0 || c.syms[source].kind != .Const || declared.kind != .Variable || !c.unique_symbol_initializer(declared.b) { return name }
+        let value = c.sym_type(source)
+        return if c.is_k(value, .UniqueSymbol) { c.symbol_property(value) } else { name }
+    }
     if access.kind != .PropertyAccess || !c.entity_key(member.c) { return name }
     // An object can supply names through literal-typed fields, including a
     // mapped table of keys. Resolve the access before treating it as an index.
     let root = access.a
     while c.n[root].kind == .PropertyAccess { root = c.n[root].a }
     let symbol = c.find_val(c.n[root].s)
-    if symbol != 0 && (c.syms[symbol].kind is .Const | .Let | .Var | .Import) && c.computed_depth < 16 {
+    // A name below a static field of a class only reads that field.
+    let nested = root != access.a && c.syms[symbol].kind == .Class
+    if symbol != 0 && (nested || (c.syms[symbol].kind is .Const | .Let | .Var | .Import)) && c.computed_depth < 16 {
         c.computed_depth += 1
         let value = c.peek(member.c, 0)
         c.computed_depth -= 1
@@ -1254,6 +1289,8 @@ pub fn Checker.bound_name(c: Checker, member: Node) -> str {
         if c.namespace_scopes.lookup(owner) is .Some(scope) { id = c.sc[scope].vals.lookup(key.s) ?? 0 }
     }
     if id == 0 { return member.s.clone() }
+    // An import cycle can ask for the name before this file links its imports.
+    if c.syms[id].ty == ANY { id = c.import_source(id) ?? id }
     let value = c.syms[id].ty
     if value != 0 && (c.ty[value].kind is .StringLiteral | .NumberLiteral) { return c.ty[value].name.clone() }
     if value != 0 && c.ty[value].kind == .UniqueSymbol { return c.symbol_property(value) }

@@ -204,6 +204,9 @@ priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool,
     if x.kind == .Mapped { return c.subst_mapped(t, m, all) }
     if x.kind == .Conditional { return c.subst_conditional(t, m, all) }
     if x.kind == .Indexed && all {
+        // A key the declaration names stays symbolic while a part is generic.
+        let owner = c.subst_known(x.xs[0], m)
+        if c.generic_part_access(owner, x.xs[1]) { return c.mk(Ty { kind: .Indexed, xs: [owner, x.xs[1]], sym: x.sym }) }
         let value = c.index_again(c.subst_known(x.xs[0], m), c.subst(x.xs[1], m, true), x.sym)
         if c.is_k(value, .Union) && c.is_k(x.alias, .Tuple) && c.is_k(x.xs[0], .Mapped) {
             let alias = c.t(c.subst_part(x.alias, m, all, mut seen))
@@ -384,6 +387,7 @@ priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool,
         if !c.array_alias(x.sym) && c.mapped_parameter(c.syms[x.sym].node).is_none() { return ANY }
     }
     if x.kind == .Indexed {
+        if x.xs[1] == c.ty[t].xs[1] && c.generic_part_access(x.xs[0], x.xs[1]) { return c.mk(move x) }
         let value = c.index_again(x.xs[0], x.xs[1], x.sym)
         if c.is_k(value, .Union) && c.is_k(x.alias, .Tuple) && c.is_k(c.ty[t].xs[0], .Mapped) {
             let alias = c.t(x.alias)
@@ -558,11 +562,14 @@ pub fn Checker.union_call(mut c: Checker, original: u64, call: Node) -> u64 {
         c.err(at, 2349, "This expression is not callable.\n  $why")
         return ANY
     }
+    // One generic signature that every branch declares stands for the union.
+    if generic != 0 && branches.all({ id => c.identical(id, generic) }) { return generic }
     if overloaded == 0 { return c.combine_calls(original, branches) }
     let lists: Vec<Vec<u64>> = []
     for id in branches {
         let list: Vec<u64> = if c.is_k(id, .Overloads) { c.ty[id].xs.clone() } else { [id] }
         for i in 0..list.len() {
+            if !c.ty[list[i]].xs.is_empty() { continue }
             list[i] = c.union_signature(list[i])
             if list[i] == 0 { return original }
         }
@@ -574,6 +581,12 @@ pub fn Checker.union_call(mut c: Checker, original: u64, call: Node) -> u64 {
     let matches: Vec<u64> = []
     for i in 0..lists.len() {
         for candidate in lists[i] {
+            if !c.ty[candidate].xs.is_empty() {
+                // A generic overload stands for the whole union only if every
+                // branch declares it, including its constraints and result.
+                if i == 0 && lists.all({ list => list.any({ id => c.identical(id, candidate) }) }) { matches.push(candidate) }
+                continue
+            }
             if c.matching_call(matches, candidate, false) != 0 { continue }
             let group: Vec<u64> = []
             for j in 0..lists.len() {
@@ -600,6 +613,9 @@ pub fn Checker.union_call(mut c: Checker, original: u64, call: Node) -> u64 {
         }
     }
     if matches.is_empty() {
+        // Generic overloads that merely differ can still have a common
+        // supertype, which the union does not show here.
+        if lists.any({ list => list.any({ id => !c.ty[id].xs.is_empty() }) }) { return original }
         let at = if c.n[call.a].kind == .PropertyAccess { c.n[call.a].c } else { call.t }
         c.err(at, 2349, "This expression is not callable.\n  Each member of the union type '${c.show(original)}' has signatures, but none of those signatures are compatible with each other.")
         return ANY
@@ -618,6 +634,7 @@ priv fn Checker.matching_call(mut c: Checker, list: Vec<u64>, target: u64, allow
         for source in list {
             if source == target { return source }
             let a = c.t(source)
+            if !a.xs.is_empty() { continue }
             if partial {
                 if c.minimum_positions(a) > required { continue }
             } else if a.ps.len() != b.ps.len() || c.minimum_positions(a) != required ||
@@ -1397,8 +1414,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         c.collect(mut inference, c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail }), capture, DIRECT)
         m = c.solution(inference, result, m0)
     }
-    // The rest arguments as a whole are candidates for a conditional tuple.
-    if rest && !variable && got >= ps.len() && c.is_conditional(rest_type) && !c.fixed[rest_type] && !inference.slots.is_empty() {
+    // The rest arguments as a whole are candidates for a conditional tuple
+    // or a union of tuples.
+    if rest && !variable && got >= ps.len() && (c.is_conditional(rest_type) || c.tuple_alternatives(rest_type)) && !c.fixed[rest_type] && !inference.slots.is_empty() {
         let items: Vec<u64> = []
         for check in checks { if check.index + 1 >= ps.len() { items.push(if c.is_k(check.actual, .Function) { check.actual } else { c.widen(check.actual) }) } }
         c.collect(mut inference, c.mk(Ty { kind: .Tuple, xs: move items }), rest_type, DIRECT)
@@ -2488,10 +2506,19 @@ pub fn Checker.unique_symbol_initializer(c: Checker, expr: u64) -> bool {
     c.symbol_factory(n.a) || callee.kind == .PropertyAccess && callee.s == "for" && c.symbol_factory(callee.a)
 }
 
+/// What an error constructor creates. A global declaration that reopens the
+/// interface adds to the library members, so its own type stands for both.
+pub fn Checker.error_instance(mut c: Checker, name: str) -> u64 {
+    if c.sc[0].types.lookup(name) is .Some(id) && c.syms[id].kind == .Interface {
+        return c.mk(Ty { kind: .Reference, name: name.clone(), sym: id })
+    }
+    c.mk(Ty { kind: .Library, name: name.clone() })
+}
+
 /// The ES2022 error library adds an options overload to both the call
 /// and construct signatures. AggregateError also takes an iterable first.
 pub fn Checker.error_signature(mut c: Checker, name: str) -> u64 {
-    let result = c.mk(Ty { kind: .Library, name: name.clone() })
+    let result = c.error_instance(name)
     let ps: Vec<Prop> = []
     if name == "AggregateError" {
         let errors = c.mk(Ty { kind: .Library, name: "Iterable", xs: [ANY] })
@@ -3055,6 +3082,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
     // An `any` callee gives its callbacks no parameter types.
     let blind = t == ANY && c.surely_any(n.a)
     let no_context = blind || c.options.check_order != .TypesFirst && t == ANY && c.unresolved_value(n.a) ||
+        t == ANY && c.unresolved_import_root(n.a) ||
         y.kind == .Library && y.name == "Function"
     if !overloads.is_empty() { c.check_rejected_arguments(n, overloads) }
     else {
@@ -3426,6 +3454,26 @@ pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 {
     ANY
 }
 
+/// Whether inference from `target` gives one of the type parameters `own` that
+/// `source` names directly something other than a type parameter.
+priv fn Checker.infers_more(c: Checker, source: u64, target: u64, own: Vec<u64>, depth: u64) -> bool {
+    if source == target || depth > 4 { return false }
+    let x = c.ty[source]
+    let y = c.ty[target]
+    if x.kind == .TypeParameter { return own.contains(x.sym) && y.kind != .TypeParameter && target != ANY }
+    if x.kind != y.kind || x.kind is .Union | .Object { return false }
+    if x.kind == .Function {
+        if !x.xs.is_empty() || !y.xs.is_empty() { return false }
+        for i in 0..std.num.min(x.ps.len(), y.ps.len()) {
+            if c.infers_more(x.ps[i].ty, y.ps[i].ty, own, depth + 1) { return true }
+        }
+        return c.infers_more(x.ret, y.ret, own, depth + 1)
+    }
+    if !(x.kind is .Array | .Reference | .Library) || x.sym != y.sym || x.name != y.name || x.xs.len() != y.xs.len() { return false }
+    for i in 0..x.xs.len() { if c.infers_more(x.xs[i], y.xs[i], own, depth + 1) { return true } }
+    false
+}
+
 /// Instantiate a generic source signature in the scope of its target. Equal
 /// bounds allow a direct renaming. Otherwise infer from the target parameters
 /// and fall back to the source constraint when a candidate violates it.
@@ -3451,6 +3499,13 @@ pub fn Checker.contextual_signature(mut c: Checker, source: u64, target: Ty) -> 
         for i in 0..target.ps.len() {
             if c.is_k(target.ps[i].ty, .TypeParameter) && !c.is_k(signature.ps[i].ty, .TypeParameter) &&
                 !c.fixed[signature.ps[i].ty] { bindings.clear(); break }
+        }
+    }
+    // A bare source parameter can stand for a larger type of the target, such
+    // as T for Promise<T>. Renaming would keep the two apart.
+    if !bindings.is_empty() {
+        for i in 0..target.ps.len() {
+            if c.infers_more(signature.ps[i].ty, target.ps[i].ty, signature.xs, 0) { bindings.clear(); break }
         }
     }
     // A required source parameter can receive undefined from an optional

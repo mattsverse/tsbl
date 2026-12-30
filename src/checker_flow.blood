@@ -210,6 +210,10 @@ pub fn Checker.truthy(mut c: Checker, t: u64) -> u64 {
     for p in c.parts(t) {
         if p == BOOL { r.push(TRUE); continue }
         if c.is_k(p, .TypeParameter) && c.options.strict_nulls { r.push(c.present_parameter(p)); continue }
+        if c.is_conditional(p) && c.options.strict_nulls && c.parts(c.conditional_constraint(p)).any({ x => x == NULL || x == UNDEF }) {
+            r.push(c.utility("NonNullable", [p]))
+            continue
+        }
         let tag = c.tag(p)
         if p == NULL || p == UNDEF || p == VOID || tag == FALSE { continue }
         if c.is_k(tag, .StringLiteral) && c.ty[tag].name.is_empty() || c.is_k(tag, .NumberLiteral) && c.ty[tag].name == "0" || c.is_k(tag, .BigIntLiteral) && c.ty[tag].name == "0n" { continue }
@@ -526,6 +530,14 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         let r: Vec<u64> = []
         for p in c.parts(cur) {
             let w = c.primitive_base(p)
+            if c.conditional_domain(p) is .Some(domain) {
+                // The result stays generic, but only the constituents of its
+                // constraint with this runtime tag remain possible.
+                let kept = domain.1.filter { part => (c.runtime_tag(part) == s) == eq }
+                if kept.len() == domain.1.len() { r.push(p) }
+                else if !kept.is_empty() { r.push(c.mk(Ty { kind: .Object, xs: [domain.0, c.union(kept)] })) }
+                continue
+            }
             if c.is_k(w, .SignatureUtility) && c.ty[w].name == "NonNullable" && c.is_k(c.ty[w].xs[0], .TypeParameter) {
                 if !eq { r.push(p); continue }
                 if s == "object" { r.push(c.meet([c.ty[w].xs[0], OBJECT])); continue }
@@ -1069,12 +1081,42 @@ priv fn Checker.always_throws(c: Checker, x: u64) -> bool {
     false
 }
 
+/// The runtime tag of an instance that has only one.
+priv fn Checker.runtime_tag(mut c: Checker, part: u64) -> str {
+    let w = c.primitive_base(part)
+    if (c.ty[w].kind is .Reference | .Object) &&
+        (!c.call_signatures(w, "()").is_empty() || !c.call_signatures(w, "new").is_empty() || c.extends_function(w, 0)) { return "function" }
+    c.typeof_name(w)
+}
+
+/// A conditional type whose constraint is a union with known runtime tags, and
+/// those constituents that earlier guards left.
+priv fn Checker.conditional_domain(mut c: Checker, t: u64) -> Option<(u64, Vec<u64>)> {
+    let source = t
+    let bound: u64 = 0
+    if c.is_k(t, .Object) && c.ty[t].xs.len() == 2 {
+        source = c.ty[t].xs[0]
+        bound = c.ty[t].xs[1]
+    }
+    let inner = if c.is_k(source, .SignatureUtility) && c.ty[source].name == "NonNullable" { c.ty[source].xs[0] } else { source }
+    if !c.is_conditional(inner) { return .None }
+    if bound == 0 {
+        bound = c.conditional_constraint(inner)
+        if inner != source { bound = c.without(bound, [NULL, UNDEF]) }
+    }
+    if bound == 0 { return .None }
+    let parts = c.parts(bound)
+    // An empty shape or a generic part can have any tag.
+    if parts.any({ part => part == ANY || part == UNKNOWN || part == OBJECT || part == VOID || c.deferred(part) || c.empty_shape(part) }) { return .None }
+    .Some((source, parts))
+}
+
 priv fn Checker.typeof_name(c: Checker, w: u64) -> str {
     if w == NULL { "object" } else if c.is_k(w, .Primitive) { c.show(w) } else if (c.ty[w].kind is .Function | .Constructor | .Overloads | .Callback) || c.is_k(w, .Library) && one_of(c.ty[w].name, "Function CallableFunction NewableFunction") { "function" } else { "object" }
 }
 
-/// Whether `typeof` always or never gives `label` for a parameter that is
-/// limited to primitives. Gives nothing if that depends on its argument.
+/// Whether `typeof` always or never gives `label` for a parameter whose
+/// constraint has known runtime tags. Gives nothing if that depends on its argument.
 priv fn Checker.constrained_typeof(mut c: Checker, param: u64, label: str) -> Option<bool> {
     let bound = c.base_constraint(param)
     if bound == 0 { return .None }
@@ -1082,7 +1124,15 @@ priv fn Checker.constrained_typeof(mut c: Checker, param: u64, label: str) -> Op
     let parts = c.parts(bound)
     for part in parts {
         let base = c.primitive_base(part)
-        if !(base == STR || base == NUM || base == BOOL || base == BIG || base == SYMB || base == NULL || base == UNDEF) { return .None }
+        let primitive = base == STR || base == NUM || base == BOOL || base == BIG || base == SYMB || base == NULL || base == UNDEF
+        if !primitive {
+            // An argument for an object constraint can still be a primitive
+            // that has the same members, or a function with more of them.
+            if !(c.ty[base].kind is .Reference | .Object) || c.empty_shape(base) || c.runtime_tag(base) != "object" { return .None }
+            if !one_of(label, "string number boolean bigint symbol undefined") { return .None }
+            for t in [STR, NUM, BOOL, BIG, SYMB] { if c.ty[t].name == label && c.ok(t, base) { return .None } }
+            continue
+        }
         if c.typeof_name(base) == label { matching += 1 }
     }
     if matching == 0 { .Some(false) } else if matching == parts.len() { .Some(true) } else { .None }

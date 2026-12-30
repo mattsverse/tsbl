@@ -363,6 +363,59 @@ pub fn Checker.nullable_parameter(mut c: Checker, t: u64) -> bool {
     limit != ANY && (limit == 0 || limit == UNKNOWN || c.open_union_bound(limit) || c.parts(limit).any({ x => x == NULL || x == UNDEF }))
 }
 
+/// What `ReturnType` or `InstanceType` of a generic function type is limited
+/// to: the utility applied to the constraint of that function type.
+priv fn Checker.projected_result(mut c: Checker, t: u64) -> u64 {
+    if c.depth > 20 { c.limited += 1; return ANY }
+    c.deepen()
+    defer { c.depth -= 1 }
+    let signature = c.ty[t].xs[0]
+    let bound = c.apparent(signature)
+    if bound == 0 || bound == ANY || bound == signature || c.deferred(bound) { return ANY }
+    c.utility(c.ty[t].name.clone(), [bound])
+}
+
+/// The type whose members a generic object type is known to have. This keeps
+/// following constraints until none of them is generic, or gives 0.
+priv fn Checker.known_object(mut c: Checker, t: u64) -> u64 {
+    let object = t
+    for _ in 0..8 {
+        if c.is_k(object, .Object) && c.ty[object].xs.any({ part => c.ty[part].kind is .Indexed | .SignatureUtility }) {
+            // Each generic part of an intersection gives what it is known to have.
+            let parts: Vec<u64> = []
+            for part in c.ty[object].xs.clone() {
+                let known = c.known_object(part)
+                if known == 0 || known == ANY { return known }
+                parts.push(known)
+            }
+            return c.meet(parts)
+        }
+        let next = if c.is_k(object, .TypeParameter) { c.constraint_of(object) }
+            else if c.is_k(object, .Indexed) { c.index_constraint(object) }
+            else if c.is_conditional(object) { c.conditional_constraint(object) }
+            else if c.is_k(object, .SignatureUtility) { c.apparent(object) }
+            else { return object }
+        if next == object { return 0 }
+        object = next
+    }
+    0
+}
+
+/// The type that gives context to an expression whose expected type is
+/// generic: the constraint of an indexed access or of a signature's result.
+pub fn Checker.known_context(mut c: Checker, t: u64) -> u64 {
+    if !(c.ty[t].kind is .Indexed | .SignatureUtility) { return t }
+    if c.is_k(t, .SignatureUtility) { return if one_of(c.ty[t].name, "ReturnType InstanceType") { c.known_object(t) } else { t } }
+    let object = c.ty[t].xs[0]
+    let index = c.ty[t].xs[1]
+    let owner = c.known_object(object)
+    if owner == 0 || owner == ANY || owner == object || c.deferred(owner) || c.deferred(index) { return t }
+    c.quiet += 1
+    let value = c.index_type(owner, index, 0)
+    c.quiet -= 1
+    value
+}
+
 /// The constraint of any generic type, or 0 if it has none.
 pub fn Checker.apparent(mut c: Checker, t: u64) -> u64 {
     let owner = c.constraint_of(t)
@@ -371,6 +424,7 @@ pub fn Checker.apparent(mut c: Checker, t: u64) -> u64 {
     if c.is_conditional(owner) { return c.conditional_constraint(owner) }
     if !c.is_k(owner, .SignatureUtility) { return owner }
     let name = c.ty[owner].name.clone()
+    if one_of(name, "ReturnType InstanceType") { return c.projected_result(owner) }
     let first = c.apparent(c.ty[owner].xs[0])
     if name == "NonNullable" { return if first == 0 { 0 } else { c.without(first, [NULL, UNDEF]) } }
     if name == "Exclude" || name == "NoInfer" { return first }
@@ -787,6 +841,13 @@ priv fn Checker.index_constraint_inner(mut c: Checker, t: u64) -> u64 {
             if !bounds.is_empty() { return c.meet(bounds) }
         }
     }
+    // The constraints of the generic parts bound what an intersection holds.
+    if c.generic_part_access(object, index) {
+        c.quiet += 1
+        let value = c.index_type(object, index, 0)
+        c.quiet -= 1
+        return if value == t { 0 } else { value }
+    }
     let owner = c.apparent(object)
     if owner == 0 || owner == ANY || owner == UNKNOWN { return owner }
     let source = c.keys_owner(index)
@@ -832,9 +893,15 @@ priv fn Checker.index_constraint_inner(mut c: Checker, t: u64) -> u64 {
         return 0
     }
     c.quiet += 1
-    let r = c.index_type(owner, limit, 0)
-    c.quiet -= 1
-    r
+    defer { c.quiet -= 1 }
+    // A member of the constraint keeps the generic object as its `this`.
+    if c.is_k(object, .TypeParameter) && c.is_k(owner, .Reference) && c.is_k(limit, .StringLiteral) {
+        if c.index_member(owner, c.ty[limit].name.clone()) is .Some(p) && p.owner != 0 && c.receiver_parameters.contains(p.owner) && !has(p.fl, PRIVATE_NAME) {
+            let value = c.receiver_member(object, p)
+            return if has(p.fl, OPT) { c.union([value, UNDEF]) } else { value }
+        }
+    }
+    c.index_type(owner, limit, 0)
 }
 
 /// The type whose modifiers `{ [P in K]: X }` copies: the `T` of a `K` that
@@ -990,7 +1057,9 @@ priv fn Checker.writes_to(mut c: Checker, s: u64, object: u64, index: u64) -> bo
     }
     let projections = c.projected_slots(object, index)
     if !projections.is_empty() { return projections.all({ part => c.ok(s, part) }) }
-    let owner = if c.is_k(object, .TypeParameter) { c.constraint_of(object) } else if c.is_k(object, .Indexed) { c.index_constraint(object) } else { object }
+    // The constraint of a conditional type is only an upper bound of a branch
+    // whose members can be narrower, so it does not authorize a write.
+    let owner = if c.is_conditional(object) { object } else { c.known_object(object) }
     let limit = c.key_constraint(index)
     // A primitive constraint can have an incomplete key set. A fallback
     // of any for that set does not authorize an arbitrary generic write.
