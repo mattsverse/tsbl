@@ -545,36 +545,44 @@ pub fn Checker.union_call(mut c: Checker, original: u64, call: Node) -> u64 {
     let lists: Vec<Vec<u64>> = []
     for id in branches {
         let list: Vec<u64> = if c.is_k(id, .Overloads) { c.ty[id].xs.clone() } else { [id] }
-        if list.any({ x => !c.is_k(x, .Function) || !c.ty[x].xs.is_empty() }) { return original }
+        for i in 0..list.len() {
+            list[i] = c.union_signature(list[i])
+            if list[i] == 0 { return original }
+        }
         lists.push(move list)
     }
+    // A narrower overload can occur on either side of the union. Keep
+    // it if every other branch can handle that parameter list, preferring
+    // an exact match to a compatible one when choosing its return type.
     let matches: Vec<u64> = []
-    for candidate in lists[0] {
-        let f = c.t(candidate)
-        let group: Vec<u64> = [candidate]
-        for i in 1..lists.len() {
-            let fallback: u64 = 0
-            let found = for other in lists[i] {
-                let g = c.t(other)
-                if f.ps.len() != g.ps.len() { continue }
-                if f.this_ty != 0 && g.this_ty != 0 && !c.ok(f.this_ty, g.this_ty) && !c.ok(g.this_ty, f.this_ty) { continue }
-                let same = for j in 0..f.ps.len() {
-                    if f.ps[j].ty != g.ps[j].ty && g.ps[j].ty != ANY || has(f.ps[j].fl, REST) != has(g.ps[j].fl, REST) || has(f.ps[j].fl, OPT) != has(g.ps[j].fl, OPT) { break false }
-                } else { true }
-                if !same { continue }
-                if f.this_ty == g.this_ty { break other }
-                if fallback == 0 { fallback = other }
-            } else { fallback }
-            if found == 0 { break }
-            group.push(found)
+    for i in 0..lists.len() {
+        for candidate in lists[i] {
+            if c.matching_call(matches, candidate, false) != 0 { continue }
+            let group: Vec<u64> = []
+            for j in 0..lists.len() {
+                let found = if i == j { candidate } else { c.matching_call(lists[j], candidate, true) }
+                if found == 0 { break }
+                group.push(found)
+            }
+            if group.len() == lists.len() {
+                matches.push(c.combine_positions(original, group, candidate))
+            }
         }
-        if group.len() == lists.len() {
-            let id = c.combine_calls(original, group)
-            if !matches.contains(id) { matches.push(id) }
+    }
+    if matches.is_empty() && overloaded == 1 {
+        // With only one overloaded branch there is an unambiguous order
+        // in which to intersect its overloads with the other signatures.
+        for list in lists {
+            if list.len() <= 1 { continue }
+            for candidate in list {
+                let group = lists.map { others => if others.len() == 1 { others[0] } else { candidate } }
+                let combined = c.combine_calls(original, group)
+                if combined == original { return original }
+                matches.push(combined)
+            }
         }
     }
     if matches.is_empty() {
-        if overloaded == 1 { return original }
         let at = if c.n[call.a].kind == .PropertyAccess { c.n[call.a].c } else { call.t }
         c.err(at, 2349, "This expression is not callable.\n  Each member of the union type '${c.show(original)}' has signatures, but none of those signatures are compatible with each other.")
         return ANY
@@ -582,33 +590,73 @@ pub fn Checker.union_call(mut c: Checker, original: u64, call: Node) -> u64 {
     if matches.len() == 1 { matches[0] } else { c.mk(Ty { kind: .Overloads, xs: move matches }) }
 }
 
+/// Compare signatures without their result types. In the partial
+/// relation each target argument must fit the corresponding source
+/// parameter. A shorter source can ignore extra arguments.
+priv fn Checker.matching_call(mut c: Checker, list: Vec<u64>, target: u64, allow_partial: bool) -> u64 {
+    let b = c.t(target)
+    let required = c.minimum_positions(b)
+    for partial in [false, true] {
+        if partial && !allow_partial { break }
+        for source in list {
+            if source == target { return source }
+            let a = c.t(source)
+            if partial {
+                if c.minimum_positions(a) > required { continue }
+            } else if a.ps.len() != b.ps.len() || c.minimum_positions(a) != required ||
+                a.ps.any({ p => has(p.fl, REST) }) != b.ps.any({ p => has(p.fl, REST) }) { continue }
+            if a.this_ty != 0 && b.this_ty != 0 {
+                if partial { if !c.subtype(a.this_ty, b.this_ty) { continue } }
+                else if !c.identical(a.this_ty, b.this_ty) { continue }
+            }
+            let accepts = for i in 0..b.ps.len() {
+                let from = c.call_slot(b, i)
+                let to = c.call_slot(a, i)
+                if partial { if to != 0 && !c.subtype(from, to) { break false } }
+                else if to == 0 || !c.identical(from, to) { break false }
+            } else { true }
+            if accepts { return source }
+        }
+    }
+    0
+}
+
+priv fn Checker.minimum_positions(c: Checker, f: Ty) -> u64 {
+    let count: u64 = 0
+    for i in 0..f.ps.len() {
+        if !has(f.ps[i].fl, REST) && !c.omittable(f.ps[i]) { count = i+1 }
+    }
+    count
+}
+
+/// Expand fixed tuple positions before comparing rest parameters.
+/// An unresolved variadic tuple cannot supply a known set of slots.
+priv fn Checker.union_signature(mut c: Checker, id: u64) -> u64 {
+    let f = c.t(id)
+    if f.kind != .Function || !f.xs.is_empty() { return 0 }
+    if f.ps.is_empty() || !has(f.ps[f.ps.len()-1].fl, REST) { return id }
+    let p = f.ps.pop() ?? Prop { name: "", ty: ANY }
+    if c.is_k(p.ty, .Array) { return id }
+    if !c.is_k(p.ty, .Tuple) { return 0 }
+    let tuple = c.t(p.ty)
+    if tuple.xs.any({ item => c.ty[item].spread_element }) { return 0 }
+    for i in 0..tuple.xs.len() {
+        let flags = if i >= tuple.xs.len() - tuple.tuple_optional { OPT | TUPLE_SLOT } else { TUPLE_SLOT }
+        f.ps.push(Prop { name: "${p.name}_$i", ty: tuple.xs[i], fl: flags })
+    }
+    if tuple.tuple_rest != 0 { f.ps.push(Prop { name: p.name.clone(), ty: c.arr(tuple.tuple_rest), fl: REST }) }
+    c.mk(move f)
+}
+
 /// Prefer signatures accepted by every branch. If none subsumes the
 /// others, intersect the parameter types and union the return types.
 priv fn Checker.combine_calls(mut c: Checker, original: u64, branches: Vec<u64>) -> u64 {
-    // Normalize fixed slots before comparing rest positions. Keep the
-    // unbounded suffix as an array parameter on the combined signature.
-    if branches.any({ id => c.ty[id].ps.any({ p => has(p.fl, REST) && c.is_k(p.ty, .Tuple) }) }) {
-        let expanded: Vec<u64> = []
-        for id in branches {
-            let f = c.t(id)
-            if !f.ps.is_empty() && has(f.ps[f.ps.len()-1].fl, REST) && c.is_k(f.ps[f.ps.len()-1].ty, .Tuple) {
-                let p = f.ps.pop() ?? Prop { name: "", ty: ANY }
-                let tuple = c.t(p.ty)
-                if tuple.xs.any({ item => c.ty[item].spread_element }) { return original }
-                for i in 0..tuple.xs.len() {
-                    let flags = if i >= tuple.xs.len() - tuple.tuple_optional { OPT | TUPLE_SLOT } else { TUPLE_SLOT }
-                    f.ps.push(Prop { name: "${p.name}_$i", ty: tuple.xs[i], fl: flags })
-                }
-                if tuple.tuple_rest != 0 { f.ps.push(Prop { name: p.name.clone(), ty: c.arr(tuple.tuple_rest), fl: REST }) }
-            }
-            expanded.push(c.mk(move f))
-        }
-        return c.combine_positions(original, expanded)
-    }
-    c.combine_positions(original, branches)
+    let normalized = branches.map { id => c.union_signature(id) }
+    if normalized.contains(0) { return original }
+    c.combine_positions(original, normalized, 0)
 }
 
-priv fn Checker.combine_positions(mut c: Checker, original: u64, branches: Vec<u64>) -> u64 {
+priv fn Checker.combine_positions(mut c: Checker, original: u64, branches: Vec<u64>, chosen: u64) -> u64 {
     let required: u64 = 0
     let fixed: u64 = 0
     let rest = false
@@ -637,6 +685,12 @@ priv fn Checker.combine_positions(mut c: Checker, original: u64, branches: Vec<u
     let this_ty = if receivers.is_empty() { 0 } else if receivers.len() == 1 { receivers[0] }
         else if receivers.contains(VOID) && receivers.any({ t => t == NUM || t == STR || t == BOOL || t == BIG || t == SYMB }) { NEVER }
         else { c.reduce_scalars(receivers) ?? c.mk(Ty { kind: .Object, xs: receivers }) }
+    if chosen != 0 {
+        let f = c.t(chosen)
+        f.ret = result
+        f.this_ty = this_ty
+        return c.mk(move f)
+    }
     let best: u64 = 0
     for id in branches {
         let f = c.t(id)
@@ -671,6 +725,29 @@ priv fn Checker.combine_positions(mut c: Checker, original: u64, branches: Vec<u
         }
     }
     c.mk(Ty { kind: .Function, ps: params, ret: result, this_ty })
+}
+
+/// Rejected overloads provide no context for a callback beyond
+/// the last declared position. Report its own implicit-any errors.
+pub fn Checker.check_rejected_arguments(mut c: Checker, call: Node, signatures: Vec<u64>) {
+    for i in 0..call.xs.len() {
+        let extra = signatures.all({ f => c.ty[f].ps.len() <= i && !c.ty[f].ps.any({ p => has(p.fl, REST) }) })
+        c.ex(call.xs[i], if extra { 0 } else { ANY })
+    }
+}
+
+/// A surplus argument diagnostic spans all excess arguments. A
+/// diagnostic on the first token of a callback has a shorter span
+/// and is consequently reported before the call's arity error.
+priv fn Checker.argument_count_error(mut c: Checker, call: Node, at: u64, excess: bool, message: str) {
+    if excess && !call.xs.is_empty() && at < c.tok.len() {
+        let end = c.n[call.xs[call.xs.len()-1]].e
+        if end > at && end <= c.tok.len() {
+            c.report_span(c.tok[at].start, c.tok[end-1].end, 2554, message)
+            return
+        }
+    }
+    c.err(at, 2554, message)
 }
 
 /// A tuple spread supplies one argument per position. Unexpanded arguments
@@ -836,8 +913,10 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         } else if variadic { c.err(at, 2555, "Expected at least $w arguments, but got $got.") }
         else if got > maximum && c.n[args[maximum].node].kind == .Unknown && c.kind(at) == "template" {
             c.err_at(c.template_ends.lookup(at) ?? c.tok[at].end, 2554, "Expected $w arguments, but got $got.")
-        } else { c.err(at, 2554, "Expected $w arguments, but got $got.") }
-        for a in args { if a.ty == 0 { c.ex(a.node, ANY) } }
+        } else { c.argument_count_error(n, at, got > maximum, "Expected $w arguments, but got $got.") }
+        for i in 0..args.len() {
+            if args[i].ty == 0 { c.ex(args[i].node, if i >= maximum { 0 } else { ANY }) }
+        }
         return Arguments { types: m, denied: true }
     }
     if capture != 0 && !variable && got >= ps.len()-1 && inference.slot(capture) is .Some(slot) {
@@ -2877,7 +2956,8 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
     let blind = t == ANY && c.surely_any(n.a)
     let no_context = blind || c.options.check_order != .TypesFirst && t == ANY && c.unresolved_value(n.a) ||
         y.kind == .Library && y.name == "Function"
-    for a in n.xs { c.ex(a, if no_context { 0 } else { ANY }) }
+    if !overloads.is_empty() { c.check_rejected_arguments(n, overloads) }
+    else { for a in n.xs { c.ex(a, if no_context { 0 } else { ANY }) } }
     let fields = c.members_of(t)
     let callable = fields.any({ p => p.name == "()" || p.name == "?" })
     let constructable = y.kind == .Constructor || !callable && fields.any({ p => p.name == "new" && c.is_k(p.ty, .Function) })
@@ -3121,8 +3201,8 @@ priv fn Checker.constructor_arity(mut c: Checker, call: Node, class_: u64) -> bo
     let got = call.xs.len()
     if min == std.u64.MAX || got >= min && got <= max || call.xs.any({ x => c.n[x].kind == .Spread }) { return true }
     let shown = if min == max { "$min" } else { "$min-$max" }
-    c.err(if got > max { c.n[call.xs[max]].t } else { call.t }, 2554, "Expected $shown arguments, but got $got.")
-    for x in call.xs { c.ex(x, ANY) }
+    c.argument_count_error(call, if got > max { c.n[call.xs[max]].t } else { call.t }, got > max, "Expected $shown arguments, but got $got.")
+    for i in 0..call.xs.len() { c.ex(call.xs[i], if i >= max { 0 } else { ANY }) }
     false
 }
 
@@ -3650,7 +3730,7 @@ pub fn Checker.overload_arity(mut c: Checker, call: Node, signatures: Vec<u64>) 
         c.err(at, 2555, "Expected at least $min arguments, but got $got.")
     } else {
         let range = if min == max { "$min" } else { "$min-$max" }
-        c.err(if got > max { sites[max] } else { at }, 2554, "Expected $range arguments, but got $got.")
+        c.argument_count_error(call, if got > max { sites[max] } else { at }, got > max, "Expected $range arguments, but got $got.")
     }
     true
 }
