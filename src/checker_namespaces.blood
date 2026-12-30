@@ -219,6 +219,7 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
         }
     }
     c.check_merge_exports(xs, c.ambient_scope)
+    c.adopt_forward_classes(id, shared, if implicit_exports { xs.clone() } else { xs.filter({ x => has(c.n[x].fl, EXPORTED) }) })
     c.hoist_vars(n.a)
     c.hoist(xs)
     for x in xs { if c.n[x].kind is .Interface | .Class { c.augmentation_scopes.insert(x, c.cur) } }
@@ -355,6 +356,7 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
         let flags: u64 = if c.syms[symbol].kind == .Const { RO } else { 0 }
         members.push(Prop { name: name.clone(), ty: c.sym_type(symbol), fl: flags })
     }
+    c.checked_namespaces.insert(n.a)
     if c.syms[id].kind == .Namespace {
         c.syms[id].ty = c.mk(Ty { kind: .Object, name: "typeof ${n.s}", sym: id, ps: move members })
     } else if c.syms[id].kind is .Var | .Let | .Const {
@@ -384,29 +386,214 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
 /// A qualified type can refer to exports of a later namespace, including
 /// one merged with a class. Bind declarations without running the body.
 pub fn Checker.forward_class_types(mut c: Checker, owner: u64) -> bool {
-    if !(c.syms[owner].kind is .Class | .Namespace | .Function) || !c.namespace_declarations.contains(owner) { return false }
+    (c.syms[owner].kind is .Class | .Namespace | .Function) && c.bind_forward(owner)
+}
+
+/// Bind the declarations of all bodies of a namespace without checking them.
+/// The bodies share their exports, and each keeps its other declarations in
+/// a scope of its own.
+priv fn Checker.bind_forward(mut c: Checker, owner: u64) -> bool {
+    if !c.namespace_declarations.contains(owner) { return false }
     if c.forward_type_scopes.contains(owner) { return true }
     let old = c.cur
-    defer { c.cur = old }
+    let unassigned = c.unassigned.clone()
+    defer { c.cur = old; c.unassigned = move unassigned }
     c.cur = c.syms[owner].scope
     c.push_scope(0)
-    c.forward_type_scopes.insert(owner, c.cur)
+    let shared = c.cur
+    c.forward_type_scopes.insert(owner, shared)
+    c.forward_scopes.insert(shared)
     c.quiet += 1
     defer { c.quiet -= 1 }
     let declarations: Vec<u64> = []
+    let bodies: Vec<(Vec<u64>, Vec<u64>)> = []
     for body in c.namespace_bodies(owner) {
         let items = c.n[c.n[body].a].xs.clone()
         let implicit = has(c.n[body].fl, AMBIENT) && !c.explicit_exports(items)
+        let exported: Vec<u64> = []
+        let hidden: Vec<u64> = []
         for x in items {
-            let item = c.node(x)
-            if !implicit && !has(item.fl, EXPORTED) { continue }
-            if item.kind is .Interface | .TypeAlias | .Class | .Enum | .FunctionDeclaration | .VariableStatement | .Namespace {
-                declarations.push(x)
+            let item = c.n[x]
+            if !(item.kind is .Interface | .TypeAlias | .Class | .Enum | .FunctionDeclaration | .VariableStatement | .Namespace | .Import) { continue }
+            if implicit || has(item.fl, EXPORTED) { exported.push(x); declarations.push(x) } else { hidden.push(x) }
+        }
+        bodies.push((move exported, move hidden))
+    }
+    for x in declarations { c.hoist_vars(x) }
+    c.hoist(declarations)
+    for (exported, hidden) in bodies {
+        c.cur = shared
+        if !hidden.is_empty() { c.bind_hidden(shared, exported, hidden) }
+        for x in exported { if c.n[x].kind == .Import { c.namespace_alias(x, false) } }
+    }
+    true
+}
+
+/// Open a scope for the declarations that one body keeps to itself. The
+/// exports of that body resolve their own names from there.
+priv fn Checker.bind_hidden(mut c: Checker, shared: u64, exported: Vec<u64>, hidden: Vec<u64>) {
+    c.push_scope(0)
+    let inner = c.cur
+    c.forward_scopes.insert(inner)
+    for x in hidden { c.hoist_vars(x) }
+    c.hoist(hidden)
+    for x in exported {
+        let item = c.n[x]
+        let declared: Vec<u64> = if item.kind is .VariableStatement | .Import { item.xs.clone() } else { [x] }
+        for d in declared {
+            let name = c.n[d].s.clone()
+            if c.sc[shared].vals.lookup(name) is .Some(id) && c.syms[id].node == d && c.syms[id].decls.len() < 2 {
+                c.syms[id].scope = inner
+                if !c.sc[inner].vals.contains(name) { c.sc[inner].vals.insert(name.clone(), id) }
+            }
+            if c.sc[shared].types.lookup(name) is .Some(id) && c.syms[id].node == d && c.syms[id].decls.len() < 2 {
+                c.syms[id].scope = inner
+                if !c.sc[inner].types.contains(name) { c.sc[inner].types.insert(name.clone(), id) }
             }
         }
     }
-    c.hoist(declarations)
-    true
+    for x in hidden { if c.n[x].kind == .Import { c.namespace_alias(x, false) } }
+}
+
+/// Keep the symbols of the classes that earlier code has already read.
+/// Their instances then have one type on both sides of the declaration.
+priv fn Checker.adopt_forward_classes(mut c: Checker, owner: u64, shared: u64, xs: Vec<u64>) {
+    let .Some(forward) = c.forward_type_scopes.lookup(owner) else { return }
+    for x in xs {
+        if c.n[x].kind != .Class { continue }
+        let name = c.n[x].s.clone()
+        let value = c.sc[forward].vals.lookup(name) ?? 0
+        let ty = c.sc[forward].types.lookup(name) ?? 0
+        if value == 0 || ty == 0 || c.syms[value].node != x || c.syms[ty].node != x || c.syms[value].kind != .Class || c.syms[ty].decls.len() != 1 { continue }
+        let taken = [shared, c.cur].any({ scope => c.sc[scope].vals.contains(name) || c.sc[scope].types.contains(name) })
+        if taken { continue }
+        for id in [value, ty] { c.syms[id].scope = c.cur }
+        c.sc[c.cur].vals.insert(name.clone(), value)
+        c.sc[c.cur].types.insert(name, ty)
+    }
+}
+
+/// The value symbol that a class or enum type names, if namespaces merge with it.
+priv fn Checker.merged_owner(c: Checker, t: u64) -> u64 {
+    if !(c.ty[t].kind is .Constructor | .EnumObject) || c.ty[t].sym == 0 { return 0 }
+    let symbol = c.syms[c.ty[t].sym]
+    let id = c.sc[symbol.scope].vals.lookup(symbol.name) ?? 0
+    if id == 0 || c.syms[id].node != symbol.node || !c.namespace_declarations.contains(id) { 0 } else { id }
+}
+
+/// The function that `x` names, if namespaces with values merge with it, or 0.
+pub fn Checker.merged_function(c: Checker, x: u64) -> u64 {
+    if c.n[x].kind != .Identifier { return 0 }
+    let id = c.find_val(c.n[x].s)
+    if c.syms[id].kind == .Function && c.value_namespaces.contains(id) { id } else { 0 }
+}
+
+/// The declaration of the export `key` in a body that has not been checked.
+pub fn Checker.forward_export(mut c: Checker, owner: u64, key: str) -> u64 {
+    if !c.namespace_declarations.contains(owner) { return 0 }
+    let pending = c.namespace_bodies(owner).any({ body => c.n[body].a != 0 && !c.checked_namespaces.contains(c.n[body].a) })
+    if !pending || !c.bind_forward(owner) { return 0 }
+    let .Some(scope) = c.forward_type_scopes.lookup(owner) else { return 0 }
+    let id = c.sc[scope].vals.lookup(key) ?? 0
+    if c.erased_namespace(id) { 0 } else { id }
+}
+
+/// Exports that a merged namespace contributes to a class or enum. Those of
+/// an unchecked body come from their declarations, one at a time, so that an
+/// initializer can read the other statics.
+pub fn Checker.merged_static(mut c: Checker, t: u64, key: str) -> Option<Prop> {
+    let owner = c.merged_owner(t)
+    if owner == 0 { return .None }
+    let published = c.syms[owner].ty
+    if c.ty[published].kind == c.ty[t].kind {
+        for field in c.ty[published].ps { if field.name == key { return .Some(field.clone()) } }
+    }
+    let id = c.forward_export(owner, key)
+    if id == 0 { return .None }
+    .Some(Prop { name: key.clone(), ty: c.sym_type(id), fl: if c.syms[id].kind == .Const { RO } else { 0 } })
+}
+
+pub fn Checker.merged_statics(mut c: Checker, t: u64) -> Vec<Prop> {
+    let owner = c.merged_owner(t)
+    if owner == 0 { return [] }
+    let published = c.syms[owner].ty
+    let fields: Vec<Prop> = if c.ty[published].kind == c.ty[t].kind { c.ty[published].ps.clone() } else { [] }
+    // Any name binds the forward scope.
+    let _ = c.forward_export(owner, "")
+    let .Some(scope) = c.forward_type_scopes.lookup(owner) else { return fields }
+    for key in c.sc[scope].vals.keys() {
+        if fields.any({ field => field.name == key }) || c.forward_export(owner, key) == 0 { continue }
+        if c.merged_static(t, key) is .Some(field) { fields.push(field) }
+    }
+    fields
+}
+
+/// The type of a declaration in a namespace whose body has not been checked.
+/// The initializer runs in its own context, not in that of the reader.
+pub fn Checker.forward_value(mut c: Checker, id: u64) -> u64 {
+    let symbol = c.syms[id].clone()
+    if symbol.kind == .Namespace {
+        let _ = c.bind_forward(id)
+        let .Some(scope) = c.forward_type_scopes.lookup(id) else { return ANY }
+        let fields: Vec<Prop> = []
+        for key in c.sc[scope].vals.keys() {
+            let member = c.sc[scope].vals.lookup(key) ?? 0
+            if c.erased_namespace(member) { continue }
+            fields.push(Prop { name: key.clone(), ty: c.sym_type(member), fl: if c.syms[member].kind == .Const { RO } else { 0 } })
+        }
+        return c.mk(Ty { kind: .Object, name: "typeof ${symbol.name}", sym: id, ps: move fields })
+    }
+    let init = c.n[symbol.node].b
+    let depth = std.mem.replace(mut c.flow_depth, FlowDepth { start: c.n[init].t })
+    let unassigned = std.mem.replace(mut c.unassigned, Set.new())
+    let cls = std.mem.replace(mut c.cls, 0)
+    let receiver = std.mem.replace(mut c.this_ty, 0)
+    let function = std.mem.replace(mut c.this_function, 0)
+    let static_context = std.mem.replace(mut c.static_context, false)
+    let initializing = std.mem.replace(mut c.initializing, 0)
+    let variable = std.mem.replace(mut c.initializing_variable, id)
+    let type_context = std.mem.replace(mut c.type_context, 0)
+    let computed_depth = std.mem.replace(mut c.computed_depth, 0)
+    let computed_key = std.mem.replace(mut c.computed_key, 0)
+    let parameter = std.mem.replace(mut c.default_parameter, 0)
+    let mark = c.nar.len()
+    let ty = if c.n[init].kind == .Function { c.func_body(init, 0) } else { c.peek(init, 0) }
+    if symbol.kind != .Const { ty = c.mutable_value(init, ty) }
+    c.restore_narrow(mark)
+    c.flow_depth = depth
+    c.unassigned = move unassigned
+    c.cls = cls
+    c.this_ty = receiver
+    c.this_function = function
+    c.static_context = static_context
+    c.initializing = initializing
+    c.initializing_variable = variable
+    c.type_context = type_context
+    c.computed_depth = computed_depth
+    c.computed_key = computed_key
+    c.default_parameter = parameter
+    ty
+}
+
+/// A static read runs before the later namespace has assigned its exports.
+/// Class initializers check every export, other code only the classes.
+pub fn Checker.check_forward_read(mut c: Checker, n: Node, t: u64) {
+    if c.quiet != 0 || c.type_context != 0 { return }
+    let owner = c.merged_owner(t)
+    if owner == 0 && c.is_k(t, .Function) { owner = c.merged_function(n.a) }
+    if owner == 0 { return }
+    let id = c.forward_export(owner, n.s)
+    if id == 0 { return }
+    let symbol = c.syms[id].clone()
+    if symbol.pos < n.c || c.crosses_file(n.c, symbol.pos) || c.ambient_scope || has(c.n[symbol.node].fl | c.n[c.syms[owner].node].fl, AMBIENT) ||
+        !c.immediate_scope(c.syms[owner].func, false) { return }
+    let field = c.n[c.initializing].kind == .Property && c.init_scope == c.sc[c.cur].func
+    if field && !has(c.n[c.initializing].fl, STATIC) { return }
+    if (field || c.in_static_block()) && !(c.n[n.a].kind is .PropertyAccess | .ElementAccess) {
+        c.err(n.c, 2729, "Property '${n.s}' is used before its initialization.")
+    } else if symbol.kind == .Class {
+        c.err(n.c, 2449, "Class '${n.s}' used before its declaration.")
+    }
 }
 
 pub fn Checker.namespace_type(mut c: Checker, n: Node, first: u64) -> u64 {
