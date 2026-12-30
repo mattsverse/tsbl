@@ -634,6 +634,14 @@ with tempfile.TemporaryDirectory() as work:
     assert "TS1543" in run('--noEmit','--module','nodenext','app.mts',expected=2).stderr
     es.write_text('import settings from "./settings.json" with { type: "json" };')
     run('--noEmit','--module','nodenext','app.mts')
+    es.write_text('export {}; console.log(import.meta.url); await Promise.resolve();')
+    run('--noEmit','--module','EsNeXt','--moduleResolution','BuNdLeR','app.mts')
+    assert "TS1309" in run('--noEmit','--module','nOdENeXt','main.cts',expected=2).stderr
+    (root/'view.tsx').write_text('export const element = <div />;')
+    run('--jsx','Preserve','--noCheck','view.tsx')
+    assert (root/'view.jsx').exists() and '<div' in (root/'view.jsx').read_text()
+    (root/'tsconfig.json').write_text('{"compilerOptions":{"module":"ESNext","moduleResolution":"Bundler","target":"ESNext"},"files":["app.mts"]}')
+    run('--noEmit','-p','.')
 print('Node module format checks passed')
 
 with tempfile.TemporaryDirectory() as work:
