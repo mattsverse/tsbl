@@ -101,6 +101,7 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         else if arg == "--exact-optional" { options.exact_optional = true }
         else if arg == "--strip-internal" { options.strip_internal = true }
         else if arg == "--mapper-config" { config = args[i].clone(); mapper = args[i + 1].clone(); i += 2 }
+        else if arg == "--editor-first" { options.editor_first = true }
         else if arg == "--isolated" { isolated = true }
         else if arg == "--bom" { bom = "\\u{FEFF}" }
         else if arg == "--no-lib" { options.library = [] }
@@ -524,6 +525,8 @@ def lay_out(rows, work):
         arguments += ['--mapper-config', disk(rooted(test.config[0], test.directory)), str(Path(commands, 'compiler-test-mapper'))]
     if str(settings.get('checkorder', '')).lower() == 'isolated':
         arguments.insert(0, '--isolated')
+    elif str(settings.get('checkorder', '')).lower() == 'editorfirst':
+        arguments.insert(0, '--editor-first')
     if not roots or any('\n' in a or not a for a in arguments):
         return None
     units = [(os.path.basename(name.replace('\\', '/')), content.replace('\r\n', '\n').strip(), disk(rooted(name, test.directory)))
