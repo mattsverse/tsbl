@@ -15,6 +15,9 @@ pub fn Checker.mk(mut c: Checker, move t: Ty) -> u64 {
     }
     c.previous_type.push(head)
     c.fixed.push(c.unaffected(t))
+    let container = t.kind is .Reference | .Library | .Array | .Tuple | .Union | .Object
+    let silent = t.kind == .Primitive && t.sym == SILENT_NEVER || container && t.xs.any({ part => c.silent[part] })
+    c.silent.push(silent)
     c.ty.push(move t)
     let id = c.ty.len() - 1
     c.intern.insert(key, id)
@@ -577,7 +580,7 @@ priv fn Checker.display_cost(c: Checker, mut path: Vec<u64>, t: u64) -> u64 {
     path.push(t)
     defer { let _ = path.pop() ?? 0 }
     if v.alias != 0 && (c.ty[v.alias].origin || (c.ty[v.alias].kind is .Keys | .Object)) { return c.display_cost(mut path, v.alias) }
-    if v.alias != 0 && c.is_k(v.alias, .Tuple) { return c.reference_cost(mut path, c.ty[v.alias].name, c.ty[v.alias].xs) }
+    if v.alias != 0 && c.is_k(v.alias, .Tuple) && !c.ty[v.alias].expanded_alias { return c.reference_cost(mut path, c.ty[v.alias].name, c.ty[v.alias].xs) }
     match v.kind {
         .Reference | .Library | .Recursive | .ConditionalAlias => c.reference_cost(mut path, v.name, v.xs),
         .TypeParameter | .Enum | .Constructor => c.reference_cost(mut path, v.name, []),
@@ -678,7 +681,7 @@ priv fn Checker.show_cut(c: Checker, mut path: Vec<u64>, t: u64) -> str {
 /// The name that orders an object type among the alternatives of a union.
 priv fn Checker.order_name(c: Checker, t: u64) -> str {
     let v = c.ty[t]
-    if v.alias != 0 && !c.ty[v.alias].origin && !(c.ty[v.alias].kind is .Keys | .Object) { return c.ty[v.alias].name.clone() }
+    if v.alias != 0 && !c.ty[v.alias].expanded_alias && !c.ty[v.alias].origin && !(c.ty[v.alias].kind is .Keys | .Object) { return c.ty[v.alias].name.clone() }
     if v.kind == .Array { return if v.readonly { "ReadonlyArray" } else { "Array" } }
     if (v.kind is .Reference | .Library) || c.recursive_alias(t) { v.name.clone() } else { "" }
 }
@@ -829,7 +832,7 @@ priv fn Checker.ambiguous_names(c: Checker, items: Vec<u64>) -> Set<u64> {
 priv fn Checker.array_text(c: Checker, element: u64, text: str) -> str {
     let item = c.ty[element]
     // A named alias needs no grouping, unless it supplies the union's origin.
-    let named = item.alias != 0 && !c.ty[item.alias].origin && !(c.ty[item.alias].kind is .Keys | .Object)
+    let named = item.alias != 0 && !c.ty[item.alias].expanded_alias && !c.ty[item.alias].origin && !(c.ty[item.alias].kind is .Keys | .Object)
     let group = item.kind == .TypeParameter && item.name.starts_with("infer ") || (item.kind is .Union | .Conditional | .Keys) || item.kind == .Object && !item.xs.is_empty() ||
         c.arrow_type(element) || item.readonly && (item.kind is .Tuple | .Array)
     if !named && group { "($text)[]" } else { "$text[]" }
@@ -957,7 +960,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
     if y.alias != 0 && (c.ty[y.alias].origin || (c.ty[y.alias].kind is .Keys | .Object)) { return c.show_path(mut path, y.alias) }
     // A generic alias of an instantiation expression displays its
     // specialized signatures, while retaining the alias for type relations.
-    if y.alias != 0 && !c.expand_alias_in_message(t, y.alias) {
+    if y.alias != 0 && !c.ty[y.alias].expanded_alias && !c.expand_alias_in_message(t, y.alias) {
         let alias = c.ty[y.alias]
         // A callback signature cannot name a query rooted in one of
         // its own locals. Its result alone can still use the query.
@@ -2757,9 +2760,9 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
             if c.n[d.a].kind == .MappedType && args.len() == 1 && c.is_k(args[i], .Object) {
                 let input = c.mapping_source(id, args[i])
                 let outer = c.mapping_source(id, previous.0[i])
-                if input != args[i] && c.smaller_input(outer, input, 0) { reduced = input }
+                if input != args[i] && c.smaller_input(outer, input) { reduced = input }
             }
-            if c.smaller_input(previous.0[i], args[i], 0) { reduced = args[i] }
+            if c.smaller_input(previous.0[i], args[i]) { reduced = args[i] }
             // Excluding a constituent is progress even when the remaining
             // union was interned later. The empty remainder is never.
             if c.n[d.a].kind == .ConditionalType && c.proper_subset(previous.0[i], args[i]) {
@@ -2791,7 +2794,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         let path = c.n[d.a].a
         let outer = c.alias_parameter(d, previous.0, path)
         let inner = c.alias_parameter(d, args, path)
-        if c.is_k(outer, .Tuple) && c.is_k(inner, .Tuple) && c.smaller_input(outer, inner, 0) { reduced = inner }
+        if c.is_k(outer, .Tuple) && c.is_k(inner, .Tuple) && c.smaller_input(outer, inner) { reduced = inner }
         // So does one that splits its path, such as `body.0`, at each step.
         if c.shorter_strings(outer, inner) && !c.lazy_reference(d.a, n.t) { reduced = inner }
     }
@@ -3176,7 +3179,18 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     } else if !forwarded && (has(d.fl, DECLARED) || !branch && !projected && rhs != .KeyOf && (!(rhs is .TypeName | .ConditionalType) || c.ty[r].alias != 0 || c.ty[r].omitted != 0 || c.is_k(r, .Conditional))) {
         // A union that reduces to one constituent is that constituent. It
         // keeps the name of its own alias, which inference matches by.
-        if rhs != .UnionType || (c.ty[r].kind is .Union | .Tuple | .Mapped | .Conditional | .Indexed) { r = c.named_alias(r, n.s, args, id) }
+        if rhs != .UnionType || (c.ty[r].kind is .Union | .Tuple | .Mapped | .Conditional | .Indexed) {
+            let expanded = c.ty[r].alias != 0 && c.ty[c.ty[r].alias].expanded_alias
+            r = c.named_alias(r, n.s, args, id)
+            if expanded { r = c.hide_alias(r) }
+        }
+    }
+    // `{ [K in keyof T]: T[K] } & {}` shows the members of its result, which
+    // still has to be told apart from the input that it was mapped from.
+    if rhs == .IntersectionType && collapsed && !args.is_empty() && c.is_k(r, .Object) && c.ty[r].alias == 0 &&
+        c.n[d.a].xs.any({ x => c.n[x].kind == .MappedType }) {
+        r = c.named_alias(r, n.s, args, id)
+        r = c.hide_alias(r)
     }
     if rhs == .MappedType && c.is_k(r, .Union) && c.mapped_parameter(s.node) is .Some(slot) && slot < args.len() && c.is_k(args[slot], .Union) {
         let inputs = c.parts(args[slot])
@@ -4162,7 +4176,7 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
         c.ty[object_type].xs.any({ part => c.is_k(part, .TypeParameter) }) {
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
     }
-    if c.deferred(object_type) && (!c.scalar_intersection(object_type) || c.generic(object_type)) || c.parts(index).any({ x => c.deferred(x) || (c.ty[x].kind is .TemplateLiteral | .StringMapping) && c.generic(x) }) {
+    if c.deferred(object_type) && (!c.scalar_intersection(object_type) || c.generic(object_type)) || c.parts(index).any({ x => c.deferred(x) && (!c.scalar_intersection(x) || c.generic(x)) || (c.ty[x].kind is .TemplateLiteral | .StringMapping) && c.generic(x) }) {
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
     }
     let results: Vec<u64> = []
@@ -4222,6 +4236,8 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
                 }
                 if value == 0 { return ANY }
                 results.push(value)
+            } else if c.branded_index(t, k) is .Some(value) {
+                results.push(value)
             } else if key.kind is .StringLiteral | .NumberLiteral | .UniqueSymbol {
                 let name = if key.kind == .UniqueSymbol { c.symbol_property(k) } else { key.name.clone() }
                 let before = c.limited
@@ -4232,7 +4248,7 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
                         c.err(token, 2339, "Property '$name' does not exist on type '${c.show(object_type)}'.")
                         return ANY
                     }
-                    let value = c.read_projection(t, p, token)
+                    let value = c.bound_method(t, p, c.read_projection(t, p, token))
                     // The surrounding interface can be complete even
                     // though its nested field captured a pending read.
                     if c.parts(value).any({ v => c.is_k(v, .Indexed) && c.finished_reference(v) }) {
@@ -4264,6 +4280,16 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
         }
     }
     c.union(results)
+}
+
+/// What an index signature of `t` gives for a branded key such as
+/// `string & Brand`, which can have a signature of its own.
+priv fn Checker.branded_index(mut c: Checker, t: u64, key: u64) -> Option<u64> {
+    if !c.scalar_intersection(key) || !(c.ty[t].kind is .Object | .Reference) { return .None }
+    let signatures = c.members_of(t).filter { field => field.name == "[]" }
+    for field in signatures { if field.index_key == key { return .Some(field.ty) } }
+    for field in signatures { if c.ok(key, field.index_key) { return .Some(field.ty) } }
+    .None
 }
 
 /// Function patterns and signature utilities infer from the last
@@ -4437,7 +4463,8 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         if c.is_k(t, .Constructor) && (has(p.fl, PRIV | PROT) || p.name == "()" ||
             p.name == "new" && has(p.fl, METHOD) && !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY)) { continue }
         let q = p.clone()
-        if name == "Partial" { q.fl = q.fl | OPT; if !c.options.exact_optional { q.ty = c.union([q.ty, UNDEF]) } }
+        q.ty = c.bound_method(t, p, q.ty)
+        if name == "Partial" { q.fl = q.fl | OPT; if !c.options.exact_optional || q.index_key != 0 { q.ty = c.union([q.ty, UNDEF]) } }
         if name == "Required" && has(q.fl, OPT) { q.fl -= OPT; if !c.options.exact_optional { q.ty = c.without(q.ty, [UNDEF]) } }
         if name == "Readonly" { q.fl = q.fl | RO }
         if args.len() == 2 && (name == "Pick" || name == "Omit") {
@@ -4478,7 +4505,7 @@ priv fn Checker.match_middle_rest(mut c: Checker, n: Node, v: Ty) -> bool {
 priv fn Checker.pattern_member(mut c: Checker, value: u64, property: Node) -> u64 {
     // A computed name such as `[key]` reads the member that its value names.
     let name = c.resolved_member_name(property)
-    if c.index_member(value, name) is .Some(found) { return found.ty }
+    if c.index_member(value, name) is .Some(found) { return c.receiver_member(value, found) }
     if (c.ty[value].kind is .Array | .Tuple) && one_of(name, ARR_MEMBERS) && array_member(name, c.ty[value].readonly) {
         return c.array_signature(value, name)
     }
@@ -4824,6 +4851,18 @@ pub fn Checker.contextual_widen(mut c: Checker, value: u64, context: u64) -> u64
     c.widen(value)
 }
 
+/// The type that `value`, written as `x`, gets in a member of a literal. Only
+/// its fresh literals widen.
+pub fn Checker.member_value(mut c: Checker, x: u64, value: u64, context: u64) -> u64 {
+    if !c.widening(x) { return value }
+    let regular = c.parts(c.conditional_part(x))
+    let widened = c.contextual_widen(value, context)
+    if widened == value || !c.is_k(value, .Union) || regular.is_empty() { return widened }
+    let types: Vec<u64> = []
+    for part in c.parts(value) { types.push(if regular.contains(part) { part } else { c.widen(part) }) }
+    c.union(types)
+}
+
 /// Whether `t` refers to any type parameter, looking a few levels deep.
 pub fn Checker.open_type(c: Checker, t: u64, depth: u64) -> bool {
     if t == 0 || c.fixed[t] || depth > 6 { return false }
@@ -4957,7 +4996,7 @@ pub fn Checker.widening(c: Checker, x: u64) -> bool {
         // thenable signature. A synchronous await keeps its operand's freshness.
         if n.kind == .Yield || n.kind == .Await && c.unwrapped_promises.contains(expr) { continue }
         if n.kind is .Parenthesized | .NonNull | .Await { pending.push(n.a); continue }
-        if n.kind == .Binary && c.regular_fallbacks.contains(expr) { continue }
+        if (n.kind is .Binary | .ElementAccess) && c.regular_fallbacks.contains(expr) { continue }
         if n.kind == .PropertyAccess {
             // A constant that a namespace exports is as fresh as its initializer.
             let constant = c.syms[c.namespace_value_symbol(n)]
@@ -5220,6 +5259,16 @@ pub fn Checker.mapping_source(c: Checker, id: u64, t: u64) -> u64 {
     source
 }
 
+/// Messages show the members of `t` instead of the alias that it has.
+priv fn Checker.hide_alias(mut c: Checker, t: u64) -> u64 {
+    if c.ty[t].alias == 0 { return t }
+    let alias = c.t(c.ty[t].alias)
+    alias.expanded_alias = true
+    let named = c.t(t)
+    named.alias = c.mk(move alias)
+    c.mk(move named)
+}
+
 priv fn Checker.proper_subset(c: Checker, outer: u64, inner: u64) -> bool {
     if inner == NEVER { return outer != NEVER && outer != ANY && outer != UNKNOWN && !c.deferred(outer) }
     if !c.is_k(outer, .Union) { return false }
@@ -5231,17 +5280,16 @@ priv fn Checker.proper_subset(c: Checker, outer: u64, inner: u64) -> bool {
 
 /// Reapplying a projection to a nested field is not a cycle. Follow only
 /// existing type arguments and fields, never expand a declaration here.
-pub fn Checker.smaller_input(mut c: Checker, outer: u64, inner: u64, depth: u64) -> bool {
-    if depth != 0 { return c.contains_input(outer, inner, depth) }
+pub fn Checker.smaller_input(mut c: Checker, outer: u64, inner: u64) -> bool {
     // NonNullable names a union after the parent has been interned.
     // Its source may still be a strict subtree of that parent.
     let alias = c.ty[inner].alias
     if c.is_k(inner, .Union) && alias != 0 && c.ty[alias].sym == 0 &&
         c.ty[alias].name == "NonNullable" && c.ty[alias].xs.len() == 1 &&
-        c.contains_input(outer, c.ty[alias].xs[0], 0) { return true }
+        c.contains_input(outer, c.ty[alias].xs[0]) { return true }
     let key = Relation { source: outer, target: inner }
     if c.smaller_inputs.lookup(key) is .Some(known) { return known }
-    let smaller = c.contains_input(outer, inner, 0) || c.smaller_union(outer, inner)
+    let smaller = c.contains_input(outer, inner) || c.smaller_union(outer, inner)
     c.smaller_inputs.insert(key, smaller)
     smaller
 }
@@ -5254,7 +5302,7 @@ priv fn Checker.smaller_union(c: Checker, outer: u64, inner: u64) -> bool {
     let prior = c.parts(outer)
     let next = c.parts(inner)
     let dropped = prior.filter { part => !next.contains(part) }
-    next.all({ part => prior.contains(part) || dropped.any({ whole => c.contains_input(whole, part, 1) }) }) && !dropped.is_empty()
+    next.all({ part => prior.contains(part) || dropped.any({ whole => c.contains_part(whole, part) }) }) && !dropped.is_empty()
 }
 /// Whether the strings of `inner` are all shorter than the longest of `outer`.
 /// The outer input can still list each string of a distributed union.
@@ -5272,13 +5320,13 @@ priv fn Checker.longest_string(c: Checker, t: u64) -> Option<u64> {
     }
     if t == NEVER { .None } else { .Some(longest) }
 }
-priv fn Checker.contains_input(c: Checker, outer: u64, inner: u64, depth: u64) -> bool {
+priv fn Checker.contains_input(c: Checker, outer: u64, inner: u64) -> bool {
     // NonNullable<unknown> removes null and undefined in a single step.
-    if depth == 0 && outer == UNKNOWN && c.options.strict_nulls && c.empty_shape(inner) { return true }
+    if outer == UNKNOWN && c.options.strict_nulls && c.empty_shape(inner) { return true }
     // A tuple slice may have been interned after its parent. A strict
     // prefix or suffix still makes progress on every recursive step.
     // The outer input can still list each tuple of a distributed union.
-    if depth == 0 && c.is_k(inner, .Tuple) && c.ty[inner].tuple_rest == 0 {
+    if c.is_k(inner, .Tuple) && c.ty[inner].tuple_rest == 0 {
         let count = c.ty[inner].xs.len()
         for whole in c.parts(outer) {
             if !c.is_k(whole, .Tuple) || c.ty[whole].tuple_rest != 0 || c.ty[whole].xs.len() <= count { continue }
@@ -5290,22 +5338,24 @@ priv fn Checker.contains_input(c: Checker, outer: u64, inner: u64, depth: u64) -
             }
         }
     }
-    if inner >= outer || depth >= 8 { return false }
-    let t = c.ty[outer]
-    if t.kind is .Object | .Reference | .Array | .Tuple | .Union {
-        for arg in t.xs {
-            if arg == inner || c.contains_input(arg, inner, depth + 1) { return true }
-        }
-        for field in t.ps {
-            if field.ty == inner || c.contains_input(field.ty, inner, depth + 1) { return true }
-        }
-    }
-    // An inferred input or result is a part of the function it came from.
-    if t.kind == .Function {
-        if t.ret == inner || c.contains_input(t.ret, inner, depth + 1) { return true }
-        for field in t.ps {
-            if field.ty == inner || c.contains_input(field.ty, inner, depth + 1) { return true }
-        }
+    c.contains_part(outer, inner)
+}
+
+/// Whether `outer` is made from `inner`. Every type is older than those that
+/// hold it, so only newer ones than `inner` can lead to it. Shared parts need
+/// a single visit.
+priv fn Checker.contains_part(c: Checker, outer: u64, inner: u64) -> bool {
+    let seen: Set<u64> = Set.new()
+    let pending: Vec<u64> = [outer]
+    while !pending.is_empty() {
+        let next = pending.pop() ?? 0
+        if next <= inner || !seen.insert(next) { continue }
+        let t = c.ty[next]
+        if !(t.kind is .Object | .Reference | .Array | .Tuple | .Union | .Function) { continue }
+        // An inferred input or result is a part of the function it came from.
+        if t.kind == .Function { if t.ret == inner { return true } else { pending.push(t.ret) } }
+        else { for arg in t.xs { if arg == inner { return true } else { pending.push(arg) } } }
+        for field in t.ps { if field.ty == inner { return true } else { pending.push(field.ty) } }
     }
     false
 }

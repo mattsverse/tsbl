@@ -318,6 +318,8 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         if one_of(n.s, "NumberFormat DateTimeFormat") { return c.intl_format_constructor(n.s) }
         if one_of(n.s, "Locale DisplayNames RelativeTimeFormat") && c.library.files.contains("es2020.intl") { return c.intl_constructor(n.s) }
     }
+    if raw == ANY && n.s == "withResolvers" && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Promise" && c.find_val("Promise") == 0 &&
+        c.library.files.contains("es2024.promise") { return c.resolvers_signature(n.c) }
     if raw == ANY && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Object" && c.find_val("Object") == 0 && c.global_value("Object") {
         if n.s == "keys" {
             let result = c.arr(STR)
@@ -858,8 +860,9 @@ priv fn Checker.binary_type(mut c: Checker, root: u64, want: u64) -> u64 {
         if (n.s == "||" || n.s == "??") && (c.case_literal(result) || c.is_k(result, .Union)) {
             let from = c.parts(left)
             let parts = c.parts(result)
-            if parts.any({ part => c.case_literal(part) }) &&
-                parts.all({ part => !c.case_literal(part) || from.contains(part) }) && !c.widening(n.a) {
+            let known = parts.any({ part => c.case_literal(part) }) &&
+                parts.all({ part => !c.case_literal(part) || from.contains(part) || c.nullish_literal(part) })
+            if !c.widening(n.a) && (known || !c.widening(n.b)) {
                 c.regular_fallbacks.insert(i)
             }
         }
@@ -1156,6 +1159,7 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
             if c.covering_instance(present, b) is .Some(covering) { return covering }
             return c.reduced_union([present, b])
         }
+        if c.is_k(present, .Function) && c.is_k(b, .Function) { return c.reduced_union([present, b]) }
         return c.expression_union(present, b, true)
     }
     let b = c.ex(n.b, if n.s == "," || n.kind == .Assignment { want } else { 0 })
@@ -2164,7 +2168,13 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
     }
     let source = if writing { c.array_target(n.a) } else { c.chain_input(n.a, 0) }
     if writing && c.is_k(source, .Union) && c.parts(source).any({ t => c.ty[t].object_literal && c.empty_shape(t) }) {
-        source = c.reduced_union(c.parts(source))
+        // A widened literal no longer records which properties it declares.
+        let parts = c.parts(source)
+        for i in 0..parts.len() {
+            let part = c.t(parts[i])
+            if part.object_literal { part.object_literal = false; parts[i] = c.mk(move part) }
+        }
+        source = c.reduced_union(parts)
     }
     if !writing { c.begin_chain_branch(n.a) }
     if c.is_k(source, .TypeParameter) && c.options.strict_nulls && !has(n.fl, OPT) && c.narrowed(c.key(n.a)).is_none() {
@@ -2674,20 +2684,23 @@ priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target
             if c.call_subtype(right.ty, left.ty) { return a }
         }
     }
-    let result = c.expression_union(a, b, true)
+    let result = c.instance_union([a, b]) ?? c.expression_union(a, b, true)
     if c.case_literal(result) || c.is_k(result, .Union) && c.ty[result].xs.any({ part => c.case_literal(part) }) {
         let regular_a = c.regular_alternatives(n.b, a)
         let regular_b = c.regular_alternatives(n.c, b)
         let fixed = if regular_a == 0 { regular_b } else if regular_b == 0 { regular_a } else { c.union([regular_a, regular_b]) }
         if fixed != 0 {
             let from = c.parts(fixed)
-            if c.parts(result).all({ part => from.contains(part) || !c.case_literal(part) }) {
+            if c.parts(result).all({ part => from.contains(part) || !c.case_literal(part) || c.nullish_literal(part) }) {
                 c.regular_fallbacks.insert(x)
             } else { c.conditional_literals.insert(x, fixed) }
         }
     }
     result
 }
+
+/// Whether `t` is `null` or `undefined`, which only widens in loose mode.
+priv fn Checker.nullish_literal(c: Checker, t: u64) -> bool { c.options.strict_nulls && (t == NULL || t == UNDEF) }
 
 /// Whether no member of a union declares property `name`. One that does makes
 /// it a property of the union, although the others only have an index signature.
@@ -3417,6 +3430,14 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         }
         // Branded tuples relate by their elements, so one can cover another.
         if r.len() > 1 && r.all({ t => c.sequence_intersection(t) }) { return c.arr(c.reduced_union(r)) }
+        // A widened primitive covers the brands of the same primitive.
+        let whole = r.filter { t => t == STR || t == NUM || t == BOOL || t == BIG }
+        if !whole.is_empty() {
+            let parts: Vec<u64> = []
+            for t in r { for part in c.parts(t) { parts.push(part) } }
+            let kept = parts.filter { t => !c.scalar_intersection(t) || !c.ty[t].xs.any({ part => whole.contains(part) }) }
+            if kept.len() != parts.len() { r = move kept }
+        }
         let item = c.inferred_union(r)
         if hint == 0 && c.is_k(want, .Reference) {
             return c.mk(Ty { kind: .Array, xs: [item], array_literal: true })
@@ -3428,6 +3449,10 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         let open = false
         let projections: Vec<u64> = []
         let dynamic: Vec<Prop> = []
+        // An uninterrupted group of properties contributes its computed
+        // index signatures together. A spread starts a new group.
+        let follows_spread = false
+        let previous_indexes: Option<Vec<Prop>> = .None
         let context = c.object_context(n, want, false)
         if c.is_k(context, .Object) && c.ty[context].xs.clone().any({ part => c.unresolved_constraint(part).is_some() }) {
             context = ANY
@@ -3500,13 +3525,24 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                     }
                     return c.union(alternatives)
                 }
+                if !dynamic.is_empty() && !c.is_k(source, .TypeParameter) && !c.generic_omit(c.ty[source].alias) {
+                    let _ = c.group_indexes(mut ps, std.mem.replace(mut dynamic, []), constant, previous_indexes)
+                }
+                previous_indexes = .None
+                follows_spread = true
                 if projections.is_empty() && dynamic.is_empty() && (c.is_k(source, .Union) || !variants.is_empty()) {
                     let next = c.spread_variants(source, q.t, variants, ps, !first)
                     if next is .Some(found) { variants = found; ps = []; origins = Map.new() } else { open = true }
                     first = false
                     continue
                 }
-                if c.is_k(source, .TypeParameter) || c.generic_omit(c.ty[source].alias) {
+                // The spread of an intersection keeps its generic parts. Only a
+                // concrete last part merges with the properties after it.
+                let mixed = c.is_k(source, .Object) && c.ty[source].xs.any({ part => c.is_k(part, .TypeParameter) })
+                let concrete = if mixed { c.ty[source].xs[c.ty[source].xs.len() - 1] } else { 0 }
+                if mixed && c.is_k(concrete, .TypeParameter) { concrete = 0 }
+                if mixed || c.is_k(source, .TypeParameter) || c.generic_omit(c.ty[source].alias) {
+                    follows_spread = concrete != 0
                     // A generic spread separates the concrete fields on
                     // either side into distinct intersection constituents.
                     if !ps.is_empty() || !dynamic.is_empty() {
@@ -3514,7 +3550,10 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                         projections.push(c.mk(Ty { kind: .Object, ps: std.mem.replace(mut ps, []), computed_keys: keys, object_literal: true, js_literal: c.js && !c.options.implicit_any }))
                         origins = Map.new()
                     }
-                    projections.push(source)
+                    if mixed {
+                        for part in c.ty[source].xs.clone() { if part != concrete { projections.push(part) } }
+                        if concrete != 0 && !c.copy_spread(concrete, q.t, mut ps, false) { open = true }
+                    } else { projections.push(source) }
                 }
                 else if !c.copy_spread(source, q.t, mut ps, !first) { open = true }
                 else if n.xs.len() > 1 {
@@ -3538,7 +3577,11 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                 first = false
                 continue
             }
-            if !first && explicit.is_empty() { ps.retain({ p => p.index_key == 0 }) }
+            if follows_spread {
+                previous_indexes = .Some(ps.filter({ p => p.index_key != 0 }))
+                ps.retain({ p => p.index_key == 0 })
+                follows_spread = false
+            }
             first = false
             let literal_key: u64 = 0
             let computed: u64 = 0
@@ -3593,7 +3636,9 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                     else if c.is_k(context, .Union) || c.is_k(context, .Mapped) { h = c.open_slot(context, q.s) }
                 } else if computed != 0 { h = c.computed_context(context, computed, q.s) }
             }
-            if q.s == "[]" && (computed == STR || computed == NUM || computed == SYMB || computed == ANY) {
+            // A key that can have several values declares an index signature.
+            let domain = if q.s == "[]" && computed != 0 { c.key_domain(computed) } else { 0 }
+            if domain != 0 {
                 let old = c.this_ty
                 if c.n[q.a].kind == .Function && !has(c.n[q.a].fl, ARROW) {
                     c.bind_literal_receiver(q.a, x, constant)
@@ -3601,7 +3646,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                 }
                 let value = c.expression(q.a, h, constant)
                 c.this_ty = old
-                let ty = if constant || !c.widening(q.a) { value } else { c.contextual_widen(value, h) }
+                let ty = if constant { value } else { c.member_value(q.a, value, h) }
                 // Only retain a computed name when it can be written from
                 // the file scope that prints the anonymous object type.
                 let root = q.c
@@ -3611,7 +3656,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                 let visible = scope == 0 || c.external && c.sc[scope].parent == 0 && c.sc[scope].func == 0
                 let name = if id != 0 && visible { c.entity_text(q.c) } else { "" }
                 // An any key is number-like for computed property inference.
-                dynamic.push(Prop { name, index_key: if computed == ANY { NUM } else { computed }, ty })
+                dynamic.push(Prop { name, index_key: domain, ty })
                 continue
             }
             if q.kind != .PropertyAssignment || q.s == "[]" {
@@ -3690,7 +3735,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
             else if has(q.fl, REST) { accessors.insert(q.s.clone(), AccessorPair { setter: q.t }) }
             // The merged property of a union can absorb a literal into
             // any or its primitive. Each alternative still provides context.
-            let field_type = if constant || !c.widening(q.a) { v } else { c.contextual_widen(v, h) }
+            let field_type = if constant { v } else { c.member_value(q.a, v, h) }
             if field_type != v && c.is_k(context, .Union) {
                 for part in c.parts(context) {
                     if c.prop(part, q.s) is .Some(p) && c.contextual_widen(v, p.ty) == v {
@@ -3742,7 +3787,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                 if left == right { std.Ord.cmp(li, ri) } else { std.Ord.cmp(left, right) }
             }
         }
-        let computed_keys = if dynamic.is_empty() { 0 } else { c.literal_indexes(mut ps, move dynamic, constant) }
+        let computed_keys = if dynamic.is_empty() { 0 } else { c.group_indexes(mut ps, move dynamic, constant, previous_indexes) }
         let literal = c.mk(Ty { kind: .Object, ps: move ps, computed_keys, object_literal: true, js_literal: c.js && !c.options.implicit_any })
         if projections.is_empty() { return literal }
         if !c.ty[literal].ps.is_empty() { projections.push(literal) }
@@ -3750,12 +3795,40 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
     }
     if k == .ElementAccess {
         let value = c.indexed(n, false)
+        if c.regular_element(n, value) { c.regular_fallbacks.insert(x) }
         let path = c.access_path(x)
         if path.is_empty() { return value }
         let .Some(fact) = c.narrowed(path) else { return value }
         return c.member_fact(fact, value)
     }
     ANY
+}
+
+/// The key type of the index signature that a computed property name of type
+/// `key` declares, or 0 if it is not a property name. A branded key gives 0 as
+/// well: mapped types over brands, such as a deep partial, cannot yet be
+/// compared with the primitive values that such a record usually holds.
+priv fn Checker.key_domain(mut c: Checker, key: u64) -> u64 {
+    if c.parts(key).any({ part => c.is_k(part, .Object) }) { return 0 }
+    if key == ANY { return NUM }
+    if key == NEVER || (c.ty[key].kind is .Function | .Overloads | .Constructor) { return 0 }
+    for domain in [NUM, STR, SYMB] { if c.ok(key, domain) { return domain } }
+    if c.ok(key, c.union([STR, NUM, SYMB])) { STR } else { 0 }
+}
+
+/// Keep the indexes common to this group and the earlier spread, just
+/// as for a pair of spreads. No computed name stands for the merged index.
+priv fn Checker.group_indexes(mut c: Checker, mut ps: Vec<Prop>, move fields: Vec<Prop>, constant: bool, previous: Option<Vec<Prop>>) -> u64 {
+    let .Some(before) = previous else { return c.literal_indexes(mut ps, move fields, constant) }
+    if before.is_empty() { return 0 }
+    let fresh: Vec<Prop> = []
+    let _ = c.literal_indexes(mut fresh, move fields, constant)
+    for old in before {
+        if fresh.find({ p => p.index_key == old.index_key }) is .Some(next) {
+            ps.push(Prop { ty: c.union([old.ty, next.ty]), ..old.clone() })
+        }
+    }
+    0
 }
 
 /// A computed key can denote a named property as well as an arbitrary
@@ -4334,6 +4407,23 @@ priv fn Checker.regular_property(c: Checker, field: Prop, value: u64) -> bool {
     if field.owner == 0 || c.syms[field.owner].kind != .Class { return true }
     let declaration = c.n[c.syms[field.owner].node]
     !declaration.xs.any({ x => c.n[x].kind == .Property && c.n[x].s == field.name && c.n[x].a == 0 })
+}
+
+/// Whether the literals that an element access reads are all regular. Enum
+/// members and class fields without an annotation keep fresh ones.
+priv fn Checker.regular_element(mut c: Checker, n: Node, value: u64) -> bool {
+    if !c.parts(value).any({ part => c.literal_property(part) }) { return false }
+    let receiver = c.peek(n.a, 0)
+    let index = c.peek(n.b, 0)
+    for part in c.parts(receiver) {
+        if c.is_k(part, .EnumObject) { return false }
+        if !(c.ty[part].kind is .Reference | .Constructor | .Object) { continue }
+        for key in c.parts(index) {
+            let .Some(member) = c.keyed_member(key) else { continue }
+            if c.index_member(part, member.name) is .Some(field) && !c.regular_property(field, value) { return false }
+        }
+    }
+    true
 }
 
 /// A callable or constructable value is a legal instanceof target.

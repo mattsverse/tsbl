@@ -67,6 +67,9 @@ pub struct Inferences {
     contra: bool = false
     bivariant: bool = false
     from_literal: bool = false
+    /// The literal being matched, so that a property read from a variable
+    /// keeps its own position among the inference candidates.
+    literal_node: u64 = 0
     /// A function argument, and its parameters that took their types from the context.
     callback: u64 = 0
     untyped: Vec<u64> = []
@@ -166,7 +169,12 @@ pub fn Checker.infer_from(mut c: Checker, mut n: Inferences, from: u64, to: u64)
         for part in c.parts(source) { c.infer_from(mut n, part, part) }
         return
     }
-    if c.inference_slot(n, target) is .Some(i) { c.add_candidate(mut n, i, source); return }
+    if c.inference_slot(n, target) is .Some(i) {
+        // An open type argument gives no candidate for a whole instance.
+        // Its known parts can still infer the corresponding parameters.
+        if !c.silent[source] { c.add_candidate(mut n, i, source) }
+        return
+    }
     let x = c.t(target)
     let y = c.t(source)
     if x.kind == .Union { c.infer_to_union(mut n, source, target); return }
@@ -758,7 +766,17 @@ pub fn Checker.infer_structure(mut c: Checker, mut n: Inferences, source: u64, t
             let expected = if has(p.fl, OPT) && c.options.strict_nulls && !c.options.exact_optional && c.is_k(p.ty, .Union) {
                 c.union([p.ty, UNDEF])
             } else { p.ty }
+            let literal = n.from_literal
+            let parent = n.literal_node
+            if literal && c.n[parent].kind == .ObjectLiteral {
+                if c.n[parent].xs.find({ id => c.n[id].kind == .PropertyAssignment && c.n[id].s == p.name }) is .Some(field) {
+                    n.literal_node = c.unparenthesized(c.n[field].a)
+                    n.from_literal = c.n[n.literal_node].kind is .ObjectLiteral | .ArrayLiteral
+                } else { n.literal_node = 0 }
+            }
             c.infer_from(mut n, if from == NEVER { actual } else { from }, expected)
+            n.literal_node = parent
+            n.from_literal = literal
         }
     }
     for p in members {
@@ -1170,6 +1188,34 @@ pub fn Checker.with_default(mut c: Checker, value: u64, initial: u64) -> u64 {
     if c.is_k(initial, .Array) && c.ty[initial].xs == [NEVER] { c.reduced_union([value, initial]) } else { c.union([value, initial]) }
 }
 
+/// The union of `types` without the instantiations that another one of the same
+/// declaration covers, such as `None<never>` beside `None<string>`. The result
+/// is `.None` if that leaves out nothing.
+pub fn Checker.instance_union(mut c: Checker, types: Vec<u64>) -> Option<u64> {
+    let parts = c.parts(c.union(types))
+    let instances: Map<u64, Vec<u64>> = Map.new()
+    let shared = false
+    for part in parts {
+        if !c.is_k(part, .Reference) { continue }
+        let sym = c.ty[part].sym
+        let group = instances.remove(sym) ?? []
+        if !group.is_empty() { shared = true }
+        group.push(part)
+        instances.insert(sym, move group)
+    }
+    if !shared { return .None }
+    let limited = c.limited
+    let kept: Vec<u64> = []
+    for part in parts {
+        let covered = c.is_k(part, .Reference) && instances.get_view(c.ty[part].sym) is .Some(group) && group.any({ other =>
+            other != part && c.subtype(part, other) && !c.subtype(other, part)
+        })
+        if !covered { kept.push(part) }
+    }
+    if kept.len() == parts.len() || c.limited != limited { return .None }
+    .Some(c.union(kept))
+}
+
 /// Whether two types are instances of classes where the first does not derive
 /// from the second. A union keeps both of them, however alike they are.
 priv fn Checker.separate_classes(c: Checker, s: u64, t: u64) -> bool {
@@ -1204,10 +1250,13 @@ priv fn Checker.arguments_covered(c: Checker, s: u64, t: u64) -> bool {
 priv fn Checker.subtype_members(mut c: Checker, s: u64, t: u64, depth: u64) -> bool {
     if depth >= 6 || s == t || !(c.ty[s].kind is .Object | .Reference) || !(c.ty[t].kind is .Object | .Reference) { return true }
     let have = c.members_of(s)
-    // An empty literal contributes its own return alternative. It can
-    // satisfy an index signature without declaring one, but it does not
-    // subsume the populated objects on the other return paths.
-    if depth > 0 && c.ty[t].object_literal && c.ty[t].ps.is_empty() && !have.is_empty() { return false }
+    // The type of an object literal declares all of its properties, so it
+    // does not subsume an object that has others.
+    if c.ty[t].object_literal {
+        let declared = c.members_of(t)
+        // An empty literal does not subsume an index signature either.
+        if have.any({ p => (p.name != "[]" || declared.is_empty()) && !declared.any({ q => q.name == p.name }) }) { return false }
+    }
     for p in c.members_of(t) {
         if p.name == "[]" && !have.any({ q => q.name == "[]" }) {
             if depth > 0 && c.ty[s].object_literal && have.is_empty() { continue }

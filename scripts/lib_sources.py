@@ -143,6 +143,15 @@ write(
     f'const PROXY_LINES: str = "{numbers(proxy)}"\n',
 )
 
+resolvers = re.search(r"^interface PromiseWithResolvers<T> \{.*?^\}", library("es2024.promise"), re.S | re.M)
+assert resolvers
+resolvers = compact(resolvers.group(), library("es2024.promise").count("\n", 0, resolvers.start()) + 1)
+write(
+    "checker_promise_library.blood",
+    constant("RESOLVERS_LIBRARY", text(resolvers)),
+    f'const RESOLVERS_LINES: str = "{numbers(resolvers)}"\n',
+)
+
 reflect = compact(library("es2015.reflect"))
 assert reflect[0][1] == "declare namespace Reflect {"
 write(
