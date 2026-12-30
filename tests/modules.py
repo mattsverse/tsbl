@@ -1639,6 +1639,41 @@ case('named imports from an assigned namespace retain both meanings', {
                'const c:string=id;\n',
 }, ['--target', 'es2015', '--module', 'commonjs'], ['main.ts(2,27): TS2322', 'main.ts(3,18): TS2322', 'main.ts(4,7): TS2322'])
 
+case('calls through a cycle see generic members of an assigned namespace', {
+    'lib.d.ts': 'export = Store; declare namespace Store { interface Ref<T> { value: T } '
+                'function box<T>(value: T): Ref<T>; function read<T>(ref: Ref<T>): T; }',
+    'main.ts': 'import Store, {read} from "./lib"; import {child} from "./child";\n'
+               'const ref = Store.box<{n: number}>({n: 1});\n'
+               'export const useInfo = () => read(ref); export const render = () => child();',
+    'child.ts': 'import {useInfo} from "./main";\nexport function child() {\n'
+                '    const data = useInfo();\n    const wrong: string = data.n;\n    return data.n;\n}',
+}, ['--strict', '--module', 'preserve'], ['child.ts(4,11): TS2322'])
+
+case('a cycle reads an assigned namespace even when its import follows the cycle', {
+    'lib.d.ts': 'export = Api; declare namespace Api { function make<T>(input: T): {value: T}; '
+                'function read<T>(input: {value: T}): T; }',
+    'main.ts': 'import {child} from "./child"; import * as Api from "./lib"; import {read as get} from "./lib";\n'
+               'const ref = Api.make<number>(1);\n'
+               'export const useValue = () => get(ref); export const render = () => child();',
+    'child.ts': 'import {useValue} from "./main";\nexport function child() {\n'
+                '    const wrong: string = useValue();\n    return useValue();\n}',
+}, ['--strict', '--module', 'preserve'], ['child.ts(3,11): TS2322'])
+
+case('overload checks do not freeze a local type alias referring to an unlinked import', {
+    'main.ts': """import type { Item } from './lib';
+type Choice = keyof Item | (keyof Item)[] | ((item: Item) => unknown);
+const bad: Choice = 'missing';
+function use<K extends keyof Item>(prop: K): Item[K];
+function use<T>(read: (item: Item) => T): T;
+function use(selector: Choice): unknown {
+    return selector;
+}
+const wrong: Choice = 1;
+const ok: Choice = 'name';
+const get: Choice = it => it.absent;""",
+    'lib.ts': """export interface Item { name: string; value: number; }""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(3,7): TS2322', 'main.ts(9,7): TS2322', 'main.ts(11,30): TS2339'])
+
 case('inline namespace and value queries visit the referenced module first', {
     'lib.ts': 'export namespace N { export interface I {x:number}; export const name="a" } export const x=1;',
     'main.ts': 'const a:import("./lib").N.I={x:"x"};\n'
