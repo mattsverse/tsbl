@@ -820,8 +820,10 @@ priv fn Checker.instantiate_element(mut c: Checker, tag: Node, id: u64, componen
         c.quiet += 1
         // An open type parameter in the context keeps literals for inference.
         let plain = c.attributes(tag, c.subst(declared, m, false), true)
-        c.infer_props(declared, plain.ty, plain.skipped, mut m)
-        c.infer_parameters(declared, plain.ty, mut m)
+        let inference = Inferences.start(f.xs.map { slot => c.type_key(slot) })
+        c.infer_props(declared, plain.ty, plain.skipped, mut inference)
+        forget_own(mut inference)
+        m = c.solution(inference, f.ret, m)
         if plain.skipped.is_empty() { c.infer_remaining(f, declared, plain.ty, mut m) }
         c.limit_inferences(f.xs, mut m)
         if !plain.skipped.is_empty() {
@@ -834,9 +836,10 @@ priv fn Checker.instantiate_element(mut c: Checker, tag: Node, id: u64, componen
                 known.insert(key, if c.bounds.lookup(slot) is .Some(bound) { c.subst(bound, known, true) } else { UNKNOWN })
             }
             let full = c.attributes(tag, c.subst(declared, known, true), false)
-            let more = m.clone()
-            c.infer_props(declared, full.ty, [], mut more)
-            c.infer_parameters(declared, full.ty, mut more)
+            let rest = Inferences.start(f.xs.map({ slot => c.type_key(slot) }).filter { key => !m.contains(key) })
+            c.infer_props(declared, full.ty, [], mut rest)
+            forget_own(mut rest)
+            let more = c.solution(rest, f.ret, m)
             c.infer_remaining(f, declared, full.ty, mut more)
             c.limit_inferences(f.xs, mut more)
             for (key, ty) in more.entries() { if !m.contains(key) { m.insert(key, ty) } }
@@ -871,6 +874,16 @@ priv fn Checker.infer_remaining(mut c: Checker, f: Ty, props: u64, given: u64, m
     for (key, ty) in c.solution(inference, f.ret, m).entries() { if !m.contains(key) { m.insert(key, ty) } }
 }
 
+/// A callback typed by an open parameter gives back that parameter, which says
+/// nothing about it.
+priv fn forget_own(mut inference: Inferences) {
+    for i in 0..inference.slots.len() {
+        let own = inference.slots[i].parameter
+        inference.slots[i].candidates.retain { t => t != own }
+        inference.slots[i].contra.retain { t => t != own }
+    }
+}
+
 /// An inferred type argument that breaks its constraint gives way to it.
 priv fn Checker.limit_inferences(mut c: Checker, slots: Vec<u64>, mut m: Map<u64, u64>) {
     for slot in slots {
@@ -885,11 +898,11 @@ priv fn Checker.limit_inferences(mut c: Checker, slots: Vec<u64>, mut m: Map<u64
 
 /// Infers from the attributes to each part of the props type. Attributes that
 /// lack one the parameter knows, in `skipped`, say nothing about all of it.
-priv fn Checker.infer_props(mut c: Checker, props: u64, given: u64, skipped: Vec<str>, mut m: Map<u64, u64>) {
+priv fn Checker.infer_props(mut c: Checker, props: u64, given: u64, skipped: Vec<str>, mut inference: Inferences) {
     if given == ANY || given == props { return }
     let shape = c.t(props)
     if shape.kind == .Union || shape.kind == .Object && !shape.xs.is_empty() {
-        for part in shape.xs { c.infer_props(part, given, skipped, mut m) }
+        for part in shape.xs { c.infer_props(part, given, skipped, mut inference) }
         return
     }
     let whole = if shape.kind == .Mapped { shape.xs[0] } else { props }
@@ -901,13 +914,11 @@ priv fn Checker.infer_props(mut c: Checker, props: u64, given: u64, skipped: Vec
     if shape.kind == .Reference && c.ty[given].kind != .Reference {
         for field in c.members_of(props) {
             if one_of(field.name, "() new [] ?") { continue }
-            if c.prop(given, field.name) is .Some(value) && value.ty != field.ty { c.infer(field.ty, value.ty, mut m, 0) }
+            if c.prop(given, field.name) is .Some(value) && value.ty != field.ty { c.collect(mut inference, value.ty, field.ty, DIRECT) }
         }
         return
     }
-    c.infer(props, given, mut m, 0)
-    // A callback typed by an open parameter gives back that parameter.
-    if m.lookup(props) == .Some(props) { let _ = m.remove(props) }
+    c.collect(mut inference, given, props, DIRECT)
 }
 
 /// Whether the attributes and a part of the props type each have a property that
@@ -921,36 +932,6 @@ priv fn Checker.disjoint(mut c: Checker, props: u64, given: u64, skipped: Vec<st
     targets.any({ field => !has(field.fl, OPT) && !skipped.contains(field.name) && !sources.any({ own => own.name == field.name }) }) &&
         (sources.any({ own => !has(own.fl, OPT) && !targets.any({ field => own.name == field.name }) }) ||
             skipped.any({ name => !targets.any({ field => name == field.name }) }))
-}
-
-/// Infers from the annotated parameters of callbacks. A parameter type limits
-/// what a type argument can be, so it replaces one that is not assignable.
-priv fn Checker.infer_parameters(mut c: Checker, props: u64, given: u64, mut m: Map<u64, u64>) {
-    if given == ANY { return }
-    let shape = c.t(props)
-    if shape.kind == .Union || shape.kind == .Object && !shape.xs.is_empty() {
-        for part in shape.xs { c.infer_parameters(part, given, mut m) }
-        return
-    }
-    if !(shape.kind is .Object | .Reference) { return }
-    for field in c.members_of(props) {
-        if one_of(field.name, "() new [] ?") { continue }
-        let .Some(value) = c.prop(given, field.name) else { continue }
-        if !c.is_k(value.ty, .Function) { continue }
-        for part in c.parts(field.ty) {
-            if !c.is_k(part, .Function) { continue }
-            for i in 0..std.num.min(c.ty[part].ps.len(), c.ty[value.ty].ps.len()) {
-                let ty = c.ty[value.ty].ps[i].ty
-                if ty == ANY || ty == c.ty[part].ps[i].ty || has(c.ty[part].ps[i].fl | c.ty[value.ty].ps[i].fl, REST) { continue }
-                let found: Map<u64, u64> = Map.new()
-                c.infer(c.ty[part].ps[i].ty, ty, mut found, 0)
-                for (key, limit) in found.entries() {
-                    if m.lookup(key) is .Some(known) && c.ok(known, limit) { continue }
-                    m.insert(key, limit)
-                }
-            }
-        }
-    }
 }
 
 /// Compares the parameters that the component needs with those the factory

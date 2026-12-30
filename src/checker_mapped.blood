@@ -218,6 +218,11 @@ pub fn Checker.reduce_scalars(mut c: Checker, items: Vec<u64>) -> Option<u64> {
     if !items.any({ x => c.scalar(x) }) { return .None }
     if items.contains(NEVER) || items.contains(OBJECT) { return .Some(NEVER) }
     if items.contains(ANY) { return .Some(ANY) }
+    // A comparison can ask for the members of an intersection. Their types
+    // outlast it, so `boolean & false` must not become an overlap test.
+    let comparable = c.comparable
+    c.comparable = false
+    defer { c.comparable = comparable }
     if items.len() == 2 {
         for i in 0..2 {
             let param = items[i]
@@ -705,6 +710,7 @@ pub fn Checker.generic_related(mut c: Checker, s: u64, a: Ty, b: Ty) -> bool {
             return true
         }
     }
+    if (a.kind is .Object | .Reference) && !c.deferred(s) && c.known_mapping(c.mk(b.clone())) is .Some(shape) { return c.ok(s, shape) }
     let have = c.key_type(s)
     if !has(b.sym, OPT) && !c.ok(if b.xs[1] == b.xs[3] { c.mapped_keys(b) } else { b.xs[3] }, have) { return false }
     if keyed { return c.ok(s, value.xs[0]) }
@@ -943,6 +949,20 @@ pub fn Checker.mapped_shape(mut c: Checker, t: u64) -> u64 {
         c.mapped_property(mut fields, origin, key, name, c.subst(shape.xs[2], bindings, false), shape.sym)
     }
     c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+/// The object that a mapped type stands for when its keys are known and only
+/// its values are generic, such as `Pick<T, "a" | "b">`.
+pub fn Checker.known_mapping(mut c: Checker, t: u64) -> Option<u64> {
+    let mapping = c.t(t)
+    if mapping.kind != .Mapped || mapping.xs.len() != 5 || mapping.xs[1] != mapping.xs[3] || mapping.xs[0] == 0 { return .None }
+    let keys = c.ty[mapping.xs[4]]
+    let domain = if keys.kind == .Keys { keys.xs[0] } else { mapping.xs[4] }
+    if domain == ANY || c.deferred(domain) || c.open_type(domain, 0) { return .None }
+    let shape = c.t(c.mapped_shape(t))
+    if shape.ps.is_empty() || shape.ps.any({ p => p.name == "?" }) { return .None }
+    shape.name = c.show(t)
+    .Some(c.mk(move shape))
 }
 
 /// Relates a generic mapped type to the members of a target. Its template
@@ -1638,6 +1658,34 @@ pub fn Checker.partial_read(mut c: Checker, access: u64) -> Option<u64> {
     if !(c.ty[receiver].kind is .Object | .Mapped) || !(c.ty[key].kind is .TypeParameter | .Keys) || !c.is_k(alias, .Tuple) || c.ty[alias].name != "Partial" || c.ty[alias].xs.len() != 1 { return .None }
     let item = c.index_type(c.ty[alias].xs[0], key, 0)
     .Some(c.union([item, UNDEF]))
+}
+
+/// The optional read behind `P[K]` where the constraint of `P` is a partial type.
+pub fn Checker.partial_bound(mut c: Checker, access: u64) -> Option<u64> {
+    if !c.is_k(access, .Indexed) || !c.is_k(c.ty[access].xs[0], .TypeParameter) { return .None }
+    let owner = c.constraint_of(c.ty[access].xs[0])
+    if owner == 0 { return .None }
+    c.partial_read(c.mk(Ty { kind: .Indexed, xs: [owner, c.ty[access].xs[1]] }))
+}
+
+/// What a generic read can hold after a guard ruled out nullish values. The
+/// guard leaves `T[K] & {}` or, for a strict comparison, `T[K] & ({} | null)`.
+pub fn Checker.guarded_read(mut c: Checker, t: u64) -> Option<u64> {
+    let x = c.t(t)
+    let drop: Vec<u64> = [NULL, UNDEF]
+    let access: u64 = 0
+    if x.kind == .SignatureUtility && x.name == "NonNullable" { access = x.xs[0] }
+    else if x.kind == .Object && x.xs.len() == 2 && x.ps.is_empty() {
+        access = x.xs[0]
+        let rest = c.parts(x.xs[1])
+        let empty = rest.filter { part => c.is_k(part, .Object) && c.ty[part].ps.is_empty() && c.ty[part].xs.is_empty() }
+        if empty.is_empty() || !rest.all({ part => empty.contains(part) || part == NULL || part == UNDEF }) { return .None }
+        drop.retain { tag => !rest.contains(tag) }
+    }
+    if !c.is_k(access, .Indexed) || !c.is_k(c.ty[access].xs[0], .TypeParameter) { return .None }
+    let read = c.partial_bound(access) ?? c.index_constraint(access)
+    if read == 0 || read == ANY { return .None }
+    .Some(c.without(read, drop))
 }
 
 /// A successful conditional filter narrows the checked object to the

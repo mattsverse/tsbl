@@ -836,8 +836,14 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         let promised = context != 0 && context == c.return_context && c.in_async() && c.is_k(result, .Library) && c.ty[result].name == "Promise"
         if !inference.slots.is_empty() && context != 0 && context != ANY && context != UNKNOWN && (context != VOID || promised) && !c.ty[context].binding_pattern {
             inference.settled = true
+            // Reading a generic object by a known key expects what its constraint declares.
+            let wanted = context
+            if c.is_k(context, .Indexed) && !(c.ty[result].kind is .TypeParameter | .Indexed) {
+                let bound = c.index_constraint(context)
+                if bound != 0 && bound != ANY && bound != UNKNOWN { wanted = bound }
+            }
             // The parameters of a generic context are types like any other here.
-            let given = if promised { Ty { kind: .Library, name: "Promise", xs: [context] } } else { c.t(context) }
+            let given = if promised { Ty { kind: .Library, name: "Promise", xs: [wanted] } } else { c.t(wanted) }
             if given.kind == .Function && !given.xs.is_empty() { given.xs = [] }
             c.collect(mut inference, c.mk(move given), result, FROM_RETURN)
             m = c.solution(inference, result, m0)
@@ -1066,6 +1072,27 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 positional = true
             }
         }
+        // An open parameter below the argument's own type still has a constraint.
+        // A tuple there tells nested array literals to keep their positions.
+        if c.n[c.unparenthesized(a)].kind is .ArrayLiteral | .ObjectLiteral {
+            for slot in inference.slots {
+                if slot.parameter == pt || known.contains(slot.parameter) { continue }
+                let bound = c.constraint_of(slot.parameter)
+                if bound != 0 && c.parts(bound).any({ part => c.is_k(part, .Tuple) }) { known.insert(slot.parameter, c.subst(bound, m, true)) }
+            }
+        }
+        // A mapped parameter reads each property of the context by its key.
+        // A boolean read that way does not keep `true` or `false` literal.
+        if c.n[c.unparenthesized(a)].kind == .ObjectLiteral && c.is_k(pt, .Mapped) && from_return.lookup(c.ty[pt].xs[0]) is .Some(given) && c.ty[given].kind is .Object | .Reference {
+            known.insert(c.ty[pt].xs[0], c.without_boolean_context(given))
+        }
+        // A template that tests its key selects the property that the constraint
+        // of the source declares, until the source itself is inferred.
+        if c.n[c.unparenthesized(a)].kind == .ObjectLiteral && c.is_k(pt, .Mapped) && c.is_conditional(c.ty[pt].xs[2]) {
+            let source = c.ty[pt].xs[0]
+            let bound = if source == 0 || known.contains(source) || inference.slot(source).is_none() { 0 } else { c.constraint_of(source) }
+            if bound != 0 && bound != UNKNOWN { known.insert(source, c.subst(bound, c.constrained_bindings(inference, bound, m), true)) }
+        }
         let hint = c.subst(if alternatives != 0 { alternatives } else { pt }, known, true)
         // Instantiating a recursive constraint can erase nested members.
         // Reuse the contextual instantiation of the same named union.
@@ -1085,7 +1112,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         // before a candidate for its own type parameter is available.
         // Neither does one that is `any` or `unknown` so far say anything.
         if (hint == ANY || hint == UNKNOWN || hint == NEVER || hint == pt || hint == parameter) && inference.slot(parameter).is_some() && (c.n[a].kind is .ObjectLiteral | .Function | .ArrayLiteral | .Call) {
-            if c.bounds.lookup(c.ty[parameter].sym) is .Some(bound) { hint = c.subst(bound, m, true) }
+            if c.bounds.lookup(c.ty[parameter].sym) is .Some(bound) { hint = c.subst(bound, c.constrained_bindings(inference, bound, m), true) }
         }
         let inner = a
         while c.n[inner].kind == .Parenthesized { inner = c.n[inner].a }
@@ -1534,7 +1561,12 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         let given = args[check.index].ty != 0
         let at = check.actual
         let pt = if spread_tuple && check.index >= first_rest && check.index < start { c.tuple_item(shape, check.index-first_rest) }
-            else if ys.is_empty() { check.expected } else { c.subst(check.expected, m, true) }
+            else if ys.is_empty() { check.expected } else {
+                // Parameters of an enclosing declaration are fixed here.
+                let bindings = m.clone()
+                c.keep_enclosing(check.expected, ys, mut bindings)
+                c.subst(check.expected, bindings, true)
+            }
         // A prior type query checks the body in the chosen overload's
         // final context, which may have widened since the first trial.
         if c.options.check_order == .TypesFirst && c.quiet == 0 && step == .Chosen &&
@@ -1695,7 +1727,15 @@ priv fn Checker.written_result(c: Checker, callee: u64, signature: Ty) -> bool {
     let n = c.n[callee]
     if n.kind == .Identifier {
         let id = c.find_val(n.s)
-        return id != 0 && (c.n[c.syms[id].node].kind is .Variable | .Parameter) && c.n[c.syms[id].node].a != 0
+        if id != 0 && c.import_source(id) is .Some(source) { id = source }
+        if id == 0 { return false }
+        let declaration = c.n[c.syms[id].node]
+        if declaration.kind == .FunctionDeclaration { return c.syms[id].decls.len() <= 1 && c.n[declaration.a].a != 0 }
+        if !(declaration.kind is .Variable | .Parameter) { return false }
+        if declaration.a != 0 { return true }
+        // A constant that holds a function with a written result returns that.
+        let value = c.unparenthesized(declaration.b)
+        return declaration.kind == .Variable && c.syms[id].kind == .Const && c.n[value].kind == .Function && c.n[value].a != 0
     }
     n.kind == .PropertyAccess && c.interface_reads.contains(n.c)
 }
@@ -2364,6 +2404,30 @@ priv fn Checker.open_bindings(mut c: Checker, ys: Vec<u64>, m: Map<u64, u64>) ->
     bindings
 }
 
+/// `m` in which the open parameters that `bound` mentions stand for their
+/// constraints, so that a literal still sees what those constraints ask for.
+priv fn Checker.constrained_bindings(mut c: Checker, inference: Inferences, bound: u64, m: Map<u64, u64>) -> Map<u64, u64> {
+    let bindings = m.clone()
+    for p in c.free_parameters(bound) {
+        if bindings.contains(p) || inference.slot(p).is_none() { continue }
+        let limit = c.constraint_of(p)
+        if limit != 0 && limit != UNKNOWN && !c.open_type(limit, 0) { bindings.insert(p, limit) }
+    }
+    bindings
+}
+
+/// `t` as a context in which boolean properties expect no particular literal.
+priv fn Checker.without_boolean_context(mut c: Checker, t: u64) -> u64 {
+    let fields = c.members_of(t)
+    let changed = false
+    for i in 0..fields.len() {
+        if !c.parts(fields[i].ty).contains(BOOL) { continue }
+        fields[i].ty = c.without(fields[i].ty, [BOOL])
+        changed = true
+    }
+    if changed { c.mk(Ty { kind: .Object, ps: move fields }) } else { t }
+}
+
 /// Binds the type parameters of enclosing declarations that `t` mentions to
 /// themselves. A call only infers its own parameters `ys`. To an argument, any
 /// other is a type like any other, which the context must not turn into `any`.
@@ -2510,9 +2574,23 @@ priv fn Checker.dynamic_import(mut c: Checker, n: Node, callee: Node, source: bo
     }
     if !source {
         if callee.kind != .Unknown || n.xs.is_empty() || !c.global_type("Promise") { return ANY }
-        value = c.dynamic_modules.lookup(c.n[n.xs[0]].t) ?? ANY
+        value = c.dynamic_modules.lookup(c.n[n.xs[0]].t) ?? c.ambient_import(n.xs[0])
     }
     c.mk(Ty { kind: .Library, name: "Promise", xs: [value] })
+}
+
+/// The namespace of a module that the program only declares, or `any`.
+priv fn Checker.ambient_import(mut c: Checker, x: u64) -> u64 {
+    if c.n[x].kind != .StringLiteral { return ANY }
+    let name = unquote(c.n[x].s)
+    if !c.ambient_modules.contains(name) { return ANY }
+    let scope = c.ambient_scopes.lookup(name) ?? 0
+    // A shorthand declaration says nothing about its exports.
+    if scope == 0 || c.sc[scope].vals.is_empty() && c.sc[scope].types.is_empty() { return ANY }
+    let value = c.ambient_query(scope, name)
+    // Without a default export, the default stands for the whole module.
+    let own_default = !c.sc[scope].vals.contains("export=") && (c.sc[scope].vals.contains("default") || c.sc[scope].vals.contains("__esModule"))
+    if own_default { value } else { c.default_wrapper(value) }
 }
 
 /// An immediately invoked function receives context from its arguments

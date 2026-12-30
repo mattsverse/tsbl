@@ -255,6 +255,11 @@ priv fn Checker.web_socket_constructor(mut c: Checker) -> u64 {
     c.mk(Ty { kind: .Object, ps: move fields })
 }
 
+/// Whether a type is the Window of a frame or of the current realm.
+pub fn Checker.window_object(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Library) && (c.ty[t].name == GLOBAL_WINDOW || c.ty[t].name == "Window")
+}
+
 /// A frame has only Window members. The global window additionally
 /// exposes top-level var and function declarations from scripts.
 pub fn Checker.window_member(mut c: Checker, owner: u64, name: str) -> Option<u64> {
@@ -621,7 +626,51 @@ pub fn unboxed(name: str) -> u64 {
     0
 }
 
+/// A member of the window with the modifiers of its declaration. Global
+/// bindings are members too, although the interface does not list them.
+pub fn Checker.window_field(mut c: Checker, window: u64, key: str) -> Option<Prop> {
+    let .Some(field) = c.index_member(window, key) else { return .None }
+    if c.library.dom && c.web_field("Window", key, false, 0) is .Some(listed) { field.fl = listed.fl }
+    .Some(field)
+}
+
+/// The signature of a DOM method that the member tables only name.
+priv fn Checker.web_method(mut c: Checker, owner: str, key: str) -> u64 {
+    if owner == "Storage" {
+        let name = Prop { name: "key", ty: STR }
+        let stored = c.union([STR, NULL])
+        return match key {
+            "key" => c.mk(Ty { kind: .Function, ps: [Prop { name: "index", ty: NUM }], ret: stored }),
+            "getItem" => c.mk(Ty { kind: .Function, ps: [name], ret: stored }),
+            "setItem" => c.mk(Ty { kind: .Function, ps: [name, Prop { name: "value", ty: STR }], ret: VOID }),
+            "removeItem" => c.mk(Ty { kind: .Function, ps: [name], ret: VOID }),
+            "clear" => c.mk(Ty { kind: .Function, ret: VOID }),
+            _ => ANY,
+        }
+    }
+    let inserts = owner == "ParentNode" && one_of(key, "append prepend replaceChildren") || owner == "ChildNode" && one_of(key, "after before replaceWith")
+    if !inserts { return ANY }
+    let node = c.union([c.platform_reference("Node"), STR])
+    c.mk(Ty { kind: .Function, ps: [Prop { name: "nodes", ty: c.arr(node), fl: REST }], ret: VOID })
+}
+
+/// The type of an event handler that the tables spell out as its receiver
+/// and event. An element lists its own handlers, so that receiver is left out.
+pub fn Checker.web_handler(mut c: Checker, code: u8, detail: str) -> u64 {
+    if code != 'f' && code != 'F' { return ANY }
+    let comma = detail.find(",") ?? return ANY
+    let receiver = detail[0..comma].clone()
+    if !web_element(receiver) { return c.platform_detail(code, detail) }
+    let event = c.platform_reference(detail[comma+1..detail.len()].clone())
+    let handler = c.mk(Ty { kind: .Function, ps: [Prop { name: "ev", ty: event }], ret: ANY })
+    if code == 'F' { c.union([handler, NULL]) } else { handler }
+}
+
 pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flags: u8) -> Prop {
+    if code == 'm' {
+        let signature = c.web_method(owner, key)
+        if signature != ANY { return Prop { name: key.clone(), ty: signature, fl: METHOD } }
+    }
     if owner == "IdleDeadline" && key == "timeRemaining" {
         return Prop { name: key.clone(), ty: c.mk(Ty { kind: .Function, ret: NUM }), fl: METHOD }
     }
@@ -647,6 +696,11 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
         if key == "contentWindow" { return Prop { name: key.clone(), ty: c.union([c.mk(Ty { kind: .Library, name: "Window" }), NULL]), fl: RO } }
         if key == "contentDocument" { return Prop { name: key.clone(), ty: c.union([c.platform_reference("Document"), NULL]), fl: RO } }
     }
+    if owner == "Document" && key == "defaultView" {
+        return Prop { name: key.clone(), ty: c.union([c.mk(Ty { kind: .Library, name: GLOBAL_WINDOW }), NULL]), fl: RO }
+    }
+    // Every node other than a document belongs to one.
+    if key == "ownerDocument" && code == 'r' { return Prop { name: key.clone(), ty: c.platform_reference("Document"), fl: RO } }
     let ty = match code {
         'd' => c.element_shape("DOMStringMap"),
         'u' => c.union([STR, UNDEF]),
@@ -703,15 +757,6 @@ pub fn Checker.error_handler(mut c: Checker) -> u64 {
     c.aliased(c.union([c.mk(Ty { kind: .Function, ps: move ps, ret: ANY }), NULL]), "OnErrorEventHandler", [])
 }
 
-/// The event handler of a named interface types the event of a function that
-/// is assigned to it. An element that declares its own handler as `this`
-/// would expand into the shape being built.
-pub fn Checker.element_handler(mut c: Checker, detail: str) -> u64 {
-    let comma = detail.find(",") ?? return ANY
-    if web_element(detail[0..comma]) { return ANY }
-    c.platform_detail('F', detail)
-}
-
 /// Materialize the structural type once per referenced element interface.
 /// Own properties precede inherited properties for missing-property errors.
 /// An interface that the program reopens can refer back to the elements
@@ -750,9 +795,11 @@ pub fn Checker.element_shape(mut c: Checker, name: str) -> u64 {
             let key = item[0..sep].clone()
             if !seen.insert(".$key") { continue }
             let field = c.web_property(owner, key, item.byte(sep+1), item.byte(sep+2))
-            if item.byte(sep+1) == 'F' { field.ty = c.element_handler(item[sep+3..item.len()].clone()) }
             if owner.ends_with("EventMap") && sep+3 < item.len() {
                 field.ty = c.element_shape(item[sep+3..item.len()].clone())
+            } else if sep+3 < item.len() {
+                let handler = c.web_handler(item.byte(sep+1), item[sep+3..item.len()].clone())
+                if handler != ANY { field.ty = handler }
             }
             fields.push(move field)
         }
@@ -790,9 +837,10 @@ priv fn Checker.web_field(mut c: Checker, owner: str, key: str, worker: bool, de
         let at = i + key.len() + 2
         let field = c.web_property(owner, key, row.byte(at), row.byte(at + 1))
         let code = row.byte(at)
-        if code is 'e' | 'E' | 'F' {
+        if code is 'e' | 'E' | 'f' | 'F' {
             let detail = row[at+2..row.find_from(" ", at) ?? row.len()].clone()
-            field.ty = if code == 'F' { c.element_handler(detail) } else { c.platform_detail(code, detail) }
+            let ty = if code is 'f' | 'F' { c.web_handler(code, detail) } else { c.platform_detail(code, detail) }
+            if ty != ANY { field.ty = ty }
         }
         return .Some(field)
     }

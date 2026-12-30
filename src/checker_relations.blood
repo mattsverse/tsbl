@@ -480,6 +480,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         let value = c.awaited_constraint(s)
         if value != 0 && c.ok(value, t) { return true }
     }
+    if (a.kind == .SignatureUtility || a.kind == .Object && a.xs.len() == 2) && c.guarded_read(s) is .Some(read) && c.ok(read, t) { return true }
     if a.kind == .SignatureUtility && one_of(a.name, "Exclude Extract NonNullable") {
         if b.kind == .Union && b.xs.contains(s) { return true }
         if c.ok(a.xs[0], t) || a.name == "Extract" && c.ok(a.xs[1], t) { return true }
@@ -555,6 +556,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
             s == SYMB && b.kind == .UniqueSymbol { return true }
     }
     if s == BOOL && b.kind == .Union {
+        if c.comparable && (b.xs.contains(TRUE) || b.xs.contains(FALSE)) { return true }
         // An object type can accept a boolean through its apparent members.
         return b.xs.contains(BOOL) || b.xs.contains(TRUE) && b.xs.contains(FALSE) ||
             b.xs.any({ part => (c.ty[part].kind is .Object | .Reference | .Recursive) && c.ok(s, part) })
@@ -570,6 +572,10 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
             return c.each_variant_fits(Ty { kind: .Object, ps: c.members_of(s) }, t)
         }
         if !(a.kind is .Object | .Tuple) { return false }
+        // The parts of an intersection together supply the discriminants.
+        if a.kind == .Object && !a.xs.is_empty() && a.xs.all({ x => (c.ty[x].kind is .Object | .Reference) && !c.deferred(x) }) {
+            a = Ty { kind: .Object, ps: c.members_of(s) }
+        }
         let union_key = Comparison { pair: Relation { source: s, target: t }, comparable: c.comparable, depth: ANY_DEPTH }
         if c.rejected.lookup(union_key) == .Some(c.rebound) { return false }
         let start = c.stops.len()
@@ -867,10 +873,20 @@ priv fn Checker.reject_assumption(mut c: Checker, pair: Relation, start: u64) {
 /// of two instances of a class. They compare with `any` for its parameters,
 /// unless that would hide the object whose property `T[K]` reads.
 priv fn Checker.same_generic_signature(mut c: Checker, a: Ty, b: Ty) -> bool {
-    if a.kind != .Function || b.kind != .Function || a.xs.is_empty() || a.xs != b.xs || a.borrows_parameters || b.borrows_parameters { return false }
-    let parameters = a.xs.map { x => c.type_key(x) }
-    !c.reads_by_key(a.ret, parameters, 0) && !c.reads_by_key(b.ret, parameters, 0) &&
-        !a.ps.any({ p => c.reads_by_key(p.ty, parameters, 0) }) && !b.ps.any({ p => c.reads_by_key(p.ty, parameters, 0) })
+    if a.kind != .Function || b.kind != .Function || a.xs.is_empty() || !c.same_parameters(a.xs, b.xs) || a.borrows_parameters || b.borrows_parameters { return false }
+    let first = a.xs.map { x => c.type_key(x) }
+    let second = b.xs.map { x => c.type_key(x) }
+    !c.reads_by_key(a.ret, first, 0) && !c.reads_by_key(b.ret, second, 0) &&
+        !a.ps.any({ p => c.reads_by_key(p.ty, first, 0) }) && !b.ps.any({ p => c.reads_by_key(p.ty, second, 0) })
+}
+
+/// Whether two lists hold the parameters of one declaration. Substituting a
+/// constraint copies a parameter, and the copy keeps its place in the source.
+priv fn Checker.same_parameters(c: Checker, a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a == b { return true }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if c.n[a[i]].t == 0 || c.n[a[i]].t != c.n[b[i]].t { return false } }
+    true
 }
 
 /// Whether `t` reads a property through one of `parameters`, as `T[K]` does.
@@ -934,8 +950,10 @@ priv fn Checker.each_variant_fits(mut c: Checker, source: Ty, t: u64) -> bool {
         if values.len() < 2 { continue }
         let tells = shapes.any({ shape =>
             match c.prop(shape, field.name) {
-                .Some(other) => other.ty != read && c.units(other.ty).all({ unit => values.contains(unit) && (!mixed ||
-                    unit == TRUE || unit == FALSE || unit == NULL || unit == UNDEF || (c.ty[unit].kind is .StringLiteral | .NumberLiteral | .EnumLiteral)) }),
+                // An alternative can also list values that the source never has.
+                .Some(other) => other.ty != read && if mixed { c.units(other.ty).all({ unit => values.contains(unit) && (
+                    unit == TRUE || unit == FALSE || unit == NULL || unit == UNDEF || (c.ty[unit].kind is .StringLiteral | .NumberLiteral | .EnumLiteral)) })
+                } else { c.units(other.ty).any({ unit => values.contains(unit) }) },
                 .None => false,
             }
         })
@@ -1002,6 +1020,19 @@ pub fn Checker.fits_part(mut c: Checker, source: u64, part: u64) -> bool {
     if c.ok(source, part) { return true }
     let actual = if c.is_k(source, .TypeParameter) { c.constraint_of(source) } else { source }
     actual != 0 && c.no_common_property(actual, part)
+}
+
+/// Compares a property with its declaration in each part of an intersection.
+/// A part with only optional properties does not have to share one of them,
+/// provided that another part accepts the value by itself.
+priv fn Checker.fits_each_part(mut c: Checker, source: u64, parts: Vec<u64>, name: str) -> bool {
+    let targets: Vec<u64> = []
+    for part in parts { if c.prop(part, name) is .Some(field) { targets.push(c.receiver_member(part, field)) } }
+    if targets.len() < 2 { return false }
+    c.parts(source).all({ value =>
+        targets.any({ target => c.ok(value, target) }) &&
+            targets.all({ target => c.parts(target).any({ choice => c.fits_part(value, choice) }) })
+    })
 }
 
 /// The names in a type with only optional properties.
@@ -1130,6 +1161,11 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
     }
     if b.kind == .Tuple {
         if a.kind == .Reference && c.tuple_requirements(s, t) is .Some(shape) { return c.ok(s, shape) }
+        // A tuple that a mapped type wrote out keeps its positions and methods.
+        if a.kind == .Object && a.xs.is_empty() && !a.object_literal && a.ps.any({ p => p.name == "[]" && p.index_key == NUM }) && b.tuple_rest == 0 && !b.xs.any({ x => c.ty[x].spread_element }) {
+            let methods = c.mk(Ty { kind: .Array, xs: [c.union(b.xs)], readonly: b.readonly })
+            return c.array_shaped(s, methods) && c.ok(s, c.tuple_positions(t))
+        }
         if a.kind == .Tuple && !b.xs.any({ x => c.ty[x].spread_element }) && c.variadic_constraint(s) is .Some(bound) { return c.ok(bound, t) }
         if (a.kind is .Tuple | .Array) && b.xs.any({ x => c.ty[x].spread_element }) {
             return c.spread_mismatch(s, t, "").is_none()
@@ -1430,7 +1466,8 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             if dependent || !c.ok(q.ty, p.ty) {
                 let left = c.receiver_member(s, q)
                 let right = c.receiver_member(t, p)
-                if !dependent && left == q.ty && right == p.ty || !c.ok(left, right) { return false }
+                if (!dependent && left == q.ty && right == p.ty || !c.ok(left, right)) &&
+                    !(b.kind == .Object && b.xs.len() > 1 && c.fits_each_part(left, b.xs, p.name)) { return false }
             }
             if has(p.fl | q.fl, PRIV) && p.owner != q.owner { return false }
             if c.protected_conflict(q, p) { return false }
@@ -3107,6 +3144,12 @@ priv fn Checker.tuple_requirements(mut c: Checker, source: u64, target: u64) -> 
     let tuple = c.t(target)
     if tuple.tuple_rest != 0 || tuple.xs.any({ x => c.ty[x].spread_element }) ||
         !c.members_of(source).any({ p => p.array_index && (tuple.readonly || !has(p.fl, RO)) }) { return .None }
+    .Some(c.tuple_positions(target))
+}
+
+/// The positions and the length that a fixed tuple requires.
+priv fn Checker.tuple_positions(mut c: Checker, target: u64) -> u64 {
+    let tuple = c.t(target)
     let properties: Vec<Prop> = []
     let lengths: Vec<u64> = []
     let required = tuple.xs.len() - tuple.tuple_optional
@@ -3115,7 +3158,7 @@ priv fn Checker.tuple_requirements(mut c: Checker, source: u64, target: u64) -> 
     }
     for i in required..=tuple.xs.len() { lengths.push(c.lit(.NumberLiteral, "$i")) }
     properties.push(Prop { name: "length", ty: c.union(lengths) })
-    .Some(c.mk(Ty { kind: .Object, name: c.show(target), ps: move properties }))
+    c.mk(Ty { kind: .Object, name: c.show(target), ps: move properties })
 }
 
 /// When every parameter is bounded by a primitive union, only values
@@ -3225,6 +3268,7 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
         problem.message.push(detail)
         return problem
     }
+    if (c.ty[s].kind is .Object | .Reference) && !c.deferred(s) && c.known_mapping(target) is .Some(shape) { return c.explain(s, shape, arg) }
     if c.is_k(s, .Reference) && c.is_k(target, .Tuple) && c.tuple_requirements(s, target) is .Some(shape) {
         return c.explain(s, shape, arg)
     }
@@ -4280,6 +4324,12 @@ pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Re
             if i == 1 || i == 0 && a.xs.len() > 4 { continue }
             if !c.same_type(c.subst(a.xs[i], keys, false), b.xs[i], mut path) { return false }
         }
+        return true
+    }
+    if a.kind == .Union && b.kind == .Union && a.xs.len() != b.xs.len() {
+        // A union can list one shape twice, as spreading a union twice does.
+        for x in a.xs { for y in b.xs { if c.same_type(x, y, mut path) { break } } else { return false } }
+        for y in b.xs { for x in a.xs { if c.same_type(x, y, mut path) { break } } else { return false } }
         return true
     }
     if !(a.kind is .Array | .Tuple | .Union | .Library | .Overloads | .Keys | .Indexed | .SignatureUtility | .TemplateLiteral | .StringMapping) || a.name != b.name || a.xs.len() != b.xs.len() { return false }
