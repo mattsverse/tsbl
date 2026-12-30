@@ -145,26 +145,40 @@ pieces = {p.name[4:-5] for p in lib.glob('lib.es*.*.d.ts') if '.full.' not in p.
 
 # The platform declarations merge with global interfaces supplied by packages.
 # Store each interface once, with its direct bases and property modifiers.
-def platform_type(ty):
+# Codes: `s`, `b`, `n` and `d` as below, `m` a method, `x` a declared `any`, `r` another interface,
+# `e` an alias of string literals, `l` a number literal, `f` an event handler, `a` anything else.
+# Uppercase adds `null`. After the flags come the name, the literal, or `receiver,event`.
+# A generic event is written with the default of its type parameter.
+def platform_type(ty, interfaces, defaults, words):
     raw = ty.removesuffix(' | null')
-    code = {'string': 's', 'boolean': 'b', 'number': 'n', 'DOMStringMap': 'd'}.get(raw, 'a')
-    if raw != ty:
-        code = code.upper()
-    return code
+    code, detail = {'string': 's', 'boolean': 'b', 'number': 'n', 'DOMStringMap': 'd', 'any': 'x'}.get(raw, 'a'), ''
+    if code == 'a' and raw in interfaces: code, detail = 'r', raw
+    elif raw in words: code, detail = 'e', raw
+    elif re.fullmatch(r'\d+', raw): code, detail = 'l', raw
+    elif handler := re.fullmatch(r'\(\(this: (\w+), ev: (\w+)\) => any\)', raw): code, detail = 'f', f'{handler[1]},{handler[2]}{defaults.get(handler[2], "")}'
+    return code.upper() if raw != ty else code, detail
 
 def platform_shapes(out, group):
     source = (lib / f'lib.{group}.d.ts').read_text()
+    interfaces = set(re.findall(r'^interface (\w+)(?: extends [^\n{]*)? \{', source, re.M))
+    defaults = {name: f'<{ty}>' for name, ty in re.findall(r'^interface (\w+)<\w+(?: extends \w+)? = (\w+)>', source, re.M)}
+    words = {name: re.findall(r'"([^"]*)"', ty) for name, ty in re.findall(r'^type (\w+) = ((?:"[\w-]*"(?: \| )?)+);$', source, re.M)}
+    used = set()
     groups = defaultdict(list)
     iterable = set()
     for name, header, body in re.findall(r'^interface (\w+)([^\n{]*)\{\n(.*?)^\}', source, re.M | re.S):
         parents = header.partition(' extends ')[2]
         bases = re.findall(r'(?:^|,\s*)(\w+)', parents)
         fields = {}
-        for ro, key, opt, rest in re.findall(r'^    (readonly )?(\w+)(\??)([:(<].*)$', body, re.M):
-            ty = rest[1:].strip().rstrip(';') if rest.startswith(':') else ''
-            code = platform_type(ty)
-            flags = int(bool(ro)) + 2 * int(bool(opt))
-            fields[key] = f'{key}:{code}{flags}'
+        # Web IDL can expose a different setter type from the getter type.
+        # Record the read type and mark getter-only properties as readonly.
+        setters = set(re.findall(r'^    set (\w+)\(', body, re.M))
+        for ro, key, opt, rest, getter, read in re.findall(r'^    (?:(readonly )?(\w+)(\??)([:(<].*)|get (\w+)\(\): (.+);)$', body, re.M):
+            ty = read or (rest[1:].strip().rstrip(';') if rest.startswith(':') else '')
+            code, detail = platform_type(ty, interfaces, defaults, words) if ty else ('m', '')
+            if code in 'eE': used.add(detail)
+            flags = int(bool(ro) or bool(getter) and getter not in setters) + 2 * int(bool(opt))
+            fields[getter or key] = f'{getter or key}:{code}{flags}{detail}'
         if name.endswith('EventMap'):
             for key, event in re.findall(r'^    "(\w+)": (\w+);$', body, re.M):
                 fields[key] = f'{key}:a0{event}'
@@ -172,11 +186,6 @@ def platform_shapes(out, group):
             iterable.add(name)
         for key, value in re.findall(r'^    \[\w+: (number|string)\]: (string(?: \| undefined)?);$', body, re.M):
             fields['[' + key + ']'] = f'[{key}]:{"u" if "undefined" in value else "s"}0'
-        # Web IDL can expose a different setter type from the getter type.
-        # Record the read type and mark getter-only properties as readonly.
-        setters = set(re.findall(r'^    set (\w+)\(', body, re.M))
-        for key, ty in re.findall(r'^    get (\w+)\(\): (.+);$', body, re.M):
-            fields[key] = f'{key}:{platform_type(ty)}{int(key not in setters)}'
         row = name + '|' + ' '.join(bases) + '| ' + ' '.join(fields.values())
         groups[name[0]].append(row)
     print(f'\npub fn {group}_iterable(s: str) -> bool {{', file=out)
@@ -187,6 +196,10 @@ def platform_shapes(out, group):
         blob = json.dumps('\n' + '\n'.join(rows) + '\n')
         print(f"        '{prefix}' => {blob},", file=out)
     print('        _ => "",\n    }\n}', file=out)
+    print(f'\n/// The string literals that an alias in the tables above stands for.\npub fn {group}_words(alias: str) -> Vec<str> {{\n    match alias {{', file=out)
+    for name in sorted(used):
+        print(f'        "{name}" => {json.dumps(words[name])},', file=out)
+    print('        _ => [],\n    }\n}', file=out)
 
 with (root/'src/lib_index.blood').open('a') as out:
     for group in ('dom', 'webworker'):

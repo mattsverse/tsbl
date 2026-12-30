@@ -1,0 +1,143 @@
+namespace tsbl.checker
+
+// Members of the browser interfaces that the generated library tables describe.
+
+/// How the library declares one member, next to the type that stands for it.
+/// Methods and declared `any` both read as `any`, although only one is a function.
+/// Its rank puts the members of an interface before those of its bases.
+priv struct PlatformField { field: Prop, code: u8, position: u64, rank: u64 }
+
+/// The global interface `name` as the library declares it. Its members are
+/// listed when something reads them, since these interfaces refer to each other.
+pub fn Checker.platform_type(mut c: Checker, name: str) -> u64 {
+    c.platform_names.insert(name.clone())
+    c.mk(Ty { kind: .Library, name: name.clone() })
+}
+
+pub fn Checker.is_platform(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Library) && !c.platform_names.is_empty() && c.platform_names.contains(c.ty[t].name)
+}
+
+/// The type that a declaration of the library names.
+priv fn Checker.platform_reference(mut c: Checker, name: str) -> u64 {
+    let at = name.find("<") ?? 0
+    if at != 0 {
+        // An event interface with its default type argument.
+        let owner = name[0..at].clone()
+        c.platform_names.insert(owner.clone())
+        let arg = c.platform_reference(name[at+1..name.len()-1].clone())
+        return c.mk(Ty { kind: .Library, name: owner, xs: [arg] })
+    }
+    let augmented = c.sc[0].types.lookup(name) ?? 0
+    let id = if augmented != 0 && c.syms[augmented].kind == .Interface { augmented } else { 0 }
+    c.quiet += 1
+    defer { c.quiet -= 1 }
+    let known = c.named_type(Node { kind: .TypeName, s: name.clone() }, id, true)
+    if known == ANY { c.platform_type(name) } else { known }
+}
+
+/// Members of a platform interface and its bases, where the first declaration
+/// of a name wins, in the order in which the library declares them.
+pub fn Checker.platform_fields(mut c: Checker, name: str) -> Vec<PlatformField> {
+    let fields: Vec<PlatformField> = []
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = [name.clone()]
+    while !pending.is_empty() {
+        let owner = pending.pop() ?? ""
+        if owner.is_empty() || !seen.insert(owner.clone()) { continue }
+        let table = if c.library.dom { tsbl.libindex.dom_members(owner) } else { tsbl.libindex.webworker_members(owner) }
+        let at = table.find("\n$owner|") ?? continue
+        let start = at + owner.len() + 2
+        let end = table.find_from("\n", start) ?? continue
+        let split = table.find_from("|", start) ?? continue
+        let bases: Vec<str> = []
+        for base in table[start..split].clone().split(" ") { bases.push(base.clone()) }
+        while !bases.is_empty() { pending.push(bases.pop() ?? "") }
+        // Tables hold the interfaces with one first letter, in source order.
+        let position = owner.byte(0).to_u64() * 16777216 + split
+        for item in table[split+1..end].clone().split(" ") {
+            position += item.len() + 1
+            let sep = item.find(":") ?? continue
+            let key = item[0..sep].clone()
+            if sep + 2 >= item.len() || !seen.insert(".$key") { continue }
+            let code = item.byte(sep+1)
+            let field = c.web_property(owner, key, code, item.byte(sep+2))
+            let ty = c.platform_detail(code, item[sep+3..item.len()].clone())
+            if ty != ANY { field.ty = ty }
+            fields.push(PlatformField { field: move field, code, position, rank: fields.len() })
+        }
+        let iterable = if c.library.dom { tsbl.libindex.dom_iterable(owner) } else { tsbl.libindex.webworker_iterable(owner) }
+        if iterable && seen.insert(".[Symbol.iterator]") {
+            fields.push(PlatformField { field: Prop { name: "[Symbol.iterator]", ty: ANY }, code: 'm', position: position + 1, rank: fields.len() })
+        }
+    }
+    fields.sort_by { a, b => std.Ord.cmp(a.position, b.position) }
+    fields
+}
+
+/// The type that a table entry spells out after its flags, or `any`.
+priv fn Checker.platform_detail(mut c: Checker, code: u8, detail: str) -> u64 {
+    if detail.is_empty() { return ANY }
+    let ty = match code {
+        'r' | 'R' => c.platform_reference(detail),
+        'l' | 'L' => c.lit(.NumberLiteral, detail),
+        'e' | 'E' => {
+            let words = if c.library.dom { tsbl.libindex.dom_words(detail) } else { tsbl.libindex.webworker_words(detail) }
+            let literals: Vec<u64> = []
+            for word in words { literals.push(c.lit(.StringLiteral, word)) }
+            c.aliased(c.union(literals), detail, [])
+        },
+        'f' | 'F' => {
+            let comma = detail.find(",") ?? return ANY
+            let receiver = c.platform_reference(detail[0..comma].clone())
+            let event = c.platform_reference(detail[comma+1..detail.len()].clone())
+            c.mk(Ty { kind: .Function, this_ty: receiver, ps: [Prop { name: "ev", ty: event }], ret: ANY })
+        },
+        _ => ANY,
+    }
+    if ty != ANY && code < 'a' { c.union([ty, NULL]) } else { ty }
+}
+
+pub fn Checker.platform_members(mut c: Checker, t: u64) -> Vec<Prop> {
+    let name = c.ty[t].name.clone()
+    if c.platform_shapes.get_view(name) is .Some(known) { return known.to_owned() }
+    let members: Vec<Prop> = []
+    for entry in c.platform_fields(name) { members.push(entry.field.clone()) }
+    c.platform_shapes.insert(name, members.clone())
+    members
+}
+
+/// The required members that a type lacks, those of the interface itself first.
+pub fn Checker.missing_platform(mut c: Checker, s: u64, t: u64) -> Vec<str> {
+    let fields = c.platform_fields(c.ty[t].name.clone())
+    fields.sort_by { a, b => std.Ord.cmp(a.rank, b.rank) }
+    let missing: Vec<str> = []
+    for entry in fields {
+        if has(entry.field.fl, OPT) || entry.field.name == "[]" || c.prop(s, entry.field.name).is_some() { continue }
+        missing.push(entry.field.name.clone())
+    }
+    missing
+}
+
+/// Whether a type has every member that a platform interface requires.
+pub fn Checker.fits_platform(mut c: Checker, s: u64, t: u64) -> bool {
+    for want in c.platform_members(t) {
+        let .Some(have) = c.prop(s, want.name) else {
+            if has(want.fl, OPT) || want.name == "[]" { continue }
+            return false
+        }
+        if !c.ok(have.ty, want.ty) { return false }
+    }
+    true
+}
+
+/// Members of the interface behind a primitive, in declaration order.
+pub fn Checker.boxed_names(c: Checker, owner: str) -> Vec<str> {
+    if owner == "Boolean" { return ["valueOf"] }
+    let names: Vec<str> = []
+    for (file, listed) in tsbl.libindex.interface_requirements(owner) {
+        if !c.library.files.contains(file) { continue }
+        for name in listed.split(" ") { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    names
+}

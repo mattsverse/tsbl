@@ -1,0 +1,218 @@
+namespace tsbl.checker
+
+// Inference back through a mapped type that applies itself to each property,
+// such as `type Deep<T> = { [K in keyof T]: Deep<T[K]> }`. The result repeats
+// the shape of the argument, which can refer to itself. As in TypeScript, the
+// types of properties that come from declared interfaces are found on demand.
+
+/// The type to find for one value of an argument.
+@derive(Copy)
+priv struct Reversal {
+    value: u64
+    mapping: ReverseMapping
+    result: u64 = 0
+    /// Whether the properties of the result can be shown.
+    expanded: bool = false
+}
+
+/// The alias of the mapped type and its modifiers.
+@derive(Copy, Eq, Hash)
+priv struct ReverseMapping { alias: u64, modifiers: u64 }
+
+@derive(Copy, Eq, Hash)
+priv struct ReverseKey { value: u64, mapping: ReverseMapping }
+
+/// The type argument whose properties a mapped alias maps to nothing but the
+/// alias itself: `T` in `{ [K in keyof T]: Deep<T[K]> }`.
+pub fn Checker.self_mapping(c: Checker, x: Ty) -> Option<u64> {
+    let alias = c.ty[x.alias]
+    if x.kind != .Mapped || alias.kind != .Tuple || alias.sym == 0 || c.syms[alias.sym].kind != .TypeAlias { return .None }
+    let slot = c.self_mapped_alias(alias.sym) ?? return .None
+    if alias.xs.len() == c.n[c.syms[alias.sym].node].ys.len() { .Some(slot) } else { .None }
+}
+
+/// The parameter that such an alias declaration maps, by position.
+pub fn Checker.self_mapped_alias(c: Checker, id: u64) -> Option<u64> {
+    let node = c.syms[id].node
+    let slot = c.mapped_parameter(node) ?? return .None
+    let decl = c.n[node]
+    let body = c.n[decl.a]
+    let template = c.n[body.b]
+    if body.c != 0 || template.kind != .TypeName || template.s != c.syms[id].name { return .None }
+    if template.xs.len() != decl.ys.len() { return .None }
+    for i in 0..template.xs.len() {
+        let arg = c.n[template.xs[i]]
+        let name = if i == slot { c.n[arg.a] } else { arg }
+        if name.kind != .TypeName || !name.xs.is_empty() || name.s != c.n[decl.ys[i]].s { return .None }
+        if i != slot { continue }
+        let key = c.n[arg.b]
+        if arg.kind != .IndexedAccessType || key.kind != .TypeName || !key.xs.is_empty() || key.s != body.s { return .None }
+    }
+    .Some(slot)
+}
+
+/// The `T` for which such an alias gives the argument.
+pub fn Checker.reverse_recursive(mut c: Checker, x: Ty, argument: u64) -> Option<u64> {
+    let whole = c.reverse_part(argument, ReverseMapping { alias: c.ty[x.alias].sym, modifiers: x.sym }, 0)
+    whole = c.unfold(whole)
+    if whole == UNKNOWN { return .None }
+    c.expand_reversed(whole, 0)
+    .Some(whole)
+}
+
+pub fn Checker.is_reversal(c: Checker, t: u64) -> bool { c.is_k(t, .Recursive) && c.ty[t].guarded != 0 }
+
+/// Whether a type was inferred back through a recursive mapped type.
+pub fn Checker.is_reversed(c: Checker, t: u64) -> bool {
+    !c.reversals_named.is_empty() && (c.is_reversal(t) || c.reversals_named.contains(t))
+}
+
+/// What is known about a type that was left for later, or 0.
+pub fn Checker.reversal_result(c: Checker, t: u64) -> u64 { c.reversals[c.ty[t].guarded - 1].result }
+
+/// The type behind a value left for later.
+pub fn Checker.read_reversal(mut c: Checker, t: u64) -> u64 {
+    let result = c.resolve_reversal(t)
+    let i = c.ty[t].guarded - 1
+    if result != ANY && !c.reversals[i].expanded {
+        c.reversals[i].expanded = true
+        c.expand_reversed(result, 0)
+    }
+    result
+}
+
+priv fn Checker.resolve_reversal(mut c: Checker, t: u64) -> u64 {
+    let i = c.ty[t].guarded - 1
+    if c.reversals[i].result != 0 { return c.reversals[i].result }
+    let before = c.limited
+    let result = c.reverse_shape(c.reversals[i].value, c.reversals[i].mapping, 0, false)
+    // Members that a recursion limit cut off can still be read later.
+    if c.limited == before { c.reversals[i].result = result }
+    result
+}
+
+/// Resolves the properties that a message shows. It shows no names below those.
+priv fn Checker.expand_reversed(mut c: Checker, t: u64, depth: u64) {
+    if depth > 4 { return }
+    for part in c.parts(t) {
+        if c.is_reversal(part) { let _ = c.resolve_reversal(part); continue }
+        if c.is_k(part, .Array) || c.is_k(part, .Tuple) {
+            for item in c.ty[part].xs.clone() { c.expand_reversed(item, depth + 1) }
+        } else if c.reversals_named.contains(part) {
+            for field in c.ty[part].ps.clone() { c.expand_reversed(field.ty, depth + 1) }
+        }
+    }
+}
+
+/// The types that one value gives, which are those of its constituents.
+priv fn Checker.reverse_part(mut c: Checker, value: u64, mapping: ReverseMapping, depth: u64) -> u64 {
+    let found: Vec<u64> = []
+    for part in c.parts(value) {
+        // An unresolved type says nothing about its properties.
+        if part == ANY || c.is_waiting(part) { return ANY }
+        if part == NULL || part == UNDEF || part == VOID || part == NEVER || part == UNKNOWN || part == OBJECT { continue }
+        let y = c.t(part)
+        let base = c.widen(part)
+        let owner = if base == STR { "String" } else if base == NUM { "Number" } else if base == BOOL { "Boolean" }
+            else if y.kind == .Library && one_of(y.name, "String Number Boolean") { y.name.clone() } else { "" }
+        let item = if !owner.is_empty() { c.reverse_boxed(owner, mapping) }
+            else if y.kind == .Array || y.kind == .Tuple {
+                if y.xs.any({ x => c.ty[x].spread_element }) { return ANY }
+                for i in 0..y.xs.len() { y.xs[i] = c.reverse_part(y.xs[i], mapping, depth + 1) }
+                if y.tuple_rest != 0 { y.tuple_rest = c.reverse_part(y.tuple_rest, mapping, depth + 1) }
+                if has(mapping.modifiers, OPT) { y.tuple_optional = 0 }
+                y.alias = 0
+                c.mk(move y)
+            }
+            // Functions have no properties that a mapped type goes through.
+            else if (y.kind is .Function | .Overloads | .Callback) && y.statics == 0 { continue }
+            else if c.is_platform(part) || c.is_k(part, .Object) && c.web_shapes.lookup(y.name) == .Some(part) { c.reverse_later(part, mapping) }
+            else if y.kind == .Reference || y.kind == .Object {
+                let members = c.members_of(part)
+                if members.any({ p => p.name == "?" }) { return ANY }
+                if members.all({ p => one_of(p.name, "() new") || p.name == "[]" && p.index_key != STR }) { continue }
+                if y.kind == .Object && y.xs.is_empty() && depth < 5 { c.reverse_shape(part, mapping, depth, c.is_k(value, .Union)) } else { c.reverse_later(part, mapping) }
+            } else { return ANY }
+        if item == ANY { return ANY }
+        if !found.contains(item) { found.push(item) }
+    }
+    if found.is_empty() { UNKNOWN } else if found.len() == 1 { found[0] } else { c.union(found) }
+}
+
+priv fn Checker.reverse_later(mut c: Checker, value: u64, mapping: ReverseMapping) -> u64 {
+    let key = ReverseKey { value, mapping }
+    let id = c.reversal_ids.lookup(key) ?? 0
+    if id == 0 {
+        c.reversals.push(Reversal { value, mapping })
+        id = c.reversals.len()
+        c.reversal_ids.insert(key, id)
+    }
+    c.mk(Ty { kind: .Recursive, name: "reversed", guarded: id })
+}
+
+/// Reverses each property of an object type. Messages leave out more below a
+/// property whose type is a union than below one with a single object type.
+priv fn Checker.reverse_shape(mut c: Checker, value: u64, mapping: ReverseMapping, depth: u64, in_union: bool) -> u64 {
+    let props: Vec<Prop> = []
+    let platform = c.is_platform(value) || c.is_k(value, .Object) && c.web_shapes.lookup(c.ty[value].name) == .Some(value)
+    if platform {
+        for entry in c.platform_fields(c.ty[value].name.clone()) {
+            if entry.field.name == "[]" && entry.field.index_key != STR { continue }
+            // Neither a method nor a declared `any` has properties to infer from.
+            let ty = if entry.code == 'm' || entry.code == 'x' { UNKNOWN } else { c.reverse_part(entry.field.ty, mapping, depth + 1) }
+            props.push(reverse_field(entry.field, ty, mapping))
+        }
+    } else {
+        for p in c.members_of(value) {
+            if p.name == "?" { return ANY }
+            if one_of(p.name, "() new") || p.name == "[]" && p.index_key != STR || has(p.fl, PRIV) || has(p.fl, PROT) || has(p.fl, PRIVATE_NAME) { continue }
+            props.push(reverse_field(p, c.reverse_part(p.ty, mapping, depth + 1), mapping))
+        }
+    }
+    let declared = platform || in_union || !c.is_k(value, .Object) || !c.ty[value].xs.is_empty()
+    c.reversed_object(move props, declared)
+}
+
+priv fn reverse_field(p: Prop, ty: u64, mapping: ReverseMapping) -> Prop {
+    let fl = p.fl & (OPT | RO)
+    if has(p.fl, GET) && p.write_ty == 0 { fl = fl | RO }
+    // A modifier that the mapped type adds says nothing about `T`.
+    if has(mapping.modifiers, OPT) && has(fl, OPT) { fl -= OPT }
+    if has(mapping.modifiers, RO) && has(fl, RO) { fl -= RO }
+    Prop { name: p.name.clone(), ty, fl, index_key: p.index_key, index_name: "x",
+        declared_index: p.declared_index, literal_key: p.literal_key, numeric_spelling: p.numeric_spelling }
+}
+
+/// The members of a primitive are those of its interface, which are methods
+/// except for the length of a string.
+priv fn Checker.reverse_boxed(mut c: Checker, owner: str, mapping: ReverseMapping) -> u64 {
+    let props: Vec<Prop> = []
+    for name in c.boxed_names(owner) {
+        let length = name == "length"
+        let ty = if length { c.reverse_boxed("Number", mapping) } else { UNKNOWN }
+        props.push(reverse_field(Prop { name: name.clone(), ty: ANY, fl: if length { RO } else { 0 } }, ty, mapping))
+    }
+    c.reversed_object(move props, true)
+}
+
+priv fn Checker.reversed_object(mut c: Checker, move props: Vec<Prop>, declared: bool) -> u64 {
+    let t = c.mk(Ty { kind: .Object, ps: move props })
+    if !c.reversals_named.contains(t) { c.reversals_named.insert(t, declared) }
+    t
+}
+
+/// Whether a type was inferred from one with an index signature, of which
+/// messages show only the key.
+pub fn Checker.reversed_index(c: Checker, t: u64) -> bool {
+    c.reversals_named.contains(t) && c.ty[t].ps.any({ p => p.index_key != 0 })
+}
+
+/// Whether a message leaves out the types of the properties of `t`. They are
+/// written out at the top, and below a property that an expression gave.
+pub fn Checker.elides_reversed(c: Checker, path: Vec<u64>, t: u64) -> bool {
+    let declared = c.reversals_named.lookup(t) ?? return false
+    let around: u64 = 0
+    let last: u64 = 0
+    for i in 0..path.len() { if c.reversals_named.contains(path[i]) { around += 1; last = i } }
+    around != 0 && (declared || last + 1 != path.len() || around >= 3)
+}
