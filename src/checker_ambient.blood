@@ -31,11 +31,14 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
         c.cur = unit.scope
         c.bind_ambient_blocks(unit.statements, mut imports, mut scopes, mut assignments)
     }
-    c.link_ambient_stars(units)
+    let namespaces = c.link_ambient_stars(units)
     // Reading a namespace value can instantiate every exported signature.
     // Bind imported types in all modules first, including across cycles.
     c.link_ambient_types(imports, scopes, assignments)
     c.link_inline_ambient(units)
+    // All imported types are now visible, even when the namespace
+    // re-export precedes the declaration of the referenced module.
+    for item in namespaces { c.ambient_namespace(item.clone()) }
     for i in 0..imports.len() {
         let n = c.node(imports[i])
         c.cur = scopes[i]
@@ -134,7 +137,8 @@ priv fn Checker.link_inline_ambient(mut c: Checker, units: Vec<Unit>) {
 
 /// Star re-exports carry symbols, so later namespace merges remain visible.
 /// Propagate to a fixed point to handle cycles and reversed file order.
-priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) {
+priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) -> Vec<AmbientNamespace> {
+    let namespaces: Vec<AmbientNamespace> = []
     let edges: Vec<(u64,u64,bool)> = []
     for unit in units {
         for x in unit.statements {
@@ -163,10 +167,21 @@ priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) {
                     }
                     c.cur = old
                 }
-                if item.kind != .ReExport || item.c != 0 || c.at(item.b) != "*" { continue }
-                if c.ambient_scopes.lookup(unquote(c.at(item.a))) is .Some(source) {
-                    if source != target { edges.push((source, target, c.at(item.t+1) == "type")) }
+                if item.kind != .ReExport || c.at(item.b) != "*" { continue }
+                let display = unquote(c.at(item.a))
+                let .Some(source) = c.ambient_scopes.lookup(display) else { continue }
+                let only_types = c.at(item.t+1) == "type"
+                if item.c == 0 {
+                    if source != target { edges.push((source, target, only_types)) }
+                    continue
                 }
+                // A namespace export is one binding in the exporting
+                // module, with qualified types in the source module.
+                let local = c.syms.len()
+                c.syms.push(Sym { name: item.s.clone(), kind: .Export, ty: ANY, node: d, scope: target, pos: item.c, decls: [d] })
+                c.sc[target].types.insert(item.s.clone(), local)
+                if !only_types { c.sc[target].vals.insert(item.s.clone(), local) }
+                namespaces.push(AmbientNamespace { local, scope: source, display })
             }
         }
     }
@@ -191,6 +206,16 @@ priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) {
         }
         if !changed { break }
     }
+    // Build the public surface only after transitive exports settle.
+    // Taking an earlier snapshot would lose cyclic namespace edges.
+    for i in 0..namespaces.len() {
+        let local = namespaces[i].local
+        let scope = c.ambient_surface(namespaces[i].scope)
+        namespaces[i].scope = scope
+        c.namespace_scopes.insert(local, scope)
+        c.namespace_paths.insert(local, "\"${namespaces[i].display}\"")
+    }
+    namespaces
 }
 
 // An explicit empty attribute type and an omitted one share a symbol.
@@ -228,8 +253,7 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         for d in members {
             c.hoist_vars(d)
             if c.n[d].kind == .Import { imports.push(d); scopes.push(c.cur) }
-            // Namespace re-exports are not bound in ambient modules. Without
-            // them the module is not a complete value for a default import.
+            // A namespace re-export is an explicit module export.
             if c.n[d].kind == .ReExport && c.at(c.n[d].b) == "*" && c.n[d].c != 0 { c.ambient_defaults.insert(c.cur) }
             if c.n[d].kind == .ReExport && c.at(c.n[d].b) != "*" {
                 let list = c.ambient_reexports.remove(c.cur) ?? []
@@ -243,7 +267,7 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         // only in this declaration, even when another block shares its scope.
         if c.explicit_exports(members) {
             for d in members {
-                if has(c.n[d].fl, EXPORTED) { continue }
+                if has(c.n[d].fl, EXPORTED) || c.n[d].kind == .ReExport { continue }
                 if c.n[d].kind is .VariableStatement | .Import {
                     for binding in c.n[d].xs { c.ambient_private.insert(binding, block.a) }
                 } else { c.ambient_private.insert(d, block.a) }
@@ -264,7 +288,13 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
             // An unnamed class or an expression has no symbol to import.
             let lead = item.t
             while lead > 1 && one_of(c.at(lead-1), "abstract class async function interface *") { lead -= 1 }
-            if default_export || lead > 1 && c.at(lead-1) == "default" && c.at(lead-2) == "export" { c.ambient_defaults.insert(c.cur) }
+            let declaration = lead > 1 && c.at(lead-1) == "default" && c.at(lead-2) == "export"
+            if default_export || declaration { c.ambient_defaults.insert(c.cur) }
+            if declaration && !item.s.is_empty() && (item.kind is .FunctionDeclaration | .Class | .Interface) {
+                if c.sc[c.cur].vals.lookup(item.s) is .Some(id) { c.sc[c.cur].vals.insert("default", id) }
+                if c.sc[c.cur].types.lookup(item.s) is .Some(id) { c.sc[c.cur].types.insert("default", id) }
+                c.ambient_private.insert(d, block.a)
+            }
             if !default_export && item.kind != .ExportAssignment || c.n[item.a].kind != .Identifier { continue }
             let name = c.n[c.n[d].a].s.clone()
             assignments.push(AmbientAssignment { scope: c.cur, name: name.clone(), equals: item.kind == .ExportAssignment })
@@ -614,7 +644,21 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
         }
         if c.sc[scope].types.lookup(name) is .Some(id) {
             c.sc[c.cur].types.insert(b.s.clone(), id)
-            if !c.sc[scope].vals.contains(name) { c.n[binding].fl = b.fl | PURE_TYPE }
+            if !c.sc[scope].vals.contains(name) {
+                if c.syms[id].kind == .Export && c.namespace_scopes.lookup(id) is .Some(shared) {
+                    // A type-only namespace is still a valid qualifier,
+                    // but reading its value reports the type export.
+                    let local = c.find_val(b.s)
+                    if local != 0 {
+                        c.n[binding].fl = b.fl | TYPE_EXPORT
+                        c.namespace_scopes.insert(local, shared)
+                        c.namespace_paths.insert(local, c.namespace_paths.lookup(id) ?? name.clone())
+                        c.syms[local].ty = c.sym_type(id)
+                    }
+                    continue
+                }
+                c.n[binding].fl = b.fl | PURE_TYPE
+            }
         }
         let origin = c.sc[scope].vals.lookup(name) ?? 0
         if c.js && !require && !has(b.fl, TYPE_IMPORT | AMBIENT) && (has(c.n[binding].fl, PURE_TYPE) || c.erased_namespace(origin)) {
@@ -625,6 +669,10 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
         if c.sc[scope].vals.lookup(name) is .Some(id) {
             if c.erased_namespace(id) { c.syms[local].origin = id }
             c.link_alias(local, id, if b.a == 0 { n.t } else { b.t })
+            if c.syms[id].kind == .Export && c.namespace_scopes.lookup(id) is .Some(shared) {
+                c.namespace_scopes.insert(local, shared)
+                c.namespace_paths.insert(local, c.namespace_paths.lookup(id) ?? name.clone())
+            }
             let value = c.sym_type(id)
             if name == "default" && c.namespace_declarations.contains(id) {
                 // A namespace merged with an export assignment contributes
@@ -675,7 +723,8 @@ priv fn Checker.ambient_namespace(mut c: Checker, move item: AmbientNamespace) {
         props.push(Prop { name: key.clone(), ty: c.sym_type(member), fl: RO })
         pending = pending || c.unread_namespaces.any({ other => other.local == member })
     }
-    c.syms[item.local].ty = c.mk(Ty { kind: .Object, name: "typeof import(\"${item.display}\")", ps: move props })
+    let sym: u64 = if c.syms[item.local].kind == .Export { item.local } else { 0 }
+    c.syms[item.local].ty = c.mk(Ty { kind: .Object, sym, name: "typeof import(\"${item.display}\")", ps: move props })
     if !pending && c.unlinked == unlinked { return }
     c.unread_namespaces.retain { other => other.local != item.local }
     c.unread_namespaces.push(move item)

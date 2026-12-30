@@ -884,6 +884,87 @@ const last: "runtime" = null! as ReturnType<typeof setInterval>;
 const fail: "runtime" = setInterval("log()", 100);''',
 }, ['--strict'], ['main.ts(4,7): TS2322'], roots=('extra.d.ts', 'main.ts'))
 
+case('ambient namespace re-exports retain qualified types, calls and defaults', {
+    'globals.d.ts': """declare module 'some' {
+  export const version: string
+}
+declare module 'some' {
+  export * as more from 'extra'
+}
+declare module 'extra' {
+  export function read(p:string):Promise<string>
+  export interface Entry {type:string}
+  export const value: Entry
+  export default function hello():void
+}
+declare module 'renamed' { export * from 'some' }""",
+    'main.ts': """import { more as fs } from 'some'
+import { more } from 'renamed'
+import * as other from 'some'
+const s = fs.read('x');
+const a:never=s;
+const b:never=fs.value;
+const x:fs.Entry={type:3};
+const y:more.Entry={type:3};
+const z:other.more.Entry={type:3};
+other.more.read(0)
+more.read(0)
+fs.read(0)
+fs.missing
+fs.default()
+async function check(filepath:string, files?:Map<string,Promise<string>>){
+  let code=files?.get(filepath);
+  if (!code){
+    code=fs.read(filepath).catch(()=> '');
+    files?.set(filepath, code);
+  }
+  const done:string=await code;
+}""",
+}, ['--strict', '--module', 'preserve', '--target', 'esnext', '--skipLibCheck'], [
+    'main.ts(5,7): TS2322', 'main.ts(6,7): TS2322', 'main.ts(7,19): TS2322',
+    'main.ts(8,21): TS2322', 'main.ts(9,27): TS2322', 'main.ts(10,17): TS2345',
+    'main.ts(11,11): TS2345', 'main.ts(12,9): TS2345', 'main.ts(13,4): TS2339',
+], roots=('globals.d.ts', 'main.ts'))
+
+case('a cycle of namespace re-exports can be read in declaration order', {
+    'globals.d.ts': """declare module 'up' { export * as down from 'mid' }
+declare module 'mid' { export * as deep from 'deep' }
+declare module 'deep' {
+ export const num: number;
+ export default class Thing { name: string };
+ export interface Info { name: string }
+ export * as parent from 'up'
+}""",
+    'main.ts': """import { down } from 'up'
+import { deep } from 'mid'
+import * as up from 'up'
+const x: string=down.deep.num;
+const y: string=up.down.deep.num;
+const p: down.deep.Info={name:5};
+const w: string=deep.parent.down.deep.num;
+const a:string=deep.num;
+const inst: number = new down.deep.default().name;
+deep.Thing;""",
+}, ['--strict', '--module', 'preserve', '--target', 'esnext', '--skipLibCheck'], [
+    'main.ts(4,7): TS2322', 'main.ts(5,7): TS2322', 'main.ts(6,26): TS2322',
+    'main.ts(7,7): TS2322', 'main.ts(8,7): TS2322', 'main.ts(9,7): TS2322',
+    'main.ts(10,6): TS2339',
+], roots=('globals.d.ts', 'main.ts'))
+
+case('a type-only namespace re-export is a qualifier but not a value', {
+    'globals.d.ts': """declare module 'up' { export type * as down from 'mid' }
+declare module 'mid' { export const num: number; export interface Info { name:string } }""",
+    'main.ts': """import { down } from 'up'
+import * as up from 'up'
+const x: string=down.num;
+const y: string=up.down.num;
+const p: down.Info={name:5};
+const q: up.down.Info={name:5};""",
+}, ['--strict', '--module', 'preserve', '--target', 'esnext', '--skipLibCheck'], [
+    'main.ts(3,7): TS2322', 'main.ts(3,17): TS1362', 'main.ts(4,20): TS2339',
+    'main.ts(5,21): TS2322', 'main.ts(6,24): TS2322',
+], roots=('globals.d.ts', 'main.ts'))
+
 case('an unresolved imported callee supplies no parameter types to callbacks', {
     'main.ts': """import { fn, type Input } from 'missing-types';
 fn(x => x);
