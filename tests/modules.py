@@ -1073,6 +1073,13 @@ case('a reopened global interface resolves its base in the augmenting module', {
                'declare const x:Shared; const ok:boolean=x.original;\n'
                'const bad:number=x.extra;',
 }, BUNDLER, ['main.ts(4,7): TS2322'], roots=('globals.d.ts', 'main.ts'))
+case('inherited library arguments use the scope of each global augmentation', {
+    'globals.d.ts': 'interface Bag { readonly marker?: string }',
+    'augment.d.ts': 'export {};\ntype LocalBag = Set<number>;\n'
+                    'declare global { interface Bag extends LocalBag {} }',
+    'main.ts': 'declare const bag: Bag;\nconst pass: Set<number> = bag;\nconst fail: Set<string> = bag;',
+}, [*BUNDLER, '--strict', '--target', 'esnext'], ['main.ts(3,7): TS2322'],
+     roots=('globals.d.ts', 'augment.d.ts', 'main.ts'), prints=["Type 'Bag' is not assignable to type 'Set<string>'"])
 case('an ambient module can extend a global interface through an aliased import', {
     'globals.d.ts': 'interface Shared {original:boolean}\n'
                     'declare module "values" { export class RecordBase { extra: string } }\n'
