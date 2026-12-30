@@ -15,11 +15,19 @@ pub fn Checker.resolve_array_iterator(mut c: Checker, source: u64, nested: bool)
 pub fn Checker.check_iterator_input(mut c: Checker, source: u64, token: u64, usage: IterationUse, sent: u64, asynchronous: bool) {
     for part in c.parts(source) {
         if usage is .Loop | .Binding | .Delegate { c.resolve_array_iterator(part, false) }
-        if !c.is_k(part, .Library) || c.ty[part].xs.len() < 3 { continue }
-        let name = c.ty[part].name
-        if !one_of(name, "Iterable IterableIterator Generator IteratorObject") &&
-            !(asynchronous && one_of(name, "AsyncIterable AsyncIterableIterator AsyncGenerator AsyncIteratorObject")) { continue }
-        let input = c.ty[part].xs[2]
+        let input = if c.is_k(part, .Library) {
+            if c.ty[part].xs.len() < 3 { continue }
+            let name = c.ty[part].name
+            if !one_of(name, "Iterable IterableIterator Generator IteratorObject") &&
+                !(asynchronous && one_of(name, "AsyncIterable AsyncIterableIterator AsyncGenerator AsyncIteratorObject")) { continue }
+            c.ty[part].xs[2]
+        } else if c.ty[part].kind is .Reference | .Object {
+            let returned = if asynchronous { c.iterator_return(part, "[Symbol.asyncIterator]") } else { 0 }
+            let async_method = returned != 0
+            if !async_method { returned = c.iterator_return(part, "[Symbol.iterator]") }
+            if returned == 0 { continue }
+            c.generator_part(c.generator_signature(returned, async_method), 2, ANY)
+        } else { continue }
         if c.ok(sent, input) { continue }
         let reason = "the 'next' method of its iterator expects type '${c.show(input)}'"
         let (code, action) = match usage {
@@ -78,6 +86,15 @@ pub fn Checker.iterated_type(mut c: Checker, source: u64, token: u64) -> u64 {
     c.union(elements)
 }
 
+/// The iteration protocol calls the actual method without arguments.
+/// A missing or inapplicable method cannot supply an iterator.
+priv fn Checker.iterator_return(mut c: Checker, t: u64, key: str) -> u64 {
+    let .Some(method) = c.prop(t, key) else { return 0 }
+    if method.ty == ANY { return ANY }
+    if !c.is_k(method.ty, .Function) || c.ty[method.ty].ps.any({ p => !has(p.fl, OPT | REST) }) { return 0 }
+    if c.ty[method.ty].returns_this { t } else { c.ty[method.ty].ret }
+}
+
 /// What `[Symbol.asyncIterator]()` yields on a type that has it.
 pub fn Checker.async_item(mut c: Checker, t: u64) -> Option<u64> {
     c.async_item_at(t, 0)
@@ -86,10 +103,11 @@ pub fn Checker.async_item(mut c: Checker, t: u64) -> Option<u64> {
 priv fn Checker.async_item_at(mut c: Checker, t: u64, operand: u64) -> Option<u64> {
     if c.is_k(t, .Library) && one_of(c.ty[t].name, "AsyncIterable AsyncIterableIterator AsyncGenerator") { return .Some(c.ty[t].xs[0]) }
     if !(c.ty[t].kind is .Reference | .Object | .Constructor) { return .None }
-    let method = c.index_member(t, "[Symbol.asyncIterator]")?
-    if method.ty == ANY { return .Some(ANY) }
-    if !c.is_k(method.ty, .Function) || c.ty[method.ty].ps.any({ p => !has(p.fl, OPT | REST) }) { return .None }
-    let result = if c.ty[method.ty].returns_this { t } else { c.ty[method.ty].ret }
+    // Read the actual symbol method, including a narrower override.
+    // The full member list also contains protocols inherited from the library.
+    let result = c.iterator_return(t, "[Symbol.asyncIterator]")
+    if result == 0 { return .None }
+    if result == ANY { return .Some(ANY) }
     let signature = c.generator_signature(result, true)
     // The protocol awaits next() before reading its value. Inference has
     // no operand to report errors on and only needs the element type.
@@ -121,7 +139,7 @@ pub fn Checker.async_element(mut c: Checker, source: u64, x: u64) -> u64 {
         c.err(c.n[x].t, 2504, "Type '${c.show(input)}' must have a '[Symbol.asyncIterator]()' method that returns an async iterator.")
         return ANY
     }
-    c.awaited(c.union(elements))
+    c.unwrap_await(c.union(elements), c.n[x].t, .Operand)
 }
 
 pub fn Checker.array_item(c: Checker, t: u64) -> u64 {
@@ -443,7 +461,9 @@ pub fn Checker.iteration_relation(mut c: Checker, source: u64, target: u64) -> O
         }
         return .Some(true)
     }
-    if a.kind != .Object { return .None }
+    // A named async iterable may override its inherited iterator with a
+    // narrower yield type. Compare the method that callers actually see.
+    if a.kind != .Object && !(asynchronous && protocol == "Iterable" && a.kind == .Reference) { return .None }
     let key = if asynchronous { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }
     if protocol != "Iterator" {
         let .Some(iter) = c.prop(source, key) else { return .Some(false) }
@@ -451,7 +471,12 @@ pub fn Checker.iteration_relation(mut c: Checker, source: u64, target: u64) -> O
         if c.is_k(iter.ty, .Function) {
             let returned = c.ty[iter.ty].ret
             let signature = c.generator_signature(returned, asynchronous)
-            if signature != 0 && !c.ok(c.generator_part(signature, 0, ANY), b.xs[0]) { return .Some(false) }
+            if signature != 0 {
+                for i in 0..std.num.min(3, b.xs.len()) {
+                    let actual = c.generator_part(signature, i, ANY)
+                    if !c.ok(actual, b.xs[i]) && !(i == 2 && c.ok(b.xs[i], actual)) { return .Some(false) }
+                }
+            }
         }
     }
     if protocol != "Iterable" {
