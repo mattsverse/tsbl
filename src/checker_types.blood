@@ -193,6 +193,9 @@ pub fn Checker.union(mut c: Checker, xs: Vec<u64>) -> u64 {
     // Keep source order in the vector. A small union needs no index, but
     // distributing template literals can produce thousands of alternatives.
     let seen: Set<u64> = Set.new()
+    // Once its alias has a type, a recursive reference gives its alternatives,
+    // which the others here can repeat.
+    if xs.any({ x => c.settled_alias(x) != x }) { return c.union(xs.map { x => c.settled_alias(x) }) }
     for x in xs {
         for y in c.parts(x) {
             if y == ANY { return ANY }
@@ -1180,6 +1183,10 @@ priv fn Checker.object_alternatives(mut c: Checker, items: Vec<u64>) -> u64 {
         c.large_products.insert(product)
         return product
     }
+    // `{}` only takes the nullish alternatives out of a union.
+    if items.len() == 2 && c.options.strict_nulls && (c.empty_shape(items[0]) || c.empty_shape(items[1])) {
+        return c.without(if c.empty_shape(items[0]) { items[1] } else { items[0] }, [NULL, UNDEF])
+    }
     let products: Vec<Vec<u64>> = [[]]
     for item in items {
         let options = c.parts(item)
@@ -1190,7 +1197,7 @@ priv fn Checker.object_alternatives(mut c: Checker, items: Vec<u64>) -> u64 {
             let part = options[i]
             if c.ty[part].kind is .Function | .Overloads {
                 options[i] = c.mk(Ty { kind: .Object, ps: [Prop { name: "()", ty: part }] })
-            } else if !(c.ty[part].kind is .Object | .Reference | .Mapped) { return ANY }
+            } else if !(c.ty[part].kind is .Object | .Reference | .Mapped | .Library | .Array | .Tuple) && !c.scalar(part) && part != NULL && part != UNDEF { return ANY }
         }
         let next: Vec<Vec<u64>> = []
         for prefix in products {
@@ -1204,7 +1211,10 @@ priv fn Checker.object_alternatives(mut c: Checker, items: Vec<u64>) -> u64 {
         products = move next
     }
     let variants: Vec<u64> = []
-    for row in products { variants.push(c.mk(Ty { kind: .Object, xs: row.clone() })) }
+    for row in products {
+        let simple = row.all({ x => c.ty[x].kind is .Object | .Reference | .Mapped })
+        variants.push(if simple { c.mk(Ty { kind: .Object, xs: row.clone() }) } else { c.alternative(row) })
+    }
     let result = c.union(variants)
     // Keep the source spelling of a distributed intersection. The alias
     // describes presentation only, never the set of union constituents.
@@ -1214,6 +1224,50 @@ priv fn Checker.object_alternatives(mut c: Checker, items: Vec<u64>) -> u64 {
         return c.mk(move value)
     }
     result
+}
+
+/// The intersection of one alternative from each factor, which can hold
+/// primitives. Gives any if it has no known form.
+priv fn Checker.alternative(mut c: Checker, row: Vec<u64>) -> u64 {
+    if row.all({ x => x == row[0] }) { return row[0] }
+    if row.contains(NULL) || row.contains(UNDEF) { return if c.options.strict_nulls { NEVER } else { ANY } }
+    if c.reduce_scalars(row) is .Some(reduced) { return reduced }
+    if c.branded(row) is .Some(brand) { return brand }
+    let items: Vec<u64> = []
+    for item in row { if !c.empty_shape(item) && !items.contains(item) { items.push(item) } }
+    if items.is_empty() { return row[0] }
+    if items.len() == 1 { items[0] } else { c.mk(Ty { kind: .Object, xs: move items }) }
+}
+
+/// A structural brand adds properties without discarding the primitive or
+/// the literal used by arithmetic, comparisons and member lookup. Gives
+/// nothing without a single primitive among types with known members.
+priv fn Checker.branded(mut c: Checker, items: Vec<u64>) -> Option<u64> {
+    let scalars = items.filter { x => c.scalar(x) }
+    if scalars.is_empty() || scalars.any({ x => c.is_k(x, .Union) || c.is_k(x, .Keys) }) { return .None }
+    if !items.all({ x => c.scalar(x) ||
+        (c.ty[x].kind is .Object | .Reference | .Library | .Array | .Tuple | .Function | .Overloads | .Constructor) }) { return .None }
+    let scalar = if scalars.len() == 1 { scalars[0] } else { c.reduce_scalars(scalars) ?? 0 }
+    if scalar == NEVER { return .Some(NEVER) }
+    // A pattern beside another one stays a separate constituent.
+    if scalar == 0 || !c.scalar(scalar) { return .Some(c.mk(Ty { kind: .Object, xs: items.clone() })) }
+    // `string & {}` keeps literals beside it in a union apart. A single value
+    // has nothing to keep apart, and neither does an object type.
+    let pattern = scalar == STR || scalar == NUM || scalar == BIG || (c.ty[scalar].kind is .TemplateLiteral | .StringMapping)
+    let shaped = items.any({ x => !c.scalar(x) && !c.empty_shape(x) })
+    let kept: Vec<u64> = []
+    for item in items {
+        let part = if c.scalar(item) { scalar } else { item }
+        if (!c.empty_shape(part) || pattern && !shaped) && !kept.contains(part) { kept.push(part) }
+    }
+    if kept.len() == 1 { return .Some(kept[0]) }
+    // Both values of boolean carry the brand, so that either can be selected.
+    if scalar == BOOL {
+        let sides: Vec<u64> = []
+        for value in [FALSE, TRUE] { sides.push(c.mk(Ty { kind: .Object, xs: kept.map { x => if x == BOOL { value } else { x } } })) }
+        return .Some(c.union(sides))
+    }
+    .Some(c.mk(Ty { kind: .Object, xs: move kept }))
 }
 
 /// A selected conditional branch returns the product itself. Factor
@@ -1244,6 +1298,14 @@ priv fn Checker.branch_product(mut c: Checker, result: u64) -> u64 {
         }
     }
     suffix
+}
+
+/// Resolves `x` where a surrounding type only reads it on demand, so that an
+/// alias can refer to itself there.
+priv fn Checker.resolve_lazily(mut c: Checker, x: u64) -> u64 {
+    c.lazy_layers += 1
+    defer { c.lazy_layers -= 1 }
+    c.resolve(x)
 }
 
 pub fn Checker.resolve(mut c: Checker, x: u64) -> u64 {
@@ -1393,7 +1455,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     }
     if n.kind == .ArrayType {
         let before = c.tail_overflows
-        let element = c.resolve(n.a)
+        let element = c.resolve_lazily(n.a)
         // The element of an array is instantiated only when it is read.
         if c.tail_overflows != before && c.quiet != 0 {
             c.tail_overflows = before
@@ -1421,7 +1483,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     if n.kind is .OtherType | .TupleType && c.at(n.t) == "[" { c.check_tuple_elements(n.t) }
     if n.kind == .OtherType && !n.ys.is_empty() && c.tuple_elements.lookup(n.t) is .Some(parts) {
         let items: Vec<u64> = []
-        let resolved = parts.map { part => c.resolve(part.node) }
+        let resolved = parts.map { part => if part.rest { c.resolve(part.node) } else { c.resolve_lazily(part.node) } }
         let spreads: Vec<u64> = []
         for i in 0..parts.len() {
             if parts[i].rest { spreads.push(resolved[i]) }
@@ -1452,7 +1514,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     }
     if n.kind == .UnionType || n.kind == .TupleType || n.kind == .IntersectionType {
         let r: Vec<u64> = []
-        for y in n.xs { r.push(c.resolve(y)) }
+        for y in n.xs { r.push(if n.kind == .TupleType { c.resolve_lazily(y) } else { c.resolve(y) }) }
         if n.kind == .UnionType { return c.union(r) }
         if n.kind == .TupleType {
             let tail: u64 = 0
@@ -1565,12 +1627,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
             if c.excessive_product(n.t, factors, true) { return ANY }
             return c.object_alternatives(factors)
         }
-        // A structural brand adds properties without discarding the
-        // primitive operand used by arithmetic and member lookup.
-        if r.any({ x => x == NUM || x == STR || x == BIG }) &&
-            r.all({ x => x == NUM || x == STR || x == BIG || (c.ty[x].kind is .Object | .Reference) }) {
-            return c.mk(Ty { kind: .Object, xs: move r })
-        }
+        if c.branded(r) is .Some(brand) { return brand }
         // Preserve the constituents of an intersection with a named type.
         // Expanding every method return type here recurses through fluent APIs.
         let constructor = r.any({ t => c.is_k(t, .Constructor) })
@@ -1616,7 +1673,8 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         // A structural default can be formed before any of its members
         // are read. Member resolution therefore starts a new cycle check.
         c.default_boundary += 1
-        defer { c.default_boundary -= 1 }
+        c.lazy_layers += 1
+        defer { c.default_boundary -= 1; c.lazy_layers -= 1 }
         c.check_keys(n.xs, "type")
         c.check_member_names(n.xs, 0)
         let ps = c.member_types(n.xs, 0, false)
@@ -1628,12 +1686,14 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     }
     if n.kind == .Function {
         c.default_boundary += 1
-        defer { c.default_boundary -= 1 }
+        c.lazy_layers += 1
+        defer { c.default_boundary -= 1; c.lazy_layers -= 1 }
         return c.fn_type(x)
     }
     if n.kind == .ConstructSignature {
         c.default_boundary += 1
-        defer { c.default_boundary -= 1 }
+        c.lazy_layers += 1
+        defer { c.default_boundary -= 1; c.lazy_layers -= 1 }
         let sig = c.fn_type(n.a)
         let prefix = if has(n.fl, ABS) { "abstract new" } else { "new" }
         return c.mk(Ty { kind: .Object, name: "$prefix ${c.show(sig)}", ps: [Prop { name: "new", ty: sig, fl: n.fl | METHOD }] })
@@ -1912,10 +1972,16 @@ priv fn Checker.missing_type(mut c: Checker, n: Node) {
     } else { c.missing_name(n.t, n.s, .Type, false) }
 }
 
+/// The generic interfaces of the library that hold their type arguments.
+const HOLDING_TYPES: str = "Array ReadonlyArray ArrayLike Promise PromiseLike Map ReadonlyMap WeakMap Set ReadonlySet WeakSet WeakRef Iterable Iterator IterableIterator AsyncIterable AsyncIterator AsyncIterableIterator Generator AsyncGenerator"
+
 /// Qualified names select their declaration in a namespace. Their type
 /// arguments are expressions in the original lexical scope.
 pub fn Checker.named_type(mut c: Checker, move n: Node, id: u64, qualified: bool) -> u64 {
     let args: Vec<u64> = []
+    // A class or an interface only holds its arguments. An alias, such as
+    // Record or Partial, can need them to know what it stands for.
+    let held = if id == 0 { one_of(n.s, HOLDING_TYPES) } else { c.syms[id].kind is .Class | .Interface }
     for y in n.xs {
         // A Promise can carry a forward reference to the union currently
         // being formed. Its fulfillment type is read after binding finishes.
@@ -1929,7 +1995,7 @@ pub fn Checker.named_type(mut c: Checker, move n: Node, id: u64, qualified: bool
                 }
             }
         }
-        args.push(c.resolve(y))
+        args.push(if held { c.resolve_lazily(y) } else { c.resolve(y) })
     }
     c.named_instance(move n, id, qualified, move args)
 }
@@ -2368,6 +2434,11 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         if args.len() == d.ys.len() && (body.kind == .Function && args.is_empty() || sequence && previous.0 == args || args.any({ arg => c.generic(arg) }) && c.lazy_reference(d.a, n.t)) {
             return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
         }
+        // What an object, an array or a function holds is only read once the
+        // alias has a type. Keep its name there instead of losing the type.
+        if args.len() == d.ys.len() && args == previous.0 && c.alias_layers.lookup(id) is .Some(start) && c.lazy_layers > start {
+            return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+        }
         c.depend_on(s.open, id)
         return ANY
     }
@@ -2401,6 +2472,8 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     let outer = c.begin()
     c.syms[id].open = c.open
     if !args.is_empty() { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
+    let layers = c.alias_layers.lookup(id)
+    c.alias_layers.insert(id, c.lazy_layers)
     let tail_before = c.tail_overflows
     let ended = c.endless_expansion.is_none()
     let collapsed = false
@@ -2485,6 +2558,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     if !previous.0.is_empty() { c.alias_inputs.insert(id, previous) }
     else if !args.is_empty() { c.alias_inputs.remove(id) }
     c.syms[id].open = s.open
+    if layers is .Some(start) { c.alias_layers.insert(id, start) } else { c.alias_layers.remove(id) }
     let reach = c.conclude(outer)
     if args.is_empty() {
         // A signature in an initializer can ask for the type of the
@@ -2592,10 +2666,11 @@ pub fn Checker.alias_part(mut c: Checker, id: u64, args: Vec<u64>, x: u64) -> u6
     let ys = c.n[s.node].ys.clone()
     let outer = c.begin()
     c.syms[id].open = c.open
-    // Deferred conditionals can consume tuple elements or object fields
-    // and remove nullish values just as a direct alias application can.
+    // Deferred conditionals can consume tuple elements, object fields or
+    // type arguments and remove nullish values just as a direct alias
+    // application can.
     let tracked = c.n[x].kind == .ConditionalType && !c.alias_inputs.contains(id) && args.any({ t =>
-        t == UNKNOWN || c.is_k(t, .Tuple) || c.is_k(t, .Object) && c.awaits_context(t, 0)
+        t == UNKNOWN || c.is_k(t, .Tuple) || c.is_k(t, .Reference) && !c.ty[t].xs.is_empty() || c.is_k(t, .Object) && c.awaits_context(t, 0)
     })
     if tracked { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
     let r = c.with_args(s.scope, ys, args, x)
@@ -2696,6 +2771,23 @@ pub fn Checker.recursive_slots(mut c: Checker, t: u64) -> Vec<u64> {
     slots
 }
 
+/// `t`, or the known type of the alias without parameters that it refers to.
+priv fn Checker.settled_alias(c: Checker, t: u64) -> u64 {
+    if !c.recursive_alias(t) || !c.ty[t].xs.is_empty() { return t }
+    let symbol = c.syms[c.ty[t].sym]
+    if symbol.open != 0 || symbol.ty == 0 || symbol.ty == ANY || c.is_k(symbol.ty, .Recursive) { t } else { symbol.ty }
+}
+
+/// `t`, or the type of the alias that it names from inside its declaration.
+pub fn Checker.alias_target(mut c: Checker, t: u64) -> u64 {
+    if t != 0 && (c.recursive_alias(t) || c.is_k(t, .Union)) { c.unfold(t) } else { t }
+}
+
+/// A reference to an alias without type arguments that has been resolved.
+priv fn Checker.finished_reference(c: Checker, t: u64) -> bool {
+    c.recursive_alias(t) && c.ty[t].xs.is_empty() && c.syms[c.ty[t].sym].open == 0
+}
+
 /// Recursive type queries hold the declaration identity until its type is
 /// available. Keep the symbolic edge inside the shape, unfolding on reads.
 pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
@@ -2704,6 +2796,15 @@ pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
         let parts: Vec<u64> = []
         for part in c.parts(t) { parts.push(if c.is_reversal(part) { c.read_reversal(part) } else { part }) }
         return c.union(parts)
+    }
+    // An alias that was unfinished when this union was formed can now supply
+    // its own alternatives.
+    // Arguments can grow at each step, so an instance stays closed.
+    if c.is_k(t, .Union) && c.ty[t].xs.any({ part => c.finished_reference(part) }) {
+        let expanded: Vec<u64> = []
+        for part in c.parts(t) { expanded.push(if c.finished_reference(part) { c.unfold(part) } else { part }) }
+        let result = c.union(expanded)
+        return if result == ANY { t } else { result }
     }
     if !c.is_k(t, .Recursive) { return t }
     if c.is_reversal(t) { return c.read_reversal(t) }
@@ -3029,10 +3130,11 @@ pub fn Checker.listed_keys(mut c: Checker, t: u64) -> Option<Vec<u64>> {
             if has(p.fl, PRIV | PROT) || p.name == "()" ||
                 p.name == "new" && has(p.fl, METHOD) && !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY) { continue }
             if p.name == "?" { return .None }
-            if p.name == "[]" && p.index_key != NUM && p.index_key != SYMB { keys.push(STR); keys.push(NUM) }
+            if p.name == "[]" && has(p.fl, ANY_KEY) && c.is_k(t, .Object) { keys.push(ANY) }
+            else if p.name == "[]" && p.index_key != NUM && p.index_key != SYMB { keys.push(STR); keys.push(NUM) }
             else { keys.push(c.member_key_type(p)) }
         }
-    } else if t != UNKNOWN && t != NULL && t != UNDEF { return .None }
+    } else if t != UNKNOWN && t != OBJECT && t != NULL && t != UNDEF { return .None }
     .Some(keys)
 }
 
@@ -3144,7 +3246,7 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         }
         return c.aliased(c.mk(Ty { kind: .Object, ps: move fields }), name, args)
     }
-    if args.is_empty() || args[0] == ANY { return ANY }
+    if args.is_empty() || args[0] == ANY && name != "Record" { return ANY }
     let t = args[0]
     if name == "FlatArray" && args.len() == 2 { return c.flat_result(t, args[1], c.tok.len()) }
     if c.pending_infer_bound != 0 && one_of(name, "Readonly Partial Required") { c.check_mapping_input(t) }
@@ -3581,7 +3683,7 @@ pub fn Checker.apparent_name(mut c: Checker, t: u64) -> str {
 /// needs the distinction. Ordinary mutable properties widen to primitives.
 pub fn Checker.contextual_widen(mut c: Checker, value: u64, context: u64) -> u64 {
     if context != 0 && context != ANY {
-        for t in c.parts(context) { if c.keeps_literal(value, t) { return value } }
+        for t in c.parts(c.alias_target(context)) { if c.keeps_literal(value, t) { return value } }
     }
     c.widen(value)
 }

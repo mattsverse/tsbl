@@ -270,7 +270,19 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         if c.comparable && c.scalar(t) && c.scalar_intersection(s) {
             return a.xs.all({ item => !c.scalar(item) || c.ok(item, t) })
         }
-        for item in a.xs { if c.ok(item, t) { return true } }
+        let rest = t
+        if b.kind == .Union {
+            // One part must not gain an index signature that the whole
+            // intersection lacks, so those targets take the whole.
+            let plain: Vec<u64> = []
+            for x in b.xs {
+                let shape = c.unfold(x)
+                let indexed = (c.ty[shape].kind is .Object | .Reference) && c.members_of(shape).any({ p => p.index_key != 0 })
+                if !indexed { plain.push(x) } else if c.ok(s, x) { return true }
+            }
+            rest = c.union(plain)
+        }
+        for item in a.xs { if c.ok(item, rest) { return true } }
         if t == OBJECT { return false }
         if b.kind == .Indexed && a.xs.any({ x => c.is_k(x, .Object) && c.ty[x].ps.is_empty() && c.ty[x].xs.is_empty() }) {
             // Intersecting a read of an optional mapped property with {}
@@ -572,8 +584,42 @@ priv fn Checker.recursive_comparison(mut c: Checker, pair: Relation) -> Comparis
     Comparison { pair: normalized, comparable: c.comparable, depth: ANY_DEPTH }
 }
 
+/// The finished type of a closed alias. A copy that was built inside the
+/// alias's own cycle has other identities, which would hide an assumption
+/// that this comparison has already made.
+priv fn Checker.finished_alias(c: Checker, t: u64) -> u64 {
+    if !(c.ty[t].kind is .Object | .Function) { return t }
+    let alias = c.ty[t].alias
+    if alias == 0 || !c.is_k(alias, .Tuple) || !c.ty[alias].xs.is_empty() { return t }
+    let id = c.ty[alias].sym
+    if id == 0 || c.syms[id].kind != .TypeAlias || c.syms[id].open != 0 || c.sc[c.syms[id].scope].func != 0 { return t }
+    let ty = c.syms[id].ty
+    if ty == t || c.ty[ty].alias != alias || !c.same_parts(ty, t) { return t }
+    // One variant of a source that was split by a discriminant keeps the
+    // alias, but not all of its members.
+    for i in 0..c.ty[t].ps.len() {
+        let a = c.ty[ty].ps[i]
+        let b = c.ty[t].ps[i]
+        if a.name != b.name || a.fl != b.fl || a.index_key != b.index_key || !c.same_part(a.ty, b.ty) { return t }
+    }
+    if c.same_part(c.ty[ty].ret, c.ty[t].ret) { ty } else { t }
+}
+priv fn Checker.same_parts(c: Checker, a: u64, b: u64) -> bool {
+    c.ty[a].kind == c.ty[b].kind && c.ty[a].ps.len() == c.ty[b].ps.len() && c.ty[a].xs.len() == c.ty[b].xs.len()
+}
+/// Whether two components are the same type or copies of the same alias.
+priv fn Checker.same_part(c: Checker, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    if c.ty[a].alias != 0 && c.ty[a].alias == c.ty[b].alias { return c.same_parts(a, b) }
+    if !c.is_k(a, .Union) || !c.same_parts(a, b) { return false }
+    c.ty[a].xs.all({ x => c.ty[b].xs.any({ y => x == y || !c.is_k(x, .Union) && c.same_part(x, y) }) })
+}
+
 /// Compares the structure of two types. `prim` marks a primitive source.
-priv fn Checker.ok_shape(mut c: Checker, s: u64, t: u64, prim: bool) -> bool {
+priv fn Checker.ok_shape(mut c: Checker, source: u64, target: u64, prim: bool) -> bool {
+    let s = c.finished_alias(source)
+    let t = c.finished_alias(target)
+    if s == t { return true }
     // Assume a recursive edge is compatible until a member disproves it.
     // Reuse the result for sibling members of the same top-level comparison.
     let key = Relation { source: s, target: t }
@@ -624,12 +670,12 @@ priv fn Checker.ok_shape(mut c: Checker, s: u64, t: u64, prim: bool) -> bool {
     c.relations.insert(key, Answer { related: true, open: c.open })
     let reliability = std.mem.replace(mut c.reliability, 0)
     c.deepen()
-    let source = s
+    let related = s
     if c.is_k(s, .Object) && c.ty[s].xs.len() == 2 && c.is_k(c.ty[s].xs[1], .TypeParameter) && c.constraint_of(c.ty[s].xs[1]) == 0 &&
         c.is_k(t, .Reference) && c.is_k(c.ty[s].xs[0], .Reference) && c.ty[c.ty[s].xs[0]].sym == c.ty[t].sym {
-        source = c.ty[s].xs[0]
+        related = c.ty[s].xs[0]
     }
-    let r = c.omissions_fit(source, t) || (c.instances_fit(source, t) ?? c.ok_struct(s, c.t(s), t, c.t(t), prim))
+    let r = c.omissions_fit(related, t) || (c.instances_fit(related, t) ?? c.ok_struct(s, c.t(s), t, c.t(t), prim))
     c.depth -= 1
     // Recursive comparisons succeed provisionally. A failing sibling
     // invalidates those assumptions. Confirm them only at the root.
@@ -971,7 +1017,9 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         // Only the names of the members are compared, not their types.
         if a.kind == .Reference || b.name == "Date" && a.kind == .Object {
             for name in c.builtin_requirements(t) {
-                if c.prop(s, name).is_none() { return false }
+                // An index signature does not supply a required member.
+                let .Some(field) = c.prop(s, name) else { return false }
+                if field.index_key != 0 { return false }
             }
             // A declared base of the same library type has known arguments.
             if a.kind == .Reference && !b.xs.is_empty() {
@@ -2961,7 +3009,7 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
         }
     }
     if object_source && c.is_k(t, .Library) && (b == "Symbol" || !arg && (if buffer_view(c.ty[t].name) { c.prop(s, "subarray").is_none() } else { c.is_k(s, .Reference) || one_of(b, "Function Date") })) && c.prototype_conflict(s, t).is_none() {
-        let missing = c.builtin_requirements(t).filter { name => c.prop(s, name).is_none() }
+        let missing = c.builtin_requirements(t).filter { name => if c.prop(s, name) is .Some(p) { p.index_key != 0 } else { true } }
         if !missing.is_empty() {
             let base = c.missing_base(s)
             if b == "Symbol" && (base != 0 || arg) {
@@ -3570,6 +3618,15 @@ priv enum IndexMismatch {
     Property(str, u64),
 }
 
+/// Whether the known members of a type stand in for an index signature. An
+/// interface, a class or a callable has none, nor does an intersection with one.
+pub fn Checker.inferable_index(mut c: Checker, t: u64) -> bool {
+    let x = c.t(c.unfold(t))
+    if x.kind != .Object { return x.kind == .EnumObject || c.deferred(t) }
+    if x.ps.any({ p => p.name == "()" || p.name == "new" && has(p.fl, METHOD) && !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY) }) { return false }
+    x.xs.all({ part => c.inferable_index(part) })
+}
+
 /// An object literal or type literal can supply an implicit index signature.
 /// Interfaces and classes are open to merging, so require a declared index.
 priv fn Checker.index_mismatch(mut c: Checker, source: u64, index: Prop) -> Option<IndexMismatch> {
@@ -3595,7 +3652,7 @@ priv fn Checker.index_mismatch(mut c: Checker, source: u64, index: Prop) -> Opti
         if !c.ok(candidate.ty, index.ty) { return .Some(.Signature(candidate.index_key, candidate.ty)) }
         return .None
     }
-    if c.ty[source].implicit_empty || kind != .Object && kind != .EnumObject { return .Some(.Missing) }
+    if c.ty[source].implicit_empty || !(kind is .Object | .EnumObject) || !c.inferable_index(source) { return .Some(.Missing) }
     for field in members {
         if one_of(field.name, "() new") { continue }
         if field.name == "[]" {
