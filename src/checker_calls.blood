@@ -353,28 +353,44 @@ pub fn Checker.empty_shape(c: Checker, t: u64) -> bool {
     shape.kind == .Object && shape.ps.is_empty() && shape.xs.is_empty() && shape.name.is_empty() && shape.alias == 0
 }
 
-/// A bare call has no receiver. A property call supplies the expression
-/// to the left of the access, evaluated in the flow state at the call.
-priv fn Checker.check_receiver(mut c: Checker, call: Node, expected: u64) {
-    if expected == 0 || expected == VOID || expected == ANY || expected == UNKNOWN { return }
+/// The object that a call evaluates to pass as `this`, or 0 if it has none.
+priv fn Checker.receiver_node(c: Checker, call: Node) -> u64 {
     let x = call.a
     while c.n[x].kind is .Parenthesized | .NonNull | .As | .Satisfies { x = c.n[x].a }
-    let callee = c.node(x)
-    let receiver = if callee.kind is .PropertyAccess | .ElementAccess {
-        if c.n[callee.a].kind == .Super && c.this_ty != 0 { c.this_ty }
-        else { c.without(c.peek(callee.a, 0), [NULL, UNDEF]) }
-    } else { VOID }
-    if receiver == ANY || c.ok(receiver, expected) { return }
+    if c.n[x].kind is .PropertyAccess | .ElementAccess { c.n[x].a } else { 0 }
+}
+
+/// A bare call has no receiver. A property call supplies the expression
+/// to the left of the access, evaluated in the flow state at the call.
+/// Each evaluation repeats the calls before it in a chain.
+priv fn Checker.call_receiver(mut c: Checker, call: Node) -> u64 {
+    let x = c.receiver_node(call)
+    if x == 0 { return VOID }
+    // An optional call such as `value?.foo()` only runs on a present object.
+    c.without(c.peek(x, 0), [NULL, UNDEF])
+}
+
+/// Whether a call can pass `receiver` as a `this` of type `expected`. A method
+/// of `super` gets the derived object, which its base type does not describe.
+priv fn Checker.accepts_receiver(mut c: Checker, call: Node, receiver: u64, expected: u64) -> bool {
+    if receiver == 0 || receiver == ANY || expected == 0 || expected == VOID || expected == ANY || expected == UNKNOWN { return true }
+    c.n[c.receiver_node(call)].kind == .Super || c.ok(receiver, expected)
+}
+
+/// Reports a receiver that does not fit the `this` parameter of a signature.
+priv fn Checker.check_receiver(mut c: Checker, call: Node, receiver: u64, expected: u64) -> bool {
+    if c.accepts_receiver(call, receiver, expected) { return true }
     let problem = c.explain(receiver, expected, false)
     if receiver != VOID && (problem.code == 2741 || problem.code == 2739) {
         c.err(call.t, problem.code, problem.message)
-        return
+        return false
     }
     let detail = c.relation_detail(receiver, expected, "  ")
     if receiver == VOID && c.is_k(expected, .Object) && !c.ty[expected].xs.is_empty() {
         detail = "\n  Type 'void' is not assignable to type '${c.show(c.ty[expected].xs[0])}'."
     }
     c.err(call.t, 2684, "The 'this' context of type '${c.show(receiver)}' is not assignable to method's 'this' of type '${c.show(expected)}'.$detail")
+    false
 }
 
 /// Project an ordinary signature onto one call position. A missing slot
@@ -643,11 +659,16 @@ priv fn Checker.callback_rest(mut c: Checker, call: Node, ps: Vec<Prop>, rest: u
     0
 }
 
+/// The object that a call passes as `this`, and the type that its signature
+/// declares for it. Both are 0 if the signature has no `this` parameter.
+@derive(Copy)
+pub struct Receiver { actual: u64 = 0, expected: u64 = 0 }
+
 /// The type arguments of a call, and the type parameters of generic
 /// arguments that its result keeps.
 priv struct Arguments { types: Map<u64, u64>, adopted: Vec<u64> = [], denied: bool = false }
 
-pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64) -> Arguments {
+pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64, receiver: Receiver = Receiver {}) -> Arguments {
     let step = std.mem.replace(mut c.overload_step, .None)
     let m = m0.clone()
     let inference = Inferences.start([])
@@ -669,6 +690,12 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         // still related to the declared result.
         if !ys.is_empty() && inference.slots.is_empty() && !c.fixed[result] && c.is_k(result, .Reference) &&
             c.is_k(context, .Reference) && c.ty[context].sym == c.ty[result].sym { c.expand_variances(c.ty[result].sym) }
+        // The receiver is an argument like any other, and comes before them.
+        if receiver.actual != 0 && !inference.slots.is_empty() && !c.fixed[receiver.expected] {
+            inference.settled = true
+            c.collect(mut inference, receiver.actual, receiver.expected, DIRECT)
+            m = c.solution(inference, result, m0)
+        }
     }
     let min: u64 = 0
     let rest = false
@@ -1207,7 +1234,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         }
     }
     let grouped = spread_tuple && c.is_k(shape, .Tuple) && start-first_rest < c.ty[shape].xs.len()
-    let denied = for check in checks {
+    // Nothing is said about the arguments of a method that cannot be called.
+    let misplaced = !c.check_receiver(n, receiver.actual, if ys.is_empty() { receiver.expected } else { c.subst(receiver.expected, m, true) })
+    let denied = misplaced || for check in checks {
         if (grouped || outer_rest != 0) && check.index >= start { break false }
         let a = args[check.index].node
         let given = args[check.index].ty != 0
@@ -2266,6 +2295,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
         t = c.reduce_overloads(c.ty[t].xs[0], c.ty[t].readonly, n.t)
     }
     let selection = Selection { signature: 0, step: .None }
+    let receiver: u64 = 0
     let overloads: Vec<u64> = []
     if c.is_k(t, .Overloads) {
         c.dependencies.inferred_calls.insert(n.c)
@@ -2284,10 +2314,12 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             for id in overloads { if !c.ty[id].literal_parameter { priority.push(id) } }
             overloads = move priority
         }
-        selection = c.select_overload(n, overloads, context)
+        if overloads.any({ id => c.ty[id].this_ty != 0 }) { receiver = c.call_receiver(n) }
+        selection = c.select_overload(n, overloads, context, receiver)
         t = selection.signature
     }
     let y = c.t(t)
+    if receiver == 0 && y.kind == .Function && y.this_ty != 0 { receiver = c.call_receiver(n) }
     if y.kind == .Function && y.ret == ANY && y.literal_syntax != 0 && c.unresolved_annotation(c.n[y.literal_syntax].a) {
         let _ = c.failed_call_results.insert(n.c)
     }
@@ -2426,12 +2458,10 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
                 m.insert(c.type_key(param), c.subst(fallback, m, false))
             }
         }
-        if n.ys.is_empty() && !y.xs.is_empty() && y.this_ty != 0 { c.infer_receiver(n, y.this_ty, mut m) }
-        if y.xs.is_empty() || y.this_ty != 0 && c.fixed[y.this_ty] { c.check_receiver(n, y.this_ty) }
         c.overload_step = selection.step
-        let outcome = c.call_args(n, y.ps, y.xs, m, y.ret, context)
+        let outcome = c.call_args(n, y.ps, y.xs, m, y.ret, context, Receiver { actual: receiver, expected: y.this_ty })
         if selection.step == .Last && outcome.denied {
-            let result = c.overload_result(n, overloads)
+            let result = c.overload_result(n, overloads, receiver)
             return result
         }
         let q = outcome.types
@@ -3161,7 +3191,7 @@ pub fn Checker.overload_arity(mut c: Checker, call: Node, signatures: Vec<u64>) 
 
 // Probe the argument types once. Contextual typing is deferred until a
 // signature is selected, so a rejected candidate cannot issue diagnostics.
-pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>, context: u64) -> Selection {
+pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>, context: u64, receiver: u64 = 0) -> Selection {
     if c.overload_type_arity(call, signatures) { return Selection { signature: ANY } }
     let spread = call.xs.any({ x => c.n[x].kind == .Spread })
     if spread && c.overload_arity(call, signatures) { return Selection { signature: ANY } }
@@ -3230,7 +3260,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
         if spread {
             // A tuple supplies one argument per element. A variable-length
             // spread needs a rest parameter that accepts its element type.
-            if c.overload_applies(call, id, given, context) { return Selection { signature: id } }
+            if c.overload_applies(call, id, given, context, receiver) { return Selection { signature: id } }
             continue
         }
         // Each candidate owns its inferences. Use the same substitutions
@@ -3239,6 +3269,10 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             let parameters: Vec<u64> = []
             for param in f.xs { parameters.push(c.type_key(param)) }
             let inference = Inferences.start(parameters)
+            if receiver != 0 && f.this_ty != 0 {
+                inference.settled = true
+                c.collect(mut inference, receiver, f.this_ty, DIRECT)
+            }
             for i in 0..args.len() {
                 let param = f.ps[std.num.min(i, f.ps.len() - 1)]
                 let ty = if has(param.fl, REST) && c.is_k(param.ty, .Array) { c.ty[param.ty].xs[0] } else { param.ty }
@@ -3252,7 +3286,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             }
             bindings = c.solution(inference, f.ret, bindings)
         }
-        let ok = for i in 0..args.len() {
+        let ok = c.accepts_receiver(call, receiver, if bindings.is_empty() { f.this_ty } else { c.subst(f.this_ty, bindings, true) }) && for i in 0..args.len() {
             let j = std.num.min(i, f.ps.len() - 1)
             let p = f.ps[j].ty
             if !bindings.is_empty() { p = c.subst(p, bindings, false) }
@@ -3294,7 +3328,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                 }
             } else if !c.ok(args[i], p) && !(c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p)) { break false }
         } else { true }
-        if ok && (!trial || c.overload_applies(call, id, given, context)) {
+        if ok && (!trial || c.overload_applies(call, id, given, context, receiver)) {
             // Prefer a subtype match before applying the permissive any rule.
             if applicable == 0 { applicable = id }
             let subtype = for i in 0..std.num.min(args.len(), f.ps.len()) {
@@ -3707,7 +3741,7 @@ priv fn Checker.flat_call(mut c: Checker, call: Node, receiver: u64) -> u64 {
     if !call.ys.is_empty() {
         if call.ys.len() > 2 { c.err(c.n[call.ys[0]].t, 2558, "Expected 1-2 type arguments, but got ${call.ys.len()}.") }
         source = c.resolve(call.ys[0])
-        c.check_receiver(call, source)
+        let _ = c.check_receiver(call, c.call_receiver(call), source)
         if call.ys.len() >= 2 {
             depth = c.resolve(call.ys[1])
             c.check_bound(call.ys[1], depth, NUM)
