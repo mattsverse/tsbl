@@ -240,3 +240,26 @@ write(
     constant("DOCUMENT_LIBRARY", text(document)),
     f'const DOCUMENT_LINES: str = "{numbers(document)}"\n',
 )
+
+
+# A request carries the type of its result, which the index of web interfaces
+# does not record. Both hosts declare IndexedDB with the same text.
+def indexed_db(host):
+    source, found = library(host), []
+    pattern = (
+        r"^(?:interface IDB\w+[^\n]*\{\n.*?^\}|declare var IDB\w+: \{\n.*?^\};|type IDB\w+ = [^;]*;)$"
+    )
+    for match in re.finditer(pattern, source, re.S | re.M):
+        found.append(compact(match.group(0), source.count("\n", 0, match.start()) + 1))
+    assert found, host
+    return sum(found, [])
+
+
+idb, worker_idb = indexed_db("dom"), indexed_db("webworker")
+assert text(idb) == text(worker_idb)
+write(
+    "checker_indexed_db.blood",
+    constant("INDEXED_DB_LIBRARY", text(idb)),
+    f'const INDEXED_DB_DOM_LINES: str = "{numbers(idb)}"\n',
+    f'const INDEXED_DB_WORKER_LINES: str = "{numbers(worker_idb)}"\n',
+)

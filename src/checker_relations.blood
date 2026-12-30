@@ -443,7 +443,9 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     // `unknown` accepts everything. Two parameters need a declared relation.
     if c.comparable && a.kind == .TypeParameter && t != NEVER && b.kind != .TypeParameter && !(b.kind == .Union && c.parts(t).all({ part => c.is_k(part, .TypeParameter) })) && !(b.kind == .Object && !b.xs.is_empty()) && (c.base_constraint(s) is 0 | UNKNOWN) { return true }
     if c.comparable && a.kind == .Keys && (t == STR || t == NUM || t == SYMB || (b.kind is .StringLiteral | .NumberLiteral | .UniqueSymbol | .TemplateLiteral | .StringMapping)) { return true }
-    if a.kind == .Keys && b.kind == .Union && b.xs.contains(STR) && b.xs.contains(NUM) && b.xs.contains(SYMB) { return true }
+    // Every key is a string, a number or a symbol. A union can accept these
+    // through wider members, such as the Symbol interface.
+    if a.kind == .Keys && b.kind == .Union && [STR, NUM, SYMB].all({ key => c.ok(key, t) }) { return true }
     if a.kind == .Mapped {
         let apparent = c.mapped_apparent(s)
         if apparent != s && c.ok(apparent, t) { return true }
@@ -1321,6 +1323,8 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if a.kind == .Library && b.name == "ArrayBufferView" && buffer_view(a.name) {
             return b.xs.is_empty() || a.xs.is_empty() || c.ok(a.xs[0], b.xs[0])
         }
+        // `arguments` has a numeric index of any.
+        if a.kind == .Library && a.name == "IArguments" && b.name == "ArrayLike" { return c.ok(ANY, b.xs[0]) }
         if a.kind == .Library && b.name == "ArrayLike" && one_of(a.name, TYPED_ARRAYS) && !b.xs.is_empty() {
             return c.ok(array_element(a.name), b.xs[0])
         }
@@ -1399,7 +1403,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             if c.index_mismatch(s, index) is .Some(_) && !c.constituent_satisfies(a, index) { return false }
         }
         for signature in want {
-            if signature.name == "()" && a.kind == .Function {
+            if signature.name == "()" && (a.kind is .Function | .Overloads) {
                 if !c.ok(s, signature.ty) { return false }
                 continue
             }
@@ -1550,6 +1554,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
 /// The types of the members that it does have are not compared.
 priv fn Checker.lacked_members(mut c: Checker, source: u64, wanted: Vec<Prop>) -> Vec<str> {
     let known = c.builtin_requirements(source)
+    if c.is_k(source, .Library) && c.ty[source].name == "IArguments" { known = ["length", "callee", "[Symbol.iterator]"] }
     if known.is_empty() { return [] }
     wanted.filter({ p =>
         !has(p.fl, OPT) && !one_of(p.name, "[] ? () new") && !one_of(p.name, OBJ_MEMBERS) && !known.contains(p.name) &&
@@ -2991,6 +2996,9 @@ priv fn Checker.template_strings(c: Checker, t: u64) -> bool {
 
 pub fn Checker.missing_fields(mut c: Checker, source: u64, target: u64) -> Vec<str> {
     if c.is_k(source, .Mapped) { return c.missing_fields(c.mapped_shape(source), target) }
+    if c.is_k(source, .Library) && c.ty[source].name == "IArguments" && !c.is_k(target, .Array) && !c.template_strings(target) {
+        return c.lacked_members(source, c.members_of(target))
+    }
     let missing: Vec<str> = []
     let array = c.ty[source].kind is .Array | .Tuple
     if c.string_wrapper(target) && source != target && (c.ty[source].kind is .Reference | .Object) {
@@ -3488,7 +3496,7 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
     let library_source = c.library_structure(s) || c.is_k(s, .Library) && one_of(c.ty[s].name, "Function Generator AsyncGenerator")
     let structural = (c.ty[t].kind is .Object | .Reference | .EnumObject) && (object_source || platform || library_source || (c.ty[s].kind is .Array | .Tuple | .Constructor | .Mapped) || c.is_k(s, .Function) && (c.ty[s].statics != 0 || c.members_of(t).any({ p => p.name == "()" })))
     let arguments = c.is_k(s, .Library) && c.ty[s].name == "IArguments"
-    if structural || object_source && (c.array_like(t) || c.template_strings(t)) || (object_source || arguments) && c.is_k(t, .Array) {
+    if structural || object_source && (c.array_like(t) || c.template_strings(t)) || (object_source || arguments) && c.is_k(t, .Array) || arguments && (c.ty[t].kind is .Object | .Reference) {
         let miss: Vec<str> = if c.parameter_intersection(t) { [] } else { c.missing_fields(s, if c.is_k(t, .EnumObject) { c.enum_shape(t) } else { t }) }
         if !miss.is_empty() {
             // The assignment is to the whole intersection, but each
@@ -4042,6 +4050,9 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
             c.assignable(x, s, target, tok, arg)
             return
         }
+        // An alternative without elements can take the array as a whole, as
+        // `{ length: number }` does. Its elements then need no type of their own.
+        if c.parts(target).any({ part => (c.ty[part].kind is .Object | .Reference) && c.array_context(part) == 0 && c.ok(s, part) }) { return }
         // An array alternative can be an interface extending Array.
         // Check fresh elements even when the inferred array is assignable.
         if !c.parts(target).any({ part => c.is_k(part, .Tuple) }) {
@@ -4263,6 +4274,9 @@ priv fn Checker.index_mismatch(mut c: Checker, source: u64, index: Prop) -> Opti
         let element = c.union(c.ty[source].xs.clone())
         if !c.ok(element, index.ty) { return .Some(.Signature(NUM, element)) }
         return .None
+    }
+    if c.is_k(source, .Library) && c.ty[source].name == "IArguments" && key == NUM {
+        return if c.ok(ANY, index.ty) { .None } else { .Some(.Signature(NUM, ANY)) }
     }
     let members = c.members_of(source)
     let exact = members.any({ p => p.name == "[]" && p.index_key == key })
