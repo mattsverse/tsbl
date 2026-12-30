@@ -31,6 +31,8 @@ Wall and CPU totals sum the eight project medians. Memory is the maximum of the 
 
 The [initial run](initial.json) used a 180-second process limit. The outer Boat command expired during XState, so XState restarted from its warm-up. T3 Code and VS Code exceeded 180 seconds in TSBL. We repeated each whole project with a 720-second limit for all four tools. T3 Code completed. VS Code timed out again. The [published results](results.json) use the longer runs for both projects. Drizzle ORM failed with signal 11 and [failed again with a 64 MiB stack](drizzle-stack.json). A timeout records no partial timing or error count. The zero in its raw error field is a placeholder.
 
+The [post-fix Drizzle preflight](drizzle-check.json) used `bc8fd41` and the default stack limit on the same machine and checkout. It listed the same 449 first-party files and exceeded 180 seconds without reproducing the earlier crash. This was a warm-up only and contributes no timed samples. To repeat it, build that compiler revision in a separate directory, replace the scratch `tsbl` executable, then run `python3 run.py --preflight --output drizzle-check.json drizzle-orm` from the scratch benchmark directory.
+
 ## Reproduce
 
 Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources. The runner revision includes the retry and reporting commands for assembling the separately measured projects.
@@ -39,7 +41,7 @@ Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD 
 scratch=$(mktemp -d)
 mkdir "$scratch/compiler"
 git archive e0abc6e63bbd5660c6a7a5a23558d54103e04bb1 package.blood src | tar -xf - -C "$scratch/compiler"
-git archive 59cdbc8660c022ee3d93112846f4e463181e583e bench/measure.c bench/projects/{setup.py,repos.json,configure.py,run.py,report.py} | tar -xf - -C "$scratch"
+git archive 0a62f05 bench/measure.c bench/projects/{setup.py,repos.json,configure.py,run.py,report.py} | tar -xf - -C "$scratch"
 cd "$scratch/compiler"
 blood load .
 blood build --release -o tsbl
