@@ -256,7 +256,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
     }
     if n.kind is .Identifier | .PropertyAccess | .ElementAccess {
         if yes { c.defined_on_path(x) }
-        let t = c.peek(x, 0)
+        let original = c.peek(x, 0)
+        let mark = c.nar.len()
+        defer { c.remember_condition(c.access_path(x), original, mark, if yes { .Present } else { .Keep }) }
+        let t = c.conditional_alternatives(original)
         let r = if yes { c.truthy(t) } else { c.falsy_reference(t) }
         c.set_nar(c.access_path(x), r)
         if n.kind == .PropertyAccess && has(n.fl, OPT) && yes { c.set_nar(c.key(n.a), c.truthy(c.peek(n.a, 0))) }
@@ -427,7 +430,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         let key_type = c.peek(n.a, 0)
         if !(c.ty[key_type].kind is .StringLiteral | .NumberLiteral | .UniqueSymbol) { return }
         let key = if c.is_k(key_type, .UniqueSymbol) { c.symbol_property(key_type) } else { c.ty[key_type].name.clone() }
-        let current = c.peek(n.b, 0)
+        let original = c.peek(n.b, 0)
+        let mark = c.nar.len()
+        defer { c.remember_condition(c.access_path(n.b), original, mark, if yes { .Property(key_type) } else { .Keep }) }
+        let current = c.conditional_alternatives(original)
         if c.is_k(current, .TypeParameter) && c.is_k(c.constraint_of(current), .Union) { current = c.constraint_of(current) }
         current = c.indexed_union(current)
         if current == ANY || current == NEVER { return }
@@ -492,8 +498,17 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
     }
     if l.kind == .Unary && l.s == "typeof" {
         let k = c.access_path(l.a)
-        let cur = c.indexed_union(c.peek(l.a, 0))
+        let original = c.indexed_union(c.peek(l.a, 0))
+        let mark = c.nar.len()
+        let cur = c.conditional_alternatives(original)
         let .Some(s) = c.guard_string(n.b) else { return }
+        let predicate = 0
+        if eq {
+            for primitive in [STR, NUM, BOOL, BIG, SYMB] {
+                if c.ty[primitive].name == s { predicate = primitive; break }
+            }
+        }
+        defer { c.remember_condition(k, original, mark, if predicate != 0 { .Guard(predicate) } else { .Keep }) }
         if (s != "undefined") == eq { c.defined_on_path(l.a) }
         if cur == ANY || cur == UNKNOWN {
             for i in 1..13 { if eq && c.ty[i].name == s && i != OBJECT { c.set_nar(k, i) } }
@@ -603,7 +618,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
     let rt = c.peek(n.b, 0)
     let k = c.access_path(n.a)
     if rt == NULL || rt == UNDEF {
-        let cur = c.peek(n.a, 0)
+        let original = c.peek(n.a, 0)
+        let mark = c.nar.len()
+        defer { c.remember_condition(k, original, mark, if eq { .Keep } else if n.s.len() == 2 { .Present } else { .Exclude(rt) }) }
+        let cur = c.conditional_alternatives(original)
         let loose = n.s.len() == 2
         let drop: Vec<u64> = if loose { [NULL, UNDEF] } else { [rt] }
         // Equality keeps void on the undefined arm. A typeof guard
@@ -666,7 +684,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
     }
     if (c.ty[rt].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral | .EnumLiteral | .UniqueSymbol) || rt == TRUE || rt == FALSE {
         if eq { c.defined_on_path(n.a) }
-        let cur = c.peek(n.a, 0)
+        let original = c.peek(n.a, 0)
+        let mark = c.nar.len()
+        defer { c.remember_condition(k, original, mark, .Keep) }
+        let cur = c.conditional_alternatives(original)
         let r: Vec<u64> = []
         if cur == UNKNOWN && n.s.len() == 2 { return }
         let finite = cur == BOOL || c.is_k(cur, .Enum)
@@ -805,6 +826,102 @@ pub fn Checker.remaining_union(mut c: Checker, original: u64, remaining: Vec<u64
     c.union(remaining)
 }
 
+/// A type query or an inference site observes a generic binding itself.
+/// A concrete contextual type or a member read can additionally narrow
+/// the alternatives of its constraint.
+@derive(Copy)
+pub enum ReferenceFact {
+    Keep,
+    Present,
+    Exclude(u64),
+    Property(u64),
+    Guard(u64),
+}
+
+priv fn Checker.generic_fact(mut c: Checker, part: u64, fact: ReferenceFact) -> u64 {
+    let parameter = c.is_k(part, .TypeParameter)
+    if !parameter && !c.is_conditional(part) {
+        if fact is .Exclude(value) && part == value { return NEVER }
+        if fact is .Present && (part == NULL || part == UNDEF) { return NEVER }
+        return part
+    }
+    if fact is .Keep { return part }
+    if fact is .Guard(guard) {
+        if c.identical(part, guard) || c.is_k(guard, .Object) && c.ty[guard].xs.contains(part) { return guard }
+        return c.meet([part, guard])
+    }
+    if fact is .Property(key) {
+        let label = if c.is_k(key, .UniqueSymbol) { c.symbol_property(key) } else { c.ty[key].name.clone() }
+        let owner = c.apparent_receiver(part)
+        if c.parts(owner).all({ v => c.prop(v, label).is_some() }) { return part }
+        return c.meet([part, c.utility("Record", [key, UNKNOWN])])
+    }
+    if !c.options.strict_nulls { return part }
+    if parameter && fact is .Present { return c.present_parameter(part) }
+    let bound = if parameter { c.constraint_of(part) } else { c.conditional_constraint(c.conditional_form(part)) }
+    if fact is .Exclude(value) {
+        if bound == 0 || bound == UNKNOWN {
+            let other = if value == UNDEF { NULL } else { UNDEF }
+            return c.meet([part, c.union([c.non_null_unknown(), other])])
+        }
+        if !c.parts(bound).contains(value) { return part }
+    } else if !c.parts(bound).any({ v => v == NULL || v == UNDEF }) { return part }
+    c.meet([part, c.non_null_unknown()])
+}
+
+pub fn Checker.remember_condition(mut c: Checker, key: str, original: u64, mark: u64, fact: ReferenceFact) {
+    if key.is_empty() { return }
+    let slot = c.last_narrow.lookup(key) ?? 0
+    if slot <= mark { return }
+    let source = original
+    let previous = c.nar[slot-1].previous
+    if previous != 0 && c.nar[previous-1].inference_source != 0 && !c.nar[previous-1].invalidated {
+        source = c.nar[previous-1].inference_source
+    }
+    if c.is_k(source, .TypeParameter) {
+        c.nar[slot-1].query_type = c.generic_fact(source, fact)
+    } else if c.is_conditional(source) || c.is_k(source, .Union) && c.ty[source].xs.any({ p => c.is_conditional(p) }) {
+        c.nar[slot-1].inference_source = source
+        let projected: Vec<u64> = []
+        for part in c.parts(source) { projected.push(c.generic_fact(part, fact)) }
+        c.nar[slot-1].query_type = c.union(projected)
+    }
+}
+
+/// A returned reference is inferred before a particular type argument
+/// is known. Keep its tested generic type for later instantiation.
+pub fn Checker.inferred_reference(mut c: Checker, x: u64, raw: u64) -> u64 {
+    if !(c.n[x].kind is .Identifier | .PropertyAccess | .ElementAccess) { return raw }
+    let slot = c.last_narrow.lookup(c.access_path(x)) ?? 0
+    if slot == 0 { return raw }
+    let entry = c.nar[slot-1]
+    if entry.ty == raw && !entry.invalidated && entry.query_type != 0 { return entry.query_type }
+    raw
+}
+
+/// A runtime test can select among the branches of a conditional with
+/// a union constraint. An alias can recur with growing type arguments,
+/// so guard its declaration on the current path.
+priv fn Checker.conditional_alternatives(mut c: Checker, t: u64) -> u64 {
+    if !c.is_conditional(t) && (!c.is_k(t, .Union) || !c.ty[t].xs.any({ p => c.is_conditional(p) })) { return t }
+    let path: Set<u64> = Set.new()
+    c.flow_choices(t, mut path)
+}
+
+priv fn Checker.flow_choices(mut c: Checker, t: u64, mut path: Set<u64>) -> u64 {
+    if c.is_k(t, .Union) {
+        let options: Vec<u64> = []
+        for part in c.parts(t) { options.push(c.flow_choices(part, mut path)) }
+        return c.union(options)
+    }
+    if !c.is_conditional(t) { return t }
+    let form = c.conditional_form(t)
+    if !c.is_k(form, .Conditional) || !path.insert(c.ty[form].sym) { return t }
+    defer { path.remove(c.ty[form].sym) }
+    let bound = c.conditional_constraint(form)
+    if c.is_k(bound, .Union) { c.flow_choices(bound, mut path) } else { t }
+}
+
 /// The union that bounds a generic indexed access, or the type itself. A test
 /// of such a value chooses between the alternatives of its constraint.
 pub fn Checker.indexed_union(mut c: Checker, t: u64) -> u64 {
@@ -814,12 +931,25 @@ pub fn Checker.indexed_union(mut c: Checker, t: u64) -> u64 {
     if c.is_k(bound, .Union) { bound } else { t }
 }
 
+/// The discriminant filters the constraint used to read members.
+/// The binding still has its original generic type in a type query.
+priv fn Checker.set_discriminated(mut c: Checker, x: u64, source: u64, narrowed: u64) {
+    let key = c.key(x)
+    if key.is_empty() { return }
+    let previous = c.last_narrow.lookup(key) ?? 0
+    let query = if c.is_k(source, .TypeParameter) { source }
+        else if previous != 0 && c.nar[previous-1].ty == source { c.nar[previous-1].query_type } else { 0 }
+    c.set_nar(key, narrowed)
+    c.nar[c.nar.len()-1].query_type = query
+}
+
 /// Filters the union that owns member access `m` by the member's type.
 priv fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     // A short-circuited lookup also yields undefined, independently of
     // the discriminant property on any actual object.
     if lit == UNDEF && eq && has(m.fl, OPT) { return }
-    let u = c.apparent_receiver(c.indexed_union(c.peek(m.a, 0)))
+    let source = c.peek(m.a, 0)
+    let u = c.apparent_receiver(c.indexed_union(source))
     if !c.is_k(u, .Union) {
         // The last remaining variant can still be ruled out. A standalone
         // object with a literal property is not a discriminated union.
@@ -846,13 +976,14 @@ priv fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
         }
         if keep { r.push(p) }
     }
-    c.set_nar(c.key(m.a), c.union(r))
+    c.set_discriminated(m.a, source, c.union(r))
 }
 
 /// Removes the alternatives whose tag is a union that the cases of a switch
 /// cover together. No single case rules out such an alternative.
 pub fn Checker.exclude_covered(mut c: Checker, m: Node, cases: Vec<u64>) {
-    let owner = c.apparent_receiver(c.peek(m.a, 0))
+    let source = c.peek(m.a, 0)
+    let owner = c.apparent_receiver(source)
     if !c.is_k(owner, .Union) {
         if c.n[m.a].kind != .Identifier { return }
         let id = c.find_val(c.n[m.a].s)
@@ -869,7 +1000,7 @@ pub fn Checker.exclude_covered(mut c: Checker, m: Node, cases: Vec<u64>) {
         }
         if !covered { kept.push(part) }
     }
-    if kept.len() != parts.len() { c.set_nar(c.key(m.a), c.remaining_union(owner, kept)) }
+    if kept.len() != parts.len() { c.set_discriminated(m.a, source, c.remaining_union(owner, kept)) }
 }
 
 pub fn Checker.executable(c: Checker, x: u64) -> bool {
