@@ -79,6 +79,17 @@ with (root/'src/lib_index.blood').open('w') as out:
         by_file(out, f'library_{kind}', f'The global {kind} that a library file declares, in source order.',
                 [(quoted(globals_in(file)[i]), [file]) for file in order if globals_in(file)[i]])
 
+    # Global lexical bindings are visible by name but not through globalThis.
+    lexical = defaultdict(list)
+    for file in order:
+        for name in re.findall(r'^(?:declare )?(?:abstract )?(?:const|let|class) (\w+)', global_source(file), re.M):
+            lexical[name].append(file)
+    print('\n/// Global bindings that are absent from the global object.\npub fn lexical_global(name: str, files: Set<str>) -> bool {\n    match name {', file=out)
+    for name, files in lexical.items():
+        enabled = ' || '.join(f'files.contains("{file}")' for file in files)
+        print(f'        "{name}" => {enabled},', file=out)
+    print('        _ => false,\n    }\n}', file=out)
+
     # Simple global variable types in the core libraries can be compared
     # directly with a script's var declarations.
     variables = {}

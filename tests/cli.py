@@ -1255,3 +1255,43 @@ with tempfile.TemporaryDirectory() as work:
     assert js.read_text() == 'export const value = 2;'
     assert (root / 'shared.d.ts').exists()
 print('Source root output checks passed')
+
+with tempfile.TemporaryDirectory() as work:
+    # A host declaration can reuse the DOM constructor when available and
+    # supply a local fallback otherwise, as the Node declarations do.
+    root = Path(work)
+    (root / 'global.d.ts').write_text("""export {};
+declare class Fallback {
+    constructor(url: string);
+    readonly fallback: boolean;
+}
+declare global {
+    var Request: typeof globalThis extends { onmessage: any; Request: infer C } ? C : typeof Fallback;
+    var activeHost: number;
+    let lexical: string;
+    class HostClass {}
+    function startHost(): void;
+}
+""")
+    (root / 'main.ts').write_text("""export function createRequest() { return new Request("test"); }
+declare const choice: typeof globalThis extends { Date: infer D } ? D : undefined;
+export function getDate() { return choice; }
+declare const exposed: typeof globalThis extends { activeHost: number; startHost: any } ? true : false;
+export function getExposed() { return exposed; }
+declare const hidden: typeof globalThis extends { lexical: string } ? true : false;
+export function getHidden() { return hidden; }
+declare const globalClass: typeof globalThis extends { HostClass: any } ? true : false;
+export function getClass() { return globalClass; }
+""")
+    for libs, request in [('esnext,dom', 'Request'), ('esnext', '{\n    readonly fallback: boolean;\n}')]:
+        run('--target', 'esnext', '--skipLibCheck', '--module', 'preserve',
+            '--declaration', '--emitDeclarationOnly', '--lib', libs, '--outDir', libs,
+            'main.ts', 'global.d.ts')
+        output = (root / libs / 'main.d.ts').read_text()
+        assert output == f"""export declare function createRequest(): {request};
+export declare function getDate(): DateConstructor;
+export declare function getExposed(): true;
+export declare function getHidden(): false;
+export declare function getClass(): false;
+""", (libs, output)
+print('Global declaration checks passed')
