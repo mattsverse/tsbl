@@ -148,7 +148,11 @@ pub fn Checker.prop(mut c: Checker, t: u64, name: str) -> Option<Prop> {
     if c.merged_static(t, name) is .Some(field) { return .Some(field) }
     c.use_members(t)
     let field = if c.known_members(t) is .Some(known) { find_prop(known, name) } else { find_prop(c.members_of(t), name) }
-    c.complete_property(t, name, move field)
+    let .Some(found) = c.complete_property(t, name, move field) else { return .None }
+    // Two array types meet while the members of their owner are still being
+    // listed. Only now can their elements rule each other's alternatives out.
+    if c.is_k(found.ty, .Array) && !c.resolving_members.contains(t) { found.ty = c.settled_array(found.ty) }
+    .Some(found)
 }
 
 /// Look up a field in an object shape already resolved for this comparison.
@@ -184,7 +188,11 @@ priv fn Checker.complete_property(mut c: Checker, t: u64, name: str, move field:
         return if fields.is_empty() { .None } else { .Some(fields[0].clone()) }
     }
     if !c.is_k(t, .Reference) { return field }
-    if field is .Some(found) { return .Some(c.with_library_overloads(t, found)) }
+    if field is .Some(found) {
+        // The other members of a type that is being built do not matter here.
+        if found.name == "?" && c.resolving_members.contains(t) && c.unfinished_property(t, name) is .Some(own) { return own }
+        return .Some(c.with_library_overloads(t, found))
+    }
     c.platform_field(t, name)
 }
 priv fn find_prop(members: Vec<Prop>, name: str) -> Option<Prop> {
@@ -588,6 +596,11 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     if (b.kind is .Enum | .EnumLiteral) || (a.kind is .Enum | .EnumLiteral) { c.provisional += 1 }
     if (b.kind is .Enum | .EnumLiteral) && a.kind != .TypeParameter { return c.enum_accepts(a, b, s) }
     if a.kind == .EnumLiteral && (b.kind is .StringLiteral | .NumberLiteral) { return c.enum_value(s) == t }
+    // An enum is the union of its members, so one with a single value fits it.
+    if a.kind == .Enum && b.kind == .NumberLiteral {
+        let members = c.units(s)
+        return !members.is_empty() && members.all({ member => c.is_k(member, .EnumLiteral) && c.enum_value(member) == t })
+    }
     if (a.kind is .Enum | .EnumLiteral) && (t == NUM || t == STR) {
         if t == STR && c.syms[a.sym].decls.all({ d => c.n[d].xs.is_empty() }) { return false }
         for d in c.syms[a.sym].decls {
@@ -836,6 +849,28 @@ priv fn Checker.reject_assumption(mut c: Checker, pair: Relation, start: u64) {
         if c.stops[i] < ASSUMED || c.stops[i] >= MEMBERS { return }
     }
     c.rejected.insert(Comparison { pair, comparable: c.comparable, depth: ANY_DEPTH }, c.rebound)
+}
+
+/// Whether two signatures instantiate one generic declaration, such as a method
+/// of two instances of a class. They compare with `any` for its parameters,
+/// unless that would hide the object whose property `T[K]` reads.
+priv fn Checker.same_generic_signature(mut c: Checker, a: Ty, b: Ty) -> bool {
+    if a.kind != .Function || b.kind != .Function || a.xs.is_empty() || a.xs != b.xs || a.borrows_parameters || b.borrows_parameters { return false }
+    let parameters = a.xs.map { x => c.type_key(x) }
+    !c.reads_by_key(a.ret, parameters, 0) && !c.reads_by_key(b.ret, parameters, 0) &&
+        !a.ps.any({ p => c.reads_by_key(p.ty, parameters, 0) }) && !b.ps.any({ p => c.reads_by_key(p.ty, parameters, 0) })
+}
+
+/// Whether `t` reads a property through one of `parameters`, as `T[K]` does.
+priv fn Checker.reads_by_key(c: Checker, t: u64, parameters: Vec<u64>, depth: u64) -> bool {
+    if t == 0 || c.fixed[t] || depth > 6 { return false }
+    let x = c.ty[t]
+    if x.kind == .Indexed && parameters.any({ key => c.mentions(x.xs[1], key, 0) }) { return true }
+    // The branches of a condition on the parameter wait for its value.
+    if x.kind is .Conditional | .ConditionalAlias { return false }
+    x.kind != .Function && x.xs.any({ part => c.reads_by_key(part, parameters, depth + 1) }) ||
+        x.ps.any({ p => c.reads_by_key(p.ty, parameters, depth + 1) }) ||
+        c.reads_by_key(x.ret, parameters, depth + 1) || c.reads_by_key(x.tuple_rest, parameters, depth + 1)
 }
 
 /// A signature with `any` for its own type parameters.
@@ -1182,6 +1217,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             to.xs = []
             return c.ok(c.mk(move from), c.mk(move to))
         }
+        if c.same_generic_signature(a, b) { return c.ok(c.without_parameters(s), c.without_parameters(t)) }
         let actual = c.contextual_signature(s, b)
         if !c.parameters_fit(actual, b) { return false }
         if b.guarded != 0 && b.ret == BOOL {
@@ -2515,6 +2551,7 @@ priv fn Checker.callback_signature(mut c: Checker, t: u64) -> u64 {
 }
 
 priv fn Checker.call_detail(mut c: Checker, s: u64, t: u64, pad: str, callback: bool) -> str {
+    if c.same_generic_signature(c.t(s), c.t(t)) { return c.call_detail(c.without_parameters(s), c.without_parameters(t), pad, callback) }
     let b = c.t(t)
     // Callback input types flow out of the enclosing signature even
     // when the callback itself originated from a bivariant method.
@@ -4391,6 +4428,7 @@ priv fn Checker.sequence_method(mut c: Checker, source: u64, p: Prop) -> Option<
             elements.push(if c.ty[part].kind is .Array | .Tuple { c.element_type(part) ?? ANY } else { part })
         }
         method.ret = c.arr(c.union(elements))
+        method.borrows_parameters = true
         return .Some(Prop { name: p.name.clone(), ty: c.mk(move method) })
     }
     .None

@@ -487,14 +487,13 @@ pub fn Checker.interface_members(mut c: Checker, base: u64) -> Vec<Prop> {
 pub fn Checker.library_structure(c: Checker, base: u64) -> bool {
     if !c.is_k(base, .Library) { return false }
     let name = c.ty[base].name
-    buffer_view(name) || one_of(name, "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet")
+    buffer_view(name) || one_of(name, ERROR_TYPES) || one_of(name, "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet")
 }
 
 /// The instance members that a class redeclares or overrides. The standard
 /// error interfaces have native members rather than a bound declaration.
 pub fn Checker.base_members(mut c: Checker, base: u64) -> Vec<Prop> {
-    if c.is_k(base, .Library) && one_of(c.ty[base].name, ERROR_TYPES) { return c.error_fields(c.ty[base].name.clone()) }
-    c.members_of(base)
+    if c.is_k(base, .Library) { c.inherited_members(base) } else { c.members_of(base) }
 }
 
 pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
@@ -976,6 +975,34 @@ priv fn Checker.interface_base(mut c: Checker, x: u64) -> u64 {
     base
 }
 
+/// The class that `x` names through an imported namespace, seen from `scope`, or
+/// 0. An import cycle can need it before the imports of the file have a value.
+pub fn Checker.imported_class(c: Checker, x: u64, scope: u64) -> u64 {
+    let path: Vec<str> = []
+    let root = x
+    while c.n[root].kind == .PropertyAccess { path.push(c.n[root].s.clone()); root = c.n[root].a }
+    if c.n[root].kind != .Identifier || path.is_empty() { return 0 }
+    let from = scope
+    let owner = loop {
+        if c.sc[from].vals.lookup(c.n[root].s) is .Some(found) { break found }
+        if from == 0 { break 0 }
+        from = c.sc[from].parent
+    }
+    if owner == 0 || c.syms[owner].kind != .Import { return 0 }
+    if !c.namespace_scopes.contains(owner) { owner = c.import_target(owner) }
+    loop {
+        let .Some(exports) = c.namespace_scopes.lookup(owner) else { return 0 }
+        let name = path.pop() ?? return 0
+        if path.is_empty() {
+            let found = c.sc[exports].types.lookup(name) ?? 0
+            return if found != 0 && c.syms[found].kind == .Class { found } else { 0 }
+        }
+        let next = c.sc[exports].vals.lookup(name) ?? 0
+        if next == 0 { return 0 }
+        owner = if c.syms[next].kind == .Import && !c.namespace_scopes.contains(next) { c.import_target(next) } else { next }
+    }
+}
+
 pub fn Checker.base_of(mut c: Checker, n: Node, stat: bool) -> u64 {
     let b = c.node(n.a)
     if b.kind != .Identifier {
@@ -985,6 +1012,10 @@ pub fn Checker.base_of(mut c: Checker, n: Node, stat: bool) -> u64 {
         if (stat && b.kind == .Call || b.kind == .PropertyAccess) && !c.base_expressions.contains(n.a) && !c.any_bases.contains(n.a) {
             c.base_expressions.insert(n.a, ANY)
             let early = c.peek(n.a, 0)
+            if early == ANY {
+                let class_ = c.imported_class(n.a, c.cur)
+                if class_ != 0 { early = c.mk(Ty { kind: .Constructor, name: c.syms[class_].name.clone(), sym: class_ }) }
+            }
             if early == ANY { c.base_expressions.remove(n.a) }
             else { c.base_expressions.insert(n.a, early) }
         }
@@ -1032,10 +1063,16 @@ pub fn Checker.base_of(mut c: Checker, n: Node, stat: bool) -> u64 {
     if id == 0 || c.syms[id].kind != .Class {
         if !stat { for argument in c.n[n.b].ys.clone() { c.resolve(argument) } }
         let value = c.find_val(b.s)
-        // The global error constructors create instances of the interfaces
+        // The constructors of the library create instances of the interfaces
         // with the same names, which declarations in the program can extend.
-        if !stat && value == 0 && one_of(b.s, ERROR_TYPES) && c.global_value(b.s) && c.library_declares(b.s) {
-            return c.type_name(Node { kind: .TypeName, s: b.s.clone(), t: b.t })
+        if !stat && value == 0 && c.library_declares(b.s) && c.global_type(b.s) {
+            let args = c.n[n.b].ys.clone()
+            if args.is_empty() && one_of(b.s, "Map Set") {
+                return c.mk(Ty { kind: .Library, name: b.s.clone(), xs: if b.s == "Map" { [ANY, ANY] } else { [ANY] } })
+            }
+            // Others need the type arguments that their constructors declare.
+            if args.is_empty() && one_of(b.s, "Promise WeakMap WeakSet WeakRef FinalizationRegistry") { return ANY }
+            return c.type_name(Node { kind: .TypeName, s: b.s.clone(), t: b.t, xs: move args })
         }
         // A declared constructor value may supply a base instance even if
         // the name in the type namespace denotes an interface.
@@ -1547,6 +1584,33 @@ priv fn Checker.intersect_alternatives(mut c: Checker, left: u64, right: u64, na
     .Some(combined)
 }
 
+/// The array type `t` with an intersection of unions as its element distributed.
+pub fn Checker.settled_array(mut c: Checker, t: u64) -> u64 {
+    let element = c.ty[t].xs[0]
+    let product = c.ty[element]
+    if product.kind != .Object || !product.ps.is_empty() || product.xs.len() != 2 || product.alias != 0 { return t }
+    let left = product.xs[0]
+    let right = product.xs[1]
+    if !c.is_k(left, .Union) && !c.is_k(right, .Union) { return t }
+    let rows: Vec<u64> = []
+    let columns: Vec<u64> = []
+    for part in c.parts(left) { rows.push(c.unfold(part)) }
+    for part in c.parts(right) { columns.push(c.unfold(part)) }
+    if rows.len() * columns.len() > 256 { return t }
+    let shared: Vec<u64> = []
+    for a in rows {
+        for b in columns {
+            // Both sides can name one alternative through different aliases.
+            if a == b || c.identical(a, b) { shared.push(a); continue }
+            let .Some(common) = c.intersect_alternatives(a, b, false) else { return t }
+            if common != NEVER { shared.push(common) }
+        }
+    }
+    let array = c.t(t)
+    array.xs = [c.union(shared)]
+    c.mk(move array)
+}
+
 /// The constituents of an intersection.
 priv fn Checker.intersection_factors(c: Checker, t: u64) -> Vec<u64> {
     if c.is_k(t, .Object) && !c.ty[t].xs.is_empty() && c.ty[t].ps.is_empty() { c.ty[t].xs.clone() } else { [t] }
@@ -2031,6 +2095,49 @@ pub fn Checker.pending_member(mut c: Checker, object: u64, key: u64) -> Option<u
     c.cur = old
     c.pending_members.remove(edge)
     .Some(value)
+}
+
+/// The property `name` of a class or an interface while its members are being
+/// built: one with a written type, one of its base, or `.Some(.None)` if there
+/// is none. Gives `.None` if only the finished members can tell.
+pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str) -> Option<Option<Prop>> {
+    if c.depth > 20 || !c.is_k(t, .Reference) || one_of(name, "() new [] ?") { return .None }
+    let x = c.t(t)
+    let symbol = c.syms[x.sym].clone()
+    if x.captures != 0 || x.omitted != 0 || !x.ps.is_empty() || symbol.decls.len() != 1 || !(symbol.kind is .Class | .Interface) { return .None }
+    let decl = symbol.decls[0]
+    let n = c.node(decl)
+    if !(n.kind is .Class | .Interface) || n.kind == .Interface && c.n[n.b].xs.len() > 1 || c.circular_root(x.sym) { return .None }
+    let field: u64 = 0
+    for m in n.xs {
+        let member = c.n[m]
+        if has(member.fl, STATIC) || member.kind == .StaticBlock { continue }
+        if member.kind == .IndexSignature || member.c != 0 { return .None }
+        if member.kind == .Method && member.s == "constructor" && c.n[member.a].xs.any({ p => has(c.n[p].fl, ACC) && c.n[p].s == name }) { return .None }
+        if member.s != name { continue }
+        if field != 0 || member.kind != .Property || member.a == 0 || has(member.fl, REST | GET) { return .None }
+        field = m
+    }
+    if field == 0 {
+        if c.platform_field(t, name) is .Some(own) { return .Some(.Some(own)) }
+        if n.kind == .Class && n.a == 0 || n.kind == .Interface && c.n[n.b].xs.is_empty() { return .Some(.None) }
+    }
+    // The written type can lead back to this property.
+    let edge = Relation { source: t, target: c.lit(.StringLiteral, name) }
+    if !c.pending_members.insert(edge) { return .None }
+    let old = c.cur
+    c.cur = c.augmentation_scopes.lookup(decl) ?? symbol.scope
+    let mark = c.enter_types(0)
+    c.quiet += 1
+    c.deepen()
+    let found = c.declared_member(t, name, decl, field)
+    c.depth -= 1
+    c.quiet -= 1
+    c.leave_types(mark)
+    c.cur = old
+    c.pending_members.remove(edge)
+    if found is .Some(p) && p.name == "?" { return .None }
+    .Some(move found)
 }
 
 /// The only declaration of a member, if it is a property with a written type.
