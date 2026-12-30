@@ -83,7 +83,7 @@ priv fn Checker.widened_initializer(mut c: Checker, x: u64, value: u64) -> u64 {
             return c.union(types)
         }
     }
-    if n.kind != .Binary || n.s != "&&" || !c.options.strict_nulls || !c.is_k(value, .Union) { return c.widen(value) }
+    if n.kind != .Binary || n.s != "&&" || !c.options.strict_nulls || !c.is_k(value, .Union) { return c.widen_binding(value) }
     // The falsy part of a wider type such as boolean is not a fresh
     // literal. Only literals written in the operands widen.
     let wide = c.parts(c.peek(n.a, 0)).filter { part => part == BOOL || part == NUM || part == STR || part == BIG }
@@ -95,6 +95,36 @@ priv fn Checker.widened_initializer(mut c: Checker, x: u64, value: u64) -> u64 {
     let parts: Vec<u64> = []
     for part in c.parts(value) { parts.push(if regular.contains(part) { part } else { c.widen(part) }) }
     c.union(parts)
+}
+
+/// The names a 'for...in' statement assigns to an existing variable: the
+/// string keys of the object, or any string when it declares none.
+priv fn Checker.enumerated_keys(mut c: Checker, source: u64) -> u64 {
+    let keys = c.key_type(c.without(source, [NULL, UNDEF]))
+    if keys == ANY { return STR }
+    if c.deferred(keys) { return c.utility("Extract", [keys, STR]) }
+    let names = c.parts(keys).filter { key => key != NEVER && c.ok(key, STR) }
+    if names.is_empty() { STR } else { c.union(names) }
+}
+
+/// Whether the loop reads the elements collected so far in `name`. Adding to
+/// an array or taking its length says nothing about them.
+priv fn Checker.reads_elements(c: Checker, loop_node: u64, name: str) -> bool {
+    let todo: Vec<u64> = [loop_node]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        let n = c.n[x]
+        if n.kind == .Identifier && n.s == name { return true }
+        if n.kind == .PropertyAssignment && n.a == 0 && n.s == name { return true }
+        if n.kind == .PropertyAccess && c.n[n.a].kind == .Identifier && c.n[n.a].s == name && n.s == "length" { continue }
+        if n.kind == .Call && c.n[n.a].kind == .PropertyAccess && one_of(c.n[n.a].s, "push unshift") &&
+            c.n[c.n[n.a].a].kind == .Identifier && c.n[c.n[n.a].a].s == name {
+            for arg in n.xs { todo.push(arg) }
+            continue
+        }
+        for child in c.children(x) { todo.push(child) }
+    }
+    false
 }
 
 /// At a loop entry a read of an evolving array can see values appended
@@ -139,6 +169,124 @@ priv fn Checker.loop_body(mut c: Checker, x: u64, calls: Vec<u64>) {
     c.st(x)
 }
 
+/// Whether `x` is a path from `this` or from a name that is declared outside
+/// the loop and never reassigned.
+priv fn Checker.fixed_receiver(mut c: Checker, loop_node: u64, x: u64) -> bool {
+    let base = x
+    while c.n[base].kind == .PropertyAccess && !has(c.n[base].fl, OPT) { base = c.n[base].a }
+    if c.n[base].kind == .This { return true }
+    if c.n[base].kind != .Identifier { return false }
+    let name = c.n[base].s.clone()
+    let id = c.find_val(name)
+    if id == 0 || (c.syms[id].kind is .Let | .Var | .Parameter) && !c.stable_local(id) { return false }
+    let todo: Vec<u64> = [loop_node]
+    while !todo.is_empty() {
+        let item = todo.pop() ?? 0
+        if c.n[item].kind == .BindingIdentifier && c.n[item].s == name { return false }
+        for child in c.children(item) { todo.push(child) }
+    }
+    true
+}
+
+/// A value that a loop stores after ruling out `excluded`.
+@derive(Copy)
+priv struct Step {
+    initializer: u64
+    /// The value that ends the loop, or 0 if every falsy one does.
+    excluded: u64
+}
+
+/// The type inside `for (let x = next(); x; x = next())` of the cursor
+/// `name`, when only the incrementor writes to it.
+priv fn Checker.cursor_value(mut c: Checker, loop_node: u64, name: str) -> Option<u64> {
+    let head = c.node(loop_node)
+    if head.kind != .For || c.n[head.a].kind != .VariableStatement || c.n[head.b].kind != .Identifier || c.n[head.b].s != name { return .None }
+    let .Some(cursor) = c.n[head.a].xs.find({ d => c.n[c.n[d].c].kind == .BindingIdentifier && c.n[d].s == name }) else { return .None }
+    let variable = c.node(cursor)
+    if variable.b == 0 { return .None }
+    let todo: Vec<u64> = [head.c]
+    while !todo.is_empty() {
+        let x = todo.pop() ?? 0
+        let item = c.n[x]
+        if (item.kind == .Assignment || item.kind == .Unary && one_of(item.s, "++ --")) && !(c.n[item.a].kind is .PropertyAccess | .ElementAccess | .Identifier) { return .None }
+        if (item.kind == .Assignment || item.kind == .Unary && one_of(item.s, "++ --")) && c.n[item.a].kind == .Identifier && c.n[item.a].s == name { return .None }
+        if item.kind == .BindingIdentifier && item.s == name { return .None }
+        for child in c.children(x) { todo.push(child) }
+    }
+    let declared = if variable.a != 0 { c.resolve(variable.a) } else { c.widen(c.peek(variable.b, 0)) }
+    if declared == ANY || declared == 0 { .None } else { .Some(c.without(declared, [NULL, UNDEF])) }
+}
+
+/// Finds the writes in `const y = next(); if (y === END) break; x = y`, which
+/// never store `END`, and those after `if (!y) break`.
+priv fn Checker.excluded_steps(c: Checker, block: Node, mut steps: Map<u64, Step>) {
+    for i in 2..block.xs.len() {
+        let write = c.n[c.n[block.xs[i]].a]
+        if c.n[block.xs[i]].kind != .ExpressionStatement || write.kind != .Assignment || write.s != "=" || c.n[write.b].kind != .Identifier { continue }
+        let check = c.n[block.xs[i-1]]
+        if check.kind != .If || !c.exits(check.b) || c.continues(check.b) { continue }
+        let condition = c.n[c.unparenthesized(check.a)]
+        let falsy = condition.kind == .Unary && condition.s == "!"
+        if !falsy && (condition.kind != .Binary || condition.s != "===") { continue }
+        if c.n[condition.a].kind != .Identifier || c.n[condition.a].s != c.n[write.b].s { continue }
+        let declaration = c.n[block.xs[i-2]]
+        if declaration.kind != .VariableStatement || declaration.xs.len() != 1 { continue }
+        let variable = c.n[declaration.xs[0]]
+        if variable.a != 0 || variable.b == 0 || variable.s != c.n[write.b].s || c.n[variable.c].kind != .BindingIdentifier { continue }
+        steps.insert(c.n[block.xs[i]].a, Step { initializer: variable.b, excluded: if falsy { 0 } else { condition.b } })
+    }
+}
+
+/// The type of `x.next` in `while (x.next) { x = x.next }`, where the condition
+/// still holds because the write is the first thing that the body does.
+priv fn Checker.stepped_value(mut c: Checker, loop_node: u64, write: u64) -> Option<u64> {
+    let head = c.node(loop_node)
+    if head.kind != .While { return .None }
+    let body = head.b
+    if c.n[body].kind == .Block {
+        if c.n[body].xs.is_empty() { return .None }
+        body = c.n[body].xs[0]
+    }
+    if c.n[body].kind != .ExpressionStatement || c.n[body].a != write { return .None }
+    let target = c.node(c.n[write].a)
+    let root = c.n[write].b
+    while c.n[root].kind == .PropertyAccess { root = c.n[root].a }
+    if c.n[root].kind != .Identifier || c.n[root].s != target.s { return .None }
+    let id = c.find_val(target.s)
+    let declared = c.syms[id].ty
+    if !c.is_k(declared, .Union) { return .None }
+    let mark = c.nar.len()
+    c.set_nar("#$id", c.without(declared, [NULL, UNDEF]))
+    c.narrow(head.a, true)
+    let value = c.peek(c.n[write].b, 0)
+    c.restore_narrow(mark)
+    if value == ANY || value == 0 { .None } else { .Some(value) }
+}
+
+/// Whether a statement can leave through a jump to a loop around it.
+priv fn Checker.jumps(c: Checker, x: u64) -> bool {
+    let todo: Vec<u64> = [x]
+    while !todo.is_empty() {
+        let item = todo.pop() ?? 0
+        if c.n[item].kind is .Continue | .Break { return true }
+        if c.n[item].kind is .Function | .Class { continue }
+        for child in c.children(item) { todo.push(child) }
+    }
+    false
+}
+
+/// Whether a statement can start the next iteration of an enclosing loop.
+priv fn Checker.continues(c: Checker, x: u64) -> bool {
+    let todo: Vec<u64> = [x]
+    while !todo.is_empty() {
+        let item = todo.pop() ?? 0
+        if c.n[item].kind == .Continue { return true }
+        if c.n[item].kind is .Function | .Class { continue }
+        for child in c.children(item) { todo.push(child) }
+    }
+    false
+}
+
 /// Collect possible writes reaching the next iteration. Walk expressions
 /// instead of scanning tokens so property names and nested functions are
 /// kept separate from assignments to the enclosing function's locals.
@@ -146,6 +294,8 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
     let jumps = false
     let appends: Vec<u64> = []
     let tests: Vec<u64> = []
+    let guarded: Set<u64> = Set.new()
+    let steps: Map<u64, Step> = Map.new()
     let todo: Vec<u64> = [loop_node]
     let writes: Vec<Narrow> = []
     while !todo.is_empty() {
@@ -153,6 +303,19 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
         let n = c.node(x)
         if n.kind is .Function | .FunctionDeclaration | .Class { continue }
         for child in c.children(x) { todo.push(child) }
+        if n.kind == .Block {
+            // `x = next(); if (!x) { break }` keeps nullish values from
+            // reaching the next iteration.
+            for i in 1..n.xs.len() {
+                let write = c.n[c.n[n.xs[i-1]].a]
+                let check = c.n[n.xs[i]]
+                if c.n[n.xs[i-1]].kind != .ExpressionStatement || write.kind != .Assignment || write.s != "=" || c.n[write.a].kind != .Identifier { continue }
+                if check.kind != .If || c.n[check.a].kind != .Unary || c.n[check.a].s != "!" || !c.exits(check.b) { continue }
+                let operand = c.n[c.unparenthesized(c.n[check.a].a)]
+                if operand.kind == .Identifier && operand.s == c.n[write.a].s && !c.continues(check.b) { guarded.insert(c.n[n.xs[i-1]].a) }
+            }
+        }
+        if n.kind == .Block { c.excluded_steps(n, mut steps) }
         // Numeric element assignments can supply values to a read in
         // the next iteration, just like push and unshift. Resolve the
         // index in body scope along with the value being assigned.
@@ -218,6 +381,31 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
                 next = c.union(results)
                 if awaits { next = c.awaited(next) }
             }
+        } else if n.s == "=" && rhs.kind == .Call && c.n[rhs.a].kind == .PropertyAccess && c.fixed_receiver(loop_node, c.n[rhs.a].a) {
+            // The loop does not change which method this calls, so its
+            // declared result is what reaches the next iteration.
+            let method = c.peek(rhs.a, 0)
+            let signatures: Vec<u64> = if c.is_k(method, .Overloads) { c.ty[method].xs.clone() } else { [method] }
+            if signatures.all({ id => c.is_k(id, .Function) && c.ty[id].xs.is_empty() }) {
+                next = c.union(signatures.map { id => c.ty[id].ret })
+                if awaits { next = c.awaited(next) }
+            }
+        } else if n.s == "=" && steps.lookup(x) is .Some(step) {
+            let source = c.node(step.initializer)
+            let direct = if source.kind == .Await { c.node(source.a) } else { source.clone() }
+            if direct.kind == .Call && c.n[direct.a].kind == .PropertyAccess && c.fixed_receiver(loop_node, c.n[direct.a].a) {
+                let method = c.peek(direct.a, 0)
+                let excluded = if step.excluded == 0 { UNDEF } else { c.peek(step.excluded, 0) }
+                if c.is_k(method, .Function) && c.ty[method].xs.is_empty() && (c.ty[excluded].kind is .UniqueSymbol | .StringLiteral | .NumberLiteral | .EnumLiteral || excluded == NULL || excluded == UNDEF) {
+                    next = c.ty[method].ret
+                    if source.kind == .Await { next = c.awaited(next) }
+                    next = if step.excluded == 0 { c.truthy(next) } else { c.without(next, [excluded]) }
+                }
+            }
+        } else if n.s == "=" && !awaits && rhs.kind == .PropertyAccess && c.stepped_value(loop_node, x) is .Some(value) {
+            next = value
+        } else if n.s == "=" && !awaits && rhs.kind == .Identifier && c.cursor_value(loop_node, rhs.s) is .Some(value) {
+            next = value
         } else if n.s == "=" && rhs.kind == .Call && c.n[rhs.a].kind == .Identifier {
             let callee = c.find_val(c.n[rhs.a].s)
             if callee != 0 {
@@ -230,6 +418,19 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
                 }
                 if awaits { next = c.awaited(next) }
             }
+        }
+        // A loop condition that is an assignment lets only a truthy value in.
+        let head = c.node(loop_node)
+        let entry = if head.kind == .For { head.b } else if head.kind is .While | .DoWhile && c.n[head.a].kind == .Parenthesized { c.unparenthesized(head.a) } else if head.kind is .While | .DoWhile { head.a } else { 0 }
+        if entry == x { guarded.insert(x) }
+        if guarded.contains(x) && next != ANY && next != 0 { next = c.without(next, [NULL, UNDEF]) }
+        // The body of a do statement runs again only after its condition held.
+        if head.kind == .DoWhile && next != ANY && next != 0 && c.is_k(next, .Union) {
+            let mark = c.nar.len()
+            c.set_nar(key, next)
+            c.narrow(head.a, true)
+            next = c.narrowed(key) ?? next
+            c.restore_narrow(mark)
         }
         // An unresolved call may produce any constituent of the declared
         // union. Keep the union available for guards within the loop.
@@ -257,7 +458,7 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
         appends.retain { call =>
             let base = c.n[c.n[c.n[call].a].a]
             let id = c.find_val(base.s)
-            !writes.any({ w => w.symbol == id }) && !tests.any({ guard => c.predicate_receiver(guard, base.s) })
+            c.reads_elements(loop_node, base.s) && !writes.any({ w => w.symbol == id }) && !tests.any({ guard => c.predicate_receiver(guard, base.s) })
         }
     }
     (move writes, move appends, jumps)
@@ -1041,7 +1242,9 @@ priv fn Checker.bind_path(mut c: Checker, pat: u64, input: u64, mode: BindingMod
                 c.err(p.t, 2481, "Cannot initialize outer scoped variable '${p.s}' in the same scope as block scoped declaration '${p.s}'.")
                 return
             }
-            let ty = if mode == .Mutable { c.widen(t) } else { t }
+            // Only literals that the source writes itself are fresh.
+            let regular = mode == .Mutable && source != 0 && c.n[source].kind == .Identifier && !c.widening(source)
+            let ty = if mode == .Mutable && !regular { c.widen(t) } else { t }
             let original = c.syms[id].ty
             if c.syms[id].kind == .Var && c.syms[id].pos < p.t && original != 0 {
                 if original != ANY && ty != ANY && !c.identical(original, ty) {
@@ -1145,7 +1348,7 @@ priv fn Checker.bind_path(mut c: Checker, pat: u64, input: u64, mode: BindingMod
                     !c.n[source].xs.any({ field => c.n[field].s == e.s })
                 if padded && c.n[e.b].kind == .Function { et = fallback }
                 else if padded && c.n[e.b].kind == .Call || c.is_k(fallback, .Object) && c.ok(fallback, required) { et = required }
-                else { et = c.union([required, fallback]) }
+                else { et = c.with_default(required, fallback) }
                 if enclosing != 0 && fresh && et == ANY { c.know_any(e.a) }
             }
             c.initializing_variable = previous
@@ -1174,8 +1377,10 @@ priv fn Checker.bind_path(mut c: Checker, pat: u64, input: u64, mode: BindingMod
             if c.n[e.a].kind == .BindingIdentifier { c.element_names.insert(c.find_val(c.n[e.a].s)) }
         }
         // Tuple elements have already been widened at their source. Keep
-        // literal elements from explicit tuples and the fixed length.
-        let child_mode: BindingMode = if mode == .Mutable && e.b == 0 && c.is_k(t, .Tuple) { .Inferred } else { mode }
+        // literal elements from explicit tuples and the fixed length. The
+        // property types of an interface are written out as well.
+        let written = c.is_k(t, .Tuple) || c.is_k(t, .Reference) && c.syms[c.ty[t].sym].kind == .Interface
+        let child_mode: BindingMode = if mode == .Mutable && e.b == 0 && written { .Inferred } else { mode }
         c.bind_path(e.a, et, child_mode, child, if e.b == 0 { key } else { "" }, var_decl)
     }
 }
@@ -1440,7 +1645,12 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             for i in yes_body..c.nar.len() { refined.insert(c.nar[i].key.clone()) }
         }
         c.restore_narrow(branch)
-        if stops { c.asg.truncate(writes) }
+        if stops {
+            if c.jumps(n.b) {
+                for i in writes..c.asg.len() { if c.asg[i].evolving != 0 { c.jumped_elements.push(c.asg[i].clone()) } }
+            }
+            c.asg.truncate(writes)
+        }
         if edge == .True { c.unassigned = Set.new() }
         c.narrow(n.a, false)
         let no_body = c.nar.len()
@@ -1475,6 +1685,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         }
     } else if (k is .While | .DoWhile | .For | .ForOf) {
         let before = c.unassigned.clone()
+        let jumped = c.jumped_elements.len()
         let old = c.push_scope(0)
         let (writes, appends, jumps) = c.loop_writes(x)
         if !c.loop_heads.contains(x) { c.settle_loop(x, writes) }
@@ -1526,6 +1737,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             let t = if empty { ANY } else if c.n[n.a].kind == .VariableStatement && c.n[n.a].xs.len() == 1 {
                 c.initializer(c.n[n.a].xs[0], n.b, 0)
             } else { c.ex(n.b, 0) }
+            t = c.settled_parts(t)
             if n.s == "of" && !empty { c.check_iterator_input(t, c.n[n.b].t, .Loop, UNDEF, c.at(n.t+1) == "await") }
             let e = if empty { ANY } else if n.s == "in" {
                 let owner = c.inferred_receiver(n.b, t)
@@ -1598,7 +1810,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
                 let target = if private_name { ANY } else if optional || n.s == "in" && (left.kind is .Assignment | .This | .NumberLiteral | .StringLiteral) { c.ex(n.a, 0) } else { c.target(n.a) }
                 if optional {
                     c.err(left.t, if n.s == "in" { 2780 } else { 2781 }, "The left-hand side of a 'for...${n.s}' statement may not be an optional property access.")
-                } else if n.s == "in" && (left.kind == .This && c.this_ty == 0 || !c.ok(e, target)) {
+                } else if n.s == "in" && (left.kind == .This && c.this_ty == 0 || !c.ok(e, target) && !c.ok(c.enumerated_keys(t), target)) {
                     c.err(left.t, 2405, "The left-hand side of a 'for...in' statement must be of type 'string' or 'any'.")
                 } else if private_name || !(left.kind is .Identifier | .ElementAccess | .PropertyAccess | .Parenthesized | .ArrayLiteral | .ObjectLiteral | .NonNull | .As) {
                     c.err(left.t, if n.s == "in" { 2406 } else { 2487 }, "The left-hand side of a 'for...${n.s}' statement must be a variable or a property access.")
@@ -1698,10 +1910,11 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             }
         }
         // The loop can visit each append repeatedly, in any iteration.
-        let end = c.asg.len()
         let elements: Map<u64,u64> = Map.new()
-        for i in am..end {
-            let item = c.asg[i]
+        let appended = c.jumped_elements[jumped..].to_vec()
+        c.jumped_elements.truncate(jumped)
+        for i in am..c.asg.len() { appended.push(c.asg[i].clone()) }
+        for item in appended {
             if item.evolving == 0 || item.symbol == 0 { continue }
             let prior = elements.lookup(item.symbol) ?? NEVER
             elements.insert(item.symbol, c.inferred_union([prior, item.evolving]))
@@ -1795,8 +2008,8 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         let exit_guards: Vec<u64> = []
         let can_leave = false
         let has_default = false
-        // The states that leave the switch, if every exit is at the end of a clause.
-        let leaving: Vec<Map<str,Narrow>> = []
+        // The states that leave the switch are known unless a finalizer runs.
+        c.switch_exits.push(SwitchExits { mark, states: [] })
         let plain_exits = !guarded
         let entered = false
         c.open_breaks(x, mark)
@@ -1901,8 +2114,8 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             let last = c.last_statement(s.xs)
             let breaks = last != 0 && c.n[last].kind == .Break && c.n[last].s.is_empty()
             let falls = s.xs.is_empty() || !c.exits(s.xs[s.xs.len() - 1])
-            if s.xs.any({ y => c.breaks_early(y, last) }) { plain_exits = false }
-            if breaks || falls && q == n.xs[n.xs.len()-1] { leaving.push(c.branch_state(mark, false)) }
+            if s.xs.any({ y => c.breaks_from_try(y) }) { plain_exits = false }
+            if !breaks && falls && q == n.xs[n.xs.len()-1] { c.leave_switch() }
             if falls && q == n.xs[n.xs.len()-1] { ending = .Some(c.break_state(mark)) }
             // A case that falls through shares its body with the next label.
             // Otherwise the next clause starts with the state at the switch.
@@ -1927,6 +2140,8 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             else if domain.all({ v => covered.any({ item => c.same_tag(v, item) }) }) { complete = true }
         }
         c.cur = old
+        let exits = c.switch_exits.pop() ?? SwitchExits { mark, states: [] }
+        let leaving = move exits.states
         let states = if plain_exits { c.join_clauses(mark, am, c.key(n.a), leaving, defaults == 0) } else { Map.new() }
         let exits = c.close_breaks(x)
         if ending is .Some(state) { exits.push(state) }
@@ -1978,11 +2193,31 @@ priv fn Checker.last_statement(c: Checker, xs: Vec<u64>) -> u64 {
     last
 }
 
-/// Whether `x` can leave the switch anywhere but at `last`.
-priv fn Checker.breaks_early(c: Checker, x: u64, last: u64) -> bool {
-    if x == last { return c.n[x].kind != .Break && c.breaks_to(x, "") }
-    if c.n[x].kind == .Block { return c.n[x].xs.any({ y => c.breaks_early(y, last) }) }
-    c.breaks_to(x, "")
+/// Whether `x` can leave the switch from inside a `try` statement.
+priv fn Checker.breaks_from_try(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    match n.kind {
+        .Try => c.breaks_to(x, ""),
+        .Block => n.xs.any({ y => c.breaks_from_try(y) }),
+        .If => c.breaks_from_try(n.b) || c.breaks_from_try(n.c),
+        .Label => c.breaks_from_try(n.a),
+        .With => c.breaks_from_try(n.b),
+        _ => false,
+    }
+}
+
+/// Keeps the types with which control leaves the innermost switch.
+priv fn Checker.leave_switch(mut c: Checker) {
+    let depth = c.switch_exits.len()
+    if depth == 0 { return }
+    let state = c.branch_state(c.switch_exits[depth-1].mark, false)
+    c.switch_exits[depth-1].states.push(move state)
+}
+
+/// The types with which control leaves a switch, since the narrowing at `mark`.
+pub struct SwitchExits {
+    pub mark: u64
+    pub states: Vec<Map<str,Narrow>>
 }
 
 /// Joins what the clauses of a switch assign to variables. A clause that
@@ -2292,6 +2527,7 @@ priv fn Checker.check_jump(mut c: Checker, n: Node) {
             if n.kind == .Continue && p.kind == .For { c.to_increment(c.jump_stack[i]) }
             if n.kind == .Continue { c.note_continue(c.jump_stack[i]) }
             if n.kind == .Break && (p.kind is .For | .ForOf | .While | .DoWhile | .Switch) { c.record_break(c.jump_stack[i]) }
+            if p.kind == .Switch && n.kind == .Break { c.leave_switch() }
             if (p.kind is .For | .ForOf | .DoWhile | .While) || p.kind == .Switch && n.kind == .Break { return }
         } else if p.kind == .Label && p.s == n.s {
             let child = p.a

@@ -113,6 +113,20 @@ pub fn Checker.chain_input(mut c: Checker, x: u64, hint: u64) -> u64 {
     c.ex(x, hint)
 }
 
+/// A test of `a?.b` leaves `a.b` undefined where the chain stopped at `a`.
+/// The next link of a chain runs only where it went on.
+priv fn Checker.continued_link(mut c: Checker, x: u64, t: u64) -> u64 {
+    if c.chain_operand != x || !c.options.strict_nulls || !c.parts(t).contains(UNDEF) || !c.in_chain(x) { return t }
+    if c.narrowed(c.key(x)).is_none() { return t }
+    let n = c.node(x)
+    c.quiet += 1
+    let owner = c.without(c.chain_input(n.a, 0), [NULL, UNDEF])
+    c.quiet -= 1
+    let fields = c.parts(owner).map { part => c.prop(part, n.s) }
+    if fields.any({ field => if field is .Some(p) { has(p.fl, OPT) || p.ty == ANY || c.deferred(p.ty) || c.parts(p.ty).contains(UNDEF) } else { true } }) { return t }
+    c.without(t, [UNDEF])
+}
+
 /// Only the continuing branch evaluates computed keys and call arguments.
 /// Save flow after the receiver, so assignments in the receiver always hold.
 pub fn Checker.begin_chain_branch(mut c: Checker, receiver: u64) {
@@ -274,6 +288,9 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         // live exported bindings so A.B can refer to its own declarations.
         if c.namespace_member(n) is .Some(value) { return value }
     }
+    if raw == ANY && !writing && c.n[n.a].kind is .Identifier | .PropertyAccess {
+        if c.linked_namespace_member(n) is .Some(value) { return value }
+    }
     if c.n[n.a].kind == .This && c.static_context { c.read_private(c.cls, n.s, true) }
     if raw == ANY && n.s == "prototype" && c.n[n.a].kind == .This && c.static_context && c.cls != 0 && has(c.n[c.this_function].fl, CLASS_METHOD) {
         let class_ = c.mk(Ty { kind: .Constructor, name: c.syms[c.cls].name.clone(), sym: c.cls })
@@ -288,9 +305,14 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
             if owner == "Math" && one_of(n.s, "PI E LN2 LN10 LOG2E LOG10E SQRT2 SQRT1_2") { return NUM }
         }
     }
-    if raw == ANY && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Number" && c.find_val("Number") == 0 && c.global_value("Number") {
-        if one_of(n.s, "MAX_VALUE MIN_VALUE NaN NEGATIVE_INFINITY POSITIVE_INFINITY") ||
-            c.library.files.contains("es2015.core") && one_of(n.s, "EPSILON MAX_SAFE_INTEGER MIN_SAFE_INTEGER") { return NUM }
+    if raw == ANY && c.n[n.a].kind == .Identifier && one_of(c.n[n.a].s, "Number String") {
+        let owner = "${c.n[n.a].s}Constructor"
+        if c.find_val(c.n[n.a].s) == 0 && c.global_value(c.n[n.a].s) && c.find_type(owner) == 0 {
+            let method = c.primitive_method(owner, n.s)
+            if method != 0 { return method }
+            if !writing && owner == "NumberConstructor" &&
+                one_of(n.s, "MAX_VALUE MIN_VALUE NaN NEGATIVE_INFINITY POSITIVE_INFINITY EPSILON MAX_SAFE_INTEGER MIN_SAFE_INTEGER") { return NUM }
+        }
     }
     if raw == ANY && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Intl" && c.find_val("Intl") == 0 && c.global_value("Intl") {
         if one_of(n.s, "NumberFormat DateTimeFormat") { return c.intl_format_constructor(n.s) }
@@ -325,7 +347,9 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         return ANY
     }
     let opt = has(n.fl, OPT)
-    let t = c.object(n.a, raw, opt)
+    // A member is looked up in the types that the alternatives stand for.
+    let receiver = c.object(n.a, raw, opt)
+    let t = if c.is_k(receiver, .Union) || c.is_k(raw, .Union) { c.settled_parts(receiver) } else { receiver }
     if t == ANY && !opt && c.quiet == 0 && (raw == UNDEF || raw == NULL || raw == UNKNOWN && c.options.strict_nulls) {
         c.missing_reads.insert(n.c)
     }
@@ -438,8 +462,9 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         if p != VOID && (!unknown_part || opt || !c.options.strict_nulls) && one_of(n.s, OBJ_MEMBERS) && !(enum_pos >= 2 && c.at(enum_pos-2) == "const") && (y.kind != .EnumObject || c.enum_member(y.sym, n.s) == 0) {
             // An explicit declaration shadows the Object prototype. An
             // index signature alone does not override an inherited method.
-            let own = y.kind == .EnumObject && c.prop(p, n.s).is_some() ||
-                (y.kind is .Object | .Reference | .Constructor) && c.index_member(p, n.s) is .Some(field) && field.index_key == 0 && field.name == n.s
+            // A namespace that merges with an enum declares its members too.
+            let own = (y.kind is .Object | .Reference | .Constructor) && c.index_member(p, n.s) is .Some(field) && field.index_key == 0 && field.name == n.s ||
+                y.kind == .EnumObject && c.prop(p, n.s) is .Some(exported) && exported.index_key == 0 && exported.name == n.s
             if !own {
                 r.push(c.object_method(n.s))
                 continue
@@ -567,7 +592,7 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
                 // A declared literal stays regular when copied into a mutable
                 // object. Narrowing a broader property does not change this.
                 if n.c != 0 && q.owner != 0 && c.syms[q.owner].kind == .Interface { c.interface_reads.insert(n.c) }
-                if n.c != 0 && !writing && c.regular_property(q, value) { c.regular_property_reads.insert(n.c) }
+                if n.c != 0 && !writing && c.regular_property(q, value) && !c.fresh_export(n) { c.regular_property_reads.insert(n.c) }
                 if (c.ty[value].returns_this || c.ty[value].accepts_this) && !c.merged_interface(q.owner) {
                     let method = c.t(value)
                     let receiver = if c.is_k(t, .TypeParameter) { t } else { actual }
@@ -576,6 +601,12 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
                     value = c.mk(move method)
                 }
                 r.push(if has(q.fl, OPT) || q.index_key != 0 && c.options.unchecked_index { c.union([value, UNDEF]) } else { value })
+            }
+            // Another body of the namespace can declare the member later on.
+            if !known && !writing && y.kind == .Object && y.sym != 0 && c.syms[y.sym].kind == .Namespace {
+                let later = c.forward_export(y.sym, n.s)
+                // A class is reported when it is read before its declaration.
+                if later != 0 && c.syms[later].kind != .Class { r.push(c.sym_type(later)); continue }
             }
             if !known && !writing && c.ty[p].object_literal && c.is_k(apparent, .Union) && c.literal_fallback(n.a) &&
                 c.parts(apparent).any({ other => other != p && c.prop(other, n.s).is_some() }) {
@@ -1025,10 +1056,28 @@ priv fn Checker.expression_union(mut c: Checker, left: u64, right: u64, infer: b
     }
     if c.object_fallback(left, right) is .Some(reduced) { return reduced }
     if infer && c.object_fallback(right, left) is .Some(reduced) { return reduced }
+    // An empty array fits every other array, so it adds nothing to them.
+    for (empty, other) in [(left, right), (right, left)] {
+        if c.is_k(empty, .Array) && c.ty[empty].xs == [NEVER] && c.is_k(other, .Union) && c.parts(other).any({ t => c.is_k(t, .Array) }) { return other }
+    }
+    // An array of any covers every other array and tuple of the union.
+    let joined = c.parts(c.union([left, right]))
+    let covering = joined.filter { t => c.is_k(t, .Array) && c.ty[t].xs == [ANY] }
+    if !covering.is_empty() && joined.len() > covering.len() {
+        let writable = covering.any({ t => !c.ty[t].readonly })
+        let kept = joined.filter { t =>
+            covering.contains(t) || !(c.ty[t].kind is .Array | .Tuple) || c.ty[t].readonly && !covering.any({ t => c.ty[t].readonly })
+        }
+        if kept.len() < joined.len() && writable { return c.union(kept) }
+    }
     if (c.is_k(left, .Array) || c.is_k(right, .Array)) &&
         (c.ty[left].kind is .Array | .Union) && (c.ty[right].kind is .Array | .Union) {
         let parts = c.parts(c.union([left, right]))
         if parts.all({ t => c.is_k(t, .Array) }) { return c.reduced_union(parts) }
+    }
+    // Instantiations of one declaration can cover each other.
+    if left != right && c.is_k(left, .Reference) && c.is_k(right, .Reference) && c.ty[left].sym == c.ty[right].sym {
+        if c.covering_instance(left, right) is .Some(covering) { return covering }
     }
     c.reduced_interfaces(if infer { c.inferred_union([left, right]) } else { c.union([left, right]) })
 }
@@ -1104,6 +1153,7 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
             if parts != c.parts(present) { present = c.union(parts) }
         }
         if c.is_k(present, .Reference) && c.is_k(b, .Reference) && c.ty[present].sym == c.ty[b].sym {
+            if c.covering_instance(present, b) is .Some(covering) { return covering }
             return c.reduced_union([present, b])
         }
         return c.expression_union(present, b, true)
@@ -1575,30 +1625,33 @@ priv fn Checker.write_target(mut c: Checker, x: u64, mode: AccessMode) -> u64 {
             c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(o)}'.")
             return ANY
         }
-        if c.is_k(o, .Union) {
-            for part in c.parts(o) {
+        // A generic receiver is written through its constraint, whatever
+        // an earlier guard established about the value being replaced.
+        let shape = if c.is_k(o, .TypeParameter) { c.parameter_view(o) } else { o }
+        if c.is_k(shape, .Union) {
+            for part in c.parts(shape) {
                 let .Some(field) = c.index_member(part, n.s) else { return c.member(n, true) }
                 if has(field.fl, PRIV | PROT) { return c.member(n, false) }
             }
         }
-        let target = c.prop(o, n.s)
+        let target = c.prop(shape, n.s)
         if target is .None || target is .Some(index) && index.index_key != 0 {
-            if c.object_augmentation(o, n.s) is .Some(extra) { target = .Some(move extra) }
+            if c.object_augmentation(shape, n.s) is .Some(extra) { target = .Some(move extra) }
         }
         if target is .Some(p) {
             if c.n[n.a].kind != .Super || c.static_context || !c.restricted_super(n, o, p) {
                 c.check_abstract_read(n.a, n.c, p)
-                c.check_write_visibility(n, o, p)
+                c.check_write_visibility(n, shape, p)
             }
             if p.write_ty != 0 {
-                c.read_private(p.owner, p.name, c.is_k(o, .Constructor))
+                c.read_private(p.owner, p.name, c.is_k(shape, .Constructor))
                 return p.write_ty
             }
             if has(p.fl, RO) && p.index_key != 0 { c.err(n.t, 2542, "Index signature in type '${c.show(o)}' only permits reading.") }
             else if c.readonly_member(n.a, p) && !c.initializes_field(n.a, p) {
                 // A missing property takes precedence over write restrictions
                 // on the constituents which do provide the property.
-                if c.is_k(o, .Union) && c.parts(o).any({ part => c.prop(part, n.s).is_none() }) {
+                if c.is_k(shape, .Union) && c.parts(shape).any({ part => c.prop(part, n.s).is_none() }) {
                     return c.member(n, false)
                 }
                 c.err(n.c, 2540, "Cannot assign to '${n.s}' because it is a read-only property.")
@@ -1723,7 +1776,7 @@ pub fn Checker.assign_path(mut c: Checker, x: u64, t: u64, source: u64, definite
             if !c.ok(value, expected) { c.mismatch(c.n[dest].t, value, expected, false) }
             // The initializer contributes to flow even when the source has
             // a required element. Evaluate it before nested computed names.
-            let assigned = if default_value == NEVER { value } else { c.union([value, default_value]) }
+            let assigned = if default_value == NEVER { value } else { c.with_default(value, default_value) }
             let flow = if c.n[dest].kind is .ArrayLiteral | .ObjectLiteral { assigned }
                 else if c.is_k(expected, .Union) { c.assignment_type(expected, assigned) }
                 else { expected }
@@ -2173,7 +2226,7 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
         return ANY
     }
     if y.kind == .EnumObject {
-        if c.enum_index(n, y, key, numeric || i == ANY, if writing { .Write } else { .Read }) is .Some(value) { return value }
+        if c.enum_index(n, y, key, numeric || i == ANY || i != NEVER && c.parts(i).all({ part => c.ok(part, NUM) }), if writing { .Write } else { .Read }) is .Some(value) { return value }
     }
     if y.kind == .Library && buffer_type(y.name) && key.kind == .StringLiteral {
         return c.library_member(o, key.name)
@@ -2541,6 +2594,29 @@ pub fn Checker.return_operand(mut c: Checker, x: u64, want: u64, target: u64, ow
     value
 }
 
+/// An `any` argument is assignable to every other argument, but only a
+/// target of `any` or `unknown` makes it a subtype.
+priv fn Checker.covers_instance_args(mut c: Checker, s: u64, t: u64) -> bool {
+    if !(c.ty[s].kind is .Library | .Reference) || c.ty[s].xs.len() != c.ty[t].xs.len() { return true }
+    for i in 0..c.ty[s].xs.len() {
+        // A contravariant argument relates in the other direction.
+        let reversed = c.is_k(s, .Reference) && c.contravariant(c.ty[s].sym, i)
+        let from = if reversed { c.ty[t].xs[i] } else { c.ty[s].xs[i] }
+        let to = if reversed { c.ty[s].xs[i] } else { c.ty[t].xs[i] }
+        if from == ANY && to != ANY && to != UNKNOWN { return false }
+    }
+    true
+}
+
+/// The one of two instantiations that every value of the other one fits.
+priv fn Checker.covering_instance(mut c: Checker, a: u64, b: u64) -> Option<u64> {
+    let before = c.limited
+    let left = c.subtype(a, b) && c.covers_instance_args(a, b)
+    let right = c.subtype(b, a) && c.covers_instance_args(b, a)
+    if c.limited != before || left == right { return .None }
+    .Some(if left { b } else { a })
+}
+
 priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target: u64, owner: u64) -> u64 {
     let n = c.node(x)
     c.check_condition(n.a)
@@ -2576,10 +2652,7 @@ priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target
     // supertype even when the arguments alone are incomparable.
     if a != b && (c.is_k(a, .Reference) && c.is_k(b, .Reference) && c.ty[a].sym == c.ty[b].sym ||
         c.is_k(a, .Library) && c.is_k(b, .Library)) {
-        let before = c.limited
-        let left = c.subtype(a, b)
-        let right = c.subtype(b, a)
-        if c.limited == before && left != right { return if left { b } else { a } }
+        if c.covering_instance(a, b) is .Some(covering) { return covering }
     }
     // A derived class value also stands for its base when it can be
     // constructed the same way.
@@ -2588,6 +2661,8 @@ priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target
         if c.class_extends(c.ty[b].sym, c.ty[a].sym) && c.ok(b, a) { return a }
     }
     if a != b && c.is_k(a, .Function) && c.is_k(b, .Function) {
+        // Two declarations of the same generic signature are one type.
+        if !c.ty[a].xs.is_empty() && c.identical(a, b) { return a }
         if c.call_subtype(a, b) { return b }
         if c.call_subtype(b, a) { return a }
     } else if c.is_k(a, .Object) && c.is_k(b, .Object) && c.ty[a].xs.is_empty() && c.ty[b].xs.is_empty() &&
@@ -2717,6 +2792,10 @@ priv fn Checker.assignment_context(mut c: Checker, x: u64) -> u64 {
         let id = c.find_val(n.s)
         if id != 0 && (c.syms[id].kind is .Let | .Var | .Parameter) { return c.sym_type(id) }
     }
+    if n.kind == .PropertyAccess && !c.js {
+        let owner = c.peek(n.a, 0)
+        if owner != ANY && c.prop(owner, n.s) is .Some(field) { return if field.write_ty != 0 { field.write_ty } else { field.ty } }
+    }
     ANY
 }
 
@@ -2807,7 +2886,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         c.chain_skips = saved
         return if skipped { c.union([result, UNDEF]) } else { result }
     }
-    if k == .PropertyAccess { return c.reference_type(x, c.member(n, false), want) }
+    if k == .PropertyAccess { return c.continued_link(x, c.reference_type(x, c.member(n, false), want)) }
     if k == .Instantiation { return c.instantiation(n) }
     if k == .Call {
         let result = c.call(n, want)
@@ -3066,7 +3145,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
             // In JavaScript an assignment to this declares a property. A
             // contextual object shape does not type its initializer.
             let hint = if c.js && left.kind == .PropertyAccess && c.n[left.a].kind == .This && c.cls == 0 { 0 }
-            else if (left.kind is .ArrayLiteral | .ObjectLiteral) && c.yields_literal(n.b) {
+            else if (left.kind is .ArrayLiteral | .ObjectLiteral) && (c.yields_literal(n.b) || c.n[c.unparenthesized(n.b)].kind == .Call) {
                 c.assignment_context(n.a)
             } else { t }
             let untyped = left.kind == .Identifier ||
@@ -3121,6 +3200,9 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
             c.assign_from(n.a, if left.kind is .ArrayLiteral | .ObjectLiteral { v } else if auto { if c.widening(n.b) { c.widen(v) } else { v } }
                 else if c.is_k(v, .SignatureUtility) && c.ty[v].name == "NonNullable" && c.identical(c.ty[v].xs[0], t) &&
                     (c.ty[t].kind is .TypeParameter | .Indexed) && c.is_k(c.apparent(t), .Union) && c.partial_read(t).is_none() { v }
+                else if v == ANY && c.is_k(t, .Union) && c.untyped_library_call(n.b) { ANY }
+                // A literal whose spreads have no known shape is still an object.
+                else if v == ANY && c.is_k(t, .Union) && c.n[c.unparenthesized(n.b)].kind == .ObjectLiteral { c.without(t, [NULL, UNDEF]) }
                 else if exact { c.assignment_type(c.union([t, UNDEF]), v) }
                 else if t == BOOL || c.is_k(t, .Union) { c.assignment_type(t, v) }
                 else if left.kind == .ElementAccess && c.is_k(t, .Indexed) && (v == UNDEF || v == NULL) &&
@@ -3149,7 +3231,9 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         // Any other compound write keeps the flow type of its target, with
         // literals widened to the primitive that the operator produces.
         let after = if one_of(op, "&& || ??") { if c.is_k(t, .Union) { c.assignment_type(t, r) } else { t } }
-            else if c.is_k(t, .Union) && lhs != ANY && lhs != NEVER { c.widen(lhs) } else { t }
+            else if !c.is_k(t, .Union) { t }
+            // In a loop the target may have no known flow type. Its new value still comes from the operator.
+            else if lhs == ANY { c.assignment_type(t, c.widen(r)) } else { c.widen(lhs) }
         // An illegal write cannot change the flow type of a declaration.
         if t == ANY && c.n[left].kind == .Identifier {
             let id = c.find_val(c.n[left].s)
@@ -3315,7 +3399,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
             if c.options.strict_nulls && !c.js && hint == 0 && c.is_k(want, .Reference) {
                 return c.mk(Ty { kind: .Array, xs: [NEVER], array_literal: true })
             }
-            if c.options.strict_nulls && !c.js && (hint == 0 || hint == ANY || hint == UNKNOWN || c.deferred(hint) || c.is_k(hint, .Tuple)) { return c.arr(NEVER) }
+            if c.options.strict_nulls && !c.js { return c.arr(NEVER) }
             return c.arr(if hint != 0 { hint } else { ANY })
         }
         if tuple {
@@ -3328,7 +3412,8 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         }
         if r.len() > 1 && (r.all({ t => c.is_k(t, .Reference) && c.syms[c.ty[t].sym].kind == .Class }) ||
             r.all({ t => c.is_k(t, .Function) })) {
-            return c.arr(c.reduced_union(r))
+            let reduced = c.reduced_union(r)
+            return c.arr(if c.is_k(reduced, .Union) { c.inferred_union(c.parts(reduced)) } else { reduced })
         }
         // Branded tuples relate by their elements, so one can cover another.
         if r.len() > 1 && r.all({ t => c.sequence_intersection(t) }) { return c.arr(c.reduced_union(r)) }
@@ -3970,13 +4055,14 @@ priv fn Checker.copy_spread(mut c: Checker, source: u64, pos: u64, mut fields: V
         for i in 0..fields.len() {
             if fields[i].name != p.name || fields[i].index_key != p.index_key { continue }
             if has(p.fl, OPT) {
-                field.ty = c.union([fields[i].ty, if c.options.exact_optional { read } else { c.without(read, [UNDEF]) }])
+                field.ty = c.reduced_union([if c.options.exact_optional { read } else { c.without(read, [UNDEF]) }, fields[i].ty])
                 field.fl = (fields[i].fl & OPT) | (field.fl & (SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY))
                 // When the right side adds no new values, the left
                 // declaration still describes the merged property.
                 field.implicit_undefined = has(field.fl, OPT) && fields[i].implicit_undefined && field.ty == fields[i].ty
                 field.spread_annotation = if field.implicit_undefined { fields[i].spread_annotation } else { 0 }
             }
+            if !has(p.fl, ABSENT_PROPERTY) { field.fl = field.fl | SPREAD_PROPERTY }
             fields[i] = field.clone()
             break
         } else { fields.push(move field) }
@@ -4231,6 +4317,16 @@ priv fn Checker.duplicate_object_key(mut c: Checker, q: Node, mut accessors: Map
 /// Whether a declared type is a single value, which reading it does not widen.
 pub fn Checker.literal_property(c: Checker, value: u64) -> bool {
     (c.ty[value].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral | .EnumLiteral) || value == TRUE || value == FALSE
+}
+
+/// Whether an access names a constant that a namespace or module exports with a
+/// fresh literal. Reading it through the namespace widens like its own name.
+priv fn Checker.fresh_export(mut c: Checker, access: Node) -> bool {
+    let id = c.namespace_value_symbol(access)
+    if id != 0 && c.syms[id].kind is .Import | .Export { id = c.import_target(id) }
+    if id == 0 || c.syms[id].kind != .Const { return false }
+    let declaration = c.n[c.syms[id].node]
+    declaration.kind == .Variable && declaration.a == 0 && declaration.b != 0 && !has(declaration.fl, AMBIENT) && c.widening(declaration.b)
 }
 
 priv fn Checker.regular_property(c: Checker, field: Prop, value: u64) -> bool {

@@ -71,8 +71,10 @@ pub fn Checker.key(c: Checker, x: u64) -> str {
             else if index.kind == .NumberLiteral { index.s.clone() }
             else if index.kind == .Identifier {
                 let id = c.find_val(index.s)
-                if id == 0 || c.syms[id].kind != .Const { return "" }
+                if id == 0 || !(c.syms[id].kind is .Const | .Import) { return "" }
                 let ty = c.syms[id].ty
+                // An imported constant names the same property in every read.
+                if c.syms[id].kind == .Import && !(c.ty[ty].kind is .UniqueSymbol | .StringLiteral | .NumberLiteral | .EnumLiteral) { return "" }
                 if c.is_k(ty, .EnumLiteral) { ty = c.enum_value(ty) }
                 if c.is_k(ty, .UniqueSymbol) { c.symbol_property(ty) }
                 else if c.ty[ty].kind is .StringLiteral | .NumberLiteral { c.ty[ty].name.clone() }
@@ -213,6 +215,7 @@ pub fn Checker.tag(c: Checker, t: u64) -> u64 {
 pub fn Checker.falsy(mut c: Checker, t: u64) -> u64 {
     let r: Vec<u64> = []
     for p in c.parts(t) {
+        if c.ty[p].kind is .Enum | .EnumLiteral { r.push(c.enum_choices(p, false)); continue }
         let tag = c.tag(p)
         if tag == FALSE || tag != p && c.falsy(tag) == tag { r.push(p); continue }
         if p == TRUE || p == OBJECT || p == SYMB || c.is_k(p, .UniqueSymbol) || (c.ty[p].kind is .Object | .Reference | .Array | .Tuple | .Function | .Constructor | .Library) { continue }
@@ -233,6 +236,25 @@ pub fn Checker.definitely_falsy(mut c: Checker, t: u64) -> u64 {
     c.union(parts.filter { part => !(c.ty[part].kind is .TypeParameter | .Indexed | .Keys) })
 }
 
+/// What `t` contributes to `t && x`. A generic type adds nothing of its own.
+pub fn Checker.certainly_falsy(mut c: Checker, t: u64) -> u64 {
+    let falsy = c.falsy(c.settled_parts(t))
+    let kept = c.parts(falsy).filter { part => part == UNKNOWN || part == ANY || !c.deferred(part) }
+    if kept.len() == c.parts(falsy).len() { falsy } else { c.union(kept) }
+}
+
+/// The members of an enum that can be truthy, or those that can be falsy.
+/// Only a member with a known value belongs to a single side.
+priv fn Checker.enum_choices(mut c: Checker, t: u64, truthy: bool) -> u64 {
+    let members = c.units(t)
+    let kept = members.filter { member =>
+        let value = c.enum_value(member)
+        if !(c.ty[value].kind is .StringLiteral | .NumberLiteral) { true }
+        else { (c.ty[value].name.is_empty() || c.is_k(value, .NumberLiteral) && c.ty[value].name == "0") != truthy }
+    }
+    if kept.len() == members.len() { t } else { c.union(kept) }
+}
+
 pub fn Checker.non_null_unknown(mut c: Checker) -> u64 {
     c.mk(Ty { kind: .Object, implicit_empty: true })
 }
@@ -251,6 +273,7 @@ pub fn Checker.truthy(mut c: Checker, t: u64) -> u64 {
     let r: Vec<u64> = []
     for p in c.parts(t) {
         if p == BOOL { r.push(TRUE); continue }
+        if c.ty[p].kind is .Enum | .EnumLiteral { r.push(c.enum_choices(p, true)); continue }
         if c.is_k(p, .TypeParameter) && c.options.strict_nulls { r.push(c.present_parameter(p)); continue }
         if c.is_conditional(p) && c.options.strict_nulls && c.parts(c.conditional_constraint(p)).any({ x => x == NULL || x == UNDEF }) {
             r.push(c.utility("NonNullable", [p]))
@@ -335,8 +358,10 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
             let key = c.peek(n.xs[0], 0)
             if c.is_k(key, .StringLiteral) { c.optional_presence(c.key(m.a), c.ty[key].name.clone(), c.parts(c.peek(m.a, 0)), yes) }
         }
-        if yes && m.kind == .PropertyAccess && m.s == "every" {
-            if c.every_guards.lookup(n.c) is .Some(item) { c.set_nar(c.key(m.a), c.arr(item)) }
+        if m.kind == .PropertyAccess && m.s == "every" && c.every_guards.lookup(n.c) is .Some(item) {
+            let source = c.peek(m.a, 0)
+            let readonly = c.parts(source).any({ part => c.is_k(part, .Array) && c.ty[part].readonly })
+            c.refine(m.a, c.mk(Ty { kind: .Array, xs: [item], readonly }), yes)
         }
         if m.kind == .PropertyAccess && m.s == "isView" && c.n[m.a].s == "ArrayBuffer" && c.find_val("ArrayBuffer") == 0 && !n.xs.is_empty() {
             let storage = c.mk(Ty { kind: .Library, name: "ArrayBufferLike" })
@@ -510,7 +535,9 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 continue
             }
             let field = if c.window_object(t) { c.window_field(t, key) } else { c.prop(c.apparent_receiver(t), key) }
-            if field is .Some(p) {
+            // An index signature for strings does not declare a symbol.
+            if field is .Some(p) &&
+                !(c.is_k(key_type, .UniqueSymbol) && p.index_key != 0 && p.index_key != SYMB) {
                 if yes || has(p.fl, OPT) || p.index_key != 0 || p.name == "?" { parts.push(t) }
             } else if !yes { parts.push(t) }
         }
@@ -793,6 +820,12 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 parts.push(if drop.contains(UNDEF) && c.partial_bound(part).is_some() { c.mk(Ty { kind: .Object, xs: [part, remaining] }) } else { part })
             }
             c.set_nar(k, c.union(parts))
+        } else if !eq && c.options.strict_nulls && c.parts(cur).any({ part => c.is_k(part, .TypeParameter) || c.remaining_nullish(part).is_some() }) {
+            // A strict comparison rules out one nullish value of a parameter
+            // that can be either. The second one leaves only `T & {}`.
+            let parts: Vec<u64> = []
+            for part in c.parts(cur) { parts.push(c.exclude_nullish(part, rt)) }
+            c.set_nar(k, c.without(c.union(parts), drop))
         } else if !eq { c.set_nar(k, c.without(cur, drop)) } else {
             let r: Vec<u64> = []
             for p in c.parts(cur) { if drop.contains(p) || p == ANY || p == UNKNOWN { r.push(p) } }
@@ -872,6 +905,19 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
     } else if eq { c.set_nar(k, ANY) }
 }
 
+/// A type parameter, or what one comparison left of it, without `value`.
+priv fn Checker.exclude_nullish(mut c: Checker, part: u64, value: u64) -> u64 {
+    if c.remaining_nullish(part) is .Some(remaining) {
+        return if remaining == value { c.present_parameter(c.ty[part].xs[0]) } else { part }
+    }
+    if !c.is_k(part, .TypeParameter) { return part }
+    let bound = c.base_constraint(part)
+    let other = if value == NULL { UNDEF } else { NULL }
+    if !(bound is 0 | UNKNOWN) && !c.parts(bound).contains(value) { return part }
+    if !(bound is 0 | UNKNOWN) && !c.parts(bound).contains(other) { return c.present_parameter(part) }
+    c.mk(Ty { kind: .Object, xs: [part, c.union([c.non_null_unknown(), other])] })
+}
+
 /// Excluding one literal from a type parameter bounded by a literal union
 /// leaves the parameter together with the remaining literals.
 priv fn Checker.literal_remainder(mut c: Checker, p: u64, excluded: u64) -> Option<u64> {
@@ -919,6 +965,11 @@ priv fn Checker.equal_reference(mut c: Checker, x: u64, source: u64, other: u64,
                 if !c.ok(UNDEF, other) && !c.ok(NULL, other) { c.defined_on_path(x) }
                 c.set_nar(c.key(x), c.remaining_union(source, keep))
             }
+        }
+        if (c.ty[source].kind is .Reference | .Object) && (c.ty[other].kind is .Reference | .Object) && !c.ok(source, other) && !c.ok(other, source) {
+            // Some instantiation of a generic operand can be the same object.
+            let (left, right) = (c.permissive(source), c.permissive(other))
+            if !c.ok(left, right) && !c.ok(right, left) { c.set_nar(c.key(x), NEVER) }
         }
         return
     }
@@ -1116,6 +1167,36 @@ priv fn Checker.admits_tag(mut c: Checker, tag: u64, literal: u64) -> bool {
     })
 }
 
+/// Whether testing a property can select variants of a union. Its type has to
+/// differ between the variants that declare it, and be a unit type in one.
+priv fn Checker.discriminating(mut c: Checker, owner: u64, name: str) -> bool {
+    let first: u64 = 0
+    let differs = false
+    let unit = false
+    for part in c.parts(owner) {
+        let .Some(field) = c.prop(part, name) else { continue }
+        let ty = if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty }
+        if first == 0 { first = ty } else if ty != first { differs = true }
+        unit = unit || c.parts(ty).all({ value => (value is UNDEF | NULL | TRUE | FALSE | BOOL) ||
+            (c.ty[value].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral | .EnumLiteral | .Enum | .UniqueSymbol) })
+    }
+    differs && unit
+}
+
+/// Whether the reference that owns member access `m` was declared with the
+/// alternatives of a union, of which guards can have left a single one.
+priv fn Checker.declares_variants(mut c: Checker, m: Node) -> bool {
+    let owner = c.node(c.unparenthesized(m.a))
+    if owner.kind == .Identifier {
+        let id = c.find_val(owner.s)
+        return id != 0 && c.is_k(c.syms[id].ty, .Union)
+    }
+    if owner.kind != .PropertyAccess { return false }
+    let holder = c.without(c.peek(owner.a, 0), [NULL, UNDEF])
+    if holder == ANY || holder == NEVER || c.is_k(holder, .Union) { return false }
+    c.prop(holder, owner.s) is .Some(field) && field.index_key == 0 && c.is_k(field.ty, .Union) && c.discriminating(field.ty, m.s)
+}
+
 /// Filters the union that owns member access `m` by the member's type.
 pub fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     // A short-circuited lookup also yields undefined, independently of
@@ -1126,14 +1207,13 @@ pub fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     if !c.is_k(u, .Union) {
         // The last remaining variant can still be ruled out. A standalone
         // object with a literal property is not a discriminated union.
-        if lit == 0 || c.n[m.a].kind != .Identifier { return }
-        let id = c.find_val(c.n[m.a].s)
-        if id == 0 || !c.is_k(c.syms[id].ty, .Union) { return }
-    } else {
-        // A tag tells objects apart. With one object and a nullish value
-        // there is nothing to choose, and the member can still be falsy.
-        let objects = c.without(u, [NULL, UNDEF])
-        if objects != u && !c.is_k(objects, .Union) && !c.declares_choice(m.a) { return }
+        if lit == 0 || !c.declares_variants(m) { return }
+    }
+    if lit == 0 {
+        // Alternatives that earlier guards removed still make the property a tag.
+        let declared = if c.n[m.a].kind == .Identifier { c.syms[c.find_val(c.n[m.a].s)].ty } else { 0 }
+        let whole = if c.is_k(declared, .Union) && c.parts(u).all({ part => c.parts(declared).contains(part) }) { declared } else { u }
+        if !c.discriminating(whole, m.s) { return }
     }
     let r: Vec<u64> = []
     let domain: u64 = 0
@@ -1228,10 +1308,9 @@ pub fn Checker.discriminate_any(mut c: Checker, m: Node, other: u64) {
 pub fn Checker.exclude_covered(mut c: Checker, m: Node, cases: Vec<u64>) {
     let source = c.peek(m.a, 0)
     let owner = c.apparent_receiver(source)
-    if !c.is_k(owner, .Union) {
-        if c.n[m.a].kind != .Identifier { return }
-        let id = c.find_val(c.n[m.a].s)
-        if id == 0 || !c.is_k(c.syms[id].ty, .Union) { return }
+    // An object that is only possibly absent has no variants to rule out.
+    if !c.is_k(c.without(owner, [NULL, UNDEF]), .Union) {
+        if !c.declares_variants(m) { return }
     }
     let parts = c.parts(owner)
     let labels: Vec<u64> = []
@@ -1400,7 +1479,7 @@ priv fn Checker.closed_switch(mut c: Checker, n: Node) -> bool {
         if label == 0 { return true }
         labels.push(c.peek(label, input))
     }
-    units.all({ t => labels.any({ label => c.same_tag(t, label) }) })
+    units.all({ t => labels.any({ label => c.same_case(t, label) }) })
 }
 
 // Only syntactically false conditions terminate an assertion call.
@@ -1777,6 +1856,13 @@ pub fn Checker.same_tag(c: Checker, a: u64, b: u64) -> bool {
     let left = if c.is_k(a, .EnumLiteral) { c.enum_value(a) } else { a }
     let right = if c.is_k(b, .EnumLiteral) { c.enum_value(b) } else { b }
     left != ANY && left == right
+}
+
+/// Whether a case label covers a unit of the switched type. Members of two
+/// enums can be compared, but one does not exhaust the other.
+pub fn Checker.same_case(c: Checker, unit: u64, label: u64) -> bool {
+    if c.is_k(unit, .EnumLiteral) && c.is_k(label, .EnumLiteral) && c.ty[unit].sym != c.ty[label].sym { return false }
+    c.same_tag(unit, label)
 }
 
 /// For a true disjunction or a false conjunction either operand can decide
@@ -2198,7 +2284,7 @@ pub fn Checker.apply_join(mut c: Checker, joined: Map<str,Narrow>) {
 /// A single strict guard intersects the indexed value with {} | null
 /// or {} | undefined. The second guard can remove the remaining alternative.
 pub fn Checker.remaining_nullish(c: Checker, t: u64) -> Option<u64> {
-    if !c.is_k(t, .Object) || c.ty[t].xs.len() != 2 || !c.is_k(c.ty[t].xs[0], .Indexed) { return .None }
+    if !c.is_k(t, .Object) || c.ty[t].xs.len() != 2 || !(c.ty[c.ty[t].xs[0]].kind is .Indexed | .TypeParameter) { return .None }
     let domain = c.ty[t].xs[1]
     if !c.is_k(domain, .Union) || c.ty[domain].xs.len() != 2 || !c.ty[domain].xs.any({ part => c.ty[part].implicit_empty }) { return .None }
     c.ty[domain].xs.find({ part => part == NULL || part == UNDEF })

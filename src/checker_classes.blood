@@ -14,30 +14,20 @@ pub fn Checker.forward_writes(mut c: Checker, id: u64, field: u64) {
 }
 
 priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64, forward: bool) {
+    if !c.js && !n.xs.any({ m => c.untyped_field(m) }) { return }
     for m in n.xs {
         let q = c.node(m)
         let stat = q.kind == .StaticBlock
         if !stat && (q.kind != .Method || q.s != "constructor") { continue }
         let body = if stat { q.a } else { c.n[q.a].b }
         if body == 0 { continue }
-        let old = c.push_scope(0)
-        let previous = c.this_ty
-        c.this_ty = if stat { ANY } else { me }
-        c.quiet += 1
-        if !stat {
-            for p in c.n[q.a].xs.clone() {
-                let param = c.node(p)
-                c.bind_names(param.c, .Parameter, c.read_parameter(param), 0)
-            }
+        // A value can read a field that a later statement assigns, for example
+        // in a callback. Its type is known once every write has been seen.
+        for _ in 0..2 {
+            let scan = FieldScan { stat, locals: !c.js && !stat && c.n[body].xs.any({ x => c.n[x].kind == .VariableStatement }) }
+            c.assigned_fields(n, me, q, body, forward, mut scan)
+            if !scan.forward { break }
         }
-        let fields: Map<u64,FieldWrite> = Map.new()
-        let mark = c.nar.len()
-        c.field_writes(body, n, stat, mut fields)
-        c.restore_narrow(mark)
-        for (field, write) in fields.entries() { if !forward || write.ty != ANY { c.record_inferred(field, write.ty) } }
-        c.quiet -= 1
-        c.this_ty = previous
-        c.cur = old
     }
     if !c.js { return }
     // A concrete constructor type constrains later writes. Otherwise the
@@ -86,6 +76,49 @@ priv fn Checker.infer_fields(mut c: Checker, n: Node, me: u64, forward: bool) {
     }
 }
 
+/// Whether a field takes its type from the values assigned to it.
+priv fn Checker.untyped_field(c: Checker, m: u64) -> bool { c.n[m].kind == .Property && c.n[m].a == 0 && c.n[m].b == 0 }
+
+/// Follows the statements of one constructor or static block.
+priv fn Checker.assigned_fields(mut c: Checker, n: Node, me: u64, q: Node, body: u64, forward: bool, mut scan: FieldScan) {
+    let old = c.push_scope(0)
+    let previous = c.this_ty
+    c.this_ty = if scan.stat { ANY } else { me }
+    c.quiet += 1
+    if !scan.stat {
+        for p in c.n[q.a].xs.clone() {
+            let param = c.node(p)
+            c.bind_names(param.c, .Parameter, c.read_parameter(param), 0)
+        }
+    }
+    let unassigned = c.unassigned.clone()
+    let mark = c.nar.len()
+    if scan.locals { c.hoist_vars(body) }
+    let fields: Map<u64,FieldWrite> = Map.new()
+    c.field_writes(body, n, mut scan, mut fields)
+    for (field, write) in fields.entries() { if !forward || write.ty != ANY { c.record_inferred(field, write.ty) } }
+    c.restore_narrow(mark)
+    c.unassigned = move unassigned
+    c.quiet -= 1
+    c.this_ty = previous
+    c.cur = old
+}
+
+/// Whether a value mentions a field of `owner` whose type is not known yet.
+priv fn Checker.reads_pending_field(c: Checker, value: u64, owner: Node, stat: bool) -> bool {
+    let pending: Vec<u64> = [value]
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        if x == 0 { continue }
+        let n = c.n[x]
+        if n.kind == .Class { continue }
+        if n.kind == .PropertyAccess && c.n[n.a].kind == .This &&
+            owner.xs.any({ m => c.untyped_field(m) && c.n[m].s == n.s && has(c.n[m].fl, STATIC) == stat && !c.rcache.contains(m) }) { return true }
+        for child in c.children(x) { pending.push(child) }
+    }
+    false
+}
+
 /// The type that a constructor body reads from one of its parameters.
 priv fn Checker.read_parameter(mut c: Checker, param: Node) -> u64 {
     if param.b != 0 {
@@ -119,20 +152,33 @@ priv struct FieldWrite {
     evolving: u64 = 0
 }
 
+/// How the statements that assign fields are read.
+@derive(Copy)
+priv struct FieldScan {
+    stat: bool
+    /// Whether the values can use variables that the body declares.
+    locals: bool
+    /// Whether a value used a field before its first write.
+    forward: bool = false
+}
+
 /// A later write replaces the previous value along one path. Only
 /// alternatives reaching the same exit contribute to the inferred union.
-priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mut fields: Map<u64,FieldWrite>) {
+priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, mut scan: FieldScan, mut fields: Map<u64,FieldWrite>) {
     let stmt = c.node(x)
     if stmt.kind == .Block {
-        for child in stmt.xs { c.field_writes(child, owner, stat, mut fields) }
+        let outer = c.cur
+        if scan.locals { c.push_scope(0); c.hoist(stmt.xs) }
+        for child in stmt.xs { c.field_writes(child, owner, mut scan, mut fields) }
+        c.cur = outer
         return
     }
     if stmt.kind == .If {
         let yes = fields.clone()
         let mark = c.nar.len()
-        c.field_writes(stmt.b, owner, stat, mut yes)
+        c.field_writes(stmt.b, owner, mut scan, mut yes)
         c.restore_narrow(mark)
-        if stmt.c != 0 { c.field_writes(stmt.c, owner, stat, mut fields) }
+        if stmt.c != 0 { c.field_writes(stmt.c, owner, mut scan, mut fields) }
         c.restore_narrow(mark)
         for field in owner.xs {
             if !yes.contains(field) && !fields.contains(field) { continue }
@@ -142,19 +188,21 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
                 let element = c.inferred_union([a.evolving, b.evolving])
                 fields.insert(field, FieldWrite { ty: c.arr(if element == NEVER { ANY } else { element }), evolving: element })
             } else { fields.insert(field, FieldWrite { ty: c.union([a.ty,b.ty]) }) }
+            if !c.js && fields.lookup(field) is .Some(merged) { c.record_inferred(field, merged.ty) }
         }
         return
     }
+    if stmt.kind == .VariableStatement && scan.locals { c.st(x); return }
     if stmt.kind == .VariableStatement && c.js {
-        for child in stmt.xs { c.field_writes(c.n[child].b, owner, stat, mut fields) }
+        for child in stmt.xs { c.field_writes(c.n[child].b, owner, mut scan, mut fields) }
         return
     }
-    if stmt.kind is .Parenthesized | .ExpressionStatement { c.field_writes(stmt.a, owner, stat, mut fields); return }
+    if stmt.kind is .Parenthesized | .ExpressionStatement { c.field_writes(stmt.a, owner, mut scan, mut fields); return }
     if c.js && stmt.kind == .Call && c.n[stmt.a].kind == .PropertyAccess && one_of(c.n[stmt.a].s, "push unshift") {
         let receiver = c.node(c.n[stmt.a].a)
         if receiver.kind != .PropertyAccess || c.n[receiver.a].kind != .This { return }
         for field in owner.xs {
-            if c.n[field].s != receiver.s || has(c.n[field].fl, STATIC) != stat { continue }
+            if c.n[field].s != receiver.s || has(c.n[field].fl, STATIC) != scan.stat { continue }
             let .Some(write) = fields.lookup(field) else { continue }
             if write.evolving == 0 || stmt.xs.is_empty() { continue }
             let types: Vec<u64> = [write.evolving]
@@ -170,11 +218,13 @@ priv fn Checker.field_writes(mut c: Checker, x: u64, owner: Node, stat: bool, mu
     let a = stmt
     if a.kind != .Assignment || a.s != "=" { return }
     let lhs = c.node(a.a)
+    if scan.locals && lhs.kind == .Identifier { c.ex(x, 0); return }
     if !(lhs.kind is .PropertyAccess | .ElementAccess) || c.n[lhs.a].kind != .This { return }
     let name = if lhs.kind == .PropertyAccess { lhs.s.clone() } else { unquote(c.n[lhs.b].s) }
     for field in owner.xs {
         let f = c.n[field]
-        if f.kind != .Property || f.s != name || has(f.fl, STATIC) != stat || f.a != 0 || f.b != 0 { continue }
+        if f.kind != .Property || f.s != name || has(f.fl, STATIC) != scan.stat || f.a != 0 || f.b != 0 { continue }
+        if !c.js && !scan.forward { scan.forward = c.reads_pending_field(a.b, owner, scan.stat) }
         let empty = c.js && c.n[a.b].kind == .ArrayLiteral && c.n[a.b].xs.is_empty()
         // A literal in the source widens, but not a declared literal type.
         let value = c.peek(a.b, 0)

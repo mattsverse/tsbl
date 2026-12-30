@@ -114,8 +114,41 @@ pub fn Checker.inferred_union(mut c: Checker, items: Vec<u64>) -> u64 {
         let reduced = parts.filter { t => !c.is_k(t, .TypeParameter) || c.ty[t].name != "this" || !parts.contains(c.bounds.lookup(c.ty[t].sym) ?? 0) }
         if reduced.len() != parts.len() { return c.inferred_union(reduced) }
     }
+    // A function that returns nothing covers one whose result is ignored.
+    if parts.len() <= 32 && parts.any({ t => c.returns_nothing(t) }) {
+        let reduced: Vec<u64> = []
+        for t in parts {
+            if !parts.any({ other => other != t && c.ignores_result(t, other, 0) }) { reduced.push(t) }
+        }
+        if reduced.len() != parts.len() { return c.inferred_union(reduced) }
+    }
     if !parts.any({ t => c.ty[t].object_literal }) { return combined }
     c.union(c.widen_siblings(parts, 0))
+}
+
+/// Whether `t` is a function without a result, or an object that holds one.
+priv fn Checker.returns_nothing(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Function) && c.ty[t].ret == VOID || c.is_k(t, .Object) && c.ty[t].ps.any({ field => c.is_k(field.ty, .Function) && c.ty[field.ty].ret == VOID })
+}
+
+/// Whether `source` is a subtype of `target` that differs only in functions
+/// whose results `target` leaves out.
+priv fn Checker.ignores_result(mut c: Checker, source: u64, target: u64, depth: u64) -> bool {
+    if c.is_k(source, .Function) && c.is_k(target, .Function) {
+        return c.ty[target].ret == VOID && !(c.ty[source].ret is VOID | ANY) && c.ty[source].xs.is_empty() && c.ty[target].xs.is_empty() &&
+            c.ty[source].ps.len() == c.ty[target].ps.len() && c.ok(source, target)
+    }
+    if depth > 0 || !c.is_k(source, .Object) || !c.is_k(target, .Object) || !c.ty[source].xs.is_empty() || !c.ty[target].xs.is_empty() ||
+        c.ty[source].ps.len() != c.ty[target].ps.len() { return false }
+    let differs = false
+    for field in c.ty[source].ps.clone() {
+        let .Some(other) = c.ty[target].ps.find({ p => p.name == field.name }) else { return false }
+        if other.fl != field.fl { return false }
+        if other.ty == field.ty { continue }
+        if c.ignores_result(field.ty, other.ty, depth+1) { differs = true }
+        else if !c.ok(field.ty, other.ty) { return false }
+    }
+    differs
 }
 
 /// Keep one result per nested alternative so that widening a property
@@ -231,8 +264,11 @@ pub fn Checker.union(mut c: Checker, xs: Vec<u64>) -> u64 {
     let numbers = r.contains(NUM)
     let bigints = r.contains(BIG)
     let booleans = r.contains(BOOL)
+    let enums = r.filter { t => c.is_k(t, .Enum) }
     for y in r {
         let k = c.ty[y].kind
+        // An enum already has each of its members.
+        if k == .EnumLiteral && enums.any({ t => c.ty[t].sym == c.ty[y].sym }) { continue }
         // The primitive absorbs only constants of its own kind. Computed
         // members and the other half of a mixed enum remain distinct.
         if (numbers || strings) && (k is .Enum | .EnumLiteral) {
@@ -306,6 +342,15 @@ priv fn Checker.widen_unit(c: Checker, t: u64) -> u64 {
     if k == .BigIntLiteral { return BIG }
     if t == TRUE || t == FALSE { return BOOL }
     t
+}
+
+/// The type of a mutable binding with an initializer of type `t`. A unique
+/// symbol widens on its own, but not as an alternative of a union.
+pub fn Checker.widen_binding(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .Union) || !c.ty[t].xs.any({ x => c.is_k(x, .UniqueSymbol) }) { return c.widen(t) }
+    let r: Vec<u64> = []
+    for x in c.parts(t) { r.push(if c.is_k(x, .UniqueSymbol) { x } else { c.widen(x) }) }
+    c.union(r)
 }
 
 pub fn Checker.widen(mut c: Checker, t: u64) -> u64 {
@@ -1189,7 +1234,7 @@ pub fn Checker.undecided_tags(mut c: Checker, t: u64) -> bool {
 /// including those of the object types that it intersects. OPT marks a tag
 /// that comes from the constraint of a type parameter.
 priv fn Checker.collect_tags(mut c: Checker, t: u64, mut tags: Vec<Prop>) {
-    for p in c.ty[t].ps {
+    for p in c.ty[t].ps.clone() {
         if has(p.fl, OPT) { continue }
         // Two constant enum members can have the same literal value,
         // and a numeric literal can identify the same discriminant.
@@ -1197,7 +1242,7 @@ priv fn Checker.collect_tags(mut c: Checker, t: u64, mut tags: Vec<Prop>) {
         let ty = if generic { c.bounds.lookup(c.ty[p.ty].sym) ?? UNKNOWN } else { p.ty }
         // A parameter limited to literals excludes every other literal.
         if generic && !c.unit_tag(ty) { continue }
-        let tag = c.tag_value(ty)
+        let tag = if c.is_k(ty, .Enum) { c.enum_values(ty) } else { c.tag_value(ty) }
         if !c.unit_tag(tag) && tag != NUM && tag != STR && tag != BOOL && tag != BIG && tag != SYMB { continue }
         tags.push(Prop { name: p.name.clone(), ty: tag, fl: if generic { OPT } else { 0 } })
     }
@@ -1215,6 +1260,13 @@ priv fn Checker.tag_value(c: Checker, ty: u64) -> u64 {
     ty
 }
 
+/// The union of the values that the members of an enum have.
+priv fn Checker.enum_values(mut c: Checker, t: u64) -> u64 {
+    let values: Vec<u64> = []
+    for member in c.units(t) { values.push(c.enum_value(member)) }
+    if values.is_empty() { t } else { c.union(values) }
+}
+
 /// The required properties that an interface declares with literal types.
 /// They do not depend on type arguments, so its members can stay unresolved.
 priv fn Checker.interface_tags(mut c: Checker, id: u64) -> Vec<Prop> {
@@ -1222,8 +1274,11 @@ priv fn Checker.interface_tags(mut c: Checker, id: u64) -> Vec<Prop> {
     if c.declared_tags.lookup(id) is .Some(known) { return known }
     let tags: Vec<Prop> = []
     let settled = true
+    let scope = c.cur
+    defer { c.cur = scope }
     for declaration in c.syms[id].decls.clone() {
         if c.n[declaration].kind != .Interface { continue }
+        c.cur = c.augmentation_scopes.lookup(declaration) ?? c.syms[id].scope
         for member in c.n[declaration].xs.clone() {
             let field = c.node(member)
             if field.kind != .Property || has(field.fl, OPT) || field.a == 0 { continue }
@@ -1265,6 +1320,26 @@ priv fn Checker.interface_tags(mut c: Checker, id: u64) -> Vec<Prop> {
     }
     if settled { c.declared_tags.insert(id, tags.clone()) }
     tags
+}
+
+/// Whether an annotation spells out literals, directly or by the name of an
+/// enum member or of an alias for literals.
+priv fn Checker.names_literals(c: Checker, x: u64) -> bool {
+    let written = c.n[x]
+    if written.kind == .LiteralType { return true }
+    if written.kind == .UnionType { return written.xs.all({ part => c.names_literals(part) }) }
+    if !(written.kind is .TypeName | .OtherType) || !written.xs.is_empty() { return false }
+    let id = c.find_type(written.s)
+    if id == 0 { return false }
+    if c.at(written.t+1) == "." { return c.syms[id].kind == .Enum && c.at(written.t+3) != "." }
+    if written.kind != .TypeName { return false }
+    let symbol = c.syms[id]
+    if symbol.kind == .Enum { return true }
+    symbol.kind == .TypeAlias && c.n[symbol.node].ys.is_empty() && c.n[symbol.node].a != 0 && c.literal_nodes(c.n[symbol.node].a)
+}
+
+priv fn Checker.literal_nodes(c: Checker, x: u64) -> bool {
+    c.n[x].kind == .LiteralType || c.n[x].kind == .UnionType && c.n[x].xs.all({ part => c.n[part].kind == .LiteralType })
 }
 
 /// Whether a type is a literal or a union of literals.
@@ -2836,12 +2911,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // A condition tests the type that a waiting alias stands for, not the
     // reference to it.
     if c.n[d.a].kind == .ConditionalType {
-        for i in 0..args.len() {
-            if !c.parts(args[i]).any({ part => c.waiting_condition(part) }) { continue }
-            let choices: Vec<u64> = []
-            for part in c.parts(args[i]) { choices.push(if c.waiting_condition(part) { c.settled_condition(part) } else { part }) }
-            args[i] = c.union(choices)
-        }
+        for i in 0..args.len() { args[i] = c.settled_parts(args[i]) }
     }
     let key = Application { symbol: id, args: args.clone(), depth: ANY_DEPTH }
     for depth in [ANY_DEPTH, c.depth] {
@@ -2988,7 +3058,9 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // instead of storing it permanently on the symbol.
     let settled = c.lowest >= outer.level && c.unlinked == outer.unlinked
     let reach = c.conclude(outer)
-    if args.is_empty() && settled {
+    // An overloaded function that this module exports can need the alias before
+    // the imports it names are linked, so that result is not the final one.
+    if args.is_empty() && settled && c.unlinked == outer.unlinked {
         // A signature in an initializer can ask for the type of the
         // variable being initialized. Retry after its value is known.
         let pending = r == ANY && c.n[d.a].kind == .TypeQuery && (c.open != 0 || c.initializing_variable != 0)
@@ -3028,10 +3100,53 @@ priv fn Checker.union_tail(c: Checker, d: Node) -> bool {
         !(subject.kind == .TypeName && subject.xs.is_empty()) && subject.kind != .InferType
 }
 
+/// `Alias<T> = T extends [...infer F, U] ? Alias<F> : ...` drops one trailing
+/// element at a time. Drops all but the last of them at once, since a long
+/// tuple would otherwise need as many nested applications.
+priv fn Checker.without_suffix(mut c: Checker, scope: u64, d: Node, args: Vec<u64>) -> Vec<u64> {
+    if d.ys.len() != 1 || args.len() != 1 || !c.is_k(args[0], .Tuple) { return args.clone() }
+    let tuple = c.t(args[0])
+    if tuple.readonly || tuple.tuple_rest != 0 || tuple.tuple_optional != 0 || tuple.xs.len() < 3 { return args.clone() }
+    if tuple.xs.any({ item => c.ty[item].spread_element || c.deferred(item) }) { return args.clone() }
+    let parameter = c.n[d.ys[0]].s.clone()
+    let x = d.a
+    let suffix = loop {
+        let n = c.node(x)
+        if n.kind != .ConditionalType || c.n[n.a].kind != .TypeName || c.n[n.a].s != parameter || !c.n[n.a].xs.is_empty() { return args.clone() }
+        let pattern = c.node(n.b)
+        if pattern.kind == .TupleType && pattern.xs.is_empty() && pattern.ys.is_empty() && pattern.a == 0 {
+            // Only the empty tuple takes this branch.
+            x = n.xs[0]
+            continue
+        }
+        let elements = c.tuple_elements.lookup(pattern.t) ?? return args.clone()
+        if elements.len() != 2 || !elements[0].rest || elements[1].rest || elements[1].optional { return args.clone() }
+        let head = c.node(elements[0].node)
+        let next = c.node(n.c)
+        if head.kind != .InferType || head.a != 0 || c.infer_nodes(n).len() != 1 { return args.clone() }
+        if next.kind != .TypeName || next.s != d.s || next.xs.len() != 1 { return args.clone() }
+        let rest = c.node(next.xs[0])
+        if rest.kind != .TypeName || rest.s != head.s || !rest.xs.is_empty() { return args.clone() }
+        break elements[1].node
+    }
+    let wanted = c.with_args(scope, d.ys, args, suffix)
+    if wanted == ANY || c.deferred(wanted) { return args.clone() }
+    let count = tuple.xs.len()
+    while count > 1 && c.condition_holds(tuple.xs[count-1], wanted) { count -= 1 }
+    if count == tuple.xs.len() { return args.clone() }
+    // The last of them is left to the condition itself.
+    count += 1
+    tuple.xs.truncate(count)
+    tuple.ps.truncate(count)
+    tuple.alias = 0
+    [c.mk(move tuple)]
+}
+
 /// Evaluate a direct tail call without growing the native call stack.
 /// For a literal test whose next input depends only on the current input,
 /// repeating an input proves nontermination even if accumulators grow.
-priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, initial: Vec<u64>, tok: u64) -> u64 {
+priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, arguments: Vec<u64>, tok: u64) -> u64 {
+    let initial = c.without_suffix(scope, d, arguments)
     let condition = c.node(d.a)
     let recursive = c.node(condition.xs[0])
     let subject = c.node(condition.a)
@@ -3319,6 +3434,13 @@ pub fn Checker.waiting_condition(c: Checker, t: u64) -> bool {
     c.recursive_alias(t) && !c.ty[t].xs.is_empty() && c.n[c.n[c.syms[c.ty[t].sym].node].a].kind == .ConditionalType
 }
 
+/// Whether `t` is an instance of a mapped alias that was left for a later read,
+/// as when a mapped type applies a condition that maps the member again.
+priv fn Checker.waiting_mapping(c: Checker, t: u64) -> bool {
+    c.open < 40 && c.recursive_alias(t) && !c.ty[t].xs.is_empty() &&
+        c.n[c.n[c.syms[c.ty[t].sym].node].a].kind == .MappedType
+}
+
 /// Whether some alternative of `t` is a declared type, whose members can
 /// have been interned in any order.
 priv fn Checker.selects_declared(c: Checker, t: u64) -> bool { c.parts(t).any({ part => c.is_k(part, .Reference) }) }
@@ -3334,6 +3456,14 @@ priv fn Checker.settled_condition(mut c: Checker, t: u64) -> u64 {
     c.syms[id].open = open
     if inputs is .Some(saved) { c.alias_inputs.insert(id, saved) }
     result
+}
+
+/// `t` with the types that its waiting aliases stand for.
+pub fn Checker.settled_parts(mut c: Checker, t: u64) -> u64 {
+    if !c.parts(t).any({ part => c.waiting_condition(part) || c.waiting_mapping(part) }) { return t }
+    let choices: Vec<u64> = []
+    for part in c.parts(t) { choices.push(if c.waiting_condition(part) || c.waiting_mapping(part) { c.settled_condition(part) } else { part }) }
+    c.union(choices)
 }
 
 /// Whether `member`, selected from `owner`, can lead back to a declaration.
@@ -3740,7 +3870,7 @@ pub fn Checker.named_keys(mut c: Checker, owner: u64) -> u64 {
         let fields = c.member_names(owner)
         if fields.all({ p => p.name == "[]" && (fields.len() == 1 || p.index_origin != .Declared) }) { return keys }
     }
-    if c.is_k(keys, .Union) && ((c.ty[owner].kind is .Reference | .Array | .Tuple) || c.is_platform(owner) || c.ty[owner].alias != 0 || c.web_shapes.contains(c.ty[owner].name)) {
+    if c.is_k(keys, .Union) && ((c.ty[owner].kind is .Reference | .Array | .Tuple) || c.is_platform(owner) || c.plain_error(owner) || c.ty[owner].alias != 0 || c.web_shapes.contains(c.ty[owner].name)) {
         let named = c.t(keys)
         named.alias = c.mk(Ty { kind: .Keys, xs: [owner] })
         return c.mk(move named)
@@ -3753,7 +3883,7 @@ pub fn Checker.key_type(mut c: Checker, t: u64) -> u64 {
     if (c.ty[t].kind is .TypeParameter | .Indexed) || c.is_k(t, .SignatureUtility) && one_of(c.ty[t].name, "Extract Exclude") { return c.mk(Ty { kind: .Keys, xs: [t] }) }
     if c.ty[t].kind is .ConditionalAlias | .Conditional { return c.mk(Ty { kind: .Keys, xs: [t] }) }
     if c.is_k(t, .Mapped) { return c.remapped_keys(t) }
-    if c.is_k(t, .Library) && !c.is_platform(t) && c.ty[t].name != "Function" { return ANY }
+    if c.is_k(t, .Library) && !c.is_platform(t) && c.ty[t].name != "Function" && !c.plain_error(t) { return ANY }
     if c.is_k(t, .Union) {
         let mut_keys: Vec<u64> = []
         let parts = c.parts(t)
@@ -3781,6 +3911,11 @@ pub fn Checker.key_type(mut c: Checker, t: u64) -> u64 {
     }
     let .Some(keys) = c.listed_keys(t) else { return ANY }
     c.union(keys)
+}
+
+/// Whether `t` is the library type of errors, without members from other declarations.
+priv fn Checker.plain_error(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Library) && c.ty[t].name == "Error" && c.find_type("Error") == 0 && c.web_augmentation("Error") == 0
 }
 
 /// Preserve the identity of computed keys when selecting or excluding
@@ -3820,6 +3955,9 @@ pub fn Checker.listed_keys(mut c: Checker, t: u64) -> Option<Vec<u64>> {
             }
         }
         for name in c.array_keys(c.ty[t].readonly) { keys.push(c.member_key_type(Prop { name: name.clone(), ty: ANY })) }
+    } else if c.plain_error(t) {
+        for name in ["name", "message", "stack"] { keys.push(c.lit(.StringLiteral, name)) }
+        if c.library.files.contains("es2022.error") { keys.push(c.lit(.StringLiteral, "cause")) }
     } else if (c.ty[t].kind is .Object | .Reference | .Constructor | .Function | .Overloads) ||
         c.is_platform(t) || c.is_k(t, .Library) && c.ty[t].name == "Function" {
         if c.is_k(t, .Constructor) { keys.push(c.lit(.StringLiteral, "prototype")) }
@@ -4608,6 +4746,17 @@ pub fn Checker.regular_alternatives(c: Checker, x: u64, value: u64) -> u64 {
     if !c.widening(x) { value } else { c.conditional_part(x) }
 }
 
+/// Whether calls of a function or of a constant arrow function give the
+/// literals of its declared result, which do not widen.
+priv fn Checker.gives_regular(c: Checker, callee: u64) -> bool {
+    if callee == 0 || c.syms[callee].decls.len() > 1 { return false }
+    let declaration = c.n[c.syms[callee].node]
+    let body = if declaration.kind == .FunctionDeclaration { declaration.a }
+        else if declaration.kind == .Variable && declaration.a == 0 && c.syms[callee].kind == .Const && declaration.b != 0 { c.unparenthesized(declaration.b) }
+        else { c.syms[callee].node }
+    c.returns_regular(body)
+}
+
 /// Whether an expression of literal type gives way to the general type in a
 /// place that can change. An assertion or a declared type settles it.
 pub fn Checker.widening(c: Checker, x: u64) -> bool {
@@ -4650,9 +4799,13 @@ pub fn Checker.widening(c: Checker, x: u64) -> bool {
         if n.kind == .Call && c.regular_calls.contains(n.c) { continue }
         if n.kind == .Call && c.n[n.a].kind == .Identifier {
             let callee = c.find_val(c.n[n.a].s)
-            if callee != 0 && c.syms[callee].decls.len() <= 1 {
-                let declaration = c.n[c.syms[callee].node]
-                if c.returns_regular(if declaration.kind == .FunctionDeclaration { declaration.a } else { c.syms[callee].node }) { continue }
+            if callee != 0 && c.syms[callee].kind == .Import { callee = c.import_target(callee) }
+            if c.gives_regular(callee) { continue }
+        }
+        if n.kind == .Call && c.n[n.a].kind == .PropertyAccess && c.n[c.n[n.a].a].kind == .Identifier {
+            // A function of an imported module or of a namespace.
+            if c.namespace_scopes.lookup(c.find_val(c.n[c.n[n.a].a].s)) is .Some(shared) {
+                if c.gives_regular(c.sc[shared].vals.lookup(c.n[n.a].s) ?? 0) { continue }
             }
         }
         if n.kind == .Call && c.n[n.a].kind == .PropertyAccess && c.dependencies.owners.lookup(c.n[n.a].c) is .Some(owner) {

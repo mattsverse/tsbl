@@ -268,8 +268,8 @@ pub fn Checker.refine(mut c: Checker, x: u64, guard: u64, yes: bool) {
 pub fn Checker.refine_guard(mut c: Checker, x: u64, guard: u64, yes: bool, kind: GuardKind) {
     if guard == 0 { c.narrow(x, yes); return }
     if (yes || c.options.strict_nulls) && c.ok(UNDEF, guard) != yes { c.defined_on_path(x) }
-    let source = c.peek(x, 0)
-    let original = source
+    let original = c.peek(x, 0)
+    let source = if c.is_k(original, .Union) { c.settled_parts(original) } else { original }
     let mark = c.nar.len()
     defer {
         if kind == .Predicate && c.is_k(original, .TypeParameter) {
@@ -323,6 +323,8 @@ pub fn Checker.refine_guard(mut c: Checker, x: u64, guard: u64, yes: bool, kind:
             return
         }
     }
+    // No value is both nullish and of a type that excludes null and undefined.
+    let present = if c.options.strict_nulls && !c.generic(guard) && !c.ok(NULL, guard) && !c.ok(UNDEF, guard) { c.without(source, [NULL, UNDEF]) } else { source }
     let result: Vec<u64> = []
     let overlaps = !yes && kind == .Predicate && c.overlaps_guard(source, guard)
     for t in c.parts(source) {
@@ -344,11 +346,34 @@ pub fn Checker.refine_guard(mut c: Checker, x: u64, guard: u64, yes: bool, kind:
                 ordered.append_cloned(result)
                 result = move ordered
             }
-        } else if !c.ok(t, guard) || overlaps && !c.subtype(t, guard) { result.push(t) }
+        } else if !c.ok(t, guard) || overlaps && !c.subtype(t, guard) {
+            // An enum and boolean are unions of their values.
+            if t == BOOL || c.is_k(t, .Enum) { for unit in c.units(t) { if !c.ok(unit, guard) { result.push(unit) } } }
+            else { result.push(t) }
+        }
     }
     // Prefer constituents already known to satisfy the predicate. A
     // broader alternative must not reintroduce the whole guard union.
     if yes && result.is_empty() && c.ok(guard, source) { result.push(guard) }
+    // A guard whose required tags contradict every alternative leaves nothing.
+    if yes && kind == .Predicate && result.is_empty() && present != NEVER && (c.ty[guard].kind is .Reference | .Object) {
+        let conflict: Option<str> = .None
+        let possible: Vec<u64> = []
+        for part in c.parts(present) {
+            if (c.ty[part].kind is .Reference | .Object) && c.conflicting_tags([part], guard) is .Some(name) { conflict = .Some(name) }
+            else { possible.push(part) }
+        }
+        if conflict is .Some(name) {
+            let key = c.access_path(x)
+            if possible.is_empty() && !key.is_empty() {
+                c.set_nar(key, NEVER)
+                c.nar[c.nar.len()-1].conflict = x
+                c.tag_conflicts.insert(x, (c.meet([source, guard]), name))
+                return
+            }
+            if !possible.is_empty() { source = c.union(possible); present = source }
+        }
+    }
     // A positive predicate can refine a generic or an open object even
     // when neither side is assignable to the other.
     if yes && result.is_empty() && (c.ty[source].kind is .TypeParameter | .Object | .Reference) {
@@ -358,7 +383,7 @@ pub fn Checker.refine_guard(mut c: Checker, x: u64, guard: u64, yes: bool, kind:
     }
     // When no existing constituent implies the predicate and its type
     // does not imply the original type, both facts hold on the true path.
-    if yes && kind == .Predicate && result.is_empty() { result.push(c.meet([source, guard])) }
+    if yes && kind == .Predicate && result.is_empty() && present != NEVER { result.push(c.meet([present, guard])) }
     if yes && result.is_empty() && c.parts(source).any({ t => c.is_conditional(t) || c.is_k(t, .Indexed) }) {
         // The condition may not have selected an alternative yet. A
         // successful predicate supplies additional information about it.
@@ -672,7 +697,9 @@ pub fn Checker.bind_class_expression(mut c: Checker, function: u64, x: u64) -> u
 /// the function is called, after constants that the module declares later.
 priv fn Checker.default_type(mut c: Checker, x: u64) -> u64 {
     c.forward_reads += 1
-    let ty = c.widen(c.peek(x, 0))
+    let value = c.peek(x, 0)
+    // A default can read a value whose declared type spells out literals.
+    let ty = if c.widening(x) { c.widen_binding(value) } else { value }
     c.forward_reads -= 1
     if c.forward_reads == 0 { c.forward_types.clear() }
     ty
@@ -835,7 +862,8 @@ pub fn Checker.func_body(mut c: Checker, x: u64, want: u64) -> u64 {
     if has(n.fl, ASYNC | GEN) || !c.invocation_scopes.any({ call => call.0 == x }) { c.property_scope = mark }
     defer { c.property_scope = property_scope }
     // A function that is called where it is written continues the outer flow.
-    let continues = !has(n.fl, ASYNC | GEN) && c.invocation_scopes.any({ call => call.0 == x })
+    let invoked = c.invocation_scopes.any({ call => call.0 == x })
+    let continues = !has(n.fl, ASYNC | GEN) && invoked
     let captured = if continues { 0 } else { mark }
     // An async function that is called where it is written starts from the
     // flow of the call, but does not contribute its own writes to it.

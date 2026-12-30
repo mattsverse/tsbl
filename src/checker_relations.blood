@@ -481,6 +481,9 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         if value != 0 && c.ok(value, t) { return true }
     }
     if (a.kind == .SignatureUtility || a.kind == .Object && a.xs.len() == 2) && c.guarded_read(s) is .Some(read) && c.ok(read, t) { return true }
+    if a.kind == .SignatureUtility && a.name == "NonNullable" && b.kind == .Object && b.ps.is_empty() && b.xs.contains(a.xs[0]) {
+        return b.xs.all({ part => c.fits_part(s, part) })
+    }
     if a.kind == .SignatureUtility && one_of(a.name, "Exclude Extract NonNullable") {
         if b.kind == .Union && b.xs.contains(s) { return true }
         if c.ok(a.xs[0], t) || a.name == "Extract" && c.ok(a.xs[1], t) { return true }
@@ -1212,11 +1215,15 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if (buffer_view(b.name) || b.name == "ArrayBufferView") && (a.kind is .Reference | .Object) {
             for field in c.view_properties(t) {
                 if field.index_key != 0 { continue }
+                // An index signature does not supply a required member.
                 let .Some(prop) = c.prop(s, field.name) else { return false }
                 // An index signature does not supply a required member.
                 if prop.index_key != 0 || !c.ok(prop.ty, field.ty) { return false }
             }
             return true
+        }
+        if b.name == "ArrayBufferLike" && ((a.kind is .Object | .Reference) || a.kind == .Library && !buffer_type(a.name) && a.name != b.name) {
+            return ["ArrayBuffer", "SharedArrayBuffer"].any({ name => c.ok(s, c.mk(Ty { kind: .Library, name: name.clone() })) })
         }
         if one_of(b.name, "Promise PromiseLike") && (a.kind is .Reference | .Object) && !b.xs.is_empty() {
             for name in c.builtin_requirements(t) {
@@ -1238,6 +1245,16 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             return c.ok(s, window) && c.ok(s, globals)
         }
         if c.is_platform(t) && !(a.kind == .Library && a.name == b.name) { return c.fits_platform(s, t) }
+        if a.kind == .Object && one_of(b.name, ERROR_TYPES) {
+            for field in c.members_of(t) {
+                let .Some(own) = c.prop(s, field.name) else {
+                    if has(field.fl, OPT) { continue }
+                    return false
+                }
+                if own.index_key != 0 || has(own.fl, OPT) && !has(field.fl, OPT) || !c.ok(own.ty, field.ty) { return false }
+            }
+            return true
+        }
         // Only the names of the members are compared, not their types.
         if a.kind == .Reference || b.name == "Date" && a.kind == .Object {
             for name in c.builtin_requirements(t) {
@@ -1298,7 +1315,9 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
     if a.kind == .Constructor && (b.kind is .Constructor | .Object | .Reference) && c.constructor_access_mismatch(s, t).is_some() { return false }
     if b.kind == .Constructor && a.kind == .Constructor {
         let to = c.construct_signature(t)
-        return c.ok(c.contextual_constructor(s, to), to)
+        let from = c.contextual_constructor(s, to)
+        // Comparison erases the type parameters of either class.
+        return if c.comparable { c.ok(c.permissive(from), c.permissive(to)) } else { c.ok(from, to) }
     }
     if b.kind == .Constructor {
         if a.kind is .Object | .Reference { return c.members_of(s).any({ p => p.name == "new" || p.name == "?" }) }
@@ -3116,6 +3135,9 @@ pub fn Checker.extends_function(mut c: Checker, t: u64, depth: u64) -> bool {
     if !c.is_k(t, .Reference) || depth > 20 { return false }
     let args = c.ty[t].xs.clone()
     let symbol = c.syms[c.ty[t].sym].clone()
+    // A base can apply the alias that asks, which has no type yet.
+    let aside = c.aliases_aside(t)
+    defer { if aside is .Some(state) { c.restore_aliases(move state) } }
     symbol.decls.any({ declaration =>
         let n = c.node(declaration)
         let scope = c.augmentation_scopes.lookup(declaration) ?? symbol.scope
@@ -3452,6 +3474,10 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
             return Mismatch { code, message: missing_message(miss, a, b) }
         }
     }
+    if object_source && c.is_k(t, .Library) && one_of(c.ty[t].name, ERROR_TYPES) {
+        let missing = c.members_of(t).filter({ field => !has(field.fl, OPT) && c.prop(s, field.name).is_none() }).map({ field => field.name.clone() })
+        if !missing.is_empty() { return Mismatch { code: if missing.len() == 1 { 2741 } else { 2739 }, message: missing_message(missing, a, b) } }
+    }
     // The one member of a template's strings that an array does not have.
     if c.is_k(t, .Library) && c.ty[t].name == "TemplateStringsArray" && c.is_k(s, .Array) && c.ok(c.ty[s].xs[0], STR) {
         return Mismatch { code: 2741, message: missing_message(["raw"], a, b) }
@@ -3519,6 +3545,17 @@ priv fn Checker.best_alternative(mut c: Checker, source: u64, target: u64) -> u6
         if shared >= most { best = part; most = shared }
     }
     best
+}
+
+/// A spread property does not originate in the literal being checked.
+/// If any alternative still has the written property it remains excess.
+priv fn Checker.from_spread(c: Checker, source: u64, name: str) -> bool {
+    if c.is_k(source, .Union) {
+        return c.ty[source].xs.all { part => c.from_spread(part, name) }
+    }
+    if !c.is_k(source, .Object) { return false }
+    let .Some(field) = find_prop(c.ty[source].ps, name) else { return false }
+    has(field.fl, SPREAD_PROPERTY)
 }
 
 priv fn Checker.excess_candidate(c: Checker, target: u64) -> bool {
@@ -3829,7 +3866,7 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
             if known.is_none() {
                 for member in c.inherited_members(t) { if member.name == item.s { known = .Some(member.clone()); break } }
             }
-            let .Some(field) = known else { if extra == 0 { extra = id }; continue }
+            let .Some(field) = known else { if extra == 0 && !c.from_spread(s, item.s) { extra = id }; continue }
             let .Some(actual) = c.prop(s, item.s) else { continue }
             if !c.ok(actual.ty, field.ty) { c.assignable(item.a, actual.ty, field.ty, item.t, false) }
         }
@@ -3899,7 +3936,9 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                         c.assignable(q.a, source, expected, q.t, false)
                         bad = true
                     } else if c.n[q.a].kind is .ObjectLiteral | .ArrayLiteral {
-                        c.assignable(q.a, have.ty, w.ty, q.t, false)
+                        // A later spread can add its own values to the property.
+                        let own = if n.xs.any({ id => id > p && c.n[id].kind == .Spread }) { c.contextual_widen(c.peek(q.a, w.ty), w.ty) } else { have.ty }
+                        c.assignable(q.a, own, w.ty, q.t, false)
                     }
                 }
                 .None => if !want.is_empty() && !bad {
@@ -3918,7 +3957,7 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                         bad = true
                         continue
                     }
-                    if extra == 0 && !c.object_interface(t) { extra = p }
+                    if extra == 0 && !c.object_interface(t) && !c.from_spread(s, q.s) { extra = p }
                 }
             }
         }
@@ -4033,7 +4072,11 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
         for y in n.xs {
             let q = if c.n[y].kind == .Function { c.fn_type(y) } else { c.peek(y, e) }
             if q != TRUE && q != FALSE && (e == NEVER || e == NULL || e == UNDEF || c.is_k(e, .Union) && c.without(e, [NULL, UNDEF]) == NEVER) && c.widening(y) { q = c.widen(q) }
-            if (c.n[y].kind is .ObjectLiteral | .ArrayLiteral) || !c.ok(q, e) { c.assignable(y, q, e, c.n[y].t, false) }
+            if (c.n[y].kind is .ObjectLiteral | .ArrayLiteral) || !c.ok(q, e) {
+                // Another element can absorb this one in the element type.
+                if c.is_k(s, .Array) && !c.ok(q, e) && c.ok(s, t) { continue }
+                c.assignable(y, q, e, c.n[y].t, false)
+            }
         }
         return
     }
@@ -4143,7 +4186,7 @@ priv enum IndexMismatch {
 /// interface, a class or a callable has none, nor does an intersection with one.
 pub fn Checker.inferable_index(mut c: Checker, t: u64) -> bool {
     let x = c.t(c.unfold(t))
-    if x.kind != .Object { return x.kind == .EnumObject || c.deferred(t) }
+    if x.kind != .Object { return x.kind == .EnumObject || x.omitted != 0 || c.deferred(t) }
     if x.ps.any({ p => p.name == "()" || p.name == "new" && has(p.fl, METHOD) && !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY) }) { return false }
     x.xs.all({ part => c.inferable_index(part) })
 }
@@ -4173,7 +4216,7 @@ priv fn Checker.index_mismatch(mut c: Checker, source: u64, index: Prop) -> Opti
         if !c.ok(candidate.ty, index.ty) { return .Some(.Signature(candidate.index_key, candidate.ty)) }
         return .None
     }
-    if c.ty[source].implicit_empty || !(kind is .Object | .EnumObject) || !c.inferable_index(source) { return .Some(.Missing) }
+    if c.ty[source].implicit_empty || !(kind is .Object | .EnumObject) && c.ty[source].omitted == 0 || !c.inferable_index(source) { return .Some(.Missing) }
     for field in members {
         if one_of(field.name, "() new") { continue }
         if field.name == "[]" {

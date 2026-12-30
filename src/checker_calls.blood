@@ -753,7 +753,10 @@ priv fn Checker.combine_positions(mut c: Checker, original: u64, branches: Vec<u
             let item = if i >= required && i < f.ps.len() && has(f.ps[i].fl, OPT) { f.ps[i].ty } else { c.call_slot(f, i) }
             if item != 0 && item != UNKNOWN && !constraints.contains(item) { constraints.push(item) }
         }
-        let ty = if constraints.is_empty() { UNKNOWN } else { c.meet(constraints) }
+        let ty = if constraints.is_empty() { UNKNOWN } else if constraints.len() > 1 && constraints.all({ item => c.is_k(item, .Union) && c.parts(item).any({ part => c.is_k(part, .TypeParameter) }) }) {
+            // Alternatives that a type parameter shares stay on their own.
+            c.object_alternatives(constraints)
+        } else { c.meet(constraints) }
         if i == fixed { params.push(Prop { name: "args", ty: c.arr(ty), fl: REST }) }
         else {
             let from_rest = branches.all({ id => i >= c.ty[id].ps.len() || has(c.ty[id].ps[i].fl, TUPLE_SLOT | REST) })
@@ -1389,7 +1392,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         c.inferred_result = previous_result
         c.inferring = inferring
         if capture != 0 && i + 1 >= ps.len() {
-            let item = if c.const_parameter(capture) || c.scalar(hint) { at } else { c.contextual_widen(at, hint) }
+            let item = if c.const_parameter(capture) || c.scalar(hint) || args[i].ty == 0 && !c.widening(a) { at } else { c.contextual_widen(at, hint) }
             if args[i].variable && i + 1 < got { collected.push(c.tuple_spread(c.arr(item))) }
             else if args[i].variable { tail = item }
             else if tail != 0 { tail = c.union([tail, item]) }
@@ -1910,6 +1913,20 @@ priv fn Checker.signature_help(mut c: Checker, mut pending: Inferences, args: Ve
     }
 }
 
+/// The tuple that the arguments from `start` on give a captured rest parameter,
+/// if each of them can be typed on its own.
+priv fn Checker.captured_arguments(mut c: Checker, args: Vec<Argument>, start: u64) -> Option<u64> {
+    let items: Vec<u64> = []
+    for i in start..args.len() {
+        let arg = args[i]
+        if arg.variable || c.n[arg.node].kind == .Spread || arg.ty == 0 && !c.independent_argument(arg.node) { return .None }
+        let value = if arg.ty != 0 { arg.ty } else { c.peek(arg.node, 0) }
+        if c.is_k(value, .Function) && !c.ty[value].xs.is_empty() { return .None }
+        items.push(if arg.ty == 0 && !c.widening(arg.node) { value } else { c.contextual_widen(value, 0) })
+    }
+    .Some(c.mk(Ty { kind: .Tuple, xs: move items }))
+}
+
 /// Adds the candidates that independent arguments after `i` supply. A callback
 /// waits for them. Peeking must not move any writes ahead of the actual call.
 priv fn Checker.look_ahead(mut c: Checker, known: Inferences, args: Vec<Argument>, ps: Vec<Prop>, i: u64, result: u64, context: u64) -> Inferences {
@@ -1927,8 +1944,19 @@ priv fn Checker.look_ahead(mut c: Checker, known: Inferences, args: Vec<Argument
         c.collect(mut ahead, present, ps[i].ty, DIRECT)
     }
     for j in i+1..args.len() {
-        if j >= ps.len() || has(ps[j].fl, REST) { break }
+        if j >= ps.len() || has(ps[j].fl, REST) {
+            if j < ps.len() && c.captured_arguments(args, j) is .Some(captured) { c.collect(mut ahead, captured, ps[j].ty, DIRECT) }
+            break
+        }
         let later = args[j]
+        // A function whose parameters all have types needs no context, so its
+        // annotations are known before the callback that comes first.
+        let written = if later.ty == 0 { c.unparenthesized(later.node) } else { 0 }
+        if c.n[written].kind == .Function && c.n[written].ys.is_empty() && c.is_k(ps[j].ty, .Function) &&
+            !c.n[written].xs.is_empty() && c.n[written].xs.all({ p => c.n[p].a != 0 }) {
+            c.infer_annotated(mut ahead, written, ps[j].ty)
+            continue
+        }
         if later.ty == 0 && !c.independent_argument(later.node) {
             // Inferring the whole function needs its result as well.
             if c.annotated_signature(later.node) is .Some(signature) {
@@ -2705,7 +2733,8 @@ priv fn Checker.dynamic_import(mut c: Checker, n: Node, callee: Node, source: bo
     }
     if !source {
         if callee.kind != .Unknown || n.xs.is_empty() || !c.global_type("Promise") { return ANY }
-        value = c.dynamic_modules.lookup(c.n[n.xs[0]].t) ?? c.ambient_import(n.xs[0])
+        let token = c.n[n.xs[0]].t
+        value = c.dynamic_modules.lookup(token) ?? c.ambient_import(n.xs[0])
     }
     c.mk(Ty { kind: .Library, name: "Promise", xs: [value] })
 }
@@ -3240,6 +3269,13 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             }
         }
         if y.name == "forEach" { return VOID }
+        // Inference from an overloaded function reads its last signature.
+        // The whole function still has to fit the callback.
+        let overloaded = if mapping && c.is_k(got, .Overloads) && c.ty[got].overload_order == .Declared { got } else { 0 }
+        if overloaded != 0 {
+            let signatures = c.ty[overloaded].xs
+            got = signatures[signatures.len()-1]
+        }
         if c.is_k(got, .Function) && !c.ty[got].xs.is_empty() { got = c.mk(c.contextual_signature(got, c.t(cb))) }
         if mapping && (c.is_k(got, .Function) || check && !c.is_k(got, .Overloads)) {
             // The callback has already widened fresh literals. Its declared
@@ -3260,7 +3296,8 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
                 let signature = c.t(cb)
                 signature.ret = if flat { c.union([item, c.mk(Ty { kind: .Array, xs: [item], readonly: true })]) } else { item }
                 let target = c.mk(move signature)
-                if !c.ok(got, target) { c.assignable(n.xs[0], got, target, c.n[n.xs[0]].t, true) }
+                let given = if overloaded != 0 { overloaded } else { got }
+                if !c.ok(given, target) { c.assignable(n.xs[0], given, target, c.n[n.xs[0]].t, true) }
                 else if flat && n.xs.len() == 2 && !n.ys.is_empty() {
                     c.assignable(n.xs[1], this_arg, c.union([receiver, UNDEF]), c.n[n.xs[1]].t, true)
                 }
@@ -3389,7 +3426,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
     let callable = fields.any({ p => p.name == "()" || p.name == "?" })
     let constructable = y.kind == .Constructor || !callable && fields.any({ p => p.name == "new" && c.is_k(p.ty, .Function) })
     let tag = !n.xs.is_empty() && c.n[n.xs[0]].kind == .TemplateStrings
-    if !tag && !n.ys.is_empty() && (blind || t == ANY && c.untyped_callee(n.a) || untyped_function) {
+    if !tag && !n.ys.is_empty() && (blind || t == ANY && c.untyped_callee(n.a) && !c.untyped_library_call(n.a) || untyped_function) {
         c.err(n.t, 2347, "Untyped function calls may not accept type arguments.")
     }
     if untyped_function && !constructable { return ANY }
@@ -3508,6 +3545,63 @@ priv fn Checker.unresolved_result(c: Checker, x: u64, scope: u64, mut seen: Set<
     let decl = c.n[symbol.node]
     if decl.kind != .TypeAlias && decl.kind != .TypeParameter { return false }
     decl.a != 0 && c.unresolved_result(decl.a, symbol.scope, mut seen)
+}
+
+/// Whether `t`, or a part of the intersection `t`, is a web interface of the library.
+priv fn Checker.is_platform_interface(c: Checker, t: u64) -> bool {
+    if c.is_k(t, .Object) && !c.ty[t].xs.is_empty() { return c.ty[t].xs.any({ part => c.is_platform_interface(part) }) }
+    let name = c.ty[t].name.clone()
+    if name == "Window & typeof globalThis" { return true }
+    !name.is_empty() && c.global_type(name) && !web_rows(c.web_table(name), name).is_empty()
+}
+
+/// The value that the object literal of the constant `x` gives property `name`.
+priv fn Checker.constant_field(c: Checker, x: u64, name: str) -> Option<u64> {
+    if c.n[x].kind != .Identifier { return .None }
+    let symbol = c.syms[c.find_val(c.n[x].s)]
+    let declaration = c.n[symbol.node]
+    if symbol.kind != .Const || declaration.kind != .Variable || declaration.a != 0 || c.n[declaration.b].kind != .ObjectLiteral { return .None }
+    let .Some(field) = c.n[declaration.b].xs.find({ p => c.n[p].kind == .PropertyAssignment && c.n[p].s == name }) else { return .None }
+    if c.n[field].a == 0 { .None } else { .Some(c.n[field].a) }
+}
+
+/// Whether `x` takes its `any` from calling a library function whose
+/// signature the library tables leave out. Such a value says nothing about
+/// which part of a declared union it belongs to.
+pub fn Checker.untyped_library_call(mut c: Checker, x: u64) -> bool {
+    let called = false
+    let read = false
+    let source = x
+    let seen: Set<u64> = Set.new()
+    loop {
+        let n = c.node(source)
+        if n.kind == .Call { called = true; source = n.a; continue }
+        if n.kind is .Parenthesized | .NonNull | .ElementAccess { source = n.a; continue }
+        if n.kind == .Binary && one_of(n.s, "+ ?? ||") {
+            return c.peek(n.a, 0) == ANY && c.untyped_library_call(n.a) || c.peek(n.b, 0) == ANY && c.untyped_library_call(n.b)
+        }
+        if n.kind == .PropertyAccess {
+            let owner = c.peek(n.a, 0)
+            // A constant object keeps the values that its literal was given.
+            if !called && c.is_k(owner, .Object) && c.constant_field(n.a, n.s) is .Some(value) { source = value; continue }
+            let web = c.is_platform_interface(owner)
+            // Only these properties of web interfaces are declared as `any`.
+            if called && c.is_platform(owner) || web && (called || !one_of(n.s, "data detail error reason result returnValue state")) {
+                let field = c.prop(owner, n.s) ?? return true
+                return field.ty == ANY || c.is_k(field.ty, .Function) && c.ty[field.ty].ret == ANY
+            }
+            if owner != ANY { return false }
+            source = n.a
+            read = true
+            continue
+        }
+        if n.kind != .Identifier { return false }
+        let id = c.find_val(n.s)
+        if id == 0 { return (called || read) && c.global_value(n.s) }
+        let decl = c.n[c.syms[id].node]
+        if c.syms[id].kind != .Const || decl.kind != .Variable || decl.a != 0 || decl.b == 0 || c.n[decl.c].kind != .BindingIdentifier || !seen.insert(id) { return false }
+        source = decl.b
+    }
 }
 
 /// Whether an expression of type `any` has that type in TypeScript too. The
@@ -3747,6 +3841,11 @@ pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 {
         if c.js && cur.a != 0 && c.n[cur.a].kind != .Identifier && !c.n[cur.b].ys.is_empty() {
             let base = c.base_expressions.lookup(cur.a) ?? ANY
             if c.is_k(base, .Constructor) { parent = c.ty[base].sym }
+        }
+        // A class can also be named through a namespace or a module.
+        if cur.a != 0 && c.n[cur.a].kind == .PropertyAccess {
+            let base = c.base_of(cur, true)
+            if c.is_k(base, .Constructor) && c.ty[base].captures == 0 { parent = c.ty[base].sym }
         }
         let cycle = seen.contains(parent)
         let named_class = parent != 0 && c.syms[parent].kind == .Class
@@ -4009,7 +4108,7 @@ pub fn Checker.new_(mut c: Checker, n: Node, context: u64) -> u64 {
     if c.n[n.a].kind == .Identifier && one_of(c.n[n.a].s, ERROR_TYPES) && c.find_val(c.n[n.a].s) == 0 && c.library_declares(c.n[n.a].s) {
         return c.error_factory(n, c.n[n.a].s.clone())
     }
-    if !args.is_empty() && (f == ANY && (c.surely_any(n.a) || c.untyped_callee(n.a)) || y.kind == .Library && y.name == "Function") {
+    if !args.is_empty() && (f == ANY && (c.surely_any(n.a) || c.untyped_callee(n.a)) && !c.untyped_library_call(n.a) || y.kind == .Library && y.name == "Function") {
         c.err(n.t, 2347, "Untyped function calls may not accept type arguments.")
     }
     if y.kind == .Union {
@@ -4452,8 +4551,14 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                     if c.is_k(constraint, .Tuple) && c.n[call.xs[i]].kind == .ArrayLiteral { continue }
                     if !c.ok(args[i], constraint) { break false }
                 }
-            } else if !c.ok(args[i], p) && !((c.has_literal(call.xs[i]) || c.takes_callback(call.xs[i])) && c.ok(c.peek(call.xs[i], p), p)) &&
-                !(c.infers_from_context(call.xs[i], p, firsts, i) && c.ok(c.peek(call.xs[i], p), p)) {
+            } else if !c.ok(args[i], p) {
+                if c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p) { continue }
+                if (c.takes_callback(call.xs[i]) || c.infers_from_context(call.xs[i], p, firsts, i)) && c.ok(c.peek(call.xs[i], p), p) {
+                    // The context supplied what this argument lacks. The full
+                    // inference can still find a different type for it.
+                    if !f.xs.is_empty() && signatures.len() > 1 { tentative = true }
+                    continue
+                }
                 // Only the full inference below also uses the context.
                 // A constraint such as `F extends (x: T) => void` can wait for it too.
                 let declared = f.ps[j].ty
@@ -4468,6 +4573,10 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             // all subtype matches have been tried. Trial callbacks otherwise
             // retain the parameters of an overload we passed over.
             let subtype = for i in 0..std.num.min(args.len(), f.ps.len()) {
+                // An object that lacks an optional property is assignable, but
+                // an overload that names all of its members comes first.
+                if (c.ty[args[i]].kind is .Reference | .Object) && !c.ty[args[i]].object_literal && explicit.is_empty() && f.xs.is_empty() &&
+                    (c.ty[f.ps[i].ty].kind is .Reference | .Object) && !has(f.ps[i].fl, REST) && !c.subtype(args[i], f.ps[i].ty) { break false }
                 // A function expression is deferred by peek. Its placeholder
                 // is not an any argument and the contextual check above
                 // already established whether this signature accepts it.
@@ -4758,6 +4867,7 @@ priv fn Checker.freeze(mut c: Checker, call: Node, context: u64) -> u64 {
         let parameter = c.mk(Ty { kind: .TypeParameter, name: "U", sym: x })
         let value = c.union([parameter, NULL, UNDEF, OBJECT])
         hint = c.mk(Ty { kind: .Object, ps: [Prop { name: "[]", index_key: STR, ty: value }] })
+        c.frozen_literals.insert(x, hint)
     }
     let source = c.ex(x, hint)
     if !call.ys.is_empty() {

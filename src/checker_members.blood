@@ -24,12 +24,12 @@ pub fn Checker.annotated_function(c: Checker, x: u64) -> bool {
     !c.js && f.a != 0 && !has(f.fl, REST) && f.xs.all({ p => c.n[p].a != 0 })
 }
 
-/// A use before the class declaration sees the signature of a field that
-/// holds a function. Its diagnostics belong to the ordinary body check.
+/// A use before the class declaration sees the type that a field gets from
+/// its initializer. Its diagnostics belong to the ordinary body check.
 /// Type parameters are only bound there, so a generic class stays open.
 priv fn Checker.forward_field(mut c: Checker, x: u64, id: u64) -> u64 {
     let owner = c.syms[id].clone()
-    if owner.kind != .Class || !c.n[owner.node].ys.is_empty() || c.cls == id || c.enclosing_classes.contains(id) || c.open >= 16 { return ANY }
+    if owner.kind != .Class || !c.n[owner.node].ys.is_empty() || c.open >= 16 { return ANY }
     if c.forward_fields.lookup(x) is .Some(known) { return known }
     c.forward_fields.insert(x, ANY)
     let scope = std.mem.replace(mut c.cur, owner.scope)
@@ -38,13 +38,34 @@ priv fn Checker.forward_field(mut c: Checker, x: u64, id: u64) -> u64 {
     let instance = c.mk(Ty { kind: .Reference, name: owner.name.clone(), sym: id })
     let receiver = std.mem.replace(mut c.this_ty, instance)
     c.quiet += 1
-    let ty = c.func_body(c.n[x].b, 0)
+    let init = c.n[x].b
+    let ty = if c.n[init].kind == .Function { c.func_body(init, 0) } else { c.field_value(x) }
     c.quiet -= 1
     c.cur = scope
     c.cls = cls
     c.initialize(initializing)
     c.this_ty = receiver
     c.forward_fields.insert(x, ty)
+    ty
+}
+
+/// The initializer of a field runs apart from the code that reads it.
+priv fn Checker.field_value(mut c: Checker, x: u64) -> u64 {
+    let init = c.n[x].b
+    let depth = std.mem.replace(mut c.flow_depth, FlowDepth { start: c.n[init].t })
+    let function = std.mem.replace(mut c.this_function, 0)
+    let static_context = std.mem.replace(mut c.static_context, false)
+    let variable = std.mem.replace(mut c.initializing_variable, 0)
+    let type_context = std.mem.replace(mut c.type_context, 0)
+    let mark = c.nar.len()
+    let value = c.peek(init, 0)
+    let ty = if has(c.n[x].fl, RO) { value } else { c.mutable_value(init, value) }
+    c.restore_narrow(mark)
+    c.flow_depth = depth
+    c.this_function = function
+    c.static_context = static_context
+    c.initializing_variable = variable
+    c.type_context = type_context
     ty
 }
 
@@ -320,7 +341,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
                 if c.initializing == x && !c.variance_stack.is_empty() && c.variance_stack[0] != owner { c.circular_field = x }
                 // Whether a field can be inferred early depends on what is
                 // being checked, and its own initializer reports the cycle.
-                let forward = b == .Function && owner != 0 && !stat
+                let forward = b != .Class && owner != 0 && !stat && c.initializing != x
                 if forward || c.initializing == x { c.provisional += 1 } else { c.unsettled += 1 }
                 if forward { ty = c.forward_field(x, owner) }
                 if ty == ANY && c.initializing != x { ty = c.forward_fields.lookup(x) ?? ANY }
@@ -635,7 +656,7 @@ pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
 
 /// The protocol methods of the library's iterator objects, and the helpers
 /// that the selected edition adds to them.
-priv fn Checker.iterator_members(mut c: Checker, base: u64) -> Vec<Prop> {
+pub fn Checker.iterator_members(mut c: Checker, base: u64) -> Vec<Prop> {
     let asynchronous = c.ty[base].name == "AsyncIteratorObject"
     let methods: Vec<Prop> = []
     for name in [if asynchronous { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }, "next"] {
@@ -752,6 +773,12 @@ priv fn Checker.function_members(mut c: Checker, t: u64) -> Vec<Prop> {
 const ITERATOR_PROTOCOLS: str = "Iterable AsyncIterable Iterator AsyncIterator IterableIterator AsyncIterableIterator"
 
 pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
+    // Members do not depend on the relation that asks for them first.
+    if c.comparable {
+        c.comparable = false
+        defer { c.comparable = true }
+        return c.members_of(t)
+    }
     if c.is_k(t, .Library) && c.ty[t].name == "Function" { return c.function_members(t) }
     if c.library_structure(t) || c.is_k(t, .Library) && (one_of(c.ty[t].name, "Generator AsyncGenerator") || one_of(c.ty[t].name, ITERATOR_PROTOCOLS)) { return c.inherited_members(t) }
     if c.is_k(t, .Library) && c.ty[t].name == "ReadonlySetLike" && !c.ty[t].xs.is_empty() {
@@ -1610,7 +1637,7 @@ pub fn Checker.intersect_member(mut c: Checker, mut fields: Vec<Prop>, incoming:
             } else if left != right {
                 let a = if c.is_k(left, .Union) { c.without(left, [UNDEF]) } else { left }
                 let b = if c.is_k(right, .Union) { c.without(right, [UNDEF]) } else { right }
-                if c.intersect_alternatives(a, b, a == left && b == right) is .Some(common) {
+                if c.intersect_alternatives(c.settled_parts(a), c.settled_parts(b), a == left && b == right) is .Some(common) {
                     let absent_left = has(fields[i].fl, OPT) || a != left
                     let absent_right = has(incoming.fl, OPT) || b != right
                     let explicit = a != left && b != right
@@ -2236,7 +2263,9 @@ pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str) -> Option<
         if member.kind == .IndexSignature || member.c != 0 { return .None }
         if member.kind == .Method && member.s == "constructor" && c.n[member.a].xs.any({ p => has(c.n[p].fl, ACC) && c.n[p].s == name }) { return .None }
         if member.s != name { continue }
-        if field != 0 || member.kind != .Property || member.a == 0 || has(member.fl, REST | GET) { return .None }
+        if field != 0 || member.kind != .Property || has(member.fl, REST | GET) { return .None }
+        // The initializer of a sibling field can read one that has no written type.
+        if member.a == 0 && (n.kind != .Class || member.b == 0 || !n.ys.is_empty()) { return .None }
         field = m
     }
     if field == 0 {
@@ -2257,7 +2286,7 @@ pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str) -> Option<
     c.leave_types(mark)
     c.cur = old
     c.pending_members.remove(edge)
-    if found is .Some(p) && p.name == "?" { return .None }
+    if found is .Some(p) && (p.name == "?" || field != 0 && c.n[field].a == 0 && p.ty == ANY) { return .None }
     .Some(move found)
 }
 
@@ -2276,7 +2305,7 @@ priv fn Checker.plain_member(c: Checker, members: Vec<u64>, name: str) -> Option
 /// The generic aliases around the members of an interface that has no type
 /// parameters. Such members mean the same everywhere, so another application
 /// of one of these aliases in them does not repeat the one in progress.
-priv struct AliasesAside {
+pub struct AliasesAside {
     levels: Vec<(u64, u64)>
     inputs: Map<u64, (Vec<u64>, u64)>
     path: Set<Application>
@@ -2286,7 +2315,7 @@ priv struct AliasesAside {
 
 /// Sets those aliases aside, if `t` is such an interface. Each interface is
 /// resolved once at a time, so a real cycle still ends at the interface.
-priv fn Checker.aliases_aside(mut c: Checker, t: u64) -> Option<AliasesAside> {
+pub fn Checker.aliases_aside(mut c: Checker, t: u64) -> Option<AliasesAside> {
     if c.alias_inputs.is_empty() || !c.is_k(t, .Reference) { return .None }
     let id = c.ty[t].sym
     if !c.ty[t].xs.is_empty() || c.ty[t].captures != 0 || c.syms[id].kind != .Interface { return .None }
@@ -2304,7 +2333,7 @@ priv fn Checker.aliases_aside(mut c: Checker, t: u64) -> Option<AliasesAside> {
     .Some(move aside)
 }
 
-priv fn Checker.restore_aliases(mut c: Checker, move aside: AliasesAside) {
+pub fn Checker.restore_aliases(mut c: Checker, move aside: AliasesAside) {
     for (alias, level) in aside.levels { c.syms[alias].open = level }
     c.alias_inputs = move aside.inputs
     c.mapped_path = move aside.path
