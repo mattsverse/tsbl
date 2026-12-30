@@ -1040,6 +1040,66 @@ stuff(x => x);""",
     'main.ts(6,12): TS7031', 'main.ts(8,7): TS7006',
 ])
 
+case('a result alias resolves the failed import in the declaring module', {
+    'lib.ts': """import type { Store, Creator } from 'missing';
+type Result<T> = T extends Creator ? Store<T> : never;
+type Alias<T> = Store<T>;
+export declare function conditional<T>(input: T): Result<T>;
+export declare function plain<T>(input: T): Alias<T>;""",
+    'main.ts': """import { conditional, plain } from './lib';
+type Store<T> = { on(callback: (value: T) => void): void };
+const state = conditional({ x: 1 });
+state.on(event => event.x);
+plain(1).on(value => value);""",
+}, ['--strict', '--module', 'preserve'], ['lib.ts(1,37): TS2307', 'main.ts(4,10): TS7006', 'main.ts(5,13): TS7006'])
+
+case('an unresolved constraint follows a contextual callback parameter', {
+    'main.ts': """import type { Readable } from 'missing';
+declare function watch<T>(read: () => T, apply: (current: T) => void): void;
+function observe<S extends Readable<any>>(store: S) {
+    watch(() => store, current => current.subscribe(value => value));
+}""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(1,31): TS2307', 'main.ts(4,53): TS7006'])
+
+case('a conditional result propagates failed inference but not explicit any', {
+    'lib.ts': """import type { Creator, Store, Readable } from 'missing';
+type Result<T> = T extends Creator ? Store<T> : never;
+export declare function make<T>(input: T): Result<T>;
+export declare function select<T, R>(value: T, f: (item: T extends Readable<infer X> ? X : never) => R): R;""",
+    'main.ts': """import { make, select } from './lib';
+import { create } from 'unavailable';
+declare const value: any;
+const failed = make(create());
+const unknownValue = make(value);
+select(failed, item => item.context);
+select(unknownValue, item => item.context);""",
+}, ['--strict', '--module', 'preserve'], ['lib.ts(1,47): TS2307', 'main.ts(2,24): TS2307', 'main.ts(7,30): TS18046'])
+
+case('unresolved inference patterns retain their written type arguments', {
+    'main.ts': """import type { Readable } from 'missing';
+function apply<T, U>(read: (value: T extends Readable<infer X> ? X : never) => U,
+                      v: T extends Readable<infer Y> ? Y : never) {
+    read(v);
+}""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(1,31): TS2307', 'main.ts(4,10): TS2345'])
+
+case('a conditional rest tuple preserves the failing argument position', {
+    'lib.ts': """import type { Creator, Store, Input, Readable } from 'missing';
+type Result<T> = T extends Creator ? Store<T> : never;
+type Args<T> = T extends Creator
+    ? undefined extends Input<T> ? [T, Input<T>?] : [T, Input<T>]
+    : [T];
+export declare function make<T>(...args: Args<T>): Result<T>;
+export declare function read<T, R>(value: T, f: (item: T extends Readable<infer X> ? X : never) => R): R;""",
+    'main.ts': """import { make, read } from './lib';
+import { create } from 'unavailable';
+declare const value: any;
+const failed = make(create(), {});
+const known = make(value, {});
+read(failed, item => item.context);
+read(known, item => item.context);""",
+}, ['--strict', '--module', 'preserve'], ['lib.ts(1,54): TS2307', 'main.ts(2,24): TS2307', 'main.ts(7,21): TS18046'])
+
 case('global augmentation preserves standard weak constructor signatures', {
     'main.ts': """export {};
 declare global {

@@ -1418,7 +1418,16 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     // or a union of tuples.
     if rest && !variable && got >= ps.len() && (c.is_conditional(rest_type) || c.tuple_alternatives(rest_type)) && !c.fixed[rest_type] && !inference.slots.is_empty() {
         let items: Vec<u64> = []
-        for check in checks { if check.index + 1 >= ps.len() { items.push(if c.is_k(check.actual, .Function) { check.actual } else { c.widen(check.actual) }) } }
+        for check in checks {
+            if check.index + 1 < ps.len() { continue }
+            items.push(if c.is_k(check.actual, .Function) { check.actual } else { c.widen(check.actual) })
+            if check.actual == ANY && args[check.index].ty == 0 && c.error_value(args[check.index].node) {
+                let position = check.index + 1 - ps.len()
+                let path: Set<u64> = Set.new()
+                let parameter = c.common_rest_parameter(rest_type, position, mut path)
+                if parameter != 0 && inference.slot(parameter) is .Some(slot) { inference.slots[slot].failed = true }
+            }
+        }
         c.collect(mut inference, c.mk(Ty { kind: .Tuple, xs: move items }), rest_type, DIRECT)
         m = c.solution(inference, result, m0)
         // What they inferred can select other element types than the context did.
@@ -1671,6 +1680,30 @@ priv fn Checker.written_result(c: Checker, callee: u64, signature: Ty) -> bool {
         return id != 0 && (c.n[c.syms[id].node].kind is .Variable | .Parameter) && c.n[c.syms[id].node].a != 0
     }
     n.kind == .PropertyAccess && c.interface_reads.contains(n.c)
+}
+
+/// When a conditional rest tuple is inferred all at once, an error at
+/// one position still belongs to the parameter found there in every
+/// alternative. Following the declaration guards recursive tuple aliases.
+priv fn Checker.common_rest_parameter(mut c: Checker, shape: u64, index: u64, mut path: Set<u64>) -> u64 {
+    let y = c.t(shape)
+    if y.kind == .Tuple {
+        if index < y.xs.len() && c.is_k(y.xs[index], .TypeParameter) { return y.xs[index] }
+        return 0
+    }
+    if !c.is_conditional(shape) && y.kind != .Union { return 0 }
+    let guard = if y.kind == .ConditionalAlias { c.syms[y.sym].node } else { y.sym }
+    if guard != 0 && !path.insert(guard) { return 0 }
+    defer { if guard != 0 { path.remove(guard) } }
+    let options = if y.kind == .Union { y.xs.clone() } else { c.conditional_branches(y) }
+    let parameter: u64 = 0
+    for part in options {
+        if part == NEVER { continue }
+        let item = c.common_rest_parameter(part, index, mut path)
+        if item == 0 || parameter != 0 && item != parameter { return 0 }
+        parameter = item
+    }
+    parameter
 }
 
 /// Whether `got` arguments leave out a required element of rest tuple `shape`,
@@ -3040,7 +3073,10 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             return result
         }
         let q = outcome.types
-        if c.is_k(y.ret, .TypeParameter) && q.lookup(y.ret) == .Some(ANY) && q.contains(c.failure_of(y.ret)) { c.failed_call_results.insert(n.c) }
+        if c.is_k(y.ret, .TypeParameter) && q.lookup(y.ret) == .Some(ANY) && q.contains(c.failure_of(y.ret)) ||
+            c.is_conditional(y.ret) && c.failed_condition(c.t(y.ret), q) {
+            c.failed_call_results.insert(n.c)
+        }
         for param in y.xs { c.complete_argument(param, y.xs, mut q) }
         // Flow analysis needs the selected parameter position, which may
         // differ across overloads even when their return types agree.
@@ -3173,6 +3209,9 @@ pub fn Checker.unresolved_value(c: Checker, x: u64) -> bool {
         let decl = c.n[c.syms[id].node]
         if !(decl.kind is .Variable | .Parameter) || !seen.insert(id) { return false }
         if decl.a != 0 { return c.unresolved_name(decl.a) }
+        let ty = c.syms[id].ty
+        if c.is_k(ty, .TypeParameter) && c.n[c.ty[ty].sym].kind == .TypeParameter &&
+            c.unresolved_name(c.n[c.ty[ty].sym].a) { return true }
         // Only the whole initializer has the type of the variable.
         if decl.kind == .Parameter || decl.b == 0 || c.n[decl.c].kind != .BindingIdentifier { return false }
         source = decl.b
@@ -3187,7 +3226,32 @@ priv fn Checker.returns_unresolved(c: Checker, callee: u64) -> bool {
     if id == 0 { return false }
     let declaration = c.n[c.syms[id].node]
     let function = if declaration.kind == .FunctionDeclaration { declaration.a } else { declaration.b }
-    c.n[function].kind == .Function && c.n[function].a != 0 && c.unresolved_name(c.n[function].a)
+    if c.n[function].kind != .Function || c.n[function].a == 0 { return false }
+    let seen: Set<u64> = Set.new()
+    c.unresolved_result(c.n[function].a, c.syms[id].scope, mut seen)
+}
+
+/// A result alias is looked up where it was written. Conditional
+/// branches and union constituents can carry an unresolved import
+/// through a helper's return type into an otherwise unrelated file.
+priv fn Checker.unresolved_result(c: Checker, x: u64, scope: u64, mut seen: Set<u64>) -> bool {
+    let n = c.n[x]
+    if n.kind == .ConditionalType {
+        return c.unresolved_result(n.c, scope, mut seen) || c.unresolved_result(n.xs[0], scope, mut seen)
+    }
+    if n.kind is .UnionType | .IntersectionType {
+        for part in n.xs { if c.unresolved_result(part, scope, mut seen) { return true } }
+        return false
+    }
+    if c.unresolved_annotation(x) || c.unresolved_types.contains(n.t) { return true }
+    if n.kind != .TypeName { return false }
+    let id = c.type_at_scope(scope, n.s)
+    if c.unresolved_imports.contains(id) || c.unresolved_imports.contains(c.syms[id].origin) { return true }
+    if id == 0 || !seen.insert(id) { return false }
+    let symbol = c.syms[id]
+    let decl = c.n[symbol.node]
+    if decl.kind != .TypeAlias && decl.kind != .TypeParameter { return false }
+    decl.a != 0 && c.unresolved_result(decl.a, symbol.scope, mut seen)
 }
 
 /// Whether an expression of type `any` has that type in TypeScript too. The
