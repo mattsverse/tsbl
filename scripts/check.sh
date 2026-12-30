@@ -18,6 +18,7 @@ for suite in cli modules mappers; do
     python3 "tests/$suite.py" "$binary"
 done
 python3 tests/upstream_test.py
+python3 bench/projects/compare_test.py
 python3 tests/upstream.py "$binary" --jobs "$jobs"
 python3 tests/declarations.py --reference --jobs "$jobs"
 for suite in isolated interop declaration_maps jsx_emit emit commonjs downlevel; do

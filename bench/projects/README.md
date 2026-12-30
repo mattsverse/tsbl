@@ -59,3 +59,19 @@ python3 report.py
 ```
 
 Setup installs the pinned lockfiles with lifecycle scripts disabled. It generates Playwright's injected sources, builds three prerequisite date-fns packages and supplies VS Code's Electron typings. The configuration step applies TypeScript 7 compatibility settings in the temporary clones. The benchmark includes projects with reference errors, particularly XState where workspace imports are unresolved. Inspect warm-up logs before comparing different setups.
+
+## Compare complete diagnostics locally
+
+After preparing the pinned checkouts, run the correctness check separately from timing. From the repository root, use the reference CLI installed for the release checks and a freshly built Blood executable.
+
+```bash
+blood build --release -o .cache/tsbl
+python3 bench/projects/compare.py --output .cache/projects.json
+python3 bench/projects/compare.py --output .cache/subset.json t3code vitest
+```
+
+The check uses the projects in [repos.json](repos.json) and looks for their checkouts under `bench/projects/inputs`. Repeat `--inputs PATH` to search other prepared directories. Use `--tsc PATH`, `--tsbl PATH` and `--timeout SECONDS` to override the binaries and the per-process time limit.
+
+A project passes when both processes finish with valid exit codes, list the same first-party paths and report identical diagnostics, including locations, messages, indented explanations and duplicate counts. The check ignores differences in diagnostic order and line endings. The JSON file records missing and extra diagnostics and paths after each project. A timeout, crash, configuration failure, unexpected output or difference fails the command. Matching headers are reported separately for comparison with the Boat samples.
+
+The check covers the selected projects in `--noEmit` mode. It does not compare the contents of dependency declarations, editor results or emitted files.
