@@ -1538,6 +1538,12 @@ case('implicit root layout is diagnosed once', {
 }, ['-p', '.'], ['./tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['out/main.js', 'shared.js'])
 
 
+case('an explicit external root gets an inclusion diagnostic as well as a layout error', {
+    'src/tsconfig.json': '{"compilerOptions":{"module":"esnext","outDir":"../out"},"files":["../outside.ts"]}',
+    'outside.ts': 'export {};',
+}, ['-p', '.'], ['TS6059', './tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['outside.js'])
+
+
 case('conflicting options do not hide other errors', {
     'main.ts': 'import "./missing.js";\nexport const x: string = 1;\n',
 }, ['--module', 'esnext', '--moduleResolution', 'nodenext'], ['TS5110', 'main.ts(1,8): TS2882', 'main.ts(2,14): TS2322'])
