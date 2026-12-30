@@ -112,7 +112,9 @@ pub fn Checker.index_candidate(mut c: Checker, source: u64, key: u64) -> u64 {
 pub fn Checker.index_again(mut c: Checker, object: u64, index: u64, token: u64) -> u64 {
     c.quiet += 1
     defer { c.quiet -= 1 }
-    c.index_type(object, index, token)
+    let value = c.index_type(object, index, token)
+    if value != ANY && c.open_projection(object, index) { return c.mk(Ty { kind: .Indexed, xs: [object, index], sym: token }) }
+    value
 }
 
 priv struct Substitution {
@@ -802,7 +804,7 @@ pub struct Receiver { actual: u64 = 0, expected: u64 = 0 }
 
 /// The type arguments of a call, and the type parameters of generic
 /// arguments that its result keeps.
-priv struct Arguments { types: Map<u64, u64>, adopted: Vec<u64> = [], denied: bool = false }
+priv struct Arguments { types: Map<u64, u64>, adopted: Vec<u64> = [], denied: bool = false, regular: bool = false }
 
 pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64, receiver: Receiver = Receiver {}) -> Arguments {
     let step = std.mem.replace(mut c.overload_step, .None)
@@ -1621,7 +1623,36 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         }
     }
     if step == .Last { c.overload_diagnostics(before_arguments) }
-    Arguments { types: move m, adopted: move adopted, denied: denied || c.out.len() > before_arguments || c.denied > denied_before }
+    let regular = !inference.slots.is_empty() && c.infers_regular(inference, result, m)
+    Arguments { types: move m, regular, adopted: move adopted, denied: denied || c.out.len() > before_arguments || c.denied > denied_before }
+}
+
+/// Whether the type parameters that a call returns took no fresh literal, so
+/// that a mutable place keeps the literal types of its result.
+priv fn Checker.infers_regular(mut c: Checker, n: Inferences, result: u64, m: Map<u64, u64>) -> bool {
+    let inferred = false
+    for part in c.parts(result) {
+        if c.is_k(part, .Indexed) { inferred = true; continue }
+        let .Some(i) = n.slot(part) else { continue }
+        inferred = true
+        if c.primitive_constraint(part) { continue }
+        let known: Set<u64> = Set.new()
+        for candidate in n.slots[i].settled { for value in c.parts(candidate) { known.insert(value) } }
+        for value in c.parts(m.lookup(part) ?? ANY) { if c.widen(value) != value && !known.contains(value) { return false } }
+    }
+    inferred
+}
+
+/// Whether the signature that a call selects is written in a type, whose
+/// literals never widen. An inferred return type can still hold fresh ones.
+priv fn Checker.written_result(c: Checker, callee: u64, signature: Ty) -> bool {
+    if signature.xs.any({ y => c.parts(signature.ret).any({ part => c.is_k(part, .TypeParameter) && c.ty[part].sym == y }) }) { return false }
+    let n = c.n[callee]
+    if n.kind == .Identifier {
+        let id = c.find_val(n.s)
+        return id != 0 && (c.n[c.syms[id].node].kind is .Variable | .Parameter) && c.n[c.syms[id].node].a != 0
+    }
+    n.kind == .PropertyAccess && c.interface_reads.contains(n.c)
 }
 
 /// Whether `got` arguments leave out a required element of rest tuple `shape`,
@@ -1674,7 +1705,17 @@ priv fn Checker.has_literal(c: Checker, x: u64) -> bool {
 /// Records which candidates from an argument can widen or merge.
 priv fn Checker.describe_argument(mut c: Checker, mut n: Inferences, arg: Argument) {
     n.from_literal = arg.ty == 0 && c.has_literal(arg.node)
-    n.settled = arg.ty != 0 || !c.widening(arg.node)
+    n.settled = arg.ty != 0 || c.holds_regular(arg.node)
+}
+
+/// Whether the literal types in an argument are all regular, including those
+/// that a written object, array or concise function wraps.
+priv fn Checker.holds_regular(c: Checker, x: u64) -> bool {
+    let n = c.n[c.unparenthesized(x)]
+    if n.kind == .ObjectLiteral { return !n.xs.is_empty() && n.xs.all({ id => c.n[id].kind == .PropertyAssignment && c.holds_regular(c.n[id].a) }) }
+    if n.kind == .ArrayLiteral { return !n.xs.is_empty() && n.xs.all({ item => c.holds_regular(item) }) }
+    if n.kind == .Function && has(n.fl, ARROW) && n.a == 0 && c.n[n.b].kind != .Block { return c.holds_regular(n.b) }
+    !c.widening(x)
 }
 
 /// Notes the parameters of a callback that got their types from the context,
@@ -2169,9 +2210,11 @@ pub fn Checker.open_slot(mut c: Checker, owner: u64, name: str) -> u64 {
     }
     if x.kind == .Tuple {
         let i = std.num.parse_u64(name) ?? std.u64.MAX
-        return if i < x.xs.len() { x.xs[i] } else { x.tuple_rest }
+        return if i < x.xs.len() { x.xs[i] } else if i == std.u64.MAX { 0 } else { x.tuple_rest }
     }
-    if x.kind == .Array { return x.xs[0] }
+    // Only an index selects an element. An object literal beside an array
+    // alternative takes nothing from it.
+    if x.kind == .Array { return if tsbl.numeric.numeric_name(name) { x.xs[0] } else { 0 } }
     if !(x.kind is .Object | .Reference) { return 0 }
     if c.prop(owner, name) is .Some(p) { p.ty } else { 0 }
 }
@@ -2990,6 +3033,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
             open.xs = outcome.adopted.clone()
             c.mk(move open)
         }
+        if outcome.regular || c.written_result(n.a, y) { c.regular_calls.insert(n.c) } else { c.regular_calls.remove(n.c) }
         return r
     }
     // An `any` callee gives its callbacks no parameter types.
@@ -3065,20 +3109,36 @@ priv fn Checker.unresolved_import_root(c: Checker, x: u64) -> bool {
 /// A failed lookup provides no context for callback parameters. Follow
 /// a local initializer back to the failed call that supplied its type.
 pub fn Checker.unresolved_value(c: Checker, x: u64) -> bool {
-    let n = c.n[x]
-    if n.kind == .Identifier && c.missing_reads.contains(n.t) || n.kind == .PropertyAccess && c.missing_reads.contains(n.c) { return true }
-    if n.kind == .Call && c.failed_call_results.contains(n.c) { return true }
-    if n.kind is .PropertyAccess | .ElementAccess | .Parenthesized | .NonNull | .Call { return c.unresolved_value(n.a) }
-    if n.kind != .Identifier { return false }
-    let id = c.find_val(n.s)
-    if id == 0 { return !c.global_value(n.s) }
-    if c.unresolved_imports.contains(id) { return true }
-    let decl = c.n[c.syms[id].node]
-    if !(decl.kind is .Variable | .Parameter) { return false }
-    if decl.a != 0 { return c.unresolved_name(decl.a) }
-    let init = c.n[c.unparenthesized(decl.b)]
-    c.failed_lookup(decl.b) || init.kind == .New && c.failed_lookup(init.a) ||
-        init.kind == .Call && (c.failed_call_results.contains(init.c) || c.unresolved_import_root(init.a))
+    let seen: Set<u64> = Set.new()
+    let source = x
+    loop {
+        let n = c.n[source]
+        if n.kind == .Identifier && c.missing_reads.contains(n.t) || n.kind == .PropertyAccess && c.missing_reads.contains(n.c) { return true }
+        if n.kind == .Call && (c.failed_call_results.contains(n.c) || c.returns_unresolved(n.a)) { return true }
+        if n.kind == .PropertyAccess && c.unresolved_name(c.written_annotation(source)) { return true }
+        if n.kind is .PropertyAccess | .ElementAccess | .Parenthesized | .NonNull | .Call | .New { source = n.a; continue }
+        if n.kind != .Identifier { return false }
+        let id = c.find_val(n.s)
+        if id == 0 { return !c.global_value(n.s) }
+        if c.unresolved_imports.contains(id) || c.missing_imports.contains(id) { return true }
+        let decl = c.n[c.syms[id].node]
+        if !(decl.kind is .Variable | .Parameter) || !seen.insert(id) { return false }
+        if decl.a != 0 { return c.unresolved_name(decl.a) }
+        // Only the whole initializer has the type of the variable.
+        if decl.kind == .Parameter || decl.b == 0 || c.n[decl.c].kind != .BindingIdentifier { return false }
+        source = decl.b
+    }
+}
+
+/// Whether the function that `callee` names declares an unresolved result.
+priv fn Checker.returns_unresolved(c: Checker, callee: u64) -> bool {
+    if c.n[callee].kind != .Identifier { return false }
+    let id = c.find_val(c.n[callee].s)
+    while c.syms[id].origin != 0 && c.syms[id].origin != id { id = c.syms[id].origin }
+    if id == 0 { return false }
+    let declaration = c.n[c.syms[id].node]
+    let function = if declaration.kind == .FunctionDeclaration { declaration.a } else { declaration.b }
+    c.n[function].kind == .Function && c.n[function].a != 0 && c.unresolved_name(c.n[function].a)
 }
 
 /// Whether an expression of type `any` has that type in TypeScript too. The
@@ -3140,8 +3200,14 @@ priv fn Checker.returns_failure(mut c: Checker, function: Node, expected: Ty, m:
 }
 
 /// Whether a type is a name that is missing, or that a failed import declares.
+/// A type parameter with such a constraint has no known members either.
 priv fn Checker.unresolved_name(c: Checker, x: u64) -> bool {
     let n = c.n[x]
+    if n.kind == .TypeName && c.unresolved_types.contains(n.t) { return true }
+    if n.kind == .TypeName && n.xs.is_empty() {
+        let declaration = c.n[c.syms[c.find_type(n.s)].node]
+        if declaration.kind == .TypeParameter && declaration.a != 0 { return c.unresolved_name(declaration.a) }
+    }
     c.unresolved_annotation(x) || n.kind == .TypeName && (c.unresolved_imports.contains(c.find_type(n.s)) || c.unresolved_imports.contains(c.find_val(n.s)))
 }
 

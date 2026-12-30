@@ -336,7 +336,7 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     }
     // What is not known of an intersection has to fit on its own.
     if c.is_k(t, .Object) && !c.is_k(s, .Union) && c.ty[t].xs.any({ part => c.is_conditional(part) || c.is_k(part, .Indexed) && c.recursive_alias(c.ty[part].xs[0]) }) {
-        for part in c.ty[t].xs.clone() { if !c.ok(s, part) { return false } }
+        for part in c.ty[t].xs.clone() { if !c.ok(s, part) { return c.is_conditional(s) && c.distributed_fits(s, t) } }
         return true
     }
     // A reference in an intersection retains its generic identity. Try
@@ -3319,10 +3319,77 @@ pub fn Checker.satisfies(mut c: Checker, n: Node, source: u64, target: u64) {
     c.out[count].message = "${message[0..at]}' does not satisfy the expected type '${message[at+shown.len()..message.len()]}"
 }
 
+/// The alternatives whose literal properties agree with those of `source`.
+/// An alternative without such a property cannot be ruled out by it.
+priv fn Checker.discriminated_target(mut c: Checker, source: u64, target: u64) -> Option<u64> {
+    let parts = c.parts(target)
+    let kept = parts.filter { part => !c.primitive_operand(part) && part != NULL && part != UNDEF }
+    let tested = false
+    for p in c.members_of(source) {
+        if p.index_key != 0 || one_of(p.name, "() new ?") { continue }
+        let types: Vec<u64> = []
+        for part in parts { if c.prop(part, p.name) is .Some(field) { types.push(field.ty) } }
+        if types.is_empty() || types.all({ t => t == types[0] }) || !types.any({ t => c.parts(t).all({ item => item == BOOL || c.case_literal(item) }) }) { continue }
+        tested = true
+        let next: Vec<u64> = []
+        let matched = false
+        for part in kept {
+            let .Some(field) = c.prop(part, p.name) else { next.push(part); continue }
+            if c.ok(p.ty, field.ty) { next.push(part); matched = true }
+        }
+        if matched { kept = move next }
+    }
+    if !tested || kept.is_empty() || kept.len() == parts.len() { .None } else { .Some(c.union(kept)) }
+}
+
+/// The part of a union that explains why an object literal does not fit it, or 0.
+priv fn Checker.best_alternative(mut c: Checker, source: u64, target: u64) -> u64 {
+    if c.discriminated_target(source, target) is .Some(found) { return found }
+    let names: Vec<str> = []
+    for p in c.members_of(source) { if p.index_key == 0 { names.push(p.name.clone()) } }
+    let best: u64 = 0
+    let most: u64 = 1
+    for part in c.parts(target) {
+        if c.primitive_operand(part) || part == NULL || part == UNDEF { continue }
+        let shared: u64 = 0
+        for name in names { if c.prop(part, name).is_some() { shared += 1 } }
+        if shared >= most { best = part; most = shared }
+    }
+    best
+}
+
 priv fn Checker.excess_candidate(c: Checker, target: u64) -> bool {
     if c.is_k(target, .TypeParameter) { return false }
     if !c.is_k(target, .Object) { return true }
     c.ty[target].xs.all({ part => !c.primitive_operand(part) && !(c.ty[part].kind is .TypeParameter | .Conditional | .ConditionalAlias) })
+}
+
+/// Reports property `id` of a fresh object, whose type fits no member of union
+/// `t`. An unknown property inside its value is to blame for that by itself.
+priv fn Checker.excess_mismatch(mut c: Checker, id: u64, s: u64, t: u64, expected: u64, tok: u64, arg: bool) {
+    let item = c.node(id)
+    if c.nested_excess(item.a, expected) is .Some((extra, owner)) { c.excess_property(c.node(extra), owner); return }
+    let .Some(actual) = c.prop(s, item.s) else { return }
+    let from = c.mk(Ty { kind: .Object, ps: [Prop { name: item.s.clone(), ty: actual.ty }] })
+    let to = c.mk(Ty { kind: .Object, ps: [Prop { name: item.s.clone(), ty: expected }] })
+    let problem = assignment_error(c.show(s), c.show(t), c.relation_detail(from, to, "  "), arg)
+    c.err(tok, problem.code, problem.message)
+}
+
+/// The first property of a fresh object, or of an object inside it, that the
+/// one object type in `expected` does not have, together with that type.
+priv fn Checker.nested_excess(mut c: Checker, x: u64, expected: u64) -> Option<(u64, u64)> {
+    let n = c.node(c.unparenthesized(x))
+    if n.kind != .ObjectLiteral { return .None }
+    let shapes = c.parts(expected).filter { part => c.ty[part].kind is .Object | .Reference }
+    if shapes.len() != 1 || !c.excess_candidate(shapes[0]) || c.members_of(shapes[0]).is_empty() { return .None }
+    let named = n.xs.filter { id => c.n[id].kind == .PropertyAssignment && c.n[id].s != "[]" }
+    for id in named { if c.prop(shapes[0], c.n[id].s.clone()).is_none() { return .Some((id, shapes[0])) } }
+    for id in named {
+        let .Some(field) = c.prop(shapes[0], c.n[id].s.clone()) else { continue }
+        if c.nested_excess(c.n[id].a, field.ty) is .Some(found) { return .Some(found) }
+    }
+    .None
 }
 
 pub fn Checker.excess_property(mut c: Checker, item: Node, target: u64) {
@@ -3469,11 +3536,12 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
         // Nullish alternatives of an optional parameter cannot describe
         // a literal. Check every field against the remaining object type.
         let target = c.without(t, [NULL, UNDEF])
-        if (c.ty[target].kind is .Object | .Reference) || c.is_platform(target) {
+        if (c.ty[target].kind is .Object | .Reference | .Array | .Tuple) || c.is_platform(target) {
             c.assignable(x, s, target, tok, arg)
             return
         }
         let context = c.object_context(n, t, true)
+        let whole = c.unfolded_union(t)
         // A fresh object can only inhabit the non-primitive alternatives.
         let alternatives = c.parts(context).filter { part => !c.primitive_operand(part) && c.excess_candidate(part) }
         if !alternatives.is_empty() && c.parts(context).any({ part => !c.excess_candidate(part) }) {
@@ -3502,6 +3570,7 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
             // fails, the selected variant explains the first conflict.
             let conflict: u64 = 0
             let excess: u64 = 0
+            let unexplained: u64 = 0
             for id in n.xs {
                 let item = c.node(id)
                 if item.kind != .PropertyAssignment || item.s == "[]" { continue }
@@ -3524,12 +3593,38 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                             c.ok(c.peek(item.a, expected), expected) { continue }
                     }
                     let wrong = !c.ok(actual.ty, expected)
-                    if outer && wrong && !c.ok(s, t) { c.mismatch(tok, s, t, arg); return }
+                    if wrong && !outer && c.parts(whole).any({ part => c.prop(part, item.s.clone()).is_none() }) {
+                        // Only the best matching alternatives can explain a
+                        // property that the union does not have as a whole.
+                        let best = c.best_alternative(s, whole)
+                        if best == 0 || c.parts(best).any({ part => c.prop(part, item.s.clone()).is_none() }) {
+                            if unexplained == 0 { unexplained = id }
+                            continue
+                        }
+                        if !c.is_k(best, .Union) && c.prop(best, item.s) is .Some(own) && !c.ok(actual.ty, own.ty) {
+                            expected = if has(own.fl, OPT) && !c.options.exact_optional { c.union([own.ty, UNDEF]) } else { own.ty }
+                        }
+                    }
+                    if outer && wrong && !c.ok(s, t) { c.excess_mismatch(id, s, t, expected, tok, arg); return }
                     if wrong || c.n[item.a].kind is .ObjectLiteral | .ArrayLiteral {
                         let count = c.out.len()
                         c.assignable(item.a, actual.ty, expected, item.t, false)
                         if wrong || c.out.len() != count { return }
                     }
+                }
+            }
+            if unexplained != 0 && (excess == 0 || unexplained < excess) && !c.ok(s, t) {
+                let name = c.n[unexplained].s.clone()
+                let slots: Vec<u64> = []
+                for part in c.parts(c.discriminated_target(s, whole) ?? c.union(alternatives)) {
+                    let .Some(field) = c.prop(part, name) else { slots.push(UNDEF); continue }
+                    slots.push(if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty })
+                }
+                if c.prop(s, name) is .Some(actual) {
+                    let detail = "\n  Types of property '${c.display_key(name)}' are incompatible.${c.nested_detail(actual.ty, c.union(slots), "    ")}"
+                    let problem = assignment_error(c.show(s), c.show(t), detail, arg)
+                    c.err(tok, problem.code, problem.message)
+                    return
                 }
             }
             if excess != 0 {
@@ -3550,6 +3645,25 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                 return
             }
         }
+    }
+    // Arrays and tuples have known members too, so a fresh object can only
+    // give those. A wrong member is reported before an unknown one.
+    if n.kind == .ObjectLiteral && (c.ty[t].kind is .Array | .Tuple) && !n.xs.any({ id => c.n[id].kind == .Spread }) && !c.ok(s, t) {
+        let extra: u64 = 0
+        let before = c.out.len()
+        for id in n.xs {
+            let item = c.node(id)
+            if item.kind != .PropertyAssignment || item.s == "[]" { continue }
+            let known = c.prop(t, item.s)
+            if known.is_none() {
+                for member in c.inherited_members(t) { if member.name == item.s { known = .Some(member.clone()); break } }
+            }
+            let .Some(field) = known else { if extra == 0 { extra = id }; continue }
+            let .Some(actual) = c.prop(s, item.s) else { continue }
+            if !c.ok(actual.ty, field.ty) { c.assignable(item.a, actual.ty, field.ty, item.t, false) }
+        }
+        if c.out.len() != before { return }
+        if extra != 0 { c.excess_property(c.node(extra), t); return }
     }
     // A target that is partly generic can have any property.
     let partly_generic = !c.excess_candidate(t)
