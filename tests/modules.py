@@ -1293,6 +1293,74 @@ case('an ambient export assignment must name a declaration', {
 }, BUNDLER, ['main.ts(1,31): TS2304'])
 
 
+# Qualified export assignments can refer to a namespace declared in
+# another script, in either root order, or later in the same file.
+host_namespace = '''declare namespace Host {
+  const hidden: string;
+  interface Context { name: string }
+  namespace Native {
+    interface Event { type: 'load' }
+    const ctx: Context;
+    function open(id: number): Event;
+    namespace IO {
+      const flags: number;
+      function write(s:string): boolean;
+    }
+  }
+}
+'''
+host_modules = '''declare module 'host' { export = Host.Native; }
+declare module 'host/io' { export = Host.Native.IO; }
+'''
+host_usage = '''import host, {ctx, open, Event} from 'host';
+import * as other from 'host';
+import io = require('host/io');
+import { flags, write } from 'host/io';
+const ev:Event=host.open(1);
+const also:host.Event=other.open(1);
+const name:string=ctx.name;
+const text:string=host.ctx.name;
+const id:number=io.flags;
+const b:boolean=write('ok');
+host.open('bad');
+open('bad');
+host.hidden;
+other.ctx.missing;
+const wrong:number=ctx.name;
+const bad:string=flags;
+io.write(2);
+'''
+for description, scripts in [
+    ('namespace first', {'lib.d.ts': host_namespace + host_modules}),
+    ('module first', {'lib.d.ts': host_modules + host_namespace}),
+    ('separate module first', {'decl.d.ts': host_modules, 'global.d.ts': host_namespace}),
+    ('separate namespace first', {'global.d.ts': host_namespace, 'decl.d.ts': host_modules}),
+]:
+    case(f'qualified ambient export with {description}', {'main.ts': host_usage, **scripts},
+         ['--module', 'preserve', '--moduleResolution', 'bundler'], [
+             'main.ts(11,11): TS2345', 'main.ts(12,6): TS2345', 'main.ts(13,6): TS2339',
+             'main.ts(14,11): TS2339', 'main.ts(15,7): TS2322', 'main.ts(16,7): TS2322',
+             'main.ts(17,10): TS2345',
+         ], roots=('main.ts', *scripts), prints=["type 'typeof Native'", "type 'Context'"])
+
+case('a qualified ambient assignment checks its value and exposes its type', {
+    'lib.d.ts': host_namespace + '''declare module 'bad' { export = Host.Nope; }
+declare module 'missing' { export = None.A; }
+declare module 'lost' { export = Host.Native.Blank; }
+declare module 'extra' { export = Host.Native.IO.write; }
+declare module 'alias' { export = Host.Native.Event; }
+''',
+    'main.ts': '''import write = require('extra');
+import E = require('alias');
+const result:number=write('ok');
+const ev:E={type:'fail'};
+''',
+}, ['--module', 'preserve', '--moduleResolution', 'bundler'], [
+    'lib.d.ts(14,38): TS2339', 'lib.d.ts(15,37): TS2304', 'lib.d.ts(16,46): TS2339',
+    'lib.d.ts(18,47): TS2339', 'main.ts(3,7): TS2322', 'main.ts(4,13): TS2322',
+], roots=('lib.d.ts', 'main.ts'), prints=["Property 'Event'", "Property 'Blank'"])
+
+
 for order in [('main.ts', 'lib.d.ts'), ('lib.d.ts', 'main.ts')]:
     case(f'inline queries use ambient types and values with {order[0]} first', {
         'lib.d.ts': 'declare module "lib" { export interface Box<T> {value:T} export const create:<T>(v:T)=>Box<T> }',
