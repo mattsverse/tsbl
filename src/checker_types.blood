@@ -1949,35 +1949,27 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     }
     if n.kind is .OtherType | .TupleType && c.at(n.t) == "[" { c.check_tuple_elements(n.t) }
     if n.kind == .OtherType && !n.ys.is_empty() && c.tuple_elements.lookup(n.t) is .Some(parts) {
-        let items: Vec<u64> = []
         let resolved = parts.map { part => if part.rest { c.resolve(part.node) } else { c.resolve_lazily(part.node) } }
         let spreads: Vec<u64> = []
         for i in 0..parts.len() {
             if parts[i].rest { spreads.push(resolved[i]) }
         }
         if c.excessive_product(n.t, spreads, false) { return ANY }
+        let labels = c.tuple_labels.lookup(n.t) ?? []
+        let elements: Vec<Prop> = []
+        let size: u64 = 0
         for i in 0..parts.len() {
             let part = parts[i]
             let item = resolved[i]
-            if !part.rest { items.push(item) }
-            else if c.is_k(item, .Tuple) {
-                if c.excessive_tuple(items.len(), c.ty[item].xs.len(), n.t, false) { return ANY }
-                items.append_cloned(c.ty[item].xs)
-                let tail = c.ty[item].tuple_rest
-                if tail != 0 { items.push(c.tuple_spread(c.arr(tail))) }
-            } else if c.ty[item].kind is .Array | .TypeParameter { items.push(c.tuple_spread(item)) }
-            else { return ANY }
+            if part.rest && c.is_k(item, .Tuple) {
+                if c.excessive_tuple(size, c.ty[item].xs.len(), n.t, false) { return ANY }
+                size += c.ty[item].xs.len()
+            } else { size += 1 }
+            if part.rest && !(c.ty[item].kind is .Tuple | .Array | .TypeParameter) { return ANY }
+            let name: str = if labels.len() == parts.len() { labels[i].clone() } else { "" }
+            elements.push(Prop { name, ty: item, fl: if part.rest { REST } else if part.optional { OPT } else { 0 } })
         }
-        let fields: Vec<Prop> = []
-        if c.tuple_labels.lookup(n.t) is .Some(labels) && labels.len() == items.len() {
-            for i in 0..items.len() {
-                let item = items[i]
-                if c.ty[item].spread_element { fields.push(Prop { name: labels[i].clone(), ty: c.ty[item].xs[0], fl: REST }) }
-                else { fields.push(Prop { name: labels[i].clone(), ty: item }) }
-            }
-        }
-        let optional = std.num.min(n.b, items.len())
-        return c.mk(Ty { kind: .Tuple, xs: move items, ps: move fields, tuple_optional: optional })
+        return c.mk(c.expanded_tuple(elements, false, 0))
     }
     if n.kind == .UnionType || n.kind == .TupleType || n.kind == .IntersectionType {
         let r: Vec<u64> = []
@@ -1999,9 +1991,14 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                 if rest == ANY && (c.n[n.a].s == "any" || c.n[n.a].kind == .InferType) { rest = c.arr(ANY) }
                 if c.is_k(rest, .Tuple) {
                     if c.excessive_tuple(r.len(), c.ty[rest].xs.len(), n.t, false) { return ANY }
-                    for item in c.ty[rest].xs { r.push(item) }
-                    tail = c.ty[rest].tuple_rest
-                    optional = c.ty[rest].tuple_optional + (if c.ty[rest].xs.len() == c.ty[rest].tuple_optional { optional } else { 0 })
+                    let labels = c.tuple_labels.lookup(n.t) ?? []
+                    let elements: Vec<Prop> = []
+                    for i in 0..r.len() {
+                        let name: str = if labels.len() == r.len()+1 { labels[i].clone() } else { "" }
+                        elements.push(Prop { name, ty: r[i], fl: if i+optional >= r.len() { OPT } else { 0 } })
+                    }
+                    elements.push(Prop { name: "", ty: rest, fl: REST })
+                    return c.mk(c.expanded_tuple(elements, false, 0))
                 } else if c.is_k(rest, .Array) {
                     if r.is_empty() { return rest }
                     tail = c.ty[rest].xs[0]
@@ -5357,6 +5354,60 @@ priv fn Checker.check_tuple_elements(mut c: Checker, token: u64) {
 
 pub fn Checker.tuple_spread(mut c: Checker, source: u64) -> u64 {
     c.mk(Ty { kind: .Indexed, xs: [source, NUM], spread_element: true })
+}
+
+/// Expands the spreads among the elements of a tuple. A nested tuple passes on
+/// its labels and modifiers. An array takes in what follows it up to the last
+/// optional element, and an element before a required one is not optional.
+pub fn Checker.expanded_tuple(mut c: Checker, elements: Vec<Prop>, readonly: bool, tail: u64) -> Ty {
+    let fields: Vec<Prop> = []
+    for i in 0..elements.len() {
+        let element = elements[i].clone()
+        if !has(element.fl, REST) || !c.is_k(element.ty, .Tuple) { fields.push(move element); continue }
+        let inner = c.t(element.ty)
+        let count = inner.xs.len()
+        for j in 0..count {
+            let spread = c.ty[inner.xs[j]].spread_element
+            let name: str = if inner.ps.len() >= count { inner.ps[j].name.clone() } else { "" }
+            let ty = if spread { c.ty[inner.xs[j]].xs[0] } else { inner.xs[j] }
+            fields.push(Prop { name, ty, fl: if spread { REST } else if j >= count-inner.tuple_optional { OPT } else { 0 } })
+        }
+        if inner.tuple_rest == 0 { continue }
+        let name: str = if inner.ps.len() > count { inner.ps[count].name.clone() } else { "" }
+        fields.push(Prop { name, ty: c.arr(inner.tuple_rest), fl: REST })
+    }
+    let required = fields.len()
+    while required > 0 && has(fields[required-1].fl, OPT) { required -= 1 }
+    let row: Vec<u64> = []
+    let arrays = false
+    let open = false
+    for i in 0..fields.len() {
+        if has(fields[i].fl, OPT) && i < required {
+            fields[i].fl -= OPT
+            if c.options.strict_nulls && !c.options.exact_optional { fields[i].ty = c.union([fields[i].ty, UNDEF]) }
+        }
+        if !has(fields[i].fl, REST) { row.push(fields[i].ty); continue }
+        let source = fields[i].ty
+        if c.is_k(source, .Array) { arrays = true } else { open = true }
+        row.push(if (c.ty[source].kind is .TypeParameter | .Array) || c.position_mapping(source) { c.tuple_spread(source) } else { c.index_again(source, NUM, 0) })
+    }
+    // A single array before required elements is already in its final form.
+    let settled = tail == 0 && required > 0 && required == row.len() && !has(fields[required-1].fl, REST) &&
+        fields.filter({ p => has(p.fl, REST) }).len() == 1
+    if arrays && !open && !settled {
+        let last: Vec<u64> = if required < row.len() && c.options.strict_nulls { [UNDEF] } else { [] }
+        for i in required..row.len() { last.push(row[i]) }
+        if tail != 0 { last.push(tail) }
+        let whole = c.t(c.concrete_tuple(row.slice(0, required), readonly, if last.is_empty() { 0 } else { c.union(last) }))
+        // The labels still apply if the rest took in no other element.
+        if whole.kind == .Tuple && last.is_empty() && whole.xs.len() + (if whole.tuple_rest != 0 { 1 } else { 0 }) == fields.len() &&
+            fields.any({ p => !p.name.is_empty() }) { whole.ps = move fields }
+        return whole
+    }
+    if tail != 0 { fields.push(Prop { name: "", ty: c.arr(tail), fl: REST }) }
+    if !fields.any({ p => !p.name.is_empty() }) { fields.clear() }
+    let optional = row.len()-required
+    Ty { kind: .Tuple, xs: move row, ps: move fields, readonly, tuple_optional: optional, tuple_rest: tail }
 }
 
 /// Array spreads absorb the intervening positions. Keep the fixed suffix
