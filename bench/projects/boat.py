@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from pins import PROJECTS, TIMED
+from pins import CORRECTNESS, PROJECTS, TIMED
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -56,6 +56,10 @@ def sandbox(snapshot, ttl, output):
             boat("stop", machine, "--json", capture=True)
 
 
+def suite(mode):
+    return {"bench": TIMED, "compare": PROJECTS, "consumers": CORRECTNESS}[mode]
+
+
 def job(mode, projects, timeout):
     prepare = """set -eu
 export PATH="$HOME/.local/bin:$PATH"
@@ -76,10 +80,17 @@ ulimit -s
 """
     if mode == "check":
         return prepare + "bash scripts/check.sh\n"
-    args = shlex.join(projects or (TIMED if mode == "bench" else PROJECTS))
+    args = shlex.join(projects or suite(mode))
     # Keep the release build and installation outside every measured sample.
-    prepare += f"""blood build --release -o .cache/tsbl
+    prepare += """blood build --release -o .cache/tsbl
 sha256sum .cache/tsbl
+"""
+    if mode == "consumers":
+        return prepare + f"""cd bench/projects
+npm ci --prefix consumers --ignore-scripts --no-audit --no-fund
+python3 -u compare.py --consumers --timeout {timeout} --output "$HOME/result.json" {args}
+"""
+    prepare += f"""\
 ln -s .cache/tsbl tsbl
 ln -s "$HOME/project/node_modules" node_modules
 cc -O2 -Wall -o bench/measure bench/measure.c
@@ -99,7 +110,9 @@ def run(args, output):
     source = output / "source.tar"
     subprocess.run(
         ["git", "archive", "-o", str(source), revision, "package.blood", "src", "tests", "scripts",
-         "bench/measure.c", "bench/projects/*.py", "bench/projects/*.json"], cwd=ROOT, check=True
+         "bench/measure.c", "bench/projects/*.py", "bench/projects/*.json",
+         *(["bench/projects/consumers"] if args.mode == "consumers" else [])],
+        cwd=ROOT, check=True
     )
     script = output / "run.sh"
     script.write_text(job(args.mode, args.projects, args.timeout))
@@ -130,8 +143,8 @@ def run(args, output):
                 print("No project results retrieved. See run.log for the failure.", file=sys.stderr)
             else:
                 rows = json.loads(result.read_text())
-                seen = set(rows) if args.mode == "compare" else {row["name"].split("/")[-1] for row in rows}
-                expected = args.projects or (TIMED if args.mode == "bench" else PROJECTS)
+                seen = {row["name"].split("/")[-1] for row in rows} if args.mode == "bench" else set(rows)
+                expected = args.projects or suite(args.mode)
                 if not seen or (status == 0 and seen != set(expected)):
                     raise RuntimeError("Boat returned incomplete project results")
         return status
@@ -143,7 +156,7 @@ def main():
     parser.add_argument("--ref", default="HEAD", help="committed source to test (default HEAD)")
     parser.add_argument("--ttl", type=int, default=18000, help="sandbox lifetime limit in seconds")
     parser.add_argument("--timeout", type=int, default=1200, help="per project process, in seconds")
-    parser.add_argument("mode", choices=["check", "compare", "bench"])
+    parser.add_argument("mode", choices=["check", "compare", "bench", "consumers"])
     parser.add_argument("projects", nargs="*", help="project slugs, default all projects in the selected suite")
     args = parser.parse_args()
     if not args.snapshot:
@@ -152,7 +165,7 @@ def main():
         parser.error("time limits must be positive")
     if args.mode == "check" and args.projects:
         parser.error("check runs the entire release suite and takes no project names")
-    available = TIMED if args.mode == "bench" else PROJECTS
+    available = {} if args.mode == "check" else suite(args.mode)
     unknown = set(args.projects) - available.keys()
     if unknown:
         parser.error(f"unknown projects for {args.mode}: {sorted(unknown)}")

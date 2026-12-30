@@ -126,6 +126,16 @@ class SandboxTest(unittest.TestCase):
                 boat.main()
             create.assert_not_called()
 
+    def test_consumers_use_the_published_packages_without_source_checkouts(self):
+        script = boat.job("consumers", [], 90)
+        self.assertIn("npm ci --prefix consumers --ignore-scripts", script)
+        self.assertIn("compare.py --consumers --timeout 90", script)
+        self.assertNotIn("setup.py", script)
+        for package in ("arktype", "zod", "valibot"):
+            self.assertIn(package, script)
+        self.assertNotIn("vitest", script)
+        self.assertNotIn("arktype", boat.job("consumers", ["zod"], 10))
+
 
 if __name__ == "__main__":
     unittest.main()

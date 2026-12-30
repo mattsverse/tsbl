@@ -44,6 +44,7 @@ Set `TSBL_BOAT_SNAPSHOT` to a private, clean toolchain snapshot or pass `--snaps
 ```bash
 python3 bench/projects/boat.py compare vitest t3code
 python3 bench/projects/boat.py compare zod valibot arktype
+python3 bench/projects/boat.py consumers
 python3 bench/projects/boat.py --ref HEAD bench
 python3 bench/projects/boat.py check
 ```
@@ -63,6 +64,17 @@ Each invocation creates one machine with `--no-env --no-snapshots`. It saves the
 | ArkType | `tsconfig.json` | 1,093 | 124 | 0 |
 
 Valibot's checked-in `moduleResolution: node` produces TS5108 in TypeScript 7. The scratch configuration selects `bundler` for both compilers. Its 30 reference errors occur in type assertions, including four TS2344 diagnostics in the `keyof` tests. A clean run on that package would miss those errors. Zod and ArkType use the checked-in configurations unchanged.
+
+### Published packages
+
+`consumers` checks small programs against the published declarations of [Zod](consumers/zod.ts), [Valibot](consumers/valibot.ts) and [ArkType](consumers/arktype.ts). Each program checks a schema with different input and output types, an optional array, and a library-specific operation. The examples include valid calls and four deliberate errors per package. The runner verifies that TypeScript reports exactly the codes marked on those lines before it compares full diagnostics with TSBL. Comments such as `// TS2322` do not suppress diagnostics.
+
+These are strict NodeNext checks with `skipLibCheck`. They exercise applications that import the packages. Use `compare` for the upstream source suites. Both commands accept individual package names. For an existing local build, use the following commands from the repository root.
+
+```bash
+npm ci --prefix bench/projects/consumers --ignore-scripts --no-audit --no-fund
+python3 bench/projects/compare.py --consumers --output .cache/consumers.json
+```
 
 ## Reproduce
 

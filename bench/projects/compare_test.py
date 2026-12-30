@@ -6,13 +6,27 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import diagnostics, difference, invoke, project_files, type_tests
+from compare import check_markers, diagnostics, difference, invoke, project_files, type_tests
 from pins import CORRECTNESS, TIMED
 
 
 class CompareTest(unittest.TestCase):
     message = "src/test.ts(4,2): error TS2322: Type 'A' is not assignable to type 'B'."
     detail = "  Types of property 'p' are incompatible.\n    Type 'string' is not assignable to type 'number'."
+
+    def test_consumers_check_intended_errors_with_multiplicity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "example.ts"
+            path.write_text("const ok = 0;\nconst bad: string = 0; // TS2322\n")
+            correct = "example.ts(2,7): error TS2322: Type 'number' is not assignable to type 'string'."
+            check_markers(path, diagnostics(correct, 2))
+            for text in ("", correct.replace("2322", "2345"), correct.replace("(2,", "(1,"),
+                         correct.replace("example.ts", "lib.ts"), f"{correct}\n{correct}"):
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    check_markers(path, diagnostics(text, 2 if text else 0))
+            path.write_text("const ok = 0;\n")
+            with self.assertRaises(ValueError):
+                check_markers(path, diagnostics("", 0))
 
     def test_difference_in_explanation_is_a_failure(self):
         expected = diagnostics(self.message + "\n" + self.detail, 2)

@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 
-from pins import PROJECTS
+from pins import CORRECTNESS, PROJECTS
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE.parents[1] / ".cache"
@@ -89,6 +89,35 @@ def type_tests(root, pattern, reference_files):
     return tests
 
 
+def check_markers(source, expected):
+    """Make sure tsc accepted the valid examples and rejected every marked line."""
+    marked = Counter()
+    for line, text in enumerate(source.read_text().splitlines(), 1):
+        if match := re.search(r"// TS(\d+)$", text):
+            marked[line, match[1]] += 1
+    reported = Counter()
+    for message, count in expected.items():
+        match = re.match(rf"{re.escape(source.name)}\((\d+),\d+\): error TS(\d+):", message)
+        if not match:
+            raise ValueError(f"unexpected reference diagnostic: {message[:200]}")
+        reported[int(match[1]), match[2]] += count
+    if not marked or marked != reported:
+        raise ValueError(f"reference diagnostics changed for {source.name}: expected {marked}, found {reported}")
+
+
+def consumer(slug, args):
+    root = BASE / "consumers"
+    requested = json.loads((root / "package.json").read_text())["dependencies"][slug]
+    installed = json.loads((root / "node_modules" / slug / "package.json").read_text())["version"]
+    if installed != requested:
+        raise ValueError(f"expected {slug}@{requested}, found {installed}")
+    source = root / f"{slug}.ts"
+    config = ["--ignoreConfig", "--strict", "--target", "esnext", "--module", "nodenext",
+              "--skipLibCheck", source.name]
+    row = check_program(root, config, args, source=source)
+    return {"package": slug, "version": installed, **row}
+
+
 def compare(item, args):
     slug = item["name"].split("/")[-1]
     root = next((base / slug for base in args.inputs if (base / slug).is_dir()), None)
@@ -101,20 +130,25 @@ def compare(item, args):
     config = ["-p", item["config"]]
     shown = invoke([args.tsc, *config, "--showConfig"], root, args.timeout)
     options = json.loads(shown.stdout)["compilerOptions"]
+    incremental = options.get("incremental", options.get("composite", False))
+    return check_program(root, config, args, incremental=incremental, pattern=item.get("type_tests"))
+
+
+def check_program(root, config, args, *, incremental=False, pattern=None, source=None):
     tsc = [args.tsc, "--noEmit", *config, "--pretty", "false"]
     tsbl = [args.tsbl, "--noEmit", *config]
     reference_files = project_files(tsc, root, args.timeout)
-    tests = type_tests(root, item["type_tests"], reference_files) if "type_tests" in item else set()
+    tests = type_tests(root, pattern, reference_files) if pattern else set()
     actual_files = project_files(tsbl, root, args.timeout)
     with tempfile.TemporaryDirectory() as tmp:
-        if options.get("incremental", options.get("composite", False)):
+        if incremental:
             tsc += ["--tsBuildInfoFile", Path(tmp) / "check.tsbuildinfo"]
         expected = invoke(tsc, root, args.timeout, checked=False)
+        reference = diagnostics(expected.stdout, expected.returncode)
+        if source:
+            check_markers(source, reference)
         actual = invoke(tsbl, root, args.timeout, checked=False)
-    result = difference(
-        diagnostics(expected.stdout, expected.returncode),
-        diagnostics(actual.stdout, actual.returncode),
-    )
+    result = difference(reference, diagnostics(actual.stdout, actual.returncode))
     result["project_files"] = len(reference_files)
     if tests:
         result["type_test_files"] = len(tests)
@@ -128,6 +162,7 @@ def compare(item, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, action="append", help="prepared checkout directory, repeatable")
+    parser.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
     parser.add_argument("--tsc", type=Path, default=CACHE / "reference/node_modules/.bin/tsc")
     parser.add_argument("--tsbl", type=Path, default=CACHE / "tsbl")
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per process")
@@ -137,15 +172,16 @@ def main():
     args.tsc = args.tsc.absolute()
     args.tsbl = args.tsbl.absolute()
     args.inputs = args.inputs or [BASE / "inputs"]
-    if set(args.projects) - PROJECTS.keys():
-        parser.error("available projects: " + ", ".join(PROJECTS))
+    available = CORRECTNESS if args.consumers else PROJECTS
+    if set(args.projects) - available.keys():
+        parser.error("available projects: " + ", ".join(available))
     if args.timeout <= 0:
         parser.error("timeout must be positive")
     results = {}
-    for slug in args.projects or PROJECTS:
-        item = PROJECTS[slug]
+    for slug in args.projects or available:
+        item = available[slug]
         try:
-            row = compare(item, args)
+            row = consumer(slug, args) if args.consumers else compare(item, args)
         except (OSError, ValueError, KeyError) as exc:
             row = {"passed": False, "failure": str(exc)}
             print(f"FAIL {slug}  {exc}", flush=True)
@@ -160,7 +196,9 @@ def main():
                 f"{len(row['missing_files'])} missing files, {len(row['extra_files'])} extra files{coverage}",
                 flush=True,
             )
-        results[slug] = {"project": item["name"], "sha": item["sha"], "config": item["config"], **row}
+        results[slug] = row if args.consumers else {
+            "project": item["name"], "sha": item["sha"], "config": item["config"], **row,
+        }
         if args.output:
             args.output.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n")
     return 0 if all(row["passed"] for row in results.values()) else 1
