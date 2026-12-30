@@ -12,6 +12,7 @@ pub fn Checker.exits(c: Checker, x: u64) -> bool {
         return false
     }
     if n.kind == .If { return n.c != 0 && c.exits(n.b) && c.exits(n.c) }
+    if n.kind == .Label { return c.exits(n.a) && !c.breaks_to(n.a, n.s) }
     if n.kind == .Try { return c.exits(n.c) || c.exits(n.a) && (n.b == 0 || c.exits(n.b)) }
     if n.kind == .While || n.kind == .For || n.kind == .DoWhile { return c.stops_flow(x) }
     if n.kind == .Switch { return !n.xs.is_empty() && !c.partial_switches.contains(x) && c.exits_switch(n) }
@@ -25,25 +26,32 @@ pub fn Checker.exits(c: Checker, x: u64) -> bool {
     }
     false
 }
-/// Only jumps belonging to this switch count. Nested loops and switches
-/// consume their own unlabeled breaks.
-priv fn Checker.breaks_case(c: Checker, x: u64) -> bool {
+
+/// Search statements that can transfer control to this target. A nested
+/// loop or switch consumes unlabeled breaks but can still exit a label.
+pub fn Checker.breaks_to(c: Checker, x: u64, label: str) -> bool {
     if x == 0 { return false }
     let n = c.n[x]
     match n.kind {
-        .Break => n.s == "",
-        .Block => n.xs.any({ item => c.breaks_case(item) }),
-        .If => c.breaks_case(n.b) || c.breaks_case(n.c),
-        .Try => c.breaks_case(n.a) || c.breaks_case(n.b) || c.breaks_case(n.c),
-        .Label => c.breaks_case(n.a),
+        .Break => n.s == label,
+        .Block | .Case => n.xs.any({ item => c.breaks_to(item, label) }),
+        .If => c.n[n.a].kind != .False && c.breaks_to(n.b, label) ||
+            c.n[n.a].kind != .True && c.breaks_to(n.c, label),
+        .Try => c.breaks_to(n.a, label) || c.breaks_to(n.b, label) || c.breaks_to(n.c, label),
+        .Label => n.s != label && c.breaks_to(n.a, label),
+        .With => c.breaks_to(n.b, label),
+        .While | .DoWhile => !label.is_empty() && c.breaks_to(n.b, label),
+        .For | .ForOf => !label.is_empty() && c.breaks_to(n.c, label),
+        .Switch => !label.is_empty() && n.xs.any({ item => c.breaks_to(item, label) }),
         _ => false,
     }
 }
+
 pub fn Checker.exits_switch(c: Checker, n: Node) -> bool {
     let last = c.node(n.xs[n.xs.len() - 1])
     let ok = false
     for y in last.xs { if c.exits(y) && c.n[y].kind != .Break { ok = true } }
-    for q in n.xs { for y in c.n[q].xs { if c.breaks_case(y) { ok = false } } }
+    for q in n.xs { for y in c.n[q].xs { if c.breaks_to(y, "") { ok = false } } }
     ok
 }
 /// A call used as a flow predicate needs its receiver before the back
@@ -1162,12 +1170,19 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         if edge != .True && edge != .False { c.flow_depth.branches += 1 }
         if edge == .False { c.unassigned = Set.new() }
         c.narrow(n.a, true)
+        let yes_body = c.nar.len()
         c.st(n.b)
         let yes_depth = c.flow_depth.branches
         c.flow_depth.branches = incoming_depth + (if edge != .True && edge != .False { 1 } else { 0 })
         let yes = std.mem.replace(mut c.unassigned, move before)
         let stops = c.exits(n.b)
         let first = c.branch_state(branch, stops)
+        // A compound condition can narrow the same key several times
+        // before the body runs. Only record refinements from the body.
+        let refined: Set<str> = Set.new()
+        if !stops {
+            for i in yes_body..c.nar.len() { refined.insert(c.nar[i].key.clone()) }
+        }
         c.restore_narrow(branch)
         if stops { c.asg.truncate(writes) }
         if edge == .True { c.unassigned = Set.new() }
@@ -1181,14 +1196,16 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             if other_stops { c.unassigned = move yes } else { c.join_flow(yes) }
             let joined = c.join_writes(branch, writes, first, other_stops)
             if !other_stops { c.join_instance(n.a, branch, first, mut joined) }
-            // A guard that exits early in both branches can leave a
-            // common refinement even when neither branch writes a value.
-            if !other_stops && n.c != 0 && no_body < c.nar.len() {
+            // A guard or assertion inside either branch can refine a
+            // value beyond the condition. The implicit else contributes
+            // the negative narrowing even when it has no body.
+            if !other_stops && (!refined.is_empty() || no_body < c.nar.len()) {
                 for key in first.keys_view() {
                     if joined.contains(key) || key.contains(".") { continue }
                     let .Some(left) = first.lookup(key) else { continue }
                     let current = c.last_narrow.lookup(key) ?? 0
-                    if current <= no_body || left.evolving != 0 { continue }
+                    if current <= branch || left.evolving != 0 { continue }
+                    if current <= no_body && !refined.contains(key) { continue }
                     let right = c.nar[current-1]
                     if right.evolving != 0 || left.ty == ANY || right.ty == ANY { continue }
                     let ty = if left.ty == right.ty { left.ty } else { c.union([left.ty, right.ty]) }
@@ -1350,7 +1367,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         if k != .ForOf {
             let condition = if k == .For { n.b } else { n.a }
             let body = if k == .For { n.c } else { n.b }
-            if c.split_loop_exit(condition, false) && !c.breaks_case(body) {
+            if c.split_loop_exit(condition, false) && !c.breaks_to(body, "") {
                 for i in 0..c.nar.len() {
                     if c.nar[i].ty == NEVER {
                         c.nar[i].incomplete = true
@@ -1516,7 +1533,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             // A final assignment can eliminate the label just as a return
             // does, provided there is no intervening break or later write.
             if !guarded && s.a != 0 && q == n.xs[n.xs.len()-1] && c.n[n.a].kind == .Identifier &&
-                c.asg.len() > writes && !s.xs.any({ y => c.breaks_case(y) }) {
+                c.asg.len() > writes && !s.xs.any({ y => c.breaks_to(y, "") }) {
                 let key = c.key(n.a)
                 let label = covered[covered.len()-1]
                 if c.narrowed(key) is .Some(after) && c.case_literal(after) && c.case_literal(label) && !c.same_tag(after, label) {
@@ -1526,7 +1543,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             if c.options.no_fallthrough && q != n.xs[n.xs.len()-1] && !s.xs.is_empty() && !s.xs.any({ y => c.exits(y) }) {
                 c.err(s.t, 7029, "Fallthrough case in switch.")
             }
-            if guarded && s.xs.any({ y => c.breaks_case(y) }) { can_leave = true }
+            if guarded && s.xs.any({ y => c.breaks_to(y, "") }) { can_leave = true }
             if guarded && s.xs.any({ y => c.exits(y) }) {
                 for label in labels {
                     rejected.push(label)
@@ -1570,7 +1587,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             while i > 0 {
                 i -= 1
                 let clause = c.n[n.xs[i]]
-                if clause.xs.any({ y => c.breaks_case(y) }) { terminal = false }
+                if clause.xs.any({ y => c.breaks_to(y, "") }) { terminal = false }
                 else if clause.xs.any({ y => c.exits(y) }) { terminal = true }
                 if terminal { excluded.push(clause.a) }
             }
