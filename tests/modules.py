@@ -1008,6 +1008,31 @@ for layout, declarations in [
     }, [*BUNDLER, '--skipLibCheck'], ['main.ts(5,6): TS2345', 'main.ts(6,3): TS2339', 'main.ts(7,48): TS2353'],
          roots=('main.ts', *declarations))
 
+case('augmentation of a re-export preserves defaults and imports in the augmenting scope', {
+    'base.d.ts': """import { Packet, Service } from './types';
+declare function api(): void;
+declare namespace api { export { Packet, Service }; }
+export = api;""",
+    'types.d.ts': """export interface Packet { raw: string }
+export interface Service<T=number> { id: T; }""",
+    'extra.d.ts': """export interface Extra { marker: number }""",
+    'plugin.d.ts': """import { Service, Packet } from "./base";
+import { Extra } from "./extra";
+declare module "./base" {
+  interface Packet { ws: boolean; }
+  interface Service<T> { extra: Extra; }
+}""",
+    'main.ts': """import { Service, Packet } from './base';
+declare const msg: Packet, app: Service;
+const raw: string = msg.raw;
+const ok: boolean = msg.ws;
+const port: number = app.id;
+const extra: number = app.extra.marker;
+const wrong: string = app.extra.marker;
+const bad: number = msg.raw;""",
+}, ['--module', 'preserve', '--skipLibCheck'], ['main.ts(7,7): TS2322', 'main.ts(8,7): TS2322'],
+     roots=('main.ts', 'plugin.d.ts'))
+
 case('an export assignment reopens its merged namespace', {
     'base.ts': 'class Base {} namespace Base { export const original = 1; } export = Base;',
     'main.ts': """import Base = require('./base');
