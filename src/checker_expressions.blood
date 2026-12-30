@@ -143,11 +143,7 @@ pub fn Checker.apparent_receiver(mut c: Checker, t: u64) -> u64 {
         }
         for item in path { c.apparent_bounds.insert(item, (c.rebound, owner)) }
     }
-    if c.is_k(owner, .EnumLiteral) {
-        let value = c.t(owner)
-        let id = c.enum_member(value.sym, value.name.split(".")[1])
-        return if c.is_k(c.rcache.lookup(id) ?? NUM, .StringLiteral) { STR } else { NUM }
-    }
+    if c.is_k(owner, .EnumLiteral) { return c.enum_primitive(owner, owner) }
     owner
 }
 
@@ -360,6 +356,16 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         return ANY
     }
     let constituents = c.parts(apparent)
+    // An enum contributes one representative of each primitive kind.
+    // Keep the member types for errors on unions such as E | string.
+    if constituents.any({ part => c.is_k(part, .Enum) }) {
+        let expanded: Vec<u64> = []
+        for part in constituents {
+            if c.is_k(part, .Enum) { c.enum_receivers(part, mut expanded) }
+            else { expanded.push(part) }
+        }
+        constituents = move expanded
+    }
     // An intersection supplies overloads. A union of those overload sets
     // first selects the signature shared by all branches, before trying
     // the fallback that combines element types from unrelated arrays.
@@ -373,7 +379,7 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
     }
     for p in constituents {
         let y = c.head(p)
-        let w = c.primitive_base(p)
+        let w = if y.kind == .EnumLiteral { c.apparent_receiver(p) } else { c.primitive_base(p) }
         if y.statics != 0 {
             if c.prop(y.statics, n.s) is .Some(field) {
                 if !writing { c.check_expando_read(n, field.ty) }
@@ -429,7 +435,8 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         if p != VOID && (!unknown_part || opt || !c.options.strict_nulls) && one_of(n.s, OBJ_MEMBERS) && !(enum_pos >= 2 && c.at(enum_pos-2) == "const") && (y.kind != .EnumObject || c.enum_member(y.sym, n.s) == 0) {
             // An explicit declaration shadows the Object prototype. An
             // index signature alone does not override an inherited method.
-            let own = (y.kind is .Object | .Reference | .Constructor) && c.index_member(p, n.s) is .Some(field) && field.index_key == 0 && field.name == n.s
+            let own = y.kind == .EnumObject && c.prop(p, n.s).is_some() ||
+                (y.kind is .Object | .Reference | .Constructor) && c.index_member(p, n.s) is .Some(field) && field.index_key == 0 && field.name == n.s
             if !own {
                 r.push(c.object_method(n.s))
                 continue
@@ -499,14 +506,6 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         } else if w == NUM {
             known = one_of(n.s, NUM_MEMBERS)
             if known { r.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "x", ty: ANY, fl: OPT }], ret: STR })) }
-        } else if y.kind == .Enum {
-            if one_of(n.s, if c.numeric_enum(y.sym) { NUM_MEMBERS } else { STR_MEMBERS }) { return ANY }
-            if c.object_augmentation(p, n.s) is .Some(field) {
-                r.push(if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty })
-                continue
-            }
-            c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(p)}'.")
-            return ANY
         } else if y.kind == .EnumObject {
             let member = c.enum_member(y.sym, n.s)
             if member != 0 { known = true; r.push(c.enum_literal(y.sym, member)) }
@@ -605,9 +604,10 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
             if (y.kind is .Function | .Overloads) && c.merged_export_type(n.a, n.s) is .Some(later) { c.check_forward_read(n, p); r.push(later); continue }
             if c.static_suggestion(t, n.s, n) { return ANY }
             if c.options.shared_checker { c.resolve_displayed_returns(n.a) }
-            let suggested = c.suggest_member(t, n.s)
+            let lookup = if c.is_k(apparent, .Enum) { c.enum_primitive(apparent, apparent) } else { t }
+            let suggested = c.suggest_member(lookup, n.s)
             let callable = if y.kind == .Function && y.statics == 0 { c.merged_function(n.a) } else { 0 }
-            let display = if c.is_k(t, .UniqueSymbol) { "unique symbol" } else if callable != 0 { "typeof ${c.syms[callable].name}" } else { c.show(t) }
+            let display = if c.is_k(t, .UniqueSymbol) { "unique symbol" } else if callable != 0 { "typeof ${c.syms[callable].name}" } else if c.is_k(apparent, .Enum) { c.show(apparent) } else { c.show(t) }
             let message = "Property '${n.s}' does not exist on type '$display'."
             let code: u64 = 2339
             if !suggested.is_empty() {
@@ -767,17 +767,6 @@ pub fn Checker.primitive_base(mut c: Checker, t: u64) -> u64 {
         }
     }
     c.widen(t)
-}
-
-/// Relational operators compare the primitive values of enum members.
-priv fn Checker.comparison_operand(mut c: Checker, original: u64, widened: u64) -> u64 {
-    if c.is_k(original, .EnumLiteral) { return if c.ok(original, STR) { STR } else { NUM } }
-    if c.is_k(original, .Enum) {
-        let values = c.units(original)
-        if values.is_empty() { return NUM }
-        return c.union(values.map { member => if c.ok(member, STR) { STR } else { NUM } })
-    }
-    widened
 }
 
 priv fn Checker.constrained_operand(mut c: Checker, t: u64) -> u64 {
@@ -1211,11 +1200,11 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
         let l = if c.is_k(a, .EnumLiteral) && c.ok(a, STR) { STR } else { x }
         let r = if c.is_k(b, .EnumLiteral) && c.ok(b, STR) { STR } else { y }
         if n.s != "+" {
-            l = c.comparison_operand(a, l)
-            r = c.comparison_operand(b, r)
+            l = c.enum_primitive(a, l)
+            r = c.enum_primitive(b, r)
         } else {
-            if c.is_k(a, .Enum) && c.comparison_operand(a, l) == STR { l = STR }
-            if c.is_k(b, .Enum) && c.comparison_operand(b, r) == STR { r = STR }
+            if c.is_k(a, .Enum) && c.enum_primitive(a, l) == STR { l = STR }
+            if c.is_k(b, .Enum) && c.enum_primitive(b, r) == STR { r = STR }
         }
         // String concatenation accepts nullish operands through ToString.
         if n.s != "+" || c.options.strict_nulls && l != STR && r != STR && l != ANY && r != ANY {
