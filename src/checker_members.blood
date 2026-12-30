@@ -772,7 +772,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         c.bind_tparams(n.ys, y.xs)
         if s.kind == .TypeAlias {
             c.syms[y.sym].open = c.open
-            r = c.member_types(c.n[n.a].xs.clone(), 0, false)
+            r = c.member_types(c.n[c.object_body(n.a)].xs.clone(), 0, false)
             c.syms[y.sym].open = s.open
             c.leave_types(mark)
             continue
@@ -1375,6 +1375,19 @@ priv fn Checker.present_part(mut c: Checker, ty: u64) -> u64 {
     c.mk(move shape)
 }
 
+/// Two array or tuple properties, either of which may be nullish. The common
+/// property can only be nullish where both of them are.
+priv fn Checker.intersect_sequences(mut c: Checker, left: u64, right: u64) -> Option<u64> {
+    let a = if c.is_k(left, .Union) { c.without(left, [NULL, UNDEF]) } else { left }
+    let b = if c.is_k(right, .Union) { c.without(right, [NULL, UNDEF]) } else { right }
+    if !(c.ty[a].kind is .Array | .Tuple) || !(c.ty[b].kind is .Array | .Tuple) { return .None }
+    let results: Vec<u64> = [if a == b { a } else { c.mk(Ty { kind: .Object, xs: [a, b] }) }]
+    for key in [NULL, UNDEF] {
+        if c.parts(left).contains(key) && c.parts(right).contains(key) { results.push(key) }
+    }
+    .Some(c.union(results))
+}
+
 /// Intersection properties must meet both object contracts. Leave their
 /// nested shapes lazy so recursive properties can refer back to the owner.
 pub fn Checker.intersect_member(mut c: Checker, mut fields: Vec<Prop>, incoming: Prop) {
@@ -1424,6 +1437,8 @@ pub fn Checker.intersect_member(mut c: Checker, mut fields: Vec<Prop>, incoming:
                 fields[i].ty = c.without(left, [NULL, UNDEF])
             } else if left == OBJECT && c.is_k(right, .Union) {
                 fields[i].ty = c.without(right, [NULL, UNDEF])
+            } else if left != right && c.intersect_sequences(left, right) is .Some(common) {
+                fields[i].ty = common
             } else if left != right && (c.is_k(left, .Union) || c.is_k(right, .Union)) &&
                 c.intersect_object_fields(left, right) is .Some(common) {
                 fields[i].ty = common
@@ -1924,6 +1939,69 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         c.fields.insert(move slot, move results)
     }
     r
+}
+
+/// `Owner['a']` or `Owner['a']['b']` while the members of `Owner` are being
+/// built. The declaration of the member does not need the other members. Left
+/// symbolic, the access would outlive the members that it waits for.
+pub fn Checker.pending_member(mut c: Checker, object: u64, key: u64) -> Option<u64> {
+    if c.resolving_members.is_empty() || !c.is_k(key, .StringLiteral) || c.depth > 20 { return .None }
+    let nested = c.is_k(object, .Indexed)
+    let owner = if nested { c.ty[object].xs[0] } else { object }
+    if !c.is_k(owner, .Reference) || !c.resolving_members.contains(owner) { return .None }
+    if nested && !c.is_k(c.ty[object].xs[1], .StringLiteral) { return .None }
+    if c.ty[owner].captures != 0 || c.ty[owner].omitted != 0 || !c.ty[owner].ps.is_empty() { return .None }
+    let id = c.ty[owner].sym
+    let name = c.ty[if nested { c.ty[object].xs[1] } else { key }].name.clone()
+    // A class can merge with interfaces. Only one of them may write the member.
+    let decl: u64 = 0
+    let members: Vec<u64> = []
+    for d in c.syms[id].decls {
+        let fields: Vec<u64> = if c.n[d].kind == .TypeAlias { c.n[c.object_body(c.n[d].a)].xs.clone() }
+            else if c.n[d].kind is .Class | .Interface { c.n[d].xs.clone() } else { return .None }
+        if !fields.any({ x => c.n[x].s == name && !has(c.n[x].fl, STATIC) }) { continue }
+        if decl != 0 { return .None }
+        decl = d
+        members = move fields
+    }
+    if decl == 0 { return .None }
+    let .Some(member) = c.plain_member(members, name) else { return .None }
+    if nested {
+        let shape = c.n[member].a
+        if c.n[shape].kind != .ObjectType || has(c.n[member].fl, OPT) { return .None }
+        let .Some(field) = c.plain_member(c.n[shape].xs, c.ty[key].name) else { return .None }
+        member = field
+    }
+    // The member can select itself through the same path.
+    let edge = Relation { source: object, target: key }
+    if !c.pending_members.insert(edge) { return .None }
+    let old = c.cur
+    c.cur = c.augmentation_scopes.lookup(decl) ?? c.syms[id].scope
+    let mark = c.enter_types(0)
+    c.quiet += 1
+    c.deepen()
+    c.bind_tparams(c.n[decl].ys.clone(), c.ty[owner].xs.clone())
+    if c.n[decl].kind != .TypeAlias { c.sc[c.cur].member_owner = owner }
+    let value = c.resolve(c.n[member].a)
+    if has(c.n[member].fl, OPT) { value = c.union([value, UNDEF]) }
+    c.depth -= 1
+    c.quiet -= 1
+    c.leave_types(mark)
+    c.cur = old
+    c.pending_members.remove(edge)
+    .Some(value)
+}
+
+/// The only declaration of a member, if it is a property with a written type.
+priv fn Checker.plain_member(c: Checker, members: Vec<u64>, name: str) -> Option<u64> {
+    let found: u64 = 0
+    for x in members {
+        let n = c.n[x]
+        if n.kind == .IndexSignature || has(n.fl, STATIC) || n.s != name { continue }
+        if found != 0 || n.kind != .Property || n.c != 0 || n.a == 0 || has(n.fl, REST | GET) { return .None }
+        found = x
+    }
+    if found == 0 { .None } else { .Some(found) }
 }
 
 /// The generic aliases around the members of an interface that has no type
