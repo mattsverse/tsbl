@@ -49,6 +49,15 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
 /// Hoisting an import declares such a type parameter for each of its names.
 priv fn Checker.awaits_link(c: Checker, id: u64) -> bool { c.syms[id].kind is .Import | .TypeParameter }
 
+/// Whether a name that `n` imports has neither a type nor a value yet.
+priv fn Checker.unsettled_import(c: Checker, n: Node) -> bool {
+    n.xs.any({ binding =>
+        let name = c.n[binding].s
+        let value = c.sc[c.cur].vals.lookup(name) ?? 0
+        c.sc[c.cur].types.lookup(name) is .Some(id) && c.awaits_link(id) && (value == 0 || c.syms[value].ty == 0 || c.syms[value].ty == ANY)
+    })
+}
+
 /// Lets `name` in `scope` stand for the declared type `id`, and gives whether
 /// that is new. A type that the scope already declares or imports stays.
 priv fn Checker.publish_type(mut c: Checker, scope: u64, name: str, id: u64) -> bool {
@@ -72,7 +81,13 @@ priv fn Checker.link_ambient_types(mut c: Checker, imports: Vec<u64>, scopes: Ve
                 let item = c.node(binding)
                 let key = if item.a == 0 { "default" } else { unquote(c.at(item.a)) }
                 if require || one_of(key, "default *") && c.sc[scope].types.contains("export=") { key = "export=" }
-                let .Some(id) = c.sc[scope].types.lookup(key) else { continue }
+                let from = scope
+                if !c.sc[from].types.contains(key) && c.sc[from].types.lookup("export=") is .Some(assigned) {
+                    // The namespace merged with an assigned class or function
+                    // declares the other types of the module.
+                    from = c.namespace_scopes.lookup(assigned) ?? from
+                }
+                let .Some(id) = c.sc[from].types.lookup(key) else { continue }
                 if c.publish_type(scopes[i], item.s, id) { changed = true }
             }
         }
@@ -205,6 +220,9 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         for d in members {
             c.hoist_vars(d)
             if c.n[d].kind == .Import { imports.push(d); scopes.push(c.cur) }
+            // Namespace re-exports are not bound in ambient modules. Without
+            // them the module is not a complete value for a default import.
+            if c.n[d].kind == .ReExport && c.at(c.n[d].b) == "*" && c.n[d].c != 0 { c.ambient_defaults.insert(c.cur) }
             if c.n[d].kind == .ReExport && c.at(c.n[d].b) != "*" {
                 let list = c.ambient_reexports.remove(c.cur) ?? []
                 list.push(d)
@@ -235,6 +253,10 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         for d in members {
             let item = c.n[d]
             let default_export = item.kind == .ExpressionStatement && c.at(item.t) == "export" && c.at(item.t+1) == "default"
+            // An unnamed class or an expression has no symbol to import.
+            let lead = item.t
+            while lead > 1 && one_of(c.at(lead-1), "abstract class async function interface *") { lead -= 1 }
+            if default_export || lead > 1 && c.at(lead-1) == "default" && c.at(lead-2) == "export" { c.ambient_defaults.insert(c.cur) }
             if !default_export && item.kind != .ExportAssignment || c.n[item.a].kind != .Identifier { continue }
             let name = c.n[c.n[d].a].s.clone()
             assignments.push(AmbientAssignment { scope: c.cur, name: name.clone(), equals: item.kind == .ExportAssignment })
@@ -273,7 +295,10 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
         for d in members {
             let member = c.node(d)
             if member.kind == .Import && member.a != 0 {
-                if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) { c.link_ambient(member, scope) }
+                if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) {
+                    c.link_ambient(member, scope)
+                    if c.unsettled_import(member) { c.unsettled_imports.push((d, c.cur)) }
+                }
             } else if member.kind == .Import || member.kind == .Namespace && !(global && member.s == "globalThis") { c.st(d) }
         }
         for d in members {
@@ -310,6 +335,14 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
             if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) { c.link_ambient(member, scope) }
         }
     }
+    // A module can import a type from a namespace that is filled after it.
+    for item in std.mem.take(mut c.unsettled_imports) {
+        let member = c.node(item.0)
+        c.cur = item.1
+        if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) { c.link_ambient(member, scope) }
+        if c.unsettled_import(member) { c.unsettled_imports.push(item) }
+    }
+    c.reread_namespaces()
 }
 
 /// Seed re-exports from declarations before the file-to-file fixed point.
@@ -575,19 +608,51 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
                 c.namespace_scopes.insert(local, scope)
             }
             c.syms[local].ty = value
-        } else if name == "*" || require {
+        } else if name == "*" || require || name == "default" && c.whole_default(unquote(c.at(n.a)), scope) {
             c.namespace_scopes.insert(local, scope)
             c.relink()
-            // The namespace has both qualified types and a readonly runtime
-            // surface. Imports private to the declaration are not exports.
-            let props: Vec<Prop> = []
-            for key in c.sc[scope].vals.keys() {
-                let member = c.sc[scope].vals.lookup(key) ?? 0
-                if member == 0 || c.syms[member].kind == .Import && !c.ambient_exports.contains((member, key.clone())) { continue }
-                props.push(Prop { name: key.clone(), ty: c.sym_type(member), fl: RO })
-            }
-            c.syms[local].ty = c.mk(Ty { kind: .Object, name: "typeof import(\"$display\")", ps: move props })
+            c.ambient_namespace(AmbientNamespace { local, scope, display: display.clone() })
         }
+    }
+}
+
+/// A declaration without a default export or an ES module marker can describe
+/// CommonJS, whose default import is the whole module.
+priv fn Checker.whole_default(c: Checker, module: str, scope: u64) -> bool {
+    let declared = c.ambient_scopes.lookup(module) ?? scope
+    !c.sc[scope].types.contains("default") && !c.sc[scope].vals.contains("__esModule") && !c.ambient_defaults.contains(declared)
+}
+
+/// An ambient module as the value of an import that names all of it.
+priv struct AmbientNamespace { local: u64, scope: u64, display: str }
+
+/// The namespace has both qualified types and a readonly runtime surface.
+/// Imports private to the declaration are not exports. A signature that names
+/// an unlinked import has no final type yet, so the namespace is read again.
+priv fn Checker.ambient_namespace(mut c: Checker, move item: AmbientNamespace) {
+    let unlinked = c.unlinked
+    let pending = false
+    let props: Vec<Prop> = []
+    for key in c.sc[item.scope].vals.keys() {
+        let member = c.sc[item.scope].vals.lookup(key) ?? 0
+        if member == 0 || c.syms[member].kind == .Import && !c.ambient_exports.contains((member, key.clone())) { continue }
+        props.push(Prop { name: key.clone(), ty: c.sym_type(member), fl: RO })
+        pending = pending || c.unread_namespaces.any({ other => other.local == member })
+    }
+    c.syms[item.local].ty = c.mk(Ty { kind: .Object, name: "typeof import(\"${item.display}\")", ps: move props })
+    if !pending && c.unlinked == unlinked { return }
+    c.unread_namespaces.retain { other => other.local != item.local }
+    c.unread_namespaces.push(move item)
+}
+
+/// Reads the namespaces again that were linked before the types they refer to.
+priv fn Checker.reread_namespaces(mut c: Checker) {
+    let remaining = c.unread_namespaces.len()
+    while remaining > 0 {
+        for item in std.mem.take(mut c.unread_namespaces) { c.ambient_namespace(item.clone()) }
+        // Each round has to settle a namespace. The rest wait for other files.
+        if c.unread_namespaces.len() >= remaining { return }
+        remaining = c.unread_namespaces.len()
     }
 }
 

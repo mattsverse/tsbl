@@ -198,6 +198,7 @@ priv fn Checker.dom_global(mut c: Checker, name: str) -> u64 {
         let create = c.mk(Ty { kind: .Function, ret: instance })
         return c.mk(Ty { kind: .Object, ps: [Prop { name: "prototype", ty: instance }, Prop { name: "new", ty: create }] })
     }
+    if name == "WebSocket" { return c.web_socket_constructor() }
     if name == "performance" { return c.mk(Ty { kind: .Library, name: "Performance" }) }
     if name == "console" { return c.mk(Ty { kind: .Library, name: "Console" }) }
     if one_of(name, "window self") { return c.mk(Ty { kind: .Library, name: GLOBAL_WINDOW }) }
@@ -209,6 +210,19 @@ priv fn Checker.dom_global(mut c: Checker, name: str) -> u64 {
     if one_of(name, "closed crossOriginIsolated isSecureContext") { return BOOL }
     if one_of(name, "origin status") { return STR }
     ANY
+}
+
+/// The constructor carries the ready states that its instances also expose.
+priv fn Checker.web_socket_constructor(mut c: Checker) -> u64 {
+    let instance = c.mk(Ty { kind: .Library, name: "WebSocket" })
+    let address = c.union([STR, c.mk(Ty { kind: .Library, name: "URL" })])
+    let protocols = c.union([STR, c.arr(STR)])
+    let create = c.mk(Ty { kind: .Function, ps: [Prop { name: "url", ty: address }, Prop { name: "protocols", ty: protocols, fl: OPT }], ret: instance })
+    let fields: Vec<Prop> = [Prop { name: "prototype", ty: instance }, Prop { name: "new", ty: create }]
+    for (name, value) in [("CONNECTING", "0"), ("OPEN", "1"), ("CLOSING", "2"), ("CLOSED", "3")] {
+        fields.push(Prop { name: name.clone(), ty: c.lit(.NumberLiteral, value), fl: RO })
+    }
+    c.mk(Ty { kind: .Object, ps: move fields })
 }
 
 /// A frame has only Window members. The global window additionally
@@ -783,6 +797,40 @@ pub fn Checker.weak_key(mut c: Checker) -> u64 {
     if c.library.files.contains("es2023.collection") { c.aliased(c.union([OBJECT, SYMB]), "WeakKey", []) } else { OBJECT }
 }
 
+/// The type arguments that the expected type of `new Set()` and the other
+/// collections supplies. Every alternative with a matching shape contributes,
+/// while null, undefined and unrelated types have nothing to infer from.
+priv fn Checker.collection_context(mut c: Checker, name: str, width: u64, context: u64) -> Vec<u64> {
+    if context == 0 { return [] }
+    let rows: Vec<Vec<u64>> = []
+    for part in c.parts(context) {
+        let factors: Vec<u64> = if c.is_k(part, .Object) && !c.ty[part].xs.is_empty() { c.ty[part].xs.clone() } else { [part] }
+        for item in factors {
+            let source = c.ty[item]
+            if source.kind != .Library || source.xs.len() < width { continue }
+            // The enclosing call has yet to infer its own type parameters.
+            if source.xs.any({ arg => c.free_parameters(arg).any({ t => !c.names_parameter(t) }) }) { continue }
+            if source.name == name || source.name == "Readonly$name" || name == "Set" && one_of(source.name, "Iterable ReadonlySetLike") {
+                rows.push(source.xs.clone())
+            }
+        }
+    }
+    if rows.is_empty() { return [] }
+    let args: Vec<u64> = []
+    for i in 0..width {
+        let column: Vec<u64> = []
+        for row in rows { column.push(row[i]) }
+        args.push(if column.len() == 1 { column[0] } else { c.reduced_union(column) })
+    }
+    args
+}
+
+/// Whether type parameter `t` belongs to a declaration around the current scope.
+priv fn Checker.names_parameter(c: Checker, t: u64) -> bool {
+    let name = c.ty[t].name
+    name == "this" || c.syms[c.find_type(name)].ty == t
+}
+
 /// Array literals passed to Map are contextually typed as pairs. Inference
 /// considers each column independently before checking any entry against it.
 pub fn Checker.collection_constructor(mut c: Checker, call: Node, name: str, explicit: Vec<u64>, context: u64) -> u64 {
@@ -808,12 +856,10 @@ pub fn Checker.collection_constructor(mut c: Checker, call: Node, name: str, exp
     // Only Map has a non-generic zero-argument overload. The other
     // constructors can infer each slot from matching contextual alternatives.
     if args.is_empty() && !(name == "Map" && call.xs.is_empty()) && context != 0 {
-        for part in c.parts(context) {
-            if !c.is_k(part, .Library) || c.ty[part].xs.len() != width ||
-                c.ty[part].name != name && c.ty[part].name != "Readonly$name" { continue }
-            if args.is_empty() { args = c.ty[part].xs.clone() }
-            else { for i in 0..width { args[i] = c.union([args[i], c.ty[part].xs[i]]) } }
-        }
+        args = c.collection_context(name, width, context)
+        // During overload resolution any stands for a parameter of the
+        // call that has no inference yet. It supplies no element type.
+        if name == "Set" && call.xs.is_empty() && args.contains(ANY) { args = [] }
     }
     if args.is_empty() && weak && call.xs.is_empty() {
         args.push(c.weak_key())
