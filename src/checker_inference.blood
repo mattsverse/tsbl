@@ -45,8 +45,17 @@ pub struct Inference {
 @derive(Copy, Eq, Hash)
 pub struct InferenceStep { source: u64, target: u64, priority: i64, contra: bool, bivariant: bool }
 
+/// The exact mapped owner matters to further indexed accesses inside
+/// the template, even when it denotes the same outer inference slot.
+@derive(Copy)
+priv struct PendingMapping { source: u64, target: u64, owner: u64 }
+
 pub struct Inferences {
     slots: Vec<Inference>
+    /// When inferring a single indexed access, a direct candidate can
+    /// supersede a mapping of the same value. Hold these pairs until all
+    /// branches have had the chance to supply a stronger candidate.
+    pending_mappings: Vec<PendingMapping> = []
     /// The target that inference started from.
     root: u64 = 0
     /// The type of the signature's predicate, or 0. It decides in place of the
@@ -75,6 +84,22 @@ pub fn Inferences.slot(n: Inferences, t: u64) -> Option<u64> {
     for i in 0..n.slots.len() { if n.slots[i].parameter == t { return .Some(i) } }
     .None
 }
+
+/// Separate occurrences of T[P] can carry different source positions.
+/// Follow both owners so that T[P][Q] still matches across nested maps.
+priv fn Checker.inference_slot(c: Checker, n: Inferences, t: u64) -> Option<u64> {
+    if n.slots.len() != 1 || !c.is_k(t, .Indexed) { return n.slot(t) }
+    let parameter = n.slots[0].parameter
+    let current = t
+    while current != parameter {
+        if !c.is_k(current, .Indexed) || !c.is_k(parameter, .Indexed) ||
+            c.ty[current].xs[1] != c.ty[parameter].xs[1] { return .None }
+        current = c.ty[current].xs[0]
+        parameter = c.ty[parameter].xs[0]
+    }
+    .Some(0)
+}
+
 pub fn Inference.found(s: Inference) -> bool { s.fixed != 0 || !s.candidates.is_empty() || !s.contra.is_empty() }
 
 /// Adds what `source` says about the type parameters in `target`.
@@ -141,7 +166,7 @@ pub fn Checker.infer_from(mut c: Checker, mut n: Inferences, from: u64, to: u64)
         for part in c.parts(source) { c.infer_from(mut n, part, part) }
         return
     }
-    if n.slot(target) is .Some(i) { c.add_candidate(mut n, i, source); return }
+    if c.inference_slot(n, target) is .Some(i) { c.add_candidate(mut n, i, source); return }
     let x = c.t(target)
     let y = c.t(source)
     if x.kind == .Union { c.infer_to_union(mut n, source, target); return }
@@ -165,7 +190,7 @@ pub fn Checker.infer_from(mut c: Checker, mut n: Inferences, from: u64, to: u64)
         if one_of(x.name, "Exclude Extract NonNullable") {
             if y.kind == .SignatureUtility && y.name == x.name {
                 for i in 0..std.num.min(x.xs.len(), y.xs.len()) { c.infer_from(mut n, y.xs[i], x.xs[i]) }
-            } else { c.infer_as(mut n, source, x.xs[0], if n.slot(x.xs[0]).is_some() { NAKED } else { DIRECT }) }
+            } else { c.infer_as(mut n, source, x.xs[0], if c.inference_slot(n, x.xs[0]).is_some() { NAKED } else { DIRECT }) }
         }
         return
     }
@@ -329,15 +354,40 @@ pub fn Checker.infer_to_conditional(mut c: Checker, mut n: Inferences, source: u
     }
     let saved = n.priority
     if n.contra { n.priority = n.priority | CONTRA_CONDITIONAL }
-    c.infer_to_each(mut n, source, c.conditional_branches(x))
+    let branches = c.conditional_branches(x)
+    if branches.len() == 2 && c.is_k(branches[0], .Mapped) && !c.is_k(source, .Mapped) &&
+        c.narrowed_mapping(n, x, branches[0]) {
+        c.infer_to_each(mut n, source, [branches[1]])
+    } else { c.infer_to_each(mut n, source, branches) }
     n.priority = saved
+}
+
+/// In the true branch of T extends U, keyof T can refer to the
+/// constrained T. A mapping of that type does not infer a candidate
+/// for the original parameter, unlike a direct occurrence of T.
+priv fn Checker.narrowed_mapping(mut c: Checker, n: Inferences, x: Ty, target: u64) -> bool {
+    let keys = c.mapped_keys(c.t(target))
+    if !c.is_k(keys, .Keys) { return false }
+    let slot = c.inference_slot(n, c.ty[keys].xs[0]) ?? return false
+    let checked: u64 = 0
+    let bound: u64 = 0
+    if x.kind == .ConditionalAlias {
+        let condition = c.node(c.n[c.syms[x.sym].node].a)
+        checked = c.alias_part(x.sym, x.xs, condition.a)
+        bound = c.alias_part(x.sym, x.xs, condition.b)
+    } else { checked = x.xs[0]; bound = x.xs[1] }
+    if c.is_k(checked, .Tuple) && c.is_k(bound, .Tuple) && c.ty[checked].xs.len() == 1 && c.ty[bound].xs.len() == 1 {
+        checked = c.ty[checked].xs[0]
+        bound = c.ty[bound].xs[0]
+    }
+    bound != ANY && bound != UNKNOWN && checked != bound && c.inference_slot(n, checked) == .Some(slot)
 }
 
 /// Infers to the constituents that say more than a naked type parameter, and
 /// then to that parameter as a weaker candidate.
 pub fn Checker.infer_to_each(mut c: Checker, mut n: Inferences, source: u64, targets: Vec<u64>) {
-    for t in targets { if n.slot(t).is_none() { c.infer_from(mut n, source, t) } }
-    for t in targets { if n.slot(t).is_some() { c.infer_as(mut n, source, t, NAKED) } }
+    for t in targets { if c.inference_slot(n, t).is_none() { c.infer_from(mut n, source, t) } }
+    for t in targets { if c.inference_slot(n, t).is_some() { c.infer_as(mut n, source, t, NAKED) } }
 }
 
 pub fn Checker.infer_to_union(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
@@ -401,7 +451,7 @@ pub fn Checker.infer_to_union(mut c: Checker, mut n: Inferences, source: u64, ta
     let circular = false
     let naked: Vec<u64> = []
     for t in targets {
-        if n.slot(t).is_some() { naked.push(t); continue }
+        if c.inference_slot(n, t).is_some() { naked.push(t); continue }
         for i in 0..sources.len() {
             let saved = n.reached
             n.reached = NOTHING
@@ -416,7 +466,7 @@ pub fn Checker.infer_to_union(mut c: Checker, mut n: Inferences, source: u64, ta
         let shared: u64 = 0
         for t in targets {
             if !c.is_k(t, .Object) { return }
-            let found = c.ty[t].xs.find({ part => n.slot(part).is_some() }) ?? return
+            let found = c.ty[t].xs.find({ part => c.inference_slot(n, part).is_some() }) ?? return
             if shared != 0 && found != shared { return }
             shared = found
         }
@@ -473,8 +523,8 @@ pub fn Checker.infer_to_intersection(mut c: Checker, mut n: Inferences, source: 
             if targets.len() == 1 { c.infer_from(mut n, rest, targets[0]); return }
         }
     }
-    let naked = targets.filter { t => n.slot(t).is_some() }
-    for t in targets { if n.slot(t).is_none() { c.infer_from(mut n, rest, t) } }
+    let naked = targets.filter { t => c.inference_slot(n, t).is_some() }
+    for t in targets { if c.inference_slot(n, t).is_none() { c.infer_from(mut n, rest, t) } }
     if naked.len() == 1 { c.infer_as(mut n, rest, naked[0], NAKED) }
 }
 
@@ -554,7 +604,7 @@ pub fn Checker.infer_structure(mut c: Checker, mut n: Inferences, source: u64, t
                 // Adjacent spreads are ambiguous unless a rest argument
                 // fixes the width of the leading tuple at this call.
                 if x.xs.len() == 2 && i == 0 && c.ty[x.xs[1]].spread_element &&
-                    n.slot(parameter) is .Some(slot) && n.slots[slot].implied_arity is .Some(width) {
+                    c.inference_slot(n, parameter) is .Some(slot) && n.slots[slot].implied_arity is .Some(width) {
                     let tail = c.ty[x.xs[1]].xs[0]
                     let rest = if y.kind == .Array { y.xs[0] } else { y.tuple_rest }
                     let fixed = if y.kind == .Array { 0 } else { y.xs.len() }
@@ -879,6 +929,24 @@ pub fn Checker.key_limit(mut c: Checker, keys: u64) -> Vec<str> {
     names
 }
 
+pub fn Checker.infer_mapping_candidate(mut c: Checker, mut n: Inferences, source: u64, x: Ty, owner: u64) {
+    if c.reverse_mapped(x, owner, source) is .Some(whole) {
+        let found = whole
+        let limit = c.key_limit(c.mapped_keys(x))
+        if !limit.is_empty() && c.is_k(whole, .Object) {
+            let shape = c.t(whole)
+            shape.ps = shape.ps.filter { p => limit.contains(p.name) }
+            // The intersection selects keys, not modifiers. Nested
+            // objects still retain their const contextual types.
+            for i in 0..shape.ps.len() {
+                if has(shape.ps[i].fl, RO) { shape.ps[i].fl -= RO }
+            }
+            found = c.mk(move shape)
+        }
+        c.infer_as(mut n, found, owner, if c.awaits_context(source, 0) { PARTIAL_HOMOMORPHIC } else { HOMOMORPHIC })
+    }
+}
+
 /// Infers to `{ [P in keys]: X }`. Returns whether the keys were generic.
 pub fn Checker.infer_to_mapped(mut c: Checker, mut n: Inferences, source: u64, x: Ty, keys: u64) -> bool {
     if c.is_k(keys, .Union) || c.scalar_intersection(keys) {
@@ -893,25 +961,13 @@ pub fn Checker.infer_to_mapped(mut c: Checker, mut n: Inferences, source: u64, x
         if c.is_k(owner, .Object) && c.ty[owner].xs.any({ part => c.empty_shape(part) }) { return true }
         // `keyof ({ x: X } & T)` infers to the lone `T`.
         if c.is_k(owner, .Object) {
-            let naked = c.ty[owner].xs.filter { part => n.slot(part).is_some() }
+            let naked = c.ty[owner].xs.filter { part => c.inference_slot(n, part).is_some() }
             if naked.len() == 1 { owner = naked[0] }
         }
-        if n.slot(owner) is .Some(i) && n.slots[i].fixed == 0 && ((c.ty[source].kind is .Object | .Reference | .Tuple | .Array) || c.is_platform(source)) {
-            if c.reverse_mapped(x, owner, source) is .Some(whole) {
-                let found = whole
-                let limit = c.key_limit(c.mapped_keys(x))
-                if !limit.is_empty() && c.is_k(whole, .Object) {
-                    let shape = c.t(whole)
-                    shape.ps = shape.ps.filter { p => limit.contains(p.name) }
-                    // The intersection selects keys, not modifiers. Nested
-                    // objects still retain their const contextual types.
-                    for i in 0..shape.ps.len() {
-                        if has(shape.ps[i].fl, RO) { shape.ps[i].fl -= RO }
-                    }
-                    found = c.mk(move shape)
-                }
-                c.infer_as(mut n, found, owner, if c.awaits_context(source, 0) { PARTIAL_HOMOMORPHIC } else { HOMOMORPHIC })
-            }
+        if c.inference_slot(n, owner) is .Some(i) && n.slots[i].fixed == 0 && ((c.ty[source].kind is .Object | .Reference | .Tuple | .Array) || c.is_platform(source)) {
+            if n.priority == DIRECT && !n.contra && c.is_k(owner, .Indexed) && n.slots.len() == 1 {
+                if n.slots[i].priority >= HOMOMORPHIC { n.pending_mappings.push(PendingMapping { source, target: c.mk(x.clone()), owner }) }
+            } else { c.infer_mapping_candidate(mut n, source, x, owner) }
         }
         return true
     }
@@ -1231,7 +1287,7 @@ pub fn Checker.close_parameters(mut c: Checker, mut n: Inferences, x: u64, expec
         let signature = c.context_signature_for(part, x)
         if !c.is_k(signature, .Function) || !c.takes_context(x, c.t(signature)) { continue }
         // An open rest parameter takes its types from the callback instead.
-        if c.ty[signature].ps.any({ p => has(p.fl, REST) && n.slot(p.ty).is_some() }) { continue }
+        if c.ty[signature].ps.any({ p => has(p.fl, REST) && c.inference_slot(n, p.ty).is_some() }) { continue }
         for i in 0..n.slots.len() {
             let parameter = n.slots[i].parameter
             for j in 0..std.num.min(c.n[x].xs.len(), c.ty[signature].ps.len()) {
