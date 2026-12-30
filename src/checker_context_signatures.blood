@@ -1,0 +1,114 @@
+namespace tsbl.checker
+
+/// Overloads may use different local names for equivalent parameters.
+/// Check dependent constraints in the first signature's scope. Default
+/// type arguments affect calls, not the context an implementation sees.
+priv fn Checker.context_parameters(mut c: Checker, first: Ty, other: Ty) -> Option<Map<u64, u64>> {
+    if first.xs.len() != other.xs.len() { return .None }
+    let names: Map<u64, u64> = Map.new()
+    for i in 0..first.xs.len() { names.insert(c.type_key(other.xs[i]), c.type_key(first.xs[i])) }
+    for i in 0..first.xs.len() {
+        let a = if i < first.limits.len() { first.limits[i].bound } else { c.bounds.lookup(first.xs[i]) ?? 0 }
+        let b = if i < other.limits.len() { other.limits[i].bound } else { c.bounds.lookup(other.xs[i]) ?? 0 }
+        if !c.identical(if a == 0 { UNKNOWN } else { a }, if b == 0 { UNKNOWN } else { c.subst(b, names, false) }) { return .None }
+    }
+    .Some(move names)
+}
+
+/// The finite positions precede any variable rest. In [A, ...T, B]
+/// only A has a fixed position, even though B is also required.
+@derive(Copy)
+priv struct ContextSlots {
+    fixed: u64 = 0
+    required: u64 = 0
+    variable: bool = false
+}
+
+priv fn Checker.context_slots(c: Checker, signature: Ty) -> ContextSlots {
+    let slots = ContextSlots {}
+    for p in signature.ps {
+        if !has(p.fl, REST) {
+            slots.fixed += 1
+            if !has(p.fl, OPT) && !c.parts(p.ty).contains(VOID) { slots.required = slots.fixed }
+            continue
+        }
+        if !c.is_k(p.ty, .Tuple) { slots.variable = true; break }
+        let items = c.ty[p.ty].xs
+        for i in 0..items.len() {
+            if c.ty[items[i]].spread_element { slots.variable = true; break }
+            slots.fixed += 1
+            if i < items.len() - c.ty[p.ty].tuple_optional { slots.required = slots.fixed }
+        }
+        if c.ty[p.ty].tuple_rest != 0 { slots.variable = true }
+    }
+    slots
+}
+
+priv fn Checker.context_position(mut c: Checker, signature: Ty, i: u64) -> u64 {
+    if signature.ps.is_empty() { return 0 }
+    let slot = std.num.min(i, signature.ps.len()-1)
+    let p = signature.ps[slot]
+    if has(p.fl, REST) && c.is_k(p.ty, .Tuple) {
+        let offset = i-slot
+        if c.ty[p.ty].xs.any({ q => c.ty[q].spread_element }) {
+            if c.ty[c.ty[p.ty].xs[0]].spread_element {
+                if c.spread_at(p.ty, offset, false) is .Some(item) { return item }
+            }
+            if offset >= c.ty[p.ty].xs.len() || c.ty[p.ty].xs.slice(0, offset+1).any({ q => c.ty[q].spread_element }) {
+                return c.mk(Ty { kind: .Indexed, xs: [p.ty, c.lit(.NumberLiteral, "${offset}")] })
+            }
+        }
+    }
+    c.parameter_context(signature, i, false)
+}
+
+/// A declared alternative comes before the indexed accesses generated
+/// for a rest. Its element type precedes the individual position reads.
+priv fn Checker.context_union(mut c: Checker, left: u64, right: u64) -> u64 {
+    if left == right { return left }
+    let options = c.union([left, right])
+    if !c.is_k(options, .Union) || !c.ty[options].xs.any({ p => c.is_k(p, .Indexed) }) { return options }
+    let ordered: Vec<u64> = []
+    for p in c.parts(options) { if !c.is_k(p, .Indexed) { ordered.push(p) } }
+    for p in c.parts(options) { if c.is_k(p, .Indexed) && c.ty[p].xs[1] == NUM { ordered.push(p) } }
+    for p in c.parts(options) { if c.is_k(p, .Indexed) && c.ty[p].xs[1] != NUM { ordered.push(p) } }
+    c.union(ordered)
+}
+
+/// An implementation must accept every applicable signature. Missing
+/// arguments contribute unknown in fixed positions. A shorter signature
+/// with a rest can contribute to every remaining position.
+pub fn Checker.combined_context(mut c: Checker, signatures: Vec<u64>) -> Option<u64> {
+    let combined = c.t(signatures[0])
+    for n in 1..signatures.len() {
+        let right = c.t(signatures[n])
+        let .Some(names) = c.context_parameters(combined, right) else { return .None }
+        let left_slots = c.context_slots(combined)
+        let right_slots = c.context_slots(right)
+        let required = std.num.max(left_slots.required, right_slots.required)
+        let l = left_slots.fixed + (if left_slots.variable { 1 } else { 0 })
+        let r = right_slots.fixed + (if right_slots.variable { 1 } else { 0 })
+        let count = std.num.max(l, r)
+        let variable = left_slots.variable || right_slots.variable
+        let extra = variable && !(if l >= r { left_slots.variable } else { right_slots.variable })
+        let length = count + (if extra { 1 } else { 0 })
+        let params: Vec<Prop> = []
+        for i in 0..length {
+            let a = c.context_position(combined, i)
+            let b = c.context_position(right, i)
+            if b != 0 && !names.is_empty() { b = c.subst(b, names, false) }
+            let ty = if i == count { if a == 0 { b } else { a } }
+                else if a == 0 || b == 0 { UNKNOWN }
+                else { c.context_union(a, b) }
+            let rest = variable && i+1 == length
+            let fl = if rest { REST } else if i >= required { OPT } else { 0 }
+            let name = if i < combined.ps.len() { combined.ps[i].name.clone() }
+                else if i < right.ps.len() { right.ps[i].name.clone() } else { "arg${i}" }
+            params.push(Prop { name, ty: if rest { c.arr(ty) } else { ty }, fl })
+        }
+        combined.ps = move params
+        let result = if names.is_empty() { right.ret } else { c.subst(right.ret, names, false) }
+        combined.ret = c.union([combined.ret, result])
+    }
+    .Some(c.mk(move combined))
+}
