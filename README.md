@@ -44,16 +44,21 @@ python3 tests/isolated.py
 python3 tests/interop.py
 python3 tests/downlevel.py
 python3 tests/jsx_emit.py
-python3 tests/declarations.py
+python3 tests/declarations.py --reference
 python3 tests/declaration_maps.py .cache/tsbl
-python3 tests/sourcemaps.py
+python3 tests/declaration_maps.py .cache/tsbl --corpus
+python3 tests/sourcemaps.py --emitted .cache/tsbl
 python3 tests/upstream_test.py
 python3 tests/upstream.py --jobs 8
 ```
 
+The pinned compiler and conformance corpus includes 13,213 source fixtures. The diagnostic runner compares 14,133 active configurations from 12,947 fixtures. Upstream skips another 1,763 configurations, including all configurations of 266 fixtures. The declaration runner compares 3,002 outputs in upstream baselines and separately checks 9,988 single-file outputs against the npm compiler. These counts overlap and should not be added together.
+
 The diagnostic runner materializes virtual projects and runs each active compiler and conformance configuration in its own process. It compares the file, line, UTF-16 column, category, code and message chain against the reference baselines. It writes one JSON record per fixture to `.cache/diagnostics.jsonl` and exits nonzero while any active configuration differs. The log identifies ignored options, skipped configurations, and harness and execution failures. An exact match can include two empty diagnostic lists.
 
-This comparison excludes span lengths, related information, types, symbols, maps and traces. JavaScript emission, declaration output and source maps have separate comparisons. The default source map comparison uses the reference JavaScript to isolate the mapping algorithm. Use `python3 tests/sourcemaps.py --emitted .cache/tsbl` to exercise maps with TSBL output. Upstream Go unit tests invoke internal Go APIs and do not test the Blood executable. Even the official TypeScript CLI can differ from the internal harness, especially when syntax and semantic diagnostics occur together.
+The declaration runner uses the in-process Blood API and the fixture's virtual project layout. It uses a fresh checker per output in isolated mode. Editor-first mode models cached visibility queries for export assignments. It does not run an editor or a language server. The harness uses its own local implementation of TypeScript's test mapper. It compares declaration text after normalizing line endings, terminal newlines and the map trailer. The CLI declaration-map suite checks the files and map data independently.
+
+The diagnostic comparison excludes span lengths, related information, types, symbols, maps and traces. JavaScript emission, declaration output and source maps have separate comparisons. The default source map comparison uses the reference JavaScript to isolate the mapping algorithm. Use `python3 tests/sourcemaps.py --emitted .cache/tsbl` to exercise maps with TSBL output. Upstream Go unit tests invoke internal Go APIs and do not test the Blood executable. Even the official TypeScript CLI can differ from the internal harness, especially when syntax and semantic diagnostics occur together.
 
 See the [Boat project checks](bench/projects/report.html) and [methodology](bench/projects/README.md) for T3 Code, Vitest and eight other projects. The [earlier size-ranked sweep](bench/README.md) measures explicit source files with import resolution disabled. TypeScript license and notices for the scanner, parser, spelling suggestions, emitters, standard library and identifier tables are in [third_party/typescript](third_party/typescript).
 
