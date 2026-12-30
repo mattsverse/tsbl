@@ -250,7 +250,7 @@ priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool,
                     if i+1 == x.xs.len() { x.tuple_rest = c.ty[source].tuple_rest }
                     else { elements.push(c.tuple_spread(c.arr(c.ty[source].tuple_rest))) }
                 }
-            } else if c.ty[source].kind is .TypeParameter | .Array {
+            } else if (c.ty[source].kind is .TypeParameter | .Array) || c.position_mapping(source) {
                 elements.push(c.tuple_spread(source))
             } else { elements.push(c.index_again(source, NUM, 0)) }
         }
@@ -349,6 +349,7 @@ priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool,
             }
         }
         if x.xs.len() == 1 { return x.xs[0] }
+        if c.impossible(x.xs) { return NEVER }
         if x.ps.is_empty() && x.xs != c.ty[t].xs && c.ty[t].xs.any({ part => c.is_k(part, .TypeParameter) }) &&
             x.xs.any({ part => c.is_k(part, .Union) && c.ty[part].xs.any({ alt => c.scalar(alt) }) &&
                 c.ty[part].xs.any({ alt => c.ty[alt].kind is .Object | .Reference }) }) && !x.xs.any({ part => c.deferred(part) }) {
@@ -881,6 +882,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         }
         if i == got { break }
         let pt = ANY
+        let alternatives: u64 = 0
         if i < ps.len() && !has(ps[i].fl, REST) { pt = ps[i].ty } else if rest {
             let q = if outer_rest != 0 { c.base_constraint(outer_rest) } else { rest_type }
             if c.is_k(q, .SignatureUtility) { q = c.subst(q, m, false) }
@@ -892,6 +894,15 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 if spread_tuple { pt = c.spread_context(q, slot, got-1-i) ?? ANY }
                 else if slot < c.ty[q].xs.len() { pt = c.tuple_item(q, slot) }
                 else if c.ty[q].tuple_rest != 0 { pt = c.ty[q].tuple_rest }
+            }
+            // A union of tuples gives context here, and is checked as a whole.
+            if c.tuple_alternatives(q) {
+                let slot = i + 1 - ps.len()
+                let items: Vec<u64> = []
+                for tuple in c.ty[q].xs.clone() {
+                    if slot < c.ty[tuple].xs.len() && !c.ty[tuple].xs.any({ x => c.ty[x].spread_element }) { items.push(c.tuple_item(tuple, slot)) }
+                }
+                if !items.is_empty() { alternatives = c.union(items) }
             }
         }
         let a = args[i].node
@@ -909,7 +920,28 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         if i < ps.len() && has(ps[i].fl, OPT) { pt = c.union([pt, UNDEF]) }
         let known = if inference.slots.is_empty() { m.clone() } else if c.is_conditional(pt) || c.is_k(pt, .Mapped) && c.ty[pt].xs.len() > 4 && c.ty[pt].xs[0] != 0 { c.closed_bindings(ys, m) } else { c.open_bindings(ys, m) }
         c.keep_enclosing(pt, ys, mut known)
-        let hint = c.subst(pt, known, true)
+        // Mapping over T only tells an array literal to be a tuple while T is open.
+        let positional = false
+        if c.n[c.unparenthesized(a)].kind == .ArrayLiteral {
+            for source in c.mapped_sources(pt) {
+                if inference.slot(source).is_none() || known.contains(source) { continue }
+                known.insert(source, source)
+                positional = true
+            }
+        }
+        // So does copying T member by member tell an object literal what to keep.
+        let object = c.node(c.unparenthesized(a))
+        if object.kind == .ObjectLiteral && c.is_conditional(pt) && !c.has_callback(a) {
+            let copied = for q in object.xs {
+                let field = c.node(q)
+                if field.kind == .PropertyAssignment && c.copied_property(pt, field.s) is .Some(limit) && c.scalar(limit) { break true }
+            } else { false }
+            if copied {
+                for slot in inference.slots { if !m.contains(slot.parameter) { known.insert(slot.parameter, slot.parameter) } }
+                positional = true
+            }
+        }
+        let hint = c.subst(if alternatives != 0 { alternatives } else { pt }, known, true)
         // Instantiating a recursive constraint can erase nested members.
         // Reuse the contextual instantiation of the same named union.
         if capture != 0 && i + 1 >= ps.len() && c.is_k(hint, .Union) && c.is_k(context, .Union) &&
@@ -977,7 +1009,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 if recursive { projection = known }
                 c.quiet -= 1
                 ahead.from_literal = true
-                ahead.settled = false
+                ahead.settled = positional
                 ahead.callback = 0
                 c.collect(mut ahead, known, pt, DIRECT)
                 // The data fields already supplied candidates before their
@@ -1227,6 +1259,8 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             if !inference.settled && (c.is_k(pt, .Union) || c.is_conditional(pt)) && c.widen(value) != value && c.contextual_widen(value, pt) == value {
                 inference.settled = true
             }
+            // Each position of such a tuple has already kept or lost its literal.
+            if positional { inference.settled = true }
             c.describe_callback(mut inference, a, value, pt)
             let candidate = value
             if (value == NULL || value == UNDEF) && c.is_k(pt, .Reference) {
@@ -1266,6 +1300,22 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         c.collect(mut inference, c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail }), capture, DIRECT)
         m = c.solution(inference, result, m0)
     }
+    // The rest arguments as a whole are candidates for a conditional tuple.
+    if rest && !variable && got >= ps.len() && c.is_conditional(rest_type) && !c.fixed[rest_type] && !inference.slots.is_empty() {
+        let items: Vec<u64> = []
+        for check in checks { if check.index + 1 >= ps.len() { items.push(if c.is_k(check.actual, .Function) { check.actual } else { c.widen(check.actual) }) } }
+        c.collect(mut inference, c.mk(Ty { kind: .Tuple, xs: move items }), rest_type, DIRECT)
+        m = c.solution(inference, result, m0)
+        // What they inferred can select other element types than the context did.
+        let shape = c.subst(rest_type, c.closed_bindings(ys, m), true)
+        if c.is_k(shape, .Tuple) {
+            for i in 0..checks.len() {
+                if checks[i].index + 1 < ps.len() { continue }
+                let slot = checks[i].index + 1 - ps.len()
+                if slot < c.ty[shape].xs.len() { checks[i].expected = c.tuple_item(shape, slot) }
+            }
+        }
+    }
     if inference.slots.any({ s => !s.found() }) {
         let annotated = Inferences.start(inference.slots.map { s => s.parameter })
         annotated.settled = true
@@ -1280,6 +1330,22 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     let missing_default = c.inferred_callback != 0 && ys.any({ y => c.defaults.contains(y) && !m.contains(c.type_key(y)) }) &&
         c.returned_call(n, c.inferred_callback)
     for y in ys { c.complete_argument(y, ys, mut m) }
+    // Only now is it known how many arguments a conditional rest takes.
+    if rest && !variable && c.is_conditional(rest_type) && !c.fixed[rest_type] {
+        let shape = c.subst(rest_type, m, true)
+        if c.misses_rest(shape, ps.len()-1, got) {
+            let least = ps.len()-1 + c.ty[shape].xs.len() - c.ty[shape].tuple_optional
+            let most = ps.len()-1 + c.ty[shape].xs.len()
+            let callee = c.node(n.a)
+            let at = if n.kind == .Call && callee.kind == .PropertyAccess { callee.c } else { n.t }
+            if c.ty[shape].tuple_rest != 0 { c.err(at, 2555, "Expected at least $least arguments, but got $got.") }
+            else {
+                let range = if least == most { "$least" } else { "$least-$most" }
+                c.err(at, 2554, "Expected $range arguments, but got $got.")
+            }
+            return Arguments { types: m, denied: true }
+        }
+    }
     // When a callback is itself a type argument, its inferred signature
     // supplies the context for checking its returns. Feed the inferred
     // result back through the call before checking defaulted parameters.
@@ -1403,7 +1469,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     } else { false }
     // A union of rest tuples relates all supplied positions together.
     // Checking each position separately would allow incompatible pairings.
-    let tuple_union = !variable && c.tuple_alternatives(rest_type)
+    // A conditional rest can become such a union once its inputs are known.
+    let selected = if rest && !variable && c.is_conditional(rest_type) { c.subst(rest_type, m, true) } else { rest_type }
+    let tuple_union = !variable && c.tuple_alternatives(selected)
     if (outer_rest != 0 || rest_type == NEVER || rest && c.scalar(rest_type) || tuple_union || grouped || named_rest) && c.out.len() == before_arguments {
         let items: Vec<u64> = []
         let spread: u64 = 0
@@ -1453,6 +1521,15 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     }
     if step == .Last { c.overload_diagnostics(before_arguments) }
     Arguments { types: move m, adopted: move adopted, denied: denied || c.out.len() > before_arguments || c.denied > denied_before }
+}
+
+/// Whether `got` arguments leave out a required element of rest tuple `shape`,
+/// which follows `leading` parameters.
+priv fn Checker.misses_rest(c: Checker, shape: u64, leading: u64, got: u64) -> bool {
+    if !c.is_k(shape, .Tuple) || c.ty[shape].xs.any({ item => c.ty[item].spread_element }) { return false }
+    // Without required elements, optional parameters before it can be left out too.
+    let required = c.ty[shape].xs.len() - c.ty[shape].tuple_optional
+    required != 0 && got < leading + required
 }
 
 @derive(Copy)
@@ -1727,7 +1804,13 @@ priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u
     if n.kind == .ArrayLiteral {
         if n.xs.any({ item => c.n[item].kind == .Spread }) { return c.waiting() }
         let items: Vec<u64> = []
-        for i in 0..n.xs.len() { items.push(c.partial_literal(n.xs[i], c.open_slot(slot, "$i"), m, recursive)) }
+        // Each position of a mapping over T has the template as its context.
+        let positions = if c.position_mapping(slot) { c.mk(Ty { kind: .Tuple, xs: [c.tuple_spread(slot)] }) }
+            else if c.is_k(slot, .Tuple) && !c.mapped_sources(slot).is_empty() { slot } else { 0 }
+        for i in 0..n.xs.len() {
+            let place = if positions != 0 { c.position_context(c.spread_context(positions, i, n.xs.len()-1-i) ?? ANY) } else { c.open_slot(slot, "$i") }
+            items.push(c.partial_literal(n.xs[i], place, m, recursive))
+        }
         let shape = if c.is_k(slot, .TypeParameter) { c.constraint_of(slot) } else { slot }
         // Preserve the index while each mapped constituent infers its own tuple.
         let tuple = recursive || c.parts(shape).any({ part => c.ty[part].kind is .Tuple | .Mapped ||
@@ -3665,12 +3748,28 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             if context != 0 && context != ANY && context != UNKNOWN && context != VOID && c.overload_depth < 3 {
                 for slot in inference.slots { if !slot.found() && c.mentions(f.ret, slot.parameter, 0) { open.push(slot.parameter) } }
             }
+            // A type parameter without a candidate stands for its default,
+            // which can decide the branch of a conditional type.
+            for param in f.xs { if c.defaults.contains(param) { c.complete_argument(param, f.xs, mut bindings) } }
+        }
+        if !f.ps.is_empty() && has(f.ps[f.ps.len()-1].fl, REST) && c.is_conditional(f.ps[f.ps.len()-1].ty) {
+            let known = bindings.clone()
+            for param in f.xs { c.complete_argument(param, f.xs, mut known) }
+            if c.misses_rest(c.subst(f.ps[f.ps.len()-1].ty, known, false), f.ps.len()-1, args.len()) {
+                arity_matches.retain { found => found != id }
+                continue
+            }
         }
         let tentative = false
         let ok = c.accepts_receiver(call, receiver, if bindings.is_empty() { f.this_ty } else { c.subst(f.this_ty, bindings, true) }) && for i in 0..args.len() {
             let j = std.num.min(i, f.ps.len() - 1)
             let p = f.ps[j].ty
-            if !bindings.is_empty() { p = c.subst(p, bindings, false) }
+            if has(f.ps[j].fl, REST) && c.is_conditional(p) {
+                // Its branch depends on every type argument, inferred or not.
+                let known = bindings.clone()
+                for param in f.xs { c.complete_argument(param, f.xs, mut known) }
+                p = c.subst(p, known, false)
+            } else if !bindings.is_empty() { p = c.subst(p, bindings, false) }
             if has(f.ps[j].fl, REST) && c.is_k(p, .Array) { p = c.ty[p].xs[0] }
             // The type arguments can turn a conditional rest into a tuple,
             // which lists one parameter for each of its items.

@@ -1129,6 +1129,25 @@ pub fn Checker.conflicting_tags(c: Checker, prefix: Vec<u64>, part: u64) -> Opti
     .None
 }
 
+/// Whether two parts of an intersection have disjoint tags.
+pub fn Checker.impossible(c: Checker, parts: Vec<u64>) -> bool {
+    for i in 1..parts.len() {
+        if c.conflicting_tags(parts.slice(0, i), parts[i]).is_some() { return true }
+    }
+    false
+}
+
+/// Whether type arguments can still give the parts of an intersection disjoint
+/// tags, as `T` does in `{ kind: "a" } & { kind: T }`, which leaves no value.
+pub fn Checker.undecided_tags(c: Checker, t: u64) -> bool {
+    if !c.is_k(t, .Object) || c.ty[t].xs.len() < 2 || c.fixed[t] { return false }
+    let tags: Vec<Prop> = []
+    c.collect_tags(t, mut tags)
+    tags.any({ tag => c.unit_tag(tag.ty) && c.ty[t].xs.any({ part =>
+        c.ty[part].ps.any({ p => p.name == tag.name && !has(p.fl, OPT) && c.is_k(p.ty, .TypeParameter) })
+    }) })
+}
+
 /// The required properties of an object type that can tell it from others,
 /// including those of the object types that it intersects. OPT marks a tag
 /// that comes from the constraint of a type parameter.
@@ -1645,7 +1664,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                 } else if c.is_k(rest, .Array) {
                     if r.is_empty() { return rest }
                     tail = c.ty[rest].xs[0]
-                } else if c.is_k(rest, .TypeParameter) { r.push(c.tuple_spread(rest)) }
+                } else if c.is_k(rest, .TypeParameter) || c.position_mapping(rest) { r.push(c.tuple_spread(rest)) }
                 else { return ANY }
             }
             let fields: Vec<Prop> = []
@@ -2357,6 +2376,10 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
                 if input != args[i] && c.smaller_input(outer, input, 0) { reduced = input }
             }
             if c.smaller_input(previous.0[i], args[i], 0) { reduced = args[i] }
+            // Splitting a string leaves a shorter one on every recursive step.
+            // Members mapped that way stay open, as tsc stops comparing them
+            // after a few levels of the same declaration.
+            if c.shorter_strings(previous.0[i], args[i]) && !c.lazy_reference(d.a, n.t) { reduced = args[i] }
             break
         }
     }
@@ -3806,7 +3829,7 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
     if source == 0 { source = c.modifiers_source(n.a, keys) }
     // A concrete intersection such as string & {} already supplies
     // an index domain. It needs no generic binder for a later substitution.
-    let deferred = symbolic || c.parts(keys).any({ x => c.deferred(x) && !(c.valid_index_key(x) && !c.open_type(x, 0)) })
+    let deferred = symbolic || c.undecided_tags(source) || c.parts(keys).any({ x => c.deferred(x) && !(c.valid_index_key(x) && !c.open_type(x, 0)) })
     if !deferred && n.c != 0 {
         // Even a finite set of input keys can produce names that depend on
         // another type parameter. Keep its binder until that argument is known.
@@ -3839,11 +3862,19 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
     c.concrete_key = true
     let names = c.member_keys(source, keys, c.n[n.a].kind == .KeyOf)
     if keys != NEVER && n.c == 0 && !c.enumerable_keys(names) { return ANY }
+    let targets: Vec<(u64, u64)> = []
     for key in c.merge_enum_keys(names) {
         if key == NEVER { continue }
+        if n.c == 0 { targets.push((key, key)); continue }
         let mark = c.enter_types(0)
         c.declare_type(n.s, .TypeParameter, n.a, key)
-        let mapped = if n.c == 0 { key } else { c.resolve(n.c) }
+        targets.push((key, c.resolve(n.c)))
+        c.leave_types(mark)
+    }
+    if n.c != 0 { targets = c.merge_names(targets) }
+    for (key, mapped) in targets {
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, n.a, key)
         let value = c.resolve(n.b)
         c.leave_types(mark)
         let body = c.n[n.b]
@@ -3937,7 +3968,17 @@ priv fn Checker.keeps_literal(mut c: Checker, value: u64, t: u64) -> bool {
     if kind == .Object && !c.ty[t].xs.is_empty() { return c.ty[t].xs.clone().any({ part => c.keeps_literal(value, part) }) }
     if kind is .Conditional | .ConditionalAlias {
         // Like a type parameter, it keeps the literals of a primitive that its constraint allows.
-        return c.parts(c.conditional_constraint(t)).any({ limit =>
+        // Another conditional in the false branch contributes its own.
+        let limits = c.parts(c.conditional_constraint(t))
+        for _ in 0..3 {
+            if !limits.any({ limit => c.is_conditional(limit) }) { break }
+            let next: Vec<u64> = []
+            for limit in limits {
+                if c.is_conditional(limit) { next.append_cloned(c.parts(c.conditional_constraint(limit))) } else { next.push(limit) }
+            }
+            limits = move next
+        }
+        return limits.any({ limit =>
             !c.is_conditional(limit) && (c.keeps_literal(value, limit) || c.parts(value).any({ part => c.widen(part) != part && c.allows_primitive(limit, c.widen(part)) }))
         })
     }
@@ -4234,6 +4275,22 @@ pub fn Checker.smaller_input(mut c: Checker, outer: u64, inner: u64, depth: u64)
     let smaller = c.contains_input(outer, inner, 0)
     c.smaller_inputs.insert(key, smaller)
     smaller
+}
+/// Whether the strings of `inner` are all shorter than the longest of `outer`.
+/// The outer input can still list each string of a distributed union.
+priv fn Checker.shorter_strings(c: Checker, outer: u64, inner: u64) -> bool {
+    let .Some(whole) = c.longest_string(outer) else { return false }
+    let .Some(rest) = c.longest_string(inner) else { return false }
+    rest < whole
+}
+/// The length of the longest string in a type made only of string literals.
+priv fn Checker.longest_string(c: Checker, t: u64) -> Option<u64> {
+    let longest: u64 = 0
+    for part in c.parts(t) {
+        if !c.is_k(part, .StringLiteral) { return .None }
+        longest = std.num.max(longest, c.ty[part].name.len())
+    }
+    if t == NEVER { .None } else { .Some(longest) }
 }
 priv fn Checker.contains_input(c: Checker, outer: u64, inner: u64, depth: u64) -> bool {
     // NonNullable<unknown> removes null and undefined in a single step.
