@@ -79,7 +79,7 @@ span{display:block;position:relative;padding-right:3px}
 span:before{content:'';position:absolute;inset:1px auto 1px 0;width:var(--w);background:var(--c);opacity:.24}
 div{overflow:auto}td.failed{text-align:left;color:#c46732}td.diff{font-weight:700}
 </style><body><h1>TypeScript project checks on Boat</h1>
-<p>Four native compilers, one project per repository. Each bar shows a median of four runs. Compare bars within the same project and metric. Different diagnostics indicate different work.</p>""" + summary() + """
+<p>Four native compilers, one project per repository. TSBL revision e0abc6e. Each bar shows a median of four runs. Compare bars within the same project and metric. Different diagnostics indicate different work.</p>""" + summary() + """
 <div><table><thead><tr><th>Project</th><th>Compiler</th><th>Shared files</th>"""
 doc += "".join(f"<th>{m}</th>" for m in METRICS)
 doc += "<th>Errors</th><th>Matched</th></tr></thead><tbody>"
@@ -120,5 +120,5 @@ for row in ROWS:
         )
         doc += f'<td class="{cls}">{errors:,}</td><td>{shared:,}</td></tr>'
 doc += """</tbody></table></div>
-<p><small>Ubuntu 24.04 · 4 AMD EPYC vCPUs · 8 GiB RAM. TypeScript 7.1.2, tsrs 7.1.0, tsc-rs 0.9.1 and TSBL built with Blood 0.0.25. CPU adds user and system time across threads. Shared files counts matching project paths, plus extras. A dash means no usable listing. Matched counts matching error headers during warm-up. File counts come from TypeScript. Terminated runs have no timing bars.</small></p></body></html>"""
+<p><small>Ubuntu 24.04 · 4 AMD EPYC vCPUs · 8 GiB RAM. TypeScript 7.1.2, tsrs 7.1.0, tsc-rs 0.9.1 and TSBL built with Blood 0.0.25. CPU adds user and system time across threads. Shared files counts matching project paths, plus extras. A dash means no usable listing. Matched counts matching error headers during warm-up. File counts come from TypeScript. T3 Code and VS Code were repeated with a 720-second limit after initial timeouts. Terminated runs have no timing bars.</small></p></body></html>"""
 (BASE / "report.html").write_text(doc)

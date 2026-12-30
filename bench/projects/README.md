@@ -1,6 +1,6 @@
 # Project type checks on Boat
 
-[Chart](report.html) · [Raw samples](results.json) · [Revisions and entry points](repos.json) · [Earlier GitHub size ranking](../README.md)
+[Chart](report.html) · [Raw samples](results.json) · [Initial attempts](initial.json) · [Revisions and entry points](repos.json) · [Earlier GitHub size ranking](../README.md)
 
 This suite checks one project per checkout with its dependencies installed. [Microsoft's native port announcement](https://devblogs.microsoft.com/typescript/typescript-native-port/) includes VS Code, Playwright and TypeORM. We took those three plus T3 Code, Drizzle ORM, date-fns and XState from [Oxc's tsrs project list](https://github.com/oxc-project/tsrs/blob/4e41eb73ea829ccc69af899fa52b660dc48e3ae6/bench/projects.json). The tRPC and Excalidraw pins come from [pingdotgg's benchmark apps](https://github.com/pingdotgg/ts-rust/tree/8ff1f8db21d4bd6d0aea28e3b28da1c7883b3fe5/scripts/bench-apps). Vitest's core package is an additional workload. Our machine, software versions and setup differ from published runs.
 
@@ -16,28 +16,44 @@ The file counts come from TypeScript's `--listFilesOnly`. Project files exclude 
 
 Both Rust ports matched all 433 TypeScript error headers across the ten projects. On the first T3 Code run, pingdotgg's CLI also reported 31 Effect diagnostics. The recorded run disables the plugin in both the server config and its shared base for every compiler. No diagnostics were filtered out to achieve this match.
 
-All four compilers completed the ten projects and listed the same 18,739 first-party paths across them. Their dependency lists differ. TSBL uses a generated library index and models only some standard library members. It matched 314 of TypeScript's 433 error headers and reported 37,612 errors in total. Every project had differences. The measured patch preserves the exact compiler sources for this run.
+All four compilers listed the same 18,739 first-party paths across the ten projects. Their dependency lists differ. TSBL uses a generated library index and models only some standard library members. This run measures compiler revision `e0abc6e`. Later checker fixes are outside the timed comparison.
 
-The ten project medians total 159.18 seconds of wall time and 159.14 seconds of CPU time for TSBL. VS Code accounted for 60.58 seconds of wall time and had the highest TSBL median peak RSS at 3,993 MiB. On T3 Code, TSBL matched five of six reference errors and reported 5,972 errors in total. On Vitest, it matched one of three and reported 719. These results measure an intermediate Blood build. Changes made after the run require fresh measurements.
+**Eight projects finished on all four compilers.** On those eight, TSBL matched 342 of TypeScript's 423 error headers and reported 12,446 errors. It differed on every project. On T3 Code, it matched five of six and reported 536. On Vitest it matched all three and reported 369. The three reference compilers also finished Drizzle ORM and VS Code. Together those two contributed ten additional reference errors.
+
+| Compiler | Wall seconds | CPU seconds | Highest median peak RSS in MiB |
+| --- | ---: | ---: | ---: |
+| TypeScript 7.1.2 | 28.107 | 91.309 | 2,797 |
+| Oxc tsrs 7.1.0 | 8.124 | 25.043 | 1,108 |
+| pingdotgg tsc-rs 0.9.1 | 4.772 | 15.627 | 1,351 |
+| TSBL built with Blood 0.0.25 | 811.241 | 811.031 | 2,770 |
+
+Wall and CPU totals sum the eight project medians. Memory is the maximum of the eight median high-water marks. The report retains individual results for every project.
+
+The [initial run](initial.json) used a 180-second process limit. The outer Boat command expired during XState, so XState restarted from its warm-up. T3 Code and VS Code exceeded 180 seconds in TSBL. We repeated each whole project with a 720-second limit for all four tools. T3 Code completed. VS Code timed out again. The [published results](results.json) use the longer runs for both projects. Drizzle ORM failed with signal 11 and [failed again with a 64 MiB stack](drizzle-stack.json). A timeout records no partial timing or error count. The zero in its raw error field is a placeholder.
 
 ## Reproduce
 
-Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Start at the repository root with the full Git history available. The archive supplies the exact source revision the patch expects.
+Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node, npm and Blood 0.0.25. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources. The runner revision includes the retry and reporting commands for assembling the separately measured projects.
 
-```sh
+```bash
 scratch=$(mktemp -d)
-git archive f3ace5b8fe420e7225c777d5ba1f254f806882cb package.blood src bench | tar -xf - -C "$scratch"
-cd "$scratch"
-git apply --whitespace=nowarn bench/projects/measured.patch
+mkdir "$scratch/compiler"
+git archive e0abc6e63bbd5660c6a7a5a23558d54103e04bb1 package.blood src | tar -xf - -C "$scratch/compiler"
+git archive 59cdbc8660c022ee3d93112846f4e463181e583e bench/measure.c bench/projects/{setup.py,repos.json,configure.py,run.py,report.py} | tar -xf - -C "$scratch"
+cd "$scratch/compiler"
 blood load .
 blood build --release -o tsbl
+cp tsbl ..
+cd ..
 npm install --ignore-scripts typescript@7.1.2 tsrs@7.1.0 tsc-rs@0.9.1
 cc -O2 -Wall -o bench/measure bench/measure.c
 cd bench/projects
 python3 setup.py
 python3 configure.py
-python3 run.py
+python3 run.py --output initial.json
+python3 run.py --retry-from initial.json --timeout 720 --output results.json
 python3 report.py
+(ulimit -s 65536 && python3 run.py --output drizzle-stack.json drizzle-orm)
 ```
 
 Setup installs the pinned lockfiles with lifecycle scripts disabled. It generates Playwright's injected sources, builds three prerequisite date-fns packages and supplies VS Code's Electron typings. The configuration step applies TypeScript 7 compatibility settings in the temporary clones. The benchmark includes projects with reference errors, particularly XState where workspace imports are unresolved. Inspect warm-up logs before comparing different setups.
