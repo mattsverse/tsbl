@@ -30,14 +30,20 @@ Project content mappers can run external programs. TSBL requires the explicit `-
 
 ## Verification
 
-The CLI tests use Node to execute emitted programs, including a CommonJS dependency graph. The emitter differential tests use the exact npm release as a reference. The broader probe requires the pinned source checkout.
+For a complete run, install the pinned references once and run the checks from the repository root after `blood load .`. The script verifies both reference versions, builds the release executable and stops on the first failed suite. Set `JOBS` to change the number of differential workers (default 3).
+
+```sh
+npm install --prefix .cache/reference --ignore-scripts typescript@7.1.2
+git clone --depth 1 --branch v7.1.2 https://github.com/microsoft/TypeScript.git .cache/upstream
+./scripts/check.sh
+```
+
+To run individual suites, use the commands below. The CLI tests use Node to execute emitted programs, including a CommonJS dependency graph. The emitter differential tests use the exact npm release as a reference. The broader probe requires the pinned source checkout.
 
 ```sh
 python3 tests/cli.py
 python3 tests/modules.py
 python3 tests/mappers.py
-npm install --prefix .cache/reference --ignore-scripts typescript@7.1.2
-git clone --depth 1 --branch v7.1.2 https://github.com/microsoft/TypeScript.git .cache/upstream
 python3 tests/emit.py
 python3 tests/commonjs.py
 python3 tests/isolated.py
