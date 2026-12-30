@@ -109,7 +109,7 @@ pub fn Checker.narrowed(c: Checker, key: str) -> Option<u64> {
             return .Some(ANY)
         }
     }
-    if last == 0 { .None } else { .Some(c.nar[last-1].ty) }
+    if last == 0 || c.nar[last-1].invalidated { .None } else { .Some(c.nar[last-1].ty) }
 }
 
 pub fn Checker.set_nar(mut c: Checker, key: str, ty: u64) {
@@ -138,6 +138,9 @@ pub fn Checker.merge(mut c: Checker, mark: u64, am: u64) {
     for i in am..c.asg.len() {
         let k = c.asg[i].key.clone()
         c.set_nar(k, ANY)
+        // Forgetting a property refinement exposes its declaration.
+        // It is distinct from a write of the type any.
+        if c.asg[i].symbol == 0 { c.nar[c.nar.len()-1].invalidated = true }
     }
 }
 
@@ -1434,7 +1437,7 @@ pub fn Checker.branch_state(c: Checker, branch: u64, stops: bool) -> Map<str,Nar
     if !stops {
         for i in branch..c.nar.len() {
             let key = c.nar[i].key
-            if key.starts_with("#") { first.insert(key.clone(), c.nar[i].clone()) }
+            if key.starts_with("#") || key.starts_with("this.") { first.insert(key.clone(), c.nar[i].clone()) }
         }
     }
     first
@@ -1477,10 +1480,15 @@ pub fn Checker.join_writes(mut c: Checker, branch: u64, writes: u64, first: Map<
     let joined: Map<str,Narrow> = Map.new()
     for i in writes..c.asg.len() {
         let id = c.asg[i].symbol
-        if id == 0 || id >= c.syms.len() || c.syms[id].ty == 0 { continue }
         let key = c.asg[i].key.clone()
-        if joined.contains(key) { continue }
+        if joined.contains(key) || id >= c.syms.len() { continue }
         let declared = c.syms[id].ty
+        // A property has no local symbol. Join its facts only when both
+        // paths carry a type for the same stable access, including an
+        // inherited type on the path without a write.
+        if id == 0 {
+            if !key.contains(".") { continue }
+        } else if declared == 0 { continue }
         // An untouched branch inherits the incoming flow type.
         let prior = c.last_narrow.lookup(key) ?? 0
         while prior > branch { prior = c.nar[prior - 1].previous }
@@ -1488,6 +1496,18 @@ pub fn Checker.join_writes(mut c: Checker, branch: u64, writes: u64, first: Map<
         let left = first.lookup(key) ?? incoming
         let current = c.last_narrow.lookup(key) ?? 0
         let right = if other_stops { left.clone() } else if current == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[current-1].clone() }
+        if id == 0 {
+            if left.ty == 0 || right.ty == 0 || left.ty == ANY || right.ty == ANY { continue }
+            // An inherited property refinement does not describe a replacement
+            // receiver. Check only prefixes of this access, not siblings.
+            if !first.contains(key) || !other_stops && current <= branch {
+                let replaced = for j in writes..c.asg.len() {
+                    let owner = c.asg[j].key
+                    if owner.len() < key.len() && key.starts_with(owner) && key.byte(owner.len()) == '.' { break true }
+                } else { false }
+                if replaced { continue }
+            }
+        }
         // Arrays still being built join their elements. A branch
         // with an already fixed array instead joins the two arrays.
         let growing = left.evolving != 0 && right.evolving != 0
@@ -1496,6 +1516,34 @@ pub fn Checker.join_writes(mut c: Checker, branch: u64, writes: u64, first: Map<
         joined.insert(key.clone(), Narrow { key, ty, symbol: if growing || left.symbol == id && right.symbol == id { id } else { 0 }, evolving: element })
     }
     joined
+}
+
+/// A finalizer runs for both normal and exceptional exits. After it
+/// completes, exclude exceptional paths but retain guards and assignments
+/// performed by the finalizer itself.
+pub fn Checker.resume_try(mut c: Checker, joined: Map<str,Narrow>, writes: u64, mark: u64) {
+    let resumed: Map<str,Narrow> = Map.new()
+    for key in joined.keys_view() {
+        let .Some(state) = joined.lookup(key) else { continue }
+        let choices: Vec<u64> = [state.ty]
+        let replaced = false
+        for i in writes..c.asg.len() {
+            let path = c.asg[i].key
+            if key == path { choices.push(c.asg[i].ty) }
+            else if path.len() < key.len() && key.starts_with(path) && key.byte(path.len()) == '.' {
+                replaced = true
+                break
+            }
+        }
+        if replaced { continue }
+        let after = if choices.len() == 1 { state.ty } else { c.union(choices) }
+        if (c.last_narrow.lookup(key) ?? 0) > mark && c.narrowed(key) is .Some(held) {
+            if held == after || c.ok(held, after) || !c.ok(after, held) { continue }
+        }
+        state.ty = after
+        resumed.insert(key.clone(), move state)
+    }
+    c.apply_join(resumed)
 }
 
 pub fn Checker.apply_join(mut c: Checker, joined: Map<str,Narrow>) {
