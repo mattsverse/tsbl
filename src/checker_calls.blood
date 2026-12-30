@@ -174,6 +174,16 @@ pub fn Checker.capture_parameters(c: Checker, symbol: u64) -> Vec<u64> {
 
 priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool, mut seen: Substitution) -> u64 {
     let x = c.t(t)
+    // A recursive alias would meet itself again in its branches.
+    if c.reversing == 1 && x.kind == .ConditionalAlias && x.xs.all({ arg => c.subst(arg, m, all) == arg }) {
+        let form = c.conditional_form(t)
+        if form == 0 || c.is_k(form, .ConditionalAlias) { return t }
+        c.reversing += 1
+        let result = c.subst(form, m, all)
+        c.reversing -= 1
+        return result
+    }
+    if c.reversing > 0 && x.kind == .Indexed && x.xs.len() == 2 && m.lookup(c.mk(Ty { kind: .Indexed, xs: x.xs.clone() })) is .Some(slot) { return slot }
     if c.failed_condition(x, m) { return ANY }
     if x.kind == .Mapped { return c.subst_mapped(t, m, all) }
     if x.kind == .Conditional { return c.subst_conditional(t, m, all) }
@@ -1014,8 +1024,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                     if !ahead.slots[j].closing || inference.slots[j].fixed != 0 { continue }
                     let parameter = inference.slots[j].parameter
                     if candidates.lookup(parameter) is .Some(ty) { inference.slots[j].fixed = ty }
-                    else if complete && c.is_k(place, .Function) && c.ty[place].ret == parameter &&
-                        c.ty[place].ps.any({ p => p.ty == parameter }) {
+                    else if complete && c.reads_parameter(inner, place, parameter) {
                         // Reading an unannotated parameter fixes its type
                         // before the body can infer a result for the same slot.
                         inference.slots[j].fixed = c.closed_bindings(ys, candidates).lookup(parameter) ?? UNKNOWN
@@ -1158,7 +1167,8 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             }
             // Literals beside the type parameter, as in `K | "a"`, also give a
             // literal argument its context. Its type is no longer fresh then.
-            if !inference.settled && c.is_k(pt, .Union) && c.widen(value) != value && c.contextual_widen(value, pt) == value {
+            // So does a conditional type whose constraint admits literals.
+            if !inference.settled && (c.is_k(pt, .Union) || c.is_conditional(pt)) && c.widen(value) != value && c.contextual_widen(value, pt) == value {
                 inference.settled = true
             }
             c.describe_callback(mut inference, a, value, pt)
@@ -1391,6 +1401,17 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
 
 @derive(Copy)
 priv struct CheckedArgument { index: u64, actual: u64, expected: u64 }
+
+/// Whether an unannotated parameter of callback `x` takes a type from
+/// signature `place` that mentions type parameter `parameter`.
+priv fn Checker.reads_parameter(c: Checker, x: u64, place: u64, parameter: u64) -> bool {
+    if !c.is_k(place, .Function) { return false }
+    let params = c.n[x].xs.filter { p => c.n[p].s != "this" }
+    for i in 0..std.num.min(params.len(), c.ty[place].ps.len()) {
+        if c.n[params[i]].a == 0 && c.mentions(c.ty[place].ps[i].ty, parameter, 0) { return true }
+    }
+    false
+}
 
 priv fn Checker.returned_call(c: Checker, call: Node, owner: u64) -> bool {
     if c.sc[c.cur].func != owner { return false }
@@ -2574,6 +2595,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
     }
     if y.kind == .Function {
         if y.async_declaration != 0 { c.promise_constructor_needed(c.n[y.async_declaration].t, false) }
+        c.restore_limits(t, y.xs)
         let m: Map<u64, u64> = Map.new()
         let count = n.ys.len()
         let max = y.xs.len()
@@ -3937,11 +3959,21 @@ pub fn Checker.returned_signature(mut c: Checker, result: u64, mut bindings: Map
     let ids = c.ty[result].xs.clone()
     if ids.is_empty() { return result }
     let signature = c.t(result)
+    // Another instantiation can have replaced the constraints of the
+    // declaration since. Those written for this signature still depend on the
+    // type parameters of the call.
+    let limits: Vec<ParameterLimit> = []
+    for known in c.signature_limits.lookup(result) ?? [] {
+        if known.any({ p => p.bound != 0 && c.subst(p.bound, bindings, false) != p.bound || p.fallback != 0 && c.subst(p.fallback, bindings, false) != p.fallback }) {
+            limits = known.clone()
+            break
+        }
+    }
     for i in 0..ids.len() {
         let id = ids[i]
         let key = c.type_key(id)
-        let bound = c.bounds.lookup(id) ?? 0
-        let fallback = c.defaults.lookup(id) ?? 0
+        let bound = if limits.is_empty() { c.bounds.lookup(id) ?? 0 } else { limits[i].bound }
+        let fallback = if limits.is_empty() { c.defaults.lookup(id) ?? 0 } else { limits[i].fallback }
         let limit = if bound == 0 { 0 } else { c.subst(bound, bindings, false) }
         let value = if fallback == 0 { 0 } else { c.subst(fallback, bindings, false) }
         if limit == bound && value == fallback { bindings.insert(key, key); continue }

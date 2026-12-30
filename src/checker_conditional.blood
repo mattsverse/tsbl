@@ -266,6 +266,33 @@ priv fn Checker.names_other_shape(c: Checker, n: Node, part: u64) -> bool {
     false
 }
 
+/// The instantiation of interface `target` that the class of `t`, or one that
+/// it extends, says it implements. Its members were checked against that, so
+/// it names their types without resolving each of them. Gives 0 without one.
+priv fn Checker.implemented_instance(mut c: Checker, t: u64, target: u64, depth: u64) -> u64 {
+    if !c.is_k(t, .Reference) || depth > 8 || c.depth > 20 { return 0 }
+    let ty = c.t(t)
+    let symbol = c.syms[ty.sym].clone()
+    if symbol.kind != .Class { return 0 }
+    let n = c.node(symbol.node)
+    if n.kind != .Class { return 0 }
+    let saved = c.cur
+    c.cur = symbol.scope
+    c.deepen()
+    c.quiet += 1
+    defer { c.depth -= 1; c.quiet -= 1; c.cur = saved }
+    let mark = c.enter_types(0)
+    c.bind_tparams(n.ys, ty.xs)
+    let found: u64 = 0
+    for h in c.n[n.b].xs.clone() {
+        let base = c.resolve(h)
+        if c.is_k(base, .Reference) && c.ty[base].sym == target { found = base; break }
+    }
+    let parent = if found == 0 && n.a != 0 { c.base_of(n, false) } else { 0 }
+    c.leave_types(mark)
+    if found != 0 || parent == 0 { found } else { c.implemented_instance(parent, target, depth + 1) }
+}
+
 /// A derived type may reorder, wrap or fix the parameters of its base.
 /// Match the pattern against the actual instantiation of that base.
 priv fn Checker.match_against(mut c: Checker, pattern: u64, value: u64, against: u64) -> bool {
@@ -277,6 +304,7 @@ priv fn Checker.match_against(mut c: Checker, pattern: u64, value: u64, against:
         if c.is_k(value, .Reference) && c.ty[value].sym != c.ty[against].sym {
             let seen: Set<u64> = Set.new()
             let base = c.inherited_instance(value, c.ty[against].sym, "", mut seen)
+            if base == 0 { base = c.implemented_instance(value, c.ty[against].sym, 0) }
             if base != 0 { return c.match_pattern(pattern, base) }
         }
     }
@@ -570,7 +598,10 @@ priv fn Checker.defer_conditional(mut c: Checker, x: u64, n: Node, checked: u64,
 }
 
 /// Resolves a conditional type again with other types for the names around it.
-priv fn Checker.conditional_with(mut c: Checker, x: u64, args: Vec<u64>, widened: bool) -> u64 {
+priv fn Checker.conditional_with(mut c: Checker, x: u64, args: Vec<u64>, widened: bool) -> u64 { c.written_with(x, x, args, widened) }
+
+/// Resolves the type written at `part` of the conditional type at `x`.
+priv fn Checker.written_with(mut c: Checker, x: u64, part: u64, args: Vec<u64>, widened: bool) -> u64 {
     if c.depth > 20 { c.limited += 1; return ANY }
     let site = c.conditional_sites.get(x) ?? return ANY
     let old = c.cur
@@ -581,7 +612,7 @@ priv fn Checker.conditional_with(mut c: Checker, x: u64, args: Vec<u64>, widened
     let mark = c.enter_types(0)
     for i in 0..site.names.len() { c.declare_type(site.names[i], .TypeParameter, site.nodes[i], args[i]) }
     c.widened_check = widened
-    let r = c.resolve(x)
+    let r = c.resolve(part)
     c.leave_types(mark)
     c.depth -= 1
     c.quiet -= 1
@@ -609,6 +640,12 @@ pub fn Checker.failed_condition(mut c: Checker, x: Ty, m: Map<u64, u64>) -> bool
 
 pub fn Checker.subst_conditional(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool) -> u64 {
     let x = c.t(t)
+    if c.reversing > 0 {
+        // The branches hold the indexed access that is being replaced, which
+        // the captured type arguments cannot express.
+        for i in 0..x.xs.len() { x.xs[i] = c.subst(x.xs[i], m, all) }
+        return c.mk(move x)
+    }
     let args: Vec<u64> = []
     let changed = false
     for arg in c.ty[x.captures].xs.clone() {
@@ -692,12 +729,28 @@ priv fn Checker.true_source(mut c: Checker, form: Ty, keep: bool) -> u64 {
     }
     let source = if form.xs.len() > 4 { form.xs[4] } else { checked }
     if c.same_operand(yes, checked) { return c.constrained(source, limit) }
-    if !c.is_k(checked, .TypeParameter) { return yes }
+    if !c.is_k(checked, .TypeParameter) { return if used.is_empty() { c.narrowed_branch(form, checked, c.constrained(source, limit)) } else { yes } }
     let known: Map<u64, u64> = Map.new()
     known.insert(checked, c.constrained(source, limit))
     let result = c.narrow_branch(yes, known)
     // Such an intersection can have a form that is not modelled.
     if result == ANY { yes } else { result }
+}
+
+/// The first branch for a checked type such as `A[K]` that took the place of
+/// the type parameter in the declaration. Reading the branch again with the
+/// narrowed type keeps what the condition says about that parameter.
+priv fn Checker.narrowed_branch(mut c: Checker, form: Ty, checked: u64, narrowed: u64) -> u64 {
+    let n = c.node(form.sym)
+    let input = c.node(if c.unary_tuple(n.a) { c.n[n.a].xs[0] } else { n.a })
+    if narrowed == checked || narrowed == NEVER || input.kind != .TypeName || !input.xs.is_empty() || c.n[n.c].kind == .ConditionalType { return form.xs[2] }
+    let site = c.conditional_sites.get(form.sym) ?? return form.xs[2]
+    let args = c.ty[form.captures].xs.clone()
+    let named = false
+    for i in 0..site.names.len() { if site.names[i] == input.s { args[i] = narrowed; named = true } }
+    if !named { return form.xs[2] }
+    let result = c.written_with(form.sym, n.c, args, false)
+    if result == ANY { form.xs[2] } else { result }
 }
 
 /// Either branch of a deferred conditional type.
