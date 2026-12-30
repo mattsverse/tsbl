@@ -108,7 +108,8 @@ priv fn Checker.loop_body(mut c: Checker, x: u64, calls: Vec<u64>) {
 /// Collect possible writes reaching the next iteration. Walk expressions
 /// instead of scanning tokens so property names and nested functions are
 /// kept separate from assignments to the enclosing function's locals.
-priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec<u64>) {
+priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec<u64>, bool) {
+    let jumps = false
     let appends: Vec<u64> = []
     let tests: Vec<u64> = []
     let todo: Vec<u64> = [loop_node]
@@ -122,6 +123,7 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
             let base = c.n[c.n[n.a].a]
             if base.kind == .Identifier && c.evolving_element(c.find_val(base.s)) != 0 { appends.push(x) }
         }
+        if n.kind is .Break | .Continue { jumps = true }
         if n.kind == .If { tests.push(n.a) }
         if n.kind != .Assignment && !(n.kind == .Unary && one_of(n.s, "++ --")) { continue }
         if c.n[n.a].kind != .Identifier { continue }
@@ -200,13 +202,28 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
             !writes.any({ w => w.symbol == id }) && !tests.any({ guard => c.predicate_receiver(guard, base.s) })
         }
     }
-    (move writes, move appends)
+    (move writes, move appends, jumps)
 }
 
 /// A loop may run zero times. Join the incoming type with the values
 /// actually assigned in the loop, without reviving other constituents
 /// of the declared type. Writes still invalidate earlier property facts.
-priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narrow>) {
+priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narrow>, jumps: bool) {
+    // When the body completes normally, an intermediate write can be
+    // overwritten before it reaches the next iteration. An early jump
+    // can expose a value before the last assignment.
+    let fields: Map<str, u64> = Map.new()
+    for i in am..c.asg.len() {
+        let write = c.asg[i]
+        if write.symbol != 0 || !write.key.contains(".") { continue }
+        if !jumps {
+            fields.insert(write.key.clone(), c.narrowed(write.key) ?? ANY)
+        } else {
+            let current = fields.lookup(write.key) ?? NEVER
+            let next = if write.ty == 0 { ANY } else { write.ty }
+            fields.insert(write.key.clone(), c.union([current, next]))
+        }
+    }
     c.restore_narrow(mark)
     let carried: Map<u64, u64> = Map.new()
     for i in am..c.asg.len() {
@@ -218,11 +235,19 @@ priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narro
         let next = if write.ty == ANY || write.ty == 0 { c.syms[id].ty } else { write.ty }
         carried.insert(id, c.union([current, next]))
     }
+    let saved: Vec<Narrow> = []
+    for key in fields.keys_view() {
+        let ty = fields.lookup(key) ?? ANY
+        if ty == ANY || c.owner_written(key, am) { continue }
+        let .Some(before) = c.narrowed(key) else { continue }
+        if before != ANY { saved.push(Narrow { key: key.clone(), ty: c.union([before, ty]) }) }
+    }
     c.merge_paths(mark, am)
     c.enter_loop(writes)
     for id in carried.keys() {
         if carried.lookup(id) is .Some(ty) { c.set_nar("#$id", ty) }
     }
+    for item in saved { c.set_nar(item.key.clone(), item.ty) }
 }
 
 /// The body of a catch clause cannot declare the caught variable again.
@@ -1263,7 +1288,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
     } else if (k is .While | .DoWhile | .For | .ForOf) {
         let before = c.unassigned.clone()
         let old = c.push_scope(0)
-        let (writes, appends) = c.loop_writes(x)
+        let (writes, appends, jumps) = c.loop_writes(x)
         let loop_depth = c.flow_depth.branches
         c.enter_loop(writes)
         if k == .For || k == .ForOf { if c.n[n.a].kind == .VariableStatement { c.hoist([n.a]) } }
@@ -1278,7 +1303,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             c.narrow(n.b, true)
             c.loop_body(n.c, appends)
             if !c.exits(n.c) { c.to_increment(x) }
-            c.merge(m, am)
+            if jumps { c.merge(m, am) }
             if c.increment_inputs.remove(x) is .Some(inputs) {
                 for input in inputs { c.set_nar(input.key, input.ty) }
             }
@@ -1404,7 +1429,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         if c.options.check_order != .TypesFirst { c.flow_depth.branches = loop_depth }
         if k != .DoWhile { c.join_flow(before) }
         c.cur = old
-        c.leave_loop(mark, am, writes)
+        c.leave_loop(mark, am, writes, jumps)
         if k == .For || k == .While {
             c.loop_exit_assignments(x, if k == .For { n.b } else { n.a })
         }
