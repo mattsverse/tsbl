@@ -884,6 +884,28 @@ const last: "runtime" = null! as ReturnType<typeof setInterval>;
 const fail: "runtime" = setInterval("log()", 100);''',
 }, ['--strict'], ['main.ts(4,7): TS2322'], roots=('extra.d.ts', 'main.ts'))
 
+case('a local import cannot take ownership of a merged global namespace', {
+    'globals.d.ts': """declare module "task" {
+    export function delay(name: string): Promise<number>;
+}
+declare module "runtime" {
+    import * as tasks from "task";
+    import { delay } from "task";
+    global {
+        function delay(value: number): number;
+        namespace delay {
+            import later = tasks.delay;
+            export { later };
+        }
+    }
+}""",
+    'main.ts': """const value: number = delay(1);
+const result: Promise<number> = delay.later("test");
+const bad: string = delay.later("test");
+const full: never = delay;""",
+}, [*BUNDLER, '--strict', '--skipLibCheck'], ['main.ts(3,7): TS2322', 'main.ts(4,7): TS2322'],
+     roots=('globals.d.ts', 'main.ts'), prints=["Type 'Promise<number>'", "Type 'typeof delay'"])
+
 case('a reopened global interface resolves its base in the augmenting module', {
     'globals.d.ts': 'interface Shared {original:boolean}',
     'main.ts': 'export {}; interface Local {extra:string}\n'
