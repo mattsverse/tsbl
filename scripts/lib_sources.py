@@ -84,6 +84,24 @@ def web_declarations(name):
     return sorted(found, key=lambda entry: entry[1][0][0])
 
 
+# Intl is declared in ES5 and extended by independently selectable fragments.
+intl = []
+loads = ["pub fn Checker.load_intl(mut c: Checker, needed: bool) {", "    if !needed { return }", "    let declarations: Vec<u64> = []"]
+# The BigInt fragment also augments NumberFormat.
+extensions = sorted(path.name[4:-5] for path in libraries.glob("lib.es*.d.ts")
+                    if path.name != "lib.es5.d.ts" and "declare namespace Intl {" in path.read_text())
+for edition in ["es5", *extensions]:
+    source = library(edition)
+    namespace = re.search(r"^declare namespace Intl \{.*?^\}", source, re.S | re.M)
+    assert namespace, edition
+    lines = compact(namespace.group(), source.count("\n", 0, namespace.start()) + 1)
+    key = "INTL_" + edition.removesuffix(".intl").replace(".", "_").upper()
+    intl.extend((constant(key, text(lines)), f'const {key}_LINES: str = "{numbers(lines)}"\n'))
+    loads.append(f'    if c.library.files.contains("{edition}") {{ c.read_library(mut declarations, {key}, "{edition}", {key}_LINES) }}')
+loads.append("    c.bind_library(declarations)\n}\n")
+write("checker_intl.blood", *intl, "\n".join(loads))
+
+
 proxy = compact(library("es2015.proxy"))
 assert proxy[0][1] == "interface ProxyHandler<T extends object> {"
 write(
