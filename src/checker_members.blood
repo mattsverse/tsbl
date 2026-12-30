@@ -431,11 +431,18 @@ pub fn Checker.use_members(mut c: Checker, t: u64) {
 /// Error subclasses inherit the same fields with or without an
 /// ambient augmentation of the global Error interface.
 priv fn Checker.error_fields(mut c: Checker, name: str) -> Vec<Prop> {
-    let fields = [Prop { name: "name", ty: STR }, Prop { name: "message", ty: STR }, Prop { name: "stack", ty: STR, fl: OPT }]
+    let fields: Vec<Prop> = [Prop { name: "name", ty: STR }, Prop { name: "message", ty: STR }, Prop { name: "stack", ty: STR, fl: OPT }]
     if c.library.year >= 2022 || c.library.files.contains("es2022.error") {
         fields.push(Prop { name: "cause", ty: UNKNOWN, fl: OPT })
     }
     if name == "AggregateError" { fields.push(Prop { name: "errors", ty: c.arr(ANY) }) }
+    // The derived interfaces also inherit what the program adds to Error.
+    let augmented = c.sc[0].types.lookup("Error") ?? 0
+    if name != "Error" && augmented != 0 && c.syms[augmented].kind == .Interface {
+        for field in c.members_of(c.mk(Ty { kind: .Reference, name: "Error", sym: augmented })) {
+            if !fields.any({ known => known.name == field.name }) { fields.push(field.clone()) }
+        }
+    }
     fields
 }
 
@@ -456,16 +463,23 @@ pub fn Checker.library_structure(c: Checker, base: u64) -> bool {
     buffer_view(name) || one_of(name, "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet")
 }
 
+/// The instance members that a class redeclares or overrides. The standard
+/// error interfaces have native members rather than a bound declaration.
+pub fn Checker.base_members(mut c: Checker, base: u64) -> Vec<Prop> {
+    if c.is_k(base, .Library) && one_of(c.ty[base].name, ERROR_TYPES) { return c.error_fields(c.ty[base].name.clone()) }
+    c.members_of(base)
+}
+
 pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
     for known in c.members.lookup(MembersAt { ty: base, depth: ANY_DEPTH }) ?? [] {
         if !c.finished(known.reach) { continue }
         c.reuse(known.reach)
         return known.props.clone()
     }
-    if c.is_k(base, .Library) && one_of(c.ty[base].name, "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet") {
+    if c.is_k(base, .Library) && one_of(c.ty[base].name, "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet WeakRef FinalizationRegistry ArrayBuffer SharedArrayBuffer") {
         let fields: Vec<Prop> = []
         for key in c.builtin_requirements(base) {
-            let fixed = key == "size" || key == "[Symbol.toStringTag]"
+            let fixed = one_of(key, "size byteLength maxByteLength resizable growable detached [Symbol.toStringTag]")
             let member = if key == "[Symbol.toStringTag]" { STR } else { c.library_member(base, key) }
             fields.push(Prop { name: key.clone(), ty: member, fl: if fixed { RO } else { METHOD } })
         }
@@ -524,6 +538,9 @@ pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
             if name != "then" && c.ty[base].name == "PromiseLike" { continue }
             if name == "finally" && c.library.year < 2018 && !c.library.files.contains("es2018.promise") { continue }
             methods.push(Prop { name: name.clone(), ty: c.library_member(base, name), fl: METHOD })
+        }
+        if c.ty[base].name == "Promise" && c.library.files.contains("es2015.symbol.wellknown") {
+            methods.push(Prop { name: "[Symbol.toStringTag]", ty: STR, fl: RO })
         }
         return methods
     }
@@ -723,7 +740,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         r.push(Prop { name: "prototype", ty: error, fl: RO })
         if c.library.files.contains("es2026.error") { r.push(c.error_guard()) }
     }
-    if y.kind == .Reference && y.name == "Error" && !c.options.no_lib && s.kind == .Interface && c.sc[0].types.lookup("Error") == .Some(y.sym) {
+    if y.kind == .Reference && one_of(y.name, ERROR_TYPES) && !c.options.no_lib && s.kind == .Interface && c.sc[0].types.lookup(y.name) == .Some(y.sym) {
         for field in c.error_fields(y.name) { r.push(field.clone()) }
     }
     if y.kind == .Constructor {
@@ -796,9 +813,6 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
             field.owner = y.sym
             if field.name == "then" { field.ty = c.promise_then_signature(y.xs[0]) }
             c.merge_member(mut r, field, false)
-        }
-        if c.library.files.contains("es2015.symbol.wellknown") {
-            c.merge_member(mut r, Prop { name: "[Symbol.toStringTag]", ty: STR, fl: RO }, false)
         }
     }
     // Declaration packages reopen these for older editions of the library.
@@ -985,9 +999,14 @@ pub fn Checker.base_of(mut c: Checker, n: Node, stat: bool) -> u64 {
     }
     if id == 0 || c.syms[id].kind != .Class {
         if !stat { for argument in c.n[n.b].ys.clone() { c.resolve(argument) } }
+        let value = c.find_val(b.s)
+        // The global error constructors create instances of the interfaces
+        // with the same names, which declarations in the program can extend.
+        if !stat && value == 0 && one_of(b.s, ERROR_TYPES) && c.global_value(b.s) && c.library_declares(b.s) {
+            return c.type_name(Node { kind: .TypeName, s: b.s.clone(), t: b.t })
+        }
         // A declared constructor value may supply a base instance even if
         // the name in the type namespace denotes an interface.
-        let value = c.find_val(b.s)
         if value == 0 || c.syms[value].kind == .Class { return ANY }
         let constructor = c.sym_type(value)
         // An unresolved mixin base can acquire new statics on instantiation.
@@ -1708,7 +1727,7 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         if member != 0 { return .Some(Prop { name: key.clone(), ty: c.enum_literal(owner, member), fl: RO }) }
     }
     if !c.is_k(t, .Reference) || c.ty[t].omitted != 0 || c.depth > 20 || c.resolving_members.contains(t) { return c.prop(t, key) }
-    if c.listed(t) || one_of(c.ty[t].name, "Error ErrorConstructor RawJSON Promise") && c.sc[0].types.lookup(c.ty[t].name) == .Some(c.ty[t].sym) { return c.prop(t, key) }
+    if c.listed(t) || (one_of(c.ty[t].name, ERROR_TYPES) || one_of(c.ty[t].name, "ErrorConstructor RawJSON Promise")) && c.sc[0].types.lookup(c.ty[t].name) == .Some(c.ty[t].sym) { return c.prop(t, key) }
     let id = c.ty[t].sym
     if c.syms[id].decls.len() != 1 || !c.ty[t].ps.is_empty() { return c.prop(t, key) }
     let decl = c.syms[id].decls[0]
