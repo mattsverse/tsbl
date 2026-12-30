@@ -8,7 +8,9 @@ The scanner produces UTF-8 byte spans. The syntax pass parses TypeScript, JavaSc
 
 ## Build and run
 
-Tested with Blood 0.0.25. Default output goes next to each source file and can overwrite an existing output.
+Tested with Blood 0.0.25 and [0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Run `blood --version` to see the selected toolchain and `blood update --check` to check the stable channel without installing an update.
+
+Default output goes next to each source file and can overwrite an existing output.
 
 ```sh
 mkdir -p .cache
