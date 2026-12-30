@@ -138,6 +138,9 @@ pub fn Checker.global_value_type(mut c: Checker, name: str) -> u64 {
     if name == "JSON" { return c.json_constructor() }
     if name == "Date" { return c.date_constructor() }
     if name == "Array" { return c.array_constructor() }
+    if c.library.files.contains("es2015.collection") && one_of(name, "Map Set WeakMap WeakSet") {
+        return c.collection_value(name)
+    }
     if name == "Function" { return c.function_constructor() }
     if name == "Infinity" || name == "NaN" { return NUM }
     if name == "Event" && (c.library.dom || c.library.worker) { return c.event_type(true) }
@@ -913,6 +916,47 @@ pub fn Checker.weak_constructor(mut c: Checker, name: str) -> u64 {
     ctor
 }
 
+/// The constructor also has a type when it is stored in a property,
+/// imported, or destructured. Keep the standard signature on that value
+/// and share collection inference with a direct construction.
+pub fn Checker.collection_value(mut c: Checker, name: str) -> u64 {
+    let label = "${name}Constructor"
+    if c.collection_ctors.lookup(label) is .Some(ctor) { return ctor }
+    let map = name == "Map" || name == "WeakMap"
+    let weak = name == "WeakMap" || name == "WeakSet"
+    let key = c.add(Node { kind: .TypeParameter, s: if map { "K" } else { "T" } })
+    if weak { c.bounds.insert(key, c.weak_key()) }
+    let parameters: Vec<u64> = [key]
+    let args: Vec<u64> = [c.type_key(key)]
+    if map {
+        let value = c.add(Node { kind: .TypeParameter, s: "V" })
+        parameters.push(value)
+        args.push(c.type_key(value))
+    }
+    let entry = if map { c.mk(Ty { kind: .Tuple, readonly: true, xs: args.clone() }) } else { args[0] }
+    let elements = c.mk(Ty { kind: .Array, readonly: true, xs: [entry] })
+    let input = Prop { name: if map { "entries" } else { "values" }, ty: c.union([elements, NULL]), fl: OPT }
+    let result = c.mk(Ty { kind: .Library, name: name.clone(), xs: move args })
+    let signature = c.mk(Ty { kind: .Function, xs: move parameters, ps: [input], ret: result })
+    let prototype = c.mk(Ty { kind: .Library, name: name.clone(), xs: if map { [ANY, ANY] } else { [ANY] } })
+    let fields: Vec<Prop> = [Prop { name: "new", ty: signature }, Prop { name: "prototype", ty: prototype, fl: RO }]
+    if !weak && c.library.files.contains("es2015.symbol.wellknown") { fields.push(Prop { name: "[Symbol.species]", ty: ANY, fl: RO }) }
+    if name == "Map" && c.library.files.contains("es2024.collection") {
+        let k = c.add(Node { kind: .TypeParameter, s: "K" })
+        let t = c.add(Node { kind: .TypeParameter, s: "T" })
+        let key_type = c.type_key(k)
+        let item = c.type_key(t)
+        let items = c.mk(Ty { kind: .Library, name: "Iterable", xs: [item] })
+        let selector = c.mk(Ty { kind: .Function, ps: [Prop { name: "item", ty: item }, Prop { name: "index", ty: NUM }], ret: key_type })
+        let groups = c.mk(Ty { kind: .Library, name: "Map", xs: [key_type, c.arr(item)] })
+        let group = c.mk(Ty { kind: .Function, xs: [k, t], ps: [Prop { name: "items", ty: items }, Prop { name: "keySelector", ty: selector }], ret: groups })
+        fields.push(Prop { name: "groupBy", ty: group, fl: METHOD })
+    }
+    let ctor = c.mk(Ty { kind: .Object, name: label.clone(), ps: move fields })
+    c.collection_ctors.insert(move label, ctor)
+    ctor
+}
+
 pub fn Checker.weak_key(mut c: Checker) -> u64 {
     if c.library.files.contains("es2023.collection") { c.aliased(c.union([OBJECT, SYMB]), "WeakKey", []) } else { OBJECT }
 }
@@ -1002,14 +1046,23 @@ pub fn Checker.collection_constructor(mut c: Checker, call: Node, name: str, exp
     if args.is_empty() { args = Vec.filled(width, if map && call.xs.is_empty() { ANY } else { UNKNOWN }) }
     if call.xs.is_empty() { return c.mk(Ty { kind: .Library, name: name.clone(), xs: move args }) }
     let source = c.node(call.xs[0])
-    let pairs = source.kind == .ArrayLiteral && source.xs.all({ id =>
-        if map { c.n[id].kind == .ArrayLiteral && c.n[id].xs.len() == 2 && !c.n[id].xs.any({ x => c.n[x].kind == .Spread }) }
-        else { c.n[id].kind != .Spread }
-    })
-    if pairs {
+    if source.kind == .ArrayLiteral && !source.xs.any({ id => c.n[id].kind == .Spread }) {
         let values: Vec<u64> = []
         let nodes: Vec<u64> = []
+        let whole: Vec<(u64, u64)> = []
         for id in source.xs {
+            if map && (c.n[id].kind != .ArrayLiteral || c.n[id].xs.len() != 2 || c.n[id].xs.any({ x => c.n[x].kind == .Spread })) {
+                let tuple = c.mk(Ty { kind: .Tuple, readonly: true, xs: args.clone() })
+                let item = c.ex(id, tuple)
+                if c.widening(id) { item = c.contextual_widen(item, tuple) }
+                if c.is_k(item, .Tuple) && c.ty[item].xs.len() == 2 {
+                    values.append_cloned(c.ty[item].xs)
+                    nodes.push(0)
+                    nodes.push(0)
+                }
+                whole.push((id, item))
+                continue
+            }
             let entries: Vec<u64> = if map { c.n[id].xs.clone() } else { [id] }
             for i in 0..width {
                 let hint = if args[i] == UNKNOWN { 0 } else { args[i] }
@@ -1022,7 +1075,10 @@ pub fn Checker.collection_constructor(mut c: Checker, call: Node, name: str, exp
             for i in 0..width {
                 let column: Vec<u64> = []
                 for j in 0..values.len() { if j % width == i { column.push(values[j]) } }
-                if map && column.is_empty() { continue }
+                if map && column.is_empty() {
+                    if weak { args[i] = if i == 0 { c.weak_key() } else { ANY } }
+                    continue
+                }
                 let candidate = c.union(column)
                 if map && c.is_k(candidate, .Union) {
                     let parts = c.parts(candidate)
@@ -1032,7 +1088,30 @@ pub fn Checker.collection_constructor(mut c: Checker, call: Node, name: str, exp
                 args[i] = candidate
             }
         }
+        // A malformed entry must not prevent inference from the valid
+        // pairs or hide a later diagnostic at another element.
+        if !whole.is_empty() {
+            let pair = c.mk(Ty { kind: .Tuple, readonly: true, xs: args.clone() })
+            for (id, value) in whole {
+                if c.ok(value, pair) { continue }
+                if c.n[id].kind == .ArrayLiteral && c.is_k(value, .Tuple) {
+                    let explained = false
+                    for i in 0..std.num.min(2, std.num.min(c.n[id].xs.len(), c.ty[value].xs.len())) {
+                        let given = c.ty[value].xs[i]
+                        if !c.ok(given, args[i]) {
+                            let at = c.n[c.n[id].xs[i]].t
+                            c.err(at, 2769, "No overload matches this call.\n  The last overload gave the following error.\n    Type '${c.show(c.widen(given))}' is not assignable to type '${c.show(args[i])}'.")
+                            explained = true
+                        }
+                    }
+                    if explained { continue }
+                }
+                let detail = c.relation_detail(value, pair, "      ")
+                c.err(c.n[id].t, 2769, "No overload matches this call.\n  The last overload gave the following error.\n    Type '${c.show(value)}' is not assignable to type '${c.show(pair)}'.$detail")
+            }
+        }
         for i in 0..values.len() {
+            if nodes[i] == 0 { continue }
             let target = args[i % width]
             if !c.ok(values[i], target) {
                 c.err(c.n[nodes[i]].t, 2769, "No overload matches this call.\n  The last overload gave the following error.\n    Type '${c.show(values[i])}' is not assignable to type '${c.show(target)}'.")
