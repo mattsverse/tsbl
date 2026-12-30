@@ -846,6 +846,19 @@ with tempfile.TemporaryDirectory() as work:
     src.write_text("export const x = { name: 1 + 1, method() {} }; export class C { value = Math.random(); }")
     failure = run(*flags, expected=2)
     assert re.findall(r'error TS(\d+):', failure.stderr) == ['9013', '9008', '9012'], failure.stderr
+    # Declaration diagnostics follow semantic checking for the whole program.
+    src.write_text("export function f(x: boolean) { if (x) return 1; return 2; }")
+    bad = Path(work, 'other.ts')
+    bad.write_text("export const n: number = 'bad';")
+    for option, status in [('--noEmit', 2), ('--noEmitOnError', 1)]:
+        result = run(option, '--declaration', '--isolatedDeclarations', src.name, bad.name, expected=status)
+        assert re.findall(r'error TS(\d+):', result.stderr) == ['2322'], result.stderr
+        assert not src.with_suffix('.d.ts').exists()
+    result = run('--emitDeclarationOnly', '--declaration', '--isolatedDeclarations', src.name, bad.name, expected=1)
+    assert re.findall(r'error TS(\d+):', result.stderr) == ['9007', '2322'], result.stderr
+    bad.write_text("// @ts-expect-error\nexport const n: number = 'bad';")
+    result = run(*flags, bad.name, expected=2)
+    assert re.findall(r'error TS(\d+):', result.stderr) == ['9007'], result.stderr
 print('Isolated declaration surface checks passed')
 
 with tempfile.TemporaryDirectory() as work:
