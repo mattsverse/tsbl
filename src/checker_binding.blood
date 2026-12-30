@@ -590,6 +590,30 @@ priv fn Checker.forward_constant(mut c: Checker, id: u64, init: u64) -> u64 {
     ty
 }
 
+/// Refine the value read by a deferred body. One pass establishes the
+/// data members. A further pass can resolve another link in a chain of
+/// method or getter dependencies. Interning makes stability a single
+/// comparison. Recursive returns retain a symbolic edge to the binding.
+priv fn Checker.initializer_shape(mut c: Checker, init: u64) -> u64 {
+    if c.open >= 16 { return ANY }
+    let mark = c.nar.len()
+    let unassigned = c.unassigned.clone()
+    c.forward_reads += 1
+    defer {
+        c.forward_reads -= 1
+        if c.forward_reads == 0 { c.forward_types.clear() }
+        c.unassigned = move unassigned
+        c.restore_narrow(mark)
+    }
+    c.initializing_shape = ANY
+    for _ in 0..=c.n[init].xs.len() {
+        let next = c.peek(init, 0)
+        if next == c.initializing_shape { break }
+        c.initializing_shape = next
+    }
+    c.initializing_shape
+}
+
 /// The declaration of the value that the import `id` stands for.
 priv fn Checker.import_source(c: Checker, id: u64) -> Option<u64> {
     if c.syms[id].kind != .Import { return .None }
@@ -658,6 +682,10 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
         // The body of a function can call it through its variable. A written
         // return type completes the signature without checking that body.
         r = c.fn_type(d.b)
+    }
+    else if c.initializing_variable == id && d.kind == .Variable && c.n[d.c].kind == .BindingIdentifier &&
+        c.n[d.b].kind == .ObjectLiteral && c.sc[old].func != s.func {
+        r = c.initializer_shape(d.b)
     }
     else if s.kind == .Const && d.kind == .Variable && c.n[d.c].kind == .BindingIdentifier && c.initializing_variable != id {
         // A closure can refer to a function defined later in this scope.
@@ -1027,7 +1055,54 @@ pub fn Checker.ident(mut c: Checker, n: Node) -> u64 {
     }
     // A named function declaration is not a flow-sensitive variable.
     if c.syms[id].kind == .Function { return c.sym_type(id) }
+    if c.options.shared_checker && c.initializing_variable == id && c.sc[c.cur].func != s.func {
+        if c.resolved_returns.contains(c.sc[c.cur].func) && c.forward_return_reads.lookup(n.t) is .Some(known) { return known }
+        if s.open != 0 && c.forward_scopes.contains(s.scope) {
+            let ty = c.narrowed("#$id") ?? c.sym_type(id)
+            c.forward_return_reads.insert(n.t, ty)
+            return ty
+        }
+    }
+    if c.initializing_variable == id && s.ty == 0 && c.sc[c.cur].func != s.func &&
+        c.n[s.node].kind == .Variable && c.n[s.node].a == 0 && c.n[c.n[s.node].b].kind == .ObjectLiteral {
+        return c.narrowed("#$id") ?? c.mk(Ty { kind: .Recursive, sym: id, name: "typeof ${s.name}" })
+    }
     c.narrowed("#$id") ?? c.sym_type(id)
+}
+
+/// Describing an anonymous imported literal requires its unannotated
+/// signatures, including those nested inside a displayed property. Keep
+/// their existing reads when the declaration file is visited afterwards.
+pub fn Checker.resolve_displayed_returns(mut c: Checker, receiver: u64) {
+    if c.quiet != 0 || c.forward_return_reads.is_empty() { return }
+    let path: Vec<u64> = []
+    let root = c.unparenthesized(receiver)
+    while c.n[root].kind == .PropertyAccess {
+        path.push(root)
+        root = c.unparenthesized(c.n[root].a)
+    }
+    if c.n[root].kind != .Identifier { return }
+    let .Some(id) = c.import_source(c.find_val(c.n[root].s)) else { return }
+    let declaration = c.n[c.syms[id].node]
+    if declaration.kind != .Variable || declaration.a != 0 { return }
+    let value = c.unparenthesized(declaration.b)
+    while !path.is_empty() {
+        let part = path.pop() ?? 0
+        if c.n[value].kind != .ObjectLiteral { return }
+        let .Some(field) = c.n[value].xs.find({ f => c.n[f].s == c.n[part].s }) else { return }
+        value = c.unparenthesized(c.n[field].a)
+    }
+    let pending: Vec<u64> = [value]
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        let n = c.n[x]
+        if n.kind == .Function && n.a == 0 { c.resolved_returns.insert(x) }
+        if n.kind == .ObjectLiteral {
+            for y in n.xs {
+                if c.n[y].kind == .PropertyAssignment { pending.push(c.unparenthesized(c.n[y].a)) }
+            }
+        }
+    }
 }
 
 /// An unannotated local that evolves by assignment needs a definite

@@ -22,6 +22,25 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+for checker_flags in [[], ['--checkers', '1'], ['--singleThreaded']]:
+    # Describing "outer" while checking b.ts demands only its inferred signatures.
+    # A shared checker has already read the receiver when it visits a.ts.
+    expected = ['a.ts(4,28): TS2339', 'a.ts(5,36): TS2339', 'b.ts(3,33): TS2339']
+    if not checker_flags:
+        expected.append('a.ts(3,42): TS2339')
+    case(f'return types across a circular type-only import {checker_flags}', {
+        'a.ts': """import type { T } from './b';
+export const model = {
+    outer: { call: (x: T) => model.outer.missing(x) },
+    other: (x: T) => model.alsoMissing(x),
+    typed: (x: T): string => model.absent(x)
+};""",
+        'b.ts': """import { model } from './a';
+export type T = number;
+export const read = model.outer.unknown;""",
+    }, [*BUNDLER, '--strict', '--target', 'esnext', *checker_flags], expected,
+         roots=('a.ts', 'b.ts'), prints=["Property 'unknown' does not exist on type '{ call: (x: number) => any; }'."])
+
 case('a type query reads a const tuple across an import cycle', {
     'main.ts': '''import type { Kind } from './keys';
 declare const key: 'query' | 'mutation';

@@ -52,6 +52,9 @@ with tempfile.TemporaryDirectory() as work:
     run('--noEmit','main.ts')
     run('--singleThreaded','--noEmit','main.ts')
     run('--checkers','1','--noEmit','main.ts')
+    run('--checkers','+1','--noEmit','main.ts')
+    for count in ['0', '-1']:
+        assert "TS5002" in run('--checkers',count,'main.ts',expected=1).stderr
     assert "TS6044" in run('--checkers','bad','main.ts',expected=1).stderr
     assert "Unsupported checker count" in run('--checkers','2','main.ts',expected=1).stderr
     assert not out.exists()
