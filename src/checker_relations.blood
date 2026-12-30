@@ -334,6 +334,9 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     if a.kind == .SignatureUtility && one_of(a.name, "Exclude Extract NonNullable") {
         if c.ok(a.xs[0], t) || a.name == "Extract" && c.ok(a.xs[1], t) { return true }
         let limit = c.apparent(s)
+        if limit == 0 && a.name == "NonNullable" && (b.kind is .Reference | .Object) && c.sc[0].types.contains("Object") {
+            return c.ok(c.mk(Ty { kind: .Object }), t)
+        }
         return limit != 0 && c.ok(limit, t)
     }
     if a.kind != .Union && c.scalar_intersection(t) { return b.xs.all({ item => c.comparable && c.deferred(item) || c.fits_part(s, item) }) }
@@ -466,7 +469,8 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
     if t == OBJECT { return !prim }
     // The non-primitive type satisfies a string index of any. Other
     // properties and index signatures still have to match independently.
-    if s == OBJECT && (b.kind is .Reference | .Object) && c.members_of(t).any({ p => p.index_key == STR && p.ty == ANY }) {
+    if s == OBJECT && (b.kind is .Reference | .Object) &&
+        (c.sc[0].types.contains("Object") || c.members_of(t).any({ p => p.index_key == STR && p.ty == ANY })) {
         return c.ok_shape(s, t, false)
     }
     if s == OBJECT { return c.weak_members(t).is_some() || b.kind == .Object && b.ps.is_empty() && b.xs.is_empty() || b.kind == .Library && b.name == "Object" }
@@ -1060,7 +1064,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
                 if one_of(p.name, "() [] ?") || one_of(p.name, OBJ_MEMBERS) { continue }
                 if c.callable_member(s, p.name) is .Some(field) {
                     if !c.ok(field.ty, p.ty) { return false }
-                } else if !has(p.fl, OPT) && c.prop(s, p.name) is .None { return false }
+                } else if c.prop(s, p.name) is .None && !c.prototype_satisfies(s, p) { return false }
             }
             return true
         }
@@ -1073,7 +1077,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
                 } else if a.kind == .Tuple && c.prop(s, p.name) is .Some(field) && field.index_key == 0 {
                     let actual = if has(p.fl, OPT) && !c.options.exact_optional { c.without(field.ty, [UNDEF]) } else { field.ty }
                     if !c.ok(actual, p.ty) { return false }
-                } else if !has(p.fl, OPT) && !array_member(p.name, a.readonly) { return false }
+                } else if !array_member(p.name, a.readonly) && !c.prototype_satisfies(s, p) { return false }
             }
             return true
         }
@@ -1083,7 +1087,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
                 if one_of(field.name, "toString valueOf") {
                     let actual = c.mk(Ty { kind: .Function, ret: if field.name == "toString" { STR } else { s } })
                     if !c.ok(actual, field.ty) { return false }
-                } else if !has(field.fl, OPT) && !one_of(field.name, OBJ_MEMBERS) { return false }
+                } else if !one_of(field.name, OBJ_MEMBERS) && !c.prototype_satisfies(s, field) { return false }
             }
             return true
         }
@@ -1094,7 +1098,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
                     if !c.ok(NUM, p.ty) { return false }
                 } else if a.name == "Iterable" && p.name == "[Symbol.iterator]" || a.name == "AsyncIterable" && p.name == "[Symbol.asyncIterator]" {
                     continue
-                } else if !has(p.fl, OPT) { return false }
+                } else if !c.prototype_satisfies(s, p) { return false }
             }
             return true
         }
@@ -1118,7 +1122,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
                     if !c.ok(method, p.ty) { return false }
                     continue
                 }
-                if has(p.fl, OPT) { continue }
+                if c.prototype_satisfies(s, p) { continue }
                 let owner = if c.widen(s) == STR { "String" } else if c.widen(s) == NUM { "Number" } else { return false }
                 let member = c.primitive_method(owner, p.name)
                 // Overloaded and generic methods only matter as functions here.
@@ -1154,6 +1158,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
                 c.deepen()
                 if field is .Some(retry) && retry.index_key != 0 { field = .None }
             }
+            if field.is_none() { field = c.object_augmentation(s, p.name) }
             let .Some(q) = field else {
                 if has(p.fl, OPT) || one_of(p.name, OBJ_MEMBERS) { continue }
                 return false
@@ -1177,6 +1182,19 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
     }
     true
 }
+
+/// A property missing from a built-in value can come from the global
+/// Object interface. Keep inherited fields out of spreads and keyof.
+priv fn Checker.prototype_satisfies(mut c: Checker, source: u64, target: Prop) -> bool {
+    let .Some(field) = c.object_augmentation(source, target.name) else { return has(target.fl, OPT) }
+    (c.comparable || !has(field.fl, OPT) || has(target.fl, OPT)) && c.ok(field.ty, target.ty)
+}
+
+priv fn Checker.object_interface(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Reference) && c.ty[t].name == "Object" &&
+        c.sc[0].types.lookup("Object") == .Some(c.ty[t].sym) && c.syms[c.ty[t].sym].kind == .Interface
+}
+
 /// A protected requirement follows its declaring class, even through
 /// an interface. A public requirement cannot be satisfied by hiding it.
 pub fn Checker.protected_conflict(c: Checker, source: Prop, target: Prop) -> bool {
@@ -2521,7 +2539,7 @@ pub fn Checker.missing_fields(mut c: Checker, source: u64, target: u64) -> Vec<s
             // Every object has the members of `Object`.
             if one_of(p.name, OBJ_MEMBERS) { continue }
             if c.prop(source, p.name) is .Some(found) && found.index_key == 0 { continue }
-            if c.callable_member(source, p.name).is_some() { continue }
+            if c.callable_member(source, p.name).is_some() || c.object_augmentation(source, p.name).is_some() { continue }
             missing.push(c.declared_key(p))
         }
     }
@@ -3262,7 +3280,7 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                         bad = true
                     }
                 }
-                if c.is_k(key, .UniqueSymbol) && !bad && !want.is_empty() && !want.any({ field => field.name == "?" || field.name == c.symbol_property(key) || field.index_key == STR || field.index_key == SYMB }) {
+                if c.is_k(key, .UniqueSymbol) && !bad && !want.is_empty() && !c.object_interface(t) && !want.any({ field => field.name == "?" || field.name == c.symbol_property(key) || field.index_key == STR || field.index_key == SYMB }) {
                     c.err(q.t, 2353, "Object literal may only specify known properties, and '${c.member_label(q)}' does not exist in type '${c.show(t)}'.")
                     bad = true
                 }
@@ -3307,7 +3325,12 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                             continue
                         }
                     }
-                    if extra == 0 { extra = p }
+                    if c.object_augmentation(t, q.s) is .Some(field) && c.prop(s, q.s) is .Some(have) && !c.ok(have.ty, field.ty) {
+                        c.assignable(q.a, have.ty, field.ty, q.t, false)
+                        bad = true
+                        continue
+                    }
+                    if extra == 0 && !c.object_interface(t) { extra = p }
                 }
             }
         }
