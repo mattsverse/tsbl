@@ -84,6 +84,14 @@ def web_declarations(name):
     return sorted(found, key=lambda entry: entry[1][0][0])
 
 
+proxy = compact(library("es2015.proxy"))
+assert proxy[0][1] == "interface ProxyHandler<T extends object> {"
+write(
+    "checker_proxy.blood",
+    constant("PROXY_LIBRARY", text(proxy)),
+    f'const PROXY_LINES: str = "{numbers(proxy)}"\n',
+)
+
 reflect = compact(library("es2015.reflect"))
 assert reflect[0][1] == "declare namespace Reflect {"
 write(
