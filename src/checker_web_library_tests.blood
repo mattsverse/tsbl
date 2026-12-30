@@ -1,0 +1,142 @@
+namespace tsbl.checker
+
+/// How @types/node redeclares a web interface and its constructor. Under the
+/// DOM library both must keep what the library declares.
+const NODE_GLOBALS: str = """
+export {};
+type _Shape = typeof globalThis extends { onmessage: any } ? {} : { nodeOnly: 1 };
+declare global {
+    interface AbortController extends _Shape {}
+    var AbortController: typeof globalThis extends { onmessage: any; AbortController: infer T } ? T : { nodeOnly: 1 };
+    interface AbortSignal extends _Shape {}
+    var AbortSignal: typeof globalThis extends { onmessage: any; AbortSignal: infer T } ? T : { nodeOnly: 1 };
+    interface FormData extends _Shape {}
+    interface Headers extends _Shape {}
+    var Headers: typeof globalThis extends { onmessage: any; Headers: infer T } ? T : { nodeOnly: 1 };
+    interface Request extends _Shape {}
+    var Request: typeof globalThis extends { onmessage: any; Request: infer T } ? T : { nodeOnly: 1 };
+    interface RequestInit extends _Shape {}
+    interface Response extends _Shape {}
+    var Response: typeof globalThis extends { onmessage: any; Response: infer T } ? T : { nodeOnly: 1 };
+    interface ReadableStream {}
+}
+"""
+
+/// The codes found in `/main.ts`, checked after the given declaration files.
+priv fn web_codes(declarations: Vec<str>, main: str, library: Vec<str>) -> str {
+    let files: Vec<tsbl.modules.File> = []
+    let offset: u64 = 0
+    let texts = declarations.clone()
+    texts.push(main.clone())
+    for i in 0..texts.len() {
+        let path = if i + 1 == texts.len() { "/main.ts" } else { "/globals$i.d.ts" }
+        files.push(tsbl.modules.File {
+            path, text: texts[i].clone(), tokens: tsbl.scan.scan(texts[i]),
+            links: Map.new(), untyped: Map.new(), offset, root: true,
+        })
+        offset += texts[i].len() + 1
+    }
+    let start = files[files.len()-1].offset
+    let out: Vec<str> = []
+    let options = Options { implicit_any: true, strict_nulls: true, strict_iterator_return: true, skip_lib_check: true, library: library.clone() }
+    for d in check_program(files, options) {
+        assert d.start >= start && d.start < offset
+        out.push("${d.code}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn node_codes(main: str) -> str { web_codes([NODE_GLOBALS], "export {}; $main", ["es2023", "dom"]) }
+
+test "reopened fetch interfaces keep the members of the library" {
+    assert node_codes("async function f(q: Request, s: Response) { q.url.trim(); q.signal.aborted; q.headers.get('a')?.trim(); s.status.toFixed(); (await s.text()).trim(); s.body?.getReader(); }") == ""
+    assert node_codes("function f(q: Request, s: Response) { const a: number = q.url; const b: string = s.status; const c: string = q.headers.get('a'); }") == "2322 2322 2322"
+    assert node_codes("function f(q: Request) { q.missing; q.nodeOnly; q.url = 'b'; q.headers.append('a'); }") == "2339 2339 2540 2554"
+    assert node_codes("function f(v: Request | Response) { v.headers; v.url; v.status; }") == "2339"
+}
+
+test "reopened abort interfaces keep the members of the library" {
+    assert node_codes("const c = new AbortController(); c.abort('why'); c.signal.throwIfAborted(); c.signal.addEventListener('abort', () => {}, { once: true }); AbortSignal.any([c.signal]).aborted;") == ""
+    assert node_codes("const c = new AbortController(); c.abort(1, 2); const s: string = c.signal; c.signal.onabort = 1; AbortSignal.timeout('x');") == "2554 2322 2322 2345"
+}
+
+test "redeclared web constructors keep the signatures of the library" {
+    assert node_codes("fetch(new Request('a', { method: 'POST', headers: { a: 'b' } })); new Response('a', { status: 200 }); new Headers([['a', 'b']]);") == ""
+    assert node_codes("new Request(); new Request('a', { method: 1 }); new Response('a', { nope: 1 }); fetch(1); const r: string = new Request('a');") == "2554 2322 2353 2345 2322"
+    assert node_codes("function f(v: string | Request) { if (v instanceof Request) { const n: number = v; } else { const n: number = v; } }") == "2322 2322"
+}
+
+test "headers and form data iterate over their entries" {
+    assert node_codes("function f(h: Headers, d: FormData) { for (const [k, v] of h) { v.trim(); } for (const [k, v] of h.entries()) { v.trim(); } for (const k of d.keys()) { k.trim(); } }") == ""
+    assert node_codes("function f(h: Headers, d: FormData) { for (const [k, v] of h) { const n: number = v; } for (const v of d.values()) { const n: number = v; } h.keys().nope; }") == "2322 2322 2339"
+    assert node_codes("function f(h: Headers) { const s = h.keys().next(); if (!s.done) { const n: number = s.value; } }") == "2322"
+}
+
+test "iterator helpers of library interfaces follow the selected edition" {
+    let source = "export {}; function f(h: Headers) { h.keys().map(k => k.length); h.keys().join(','); }"
+    assert web_codes([NODE_GLOBALS], source, ["es2023", "dom"]) == "2339 7006 2339"
+    assert web_codes([NODE_GLOBALS], source, ["es2025", "dom"]) == "2339"
+    assert web_codes([NODE_GLOBALS], source, ["esnext", "dom"]) == ""
+    // @types/node declares empty placeholders for libraries without these.
+    let placeholders = "interface IteratorObject<T, TReturn, TNext> {} interface AsyncIteratorObject<T, TReturn, TNext> {}"
+    assert web_codes([NODE_GLOBALS, placeholders], "export {}; function f(h: Headers) { for (const [k, v] of h) { const n: number = v; } h.keys().next(); }", ["es2023", "dom"]) == "2322"
+}
+
+test "web streams keep their type arguments and contextual callbacks" {
+    assert node_codes("function f(): ReadableStream<string> { return new ReadableStream({ start(controller) { controller.enqueue('a'); controller.close(); } }); }") == ""
+    assert node_codes("new ReadableStream<string>({ start(controller) { controller.enqueue(1); controller.nope; } });") == "2345 2339"
+    assert node_codes("async function f(s: ReadableStream<Uint8Array<ArrayBuffer>>) { for await (const v of s.pipeThrough(new TextDecoderStream())) { const n: number = v; } }") == "2322"
+    assert node_codes("new TransformStream<string, number>({ transform(chunk, controller) { controller.enqueue(chunk.length); controller.enqueue(chunk); } });") == "2345"
+}
+
+test "a script adds members to a web interface of the library" {
+    let globals = "interface Request { user: string } interface Headers { getAll(name: string): string[] }"
+    assert web_codes([globals.clone()], "function f(q: Request) { q.user.trim(); q.url.trim(); q.headers.getAll('a'); const n: number = q.user; const m: number = q.url; }", ["es2023", "dom"]) == "2322 2322"
+    assert web_codes([globals.clone()], "const q: Request = { user: 'a' };", ["es2023", "dom"]) == "2740"
+    assert web_codes([globals.clone()], "function f(q: Request) { q.url.trim(); const n: number = q.url; }", ["es2023", "webworker"]) == "2322"
+}
+
+test "without a web library the declarations of the program stand alone" {
+    let globals = "interface Request { user: string }"
+    assert web_codes([globals], "function f(q: Request, h: Headers) { q.user; q.url; }", ["es2023"]) == "2304 2339"
+    assert web_codes([NODE_GLOBALS], "export {}; new Request();", ["es2023"]) == "2351"
+}
+
+test "a module's own interface does not merge with the web library" {
+    assert web_codes([], "export {}; interface Request { user: string } const q: Request = { user: 'a' }; q.url;", ["es2023", "dom"]) == "2339"
+}
+
+test "conflicts with a bundled declaration name its place in the library" {
+    let source = "interface Request { user: string } let Response = 1;"
+    let file = tsbl.modules.File {
+        path: "/main.ts", text: source, tokens: tsbl.scan.scan(source),
+        links: Map.new(), untyped: Map.new(), offset: 0, root: true,
+    }
+    let library: Vec<str> = ["es2023", "dom"]
+    let sites: Vec<str> = []
+    for d in check_program([file.clone()], Options { library: library.clone() }) {
+        sites.push(if d.library_site is .Some(site) { "${d.code} ${site.0} ${site.1}:${site.2}" } else { "${d.code}" })
+    }
+    assert std.text.join(sites, ", ") == "2451, 2451 dom 31404:13"
+    let skipped = check_program([file], Options { library, skip_lib_check: true })
+    assert skipped.len() == 1 && skipped[0].library_site.is_none()
+}
+
+test "interfaces of a reopened global namespace stay inside it" {
+    let first = "export type W = NS.Widget; declare global { namespace NS { interface Widget { a: 1 } } }"
+    let second = "declare namespace NS { interface Widget { b: 1 } }"
+    assert web_codes([first.clone(), second.clone()], "const w: Widget = 1; const v: NS.Widget = { a: 1, b: 1 };", ["es2023"]) == "2304"
+    assert web_codes([first.clone(), second.clone()], "const v: NS.Widget = { a: 1 };", ["es2023"]) == "2741"
+}
+
+test "web declarations are available without package augmentations" {
+    let source = "const h = new Headers({Accept:'text/html'}); "
+    assert platform_errors("${source}h.append('x', 3);").contains(" 2345 ")
+    assert platform_errors("${source}const s:string = h.get('x');").contains(" 2322 ")
+    assert platform_errors("const c = new AbortController(); c.signal.aborted = true;").contains(" 2540 ")
+    assert platform_errors("const s = new ReadableStream<string>({start(controller){ controller.enqueue('abc'); }});") == ""
+    assert platform_errors("const s = new ReadableStream<string>({start(controller){ controller.enqueue(123); }});").contains(" 2345 ")
+    assert platform_errors("fetch('url',{method:false});").contains(" 2322 ")
+    assert platform_errors("const result: Promise<number> = fetch('url');").contains(" 2322 ")
+    assert platform_errors("const u = new URL('https://example.test'); const host: string = u.hostname;") == ""
+}
