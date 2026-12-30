@@ -279,7 +279,7 @@ def built_in_names(out):
     # Views keep their built-in signatures when packages extend them.
     # Later editions may add methods in a module's global augmentation.
     for path in sorted(lib.glob('lib.es*.d.ts')):
-        for owner, body in re.findall(r'^interface (DataView|(?:Uint|Int|Float|BigInt|BigUint)[0-9]+(?:Clamped)?Array)\b[^\n{]*\{\n(.*?)^\}', global_source(path.name[4:-5]), re.M | re.S):
+        for owner, body in re.findall(r'^interface (ArrayBufferView|DataView|(?:Uint|Int|Float|BigInt|BigUint)[0-9]+(?:Clamped)?Array)\b[^\n{]*\{\n(.*?)^\}', global_source(path.name[4:-5]), re.M | re.S):
             members[owner].update(re.findall(r'^    (?:readonly )?(\w+)\??[:(<]', body, re.M))
     # Temporal lives in a namespace. Its factory return types are checked
     # natively, with the instance and constructor surfaces taken from the lib.
