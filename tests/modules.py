@@ -1040,6 +1040,44 @@ stuff(x => x);""",
     'main.ts(6,12): TS7031', 'main.ts(8,7): TS7006',
 ])
 
+case('an untyped generic result keeps its callback provenance after a spread and a return', {
+    'main.ts': """import type { Service } from 'missing';
+declare function create(): Service;
+declare function resolve<T>(source: T | (() => T)): T;
+interface Options { service?: Service | (() => Service) }
+const defaults = { service: () => create() };
+function setup(opts?: Options) {
+    const merged = { ...defaults, ...opts };
+    return { ...merged, service: resolve(merged.service) };
+}
+const result = setup();
+const { service } = result;
+service.on(value => value.read());
+result.service.on(next => next.read());""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(1,30): TS2307', 'main.ts(12,12): TS7006', 'main.ts(13,19): TS7006'])
+
+case('explicit any and failed references remain distinct on object properties', {
+    'main.ts': """declare const typed: { item: any };
+const { item } = typed;
+item.read(value => value);
+item.read<string>();
+const { failed } = { failed: missing };
+failed.read(value => value);
+failed.read<string>();
+const known = { valid: 1 as any };
+known.valid.subscribe(value => value);
+known.valid.subscribe<string>();""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(3,11): TS7006', 'main.ts(4,1): TS2347', 'main.ts(5,30): TS2304', 'main.ts(6,13): TS7006', 'main.ts(9,23): TS7006', 'main.ts(10,1): TS2347'])
+
+case('an inferred any result cannot supply a callback signature', {
+    'main.ts': """declare function identity<T>(value: T): T;
+declare const untyped: any;
+declare const typed: { on(cb: (x: number) => void): void };
+identity(untyped).on(x => x);
+identity(typed).on(x => x);
+identity(typed).on(x => x.toUpperCase());""",
+}, ['--strict', '--module', 'preserve'], ['main.ts(4,22): TS7006', 'main.ts(6,27): TS2339'])
+
 case('a result alias resolves the failed import in the declaring module', {
     'lib.ts': """import type { Store, Creator } from 'missing';
 type Result<T> = T extends Creator ? Store<T> : never;
