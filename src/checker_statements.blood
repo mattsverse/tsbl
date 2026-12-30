@@ -1108,8 +1108,23 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             if parent.kind == .Label && parent.s == n.s { c.err(n.t, 1114, "Duplicate label '${n.s}'."); break }
         }
         c.jump_stack.push(x)
+        let start = c.nar.len()
+        let first = c.asg.len()
+        c.open_breaks(x, start)
         c.st(n.a)
         let _ = c.jump_stack.pop() ?? 0
+        let pending = c.break_unassigned.remove(x)
+        let states = c.close_breaks(x)
+        if !states.is_empty() {
+            // The end of the statement is one more way to leave the label.
+            if c.exits(n.a) { c.unassigned = pending ?? Set.new() }
+            else {
+                for id in (pending ?? Set.new()).items() { c.unassigned.insert(id) }
+                states.push(c.break_state(start))
+            }
+            c.merge_paths(start, first)
+            c.join_breaks(states)
+        }
         return
     }
     let target = (k is .For | .ForOf | .DoWhile | .While | .Switch)
@@ -1329,6 +1344,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         let (writes, appends, jumps) = c.loop_writes(x)
         let loop_depth = c.flow_depth.branches
         c.enter_loop(writes)
+        c.open_breaks(x, mark)
         if k == .For || k == .ForOf { if c.n[n.a].kind == .VariableStatement { c.hoist([n.a]) } }
         if k == .For {
             c.discard_yield(n.a)
@@ -1479,8 +1495,24 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         }
         c.leave_loop(mark, am, writes, jumps)
         for item in finals { c.set_nar(item.key.clone(), item.ty) }
-        if k == .For || k == .While {
-            c.loop_exit_assignments(x, if k == .For { n.b } else { n.a })
+        let states = c.close_breaks(x)
+        if k != .ForOf {
+            let condition = if k == .For { n.b } else { n.a }
+            // The body of a do statement has run, but a break can leave it
+            // before an assignment.
+            let pending: Vec<u64> = if k != .DoWhile { [] } else { (c.break_unassigned.lookup(x) ?? Set.new()).items() }
+            c.loop_exit_assignments(x, condition)
+            for id in pending { c.unassigned.insert(id) }
+            if !states.is_empty() {
+                if condition != 0 && c.n[condition].kind != .True {
+                    // The loop can also end because its condition fails.
+                    let tested = c.nar.len()
+                    c.narrow(condition, false)
+                    states.push(c.break_state(0))
+                    c.restore_narrow(tested)
+                }
+                c.join_breaks(states)
+            }
         }
         if k != .ForOf {
             let condition = if k == .For { n.b } else { n.a }
@@ -1549,6 +1581,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         // statement. A completing catch contributes a second exit.
         let joined = if n.b != 0 && c.exits(n.a) { c.branch_state(mark, false) }
             else { c.join_writes(mark, am, success, n.b == 0 || c.exits(n.b)) }
+        if !c.exits(n.a) { c.join_tests(mark, am, success, n.b == 0 || c.exits(n.b), mut joined) }
         c.merge_paths(mark, am)
         // The finally body also runs for exceptional exits. Reapply the
         // normal exit types only for paths untouched by the finalizer.
@@ -1590,6 +1623,8 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         let leaving: Vec<Map<str,Narrow>> = []
         let plain_exits = !guarded
         let entered = false
+        c.open_breaks(x, mark)
+        let ending: Option<Map<str,u64>> = .None
         for q in n.xs {
             let s = c.node(q)
             if s.a == 0 {
@@ -1692,6 +1727,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             let falls = s.xs.is_empty() || !c.exits(s.xs[s.xs.len() - 1])
             if s.xs.any({ y => c.breaks_early(y, last) }) { plain_exits = false }
             if breaks || falls && q == n.xs[n.xs.len()-1] { leaving.push(c.branch_state(mark, false)) }
+            if falls && q == n.xs[n.xs.len()-1] { ending = .Some(c.break_state(mark)) }
             // A case that falls through shares its body with the next label.
             // Otherwise the next clause starts with the state at the switch.
             if falls && (entered || !s.xs.is_empty()) { c.merge_paths(mark, am); entered = true }
@@ -1704,20 +1740,38 @@ pub fn Checker.st(mut c: Checker, x: u64) {
         // Only a finite literal domain can be decided by comparing
         // constituent identities. An explicit default covers the rest.
         c.partial_switches.remove(x)
+        let complete = defaults > 0
         if tag_test && defaults == 0 {
             let input = c.peek(c.n[n.a].a, 0)
-            if tags.len() < 8 && !c.covered_typeof(input, tags, 0) { c.partial_switches.insert(x) }
+            if tags.len() < 8 && !c.covered_typeof(input, tags, 0) { c.partial_switches.insert(x) } else { complete = true }
         } else if all.len() == n.xs.len() && covered.all({ v => c.case_literal(v) || c.is_k(v, .EnumLiteral) }) {
             let domain = c.units(t)
             if domain.all({ v => c.case_literal(v) || c.is_k(v, .EnumLiteral) }) &&
                 domain.any({ v => !covered.any({ item => c.same_tag(v, item) }) }) { c.partial_switches.insert(x) }
+            else if domain.all({ v => covered.any({ item => c.same_tag(v, item) }) }) { complete = true }
         }
         c.cur = old
         let states = if plain_exits { c.join_clauses(mark, am, c.key(n.a), leaving, defaults == 0) } else { Map.new() }
+        let exits = c.close_breaks(x)
+        if ending is .Some(state) { exits.push(state) }
         c.merge_paths(mark, am)
         c.apply_join(states)
+        if complete {
+            for id in (c.break_unassigned.remove(x) ?? Set.new()).items() { c.unassigned.insert(id) }
+            // The tests on the subject itself are joined by its labels below.
+            let subject = c.unparenthesized(n.a)
+            if tag_test { subject = c.unparenthesized(c.n[subject].a) }
+            let path = c.access_path(subject)
+            if !path.is_empty() {
+                for state in mut exits {
+                    for key in state.keys() { if path == key || path.starts_with("$key.") { state.remove(key) } }
+                }
+            }
+            c.join_breaks(exits)
+        }
         // A label cannot reach the following statement if it returns,
         // throws or falls through to another terminating clause.
+        if !guarded && defaults == 1 { c.leave_default(n, am) }
         if !guarded && defaults == 0 {
             if !replaced.is_empty() {
                 let key = c.key(n.a)
@@ -1782,6 +1836,41 @@ priv fn Checker.join_clauses(mut c: Checker, mark: u64, am: u64, subject: str, l
 
 pub fn Checker.case_literal(c: Checker, t: u64) -> bool {
     t == TRUE || t == FALSE || t == UNDEF || t == NULL || (c.ty[t].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral)
+}
+
+/// After a switch with a default clause, only the labels whose clauses reach the
+/// next statement remain. If the default itself reaches it, the labels of the
+/// clauses that do not are ruled out instead.
+priv fn Checker.leave_default(mut c: Checker, n: Node, am: u64) {
+    let subject = c.unparenthesized(n.a)
+    if c.n[subject].kind == .Unary && c.n[subject].s == "typeof" { subject = c.unparenthesized(c.n[subject].a) }
+    let key = c.access_path(subject)
+    if key.is_empty() { return }
+    for i in am..c.asg.len() {
+        let path = c.asg[i].key
+        if path == key || path.len() < key.len() && key.starts_with(path) && key.byte(path.len()) == '.' { return }
+    }
+    let leaves: Vec<u64> = []
+    let stays: Vec<u64> = []
+    let default_leaves = false
+    let terminal = false
+    let i = n.xs.len()
+    while i > 0 {
+        i -= 1
+        let clause = c.n[n.xs[i]]
+        if clause.xs.any({ y => c.breaks_to(y, "") }) { terminal = false }
+        else if clause.xs.any({ y => c.exits(y) }) { terminal = true }
+        if clause.a == 0 { default_leaves = !terminal }
+        else if terminal { stays.push(clause.a) } else { leaves.push(clause.a) }
+    }
+    if default_leaves { c.narrow_case(n.a, stays, false); return }
+    if leaves.is_empty() { return }
+    let chosen: u64 = 0
+    for label in leaves {
+        let equal = c.add(Node { kind: .Binary, s: "===", t: c.n[subject].t, a: c.unparenthesized(n.a), b: label })
+        chosen = if chosen == 0 { equal } else { c.add(Node { kind: .Binary, s: "||", t: c.n[subject].t, a: chosen, b: equal }) }
+    }
+    c.narrow(chosen, true)
 }
 
 priv fn Checker.narrow_case(mut c: Checker, subject: u64, cases: Vec<u64>, yes: bool) {
@@ -1925,13 +2014,11 @@ priv fn Checker.to_increment(mut c: Checker, loop_id: u64) {
 /// that test, so keep any binding that might still be unassigned there.
 priv fn Checker.loop_exit_assignments(mut c: Checker, loop_id: u64, condition: u64) {
     let exits = c.break_unassigned.remove(loop_id)
-    if condition == 0 || c.n[c.unparenthesized(condition)].kind == .True {
-        // Only a break leaves an endless loop.
-        if exits is .Some(breaks) {
-            for id in c.unassigned.items() { if !breaks.contains(id) { c.unassigned.remove(id) } }
-            return
-        }
-        if condition == 0 { return }
+    if condition == 0 || c.n[condition].kind == .True {
+        // Only a break leaves a loop without a condition that can fail.
+        // Every break then has to follow the assignment.
+        if exits is .Some(pending) { c.unassigned = move pending }
+        return
     }
     // With no break targeting the loop, the only way to reach the next
     // statement is for the condition to have evaluated to false.
@@ -1952,8 +2039,56 @@ priv fn Checker.loop_exit_assignments(mut c: Checker, loop_id: u64, condition: u
     c.restore_narrow(mark)
 }
 
+priv fn Checker.open_breaks(mut c: Checker, target: u64, mark: u64) {
+    c.break_marks.insert(target, mark)
+    let _ = c.break_states.remove(target)
+}
+
+priv fn Checker.close_breaks(mut c: Checker, target: u64) -> Vec<Map<str,u64>> {
+    let _ = c.break_marks.remove(target)
+    c.break_states.remove(target) ?? []
+}
+
+/// The types of the references that were narrowed after `mark`.
+priv fn Checker.break_state(c: Checker, mark: u64) -> Map<str,u64> {
+    let types: Map<str,u64> = Map.new()
+    for i in mark..c.nar.len() {
+        let key = c.nar[i].key
+        if !(key.starts_with("#") || key.starts_with("this.")) || (c.last_narrow.lookup(key) ?? 0) != i + 1 || c.nar[i].evolving != 0 { continue }
+        if c.narrowed(key) is .Some(ty) && ty != ANY { types.insert(key.clone(), ty) }
+    }
+    types
+}
+
+/// After several ways out of a statement, a reference has one of the types
+/// that hold on them. A path that does not know the reference adds nothing.
+priv fn Checker.join_breaks(mut c: Checker, states: Vec<Map<str,u64>>) {
+    if states.is_empty() { return }
+    for key in states[0].keys() {
+        let types: Vec<u64> = []
+        for state in states { if state.lookup(key) is .Some(ty) { types.push(ty) } }
+        if types.len() != states.len() { continue }
+        let joined = c.union(types)
+        // When every member returns, the reference has its declared type
+        // again, with the name that type was given.
+        let id = if key.starts_with("#") { std.num.parse_u64(key[1..key.len()]) ?? 0 } else { 0 }
+        if id != 0 && id < c.syms.len() {
+            let declared = c.syms[id].ty
+            let members = c.parts(declared)
+            let found = c.parts(joined)
+            if found.len() == members.len() && found.all({ part => members.contains(part) }) { joined = declared }
+        }
+        c.set_nar(key, joined)
+    }
+}
+
 priv fn Checker.record_break(mut c: Checker, loop_id: u64) {
-    if !(c.n[loop_id].kind is .While | .For) { return }
+    if !(c.n[loop_id].kind is .While | .For | .DoWhile | .Label | .Switch) { return }
+    if c.break_marks.lookup(loop_id) is .Some(start) {
+        let states = c.break_states.remove(loop_id) ?? []
+        states.push(c.break_state(start))
+        c.break_states.insert(loop_id, move states)
+    }
     let pending = c.break_unassigned.remove(loop_id) ?? Set.new()
     for id in c.unassigned.items_view() {
         if c.narrowed("defined:$id").is_none() { pending.insert(id) }
@@ -1978,12 +2113,12 @@ priv fn Checker.check_jump(mut c: Checker, n: Node) {
         if n.kind == .Return { continue }
         if n.s.is_empty() {
             if n.kind == .Continue && p.kind == .For { c.to_increment(c.jump_stack[i]) }
-            if n.kind == .Break && (p.kind is .For | .While) { c.record_break(c.jump_stack[i]) }
+            if n.kind == .Break && (p.kind is .For | .While | .DoWhile | .Switch) { c.record_break(c.jump_stack[i]) }
             if (p.kind is .For | .ForOf | .DoWhile | .While) || p.kind == .Switch && n.kind == .Break { return }
         } else if p.kind == .Label && p.s == n.s {
             let child = p.a
             while c.n[child].kind == .Label { child = c.n[child].a }
-            if n.kind == .Break { c.record_break(child) }
+            if n.kind == .Break { c.record_break(if c.n[child].kind is .For | .ForOf | .DoWhile | .While { child } else { c.jump_stack[i] }) }
             // The binder targets the loop header directly for a labelled continue.
             if n.kind == .Break || (c.n[child].kind is .For | .ForOf | .DoWhile | .While) { return }
             break
