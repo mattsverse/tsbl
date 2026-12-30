@@ -697,6 +697,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     let m = m0.clone()
     let inference = Inferences.start([])
     let adopted: Vec<u64> = []
+    let from_return: Map<u64, u64> = Map.new()
     if n.ys.is_empty() {
         for y in ys { let key = c.type_key(y); if !m0.contains(key) { inference.slots.push(Inference { parameter: key }) } }
         if !inference.slots.is_empty() && context != 0 && context != ANY && context != UNKNOWN && context != VOID && !c.ty[context].binding_pattern {
@@ -709,6 +710,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             if given.kind == .Function && !given.xs.is_empty() { given.xs = [] }
             c.collect(mut inference, c.mk(move given), result, FROM_RETURN)
             m = c.solution(inference, result, m0)
+            from_return = m.clone()
         }
         // The receiver alone can settle every type argument. The context is
         // still related to the declared result.
@@ -911,6 +913,13 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         }
         let inner = a
         while c.n[inner].kind == .Parenthesized { inner = c.n[inner].a }
+        let open = false
+        // What the earlier arguments suggest for a type parameter gives a
+        // literal without callbacks no context. Only its constraint and the
+        // context of the call do, so that its own type can still widen.
+        if (c.n[inner].kind is .ObjectLiteral | .ArrayLiteral) && c.is_k(parameter, .TypeParameter) && c.constraint_of(parameter) == 0 &&
+            inference.slot(parameter) is .Some(index) && inference.slots[index].fixed == 0 && inference.slots[index].priority == DIRECT &&
+            inference.slots[index].found() && !c.has_callback(a) { hint = from_return.lookup(parameter) ?? 0; open = true }
         if c.ty[context].binding_pattern && pt == result && c.n[inner].kind == .ArrayLiteral && inference.slot(pt).is_some() {
             hint = context
         }
@@ -958,6 +967,17 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 if c.is_k(known, .Tuple) && c.is_k(pt, .Object) && c.ty[pt].xs.any({ part => c.is_k(part, .Mapped) }) {
                     c.collect(mut inference, known, pt, DIRECT)
                     inference.keep_partial()
+                }
+                let read: Set<u64> = Set.new()
+                let returned: Set<u64> = Set.new()
+                c.read_in_order(ahead, inner, pt, mut read, mut returned)
+                if !read.is_empty() {
+                    let present = c.solution(ahead, result, m0)
+                    for j in 0..inference.slots.len() {
+                        let parameter = inference.slots[j].parameter
+                        if inference.slots[j].fixed != 0 || !read.contains(parameter) || ahead.slots[j].priority != FROM_RETURN { continue }
+                        if present.lookup(parameter) is .Some(ty) { inference.slots[j].fixed = ty; ahead.slots[j].fixed = ty }
+                    }
                 }
                 c.quiet += 1
                 c.infer_in_order(mut ahead, inner, pt, ys, m0, result)
@@ -1145,6 +1165,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             // Use its call signature for inference against a function, but
             // keep the full argument for the final compatibility check.
             let callback = at
+            if at == ANY && c.is_k(pt, .Function) && c.conversion_signature(inner) is .Some(conversion) { callback = conversion; value = conversion }
             if (c.ty[at].kind is .Reference | .Object) && c.is_k(pt, .Function) {
                 let signatures = c.call_signatures(at, "()")
                 if signatures.len() == 1 { callback = signatures[0] }
@@ -1207,7 +1228,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 }
             }
         }
-        checks.push(CheckedArgument { index: i, actual: at, expected: pt })
+        checks.push(CheckedArgument { index: i, actual: at, expected: pt, open })
     }
     // Spreading an array copies its elements but loses its custom
     // properties. Infer the element before checking the fresh rest list.
@@ -1302,7 +1323,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             // The final type arguments can ask for literals that the first pass widened.
             if c.has_literal(a) && !c.nested_inference(a) {
                 let exact = c.peek(a, pt)
-                if c.ok(exact, pt) { at = exact }
+                if check.open || c.ok(exact, pt) { at = exact }
                 else if c.n[a].kind == .ObjectLiteral && c.is_k(check.expected, .TypeParameter) && c.is_k(exact, .Object) && exact != at {
                     // A recursive constraint can project the literal's own
                     // properties into the expected type of a sibling field.
@@ -1411,7 +1432,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
 }
 
 @derive(Copy)
-priv struct CheckedArgument { index: u64, actual: u64, expected: u64 }
+priv struct CheckedArgument { index: u64, actual: u64, expected: u64, open: bool = false }
 
 /// Whether an unannotated parameter of callback `x` takes a type from
 /// signature `place` that mentions type parameter `parameter`.
@@ -1600,6 +1621,14 @@ priv fn Checker.takes_context_types(c: Checker, x: u64) -> bool {
     n.kind == .ObjectLiteral && n.xs.any({ q => c.n[q].kind == .PropertyAssignment && c.takes_context_types(c.n[q].a) })
 }
 
+/// The call signature of the global `Boolean`, `Number` or `String` named by
+/// `x`, whose value has no model of its own.
+priv fn Checker.conversion_signature(mut c: Checker, x: u64) -> Option<u64> {
+    let n = c.n[x]
+    if n.kind != .Identifier || !one_of(n.s, "Boolean Number String") || c.find_val(n.s) != 0 || !c.global_value(n.s) { return .None }
+    .Some(c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: ANY, fl: OPT }], ret: unboxed(n.s) }))
+}
+
 /// Whether an argument has to wait for the inferences of the others, either
 /// for a callback or for a call that is resolved after them.
 priv fn Checker.has_callback(mut c: Checker, x: u64) -> bool { c.takes_context_types(x) || c.has_deferred_call(x) }
@@ -1699,6 +1728,33 @@ priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u
         fields.push(Prop { name: q.s.clone(), ty })
     }
     c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+/// Collects the type parameters that the callbacks of a literal read through
+/// an unannotated parameter before the result of an earlier one supplies them.
+/// Reading one fixes it, so the callbacks that follow cannot change it.
+priv fn Checker.read_in_order(mut c: Checker, n: Inferences, x: u64, slot: u64, mut read: Set<u64>, mut returned: Set<u64>) {
+    if slot == 0 || c.fixed[slot] { return }
+    let node = c.node(x)
+    if node.kind == .Parenthesized { c.read_in_order(n, node.a, slot, mut read, mut returned); return }
+    if node.kind == .ObjectLiteral {
+        for id in node.xs {
+            let q = c.node(id)
+            if q.kind == .PropertyAssignment && q.s != "[]" { c.read_in_order(n, q.a, c.open_slot(slot, q.s), mut read, mut returned) }
+        }
+        return
+    }
+    if node.kind == .ArrayLiteral {
+        for i in 0..node.xs.len() { c.read_in_order(n, node.xs[i], c.open_slot(slot, "$i"), mut read, mut returned) }
+        return
+    }
+    if node.kind != .Function { return }
+    let place = c.context_signature_for(c.without(slot, [NULL, UNDEF]), x)
+    if !c.is_k(place, .Function) || !c.takes_context(x, c.t(place)) { return }
+    for s in n.slots {
+        if !returned.contains(s.parameter) && c.reads_parameter(x, place, s.parameter) { read.insert(s.parameter) }
+    }
+    for s in n.slots { if c.mentions(c.ty[place].ret, s.parameter, 0) { returned.insert(s.parameter) } }
 }
 
 /// Infers from the callbacks of a literal in the order they are written, so
@@ -2400,9 +2456,7 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
     defer { c.finish_invocation(initialized) }
     if !n.xs.is_empty() { c.begin_chain_branch(n.a) }
     if invocation { let _ = c.invocation_scopes.pop() ?? (0, 0) }
-    if f == ANY && callee.kind == .Identifier && one_of(callee.s, "Boolean Number String") && c.find_val(callee.s) == 0 && c.global_value(callee.s) {
-        f = c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: ANY, fl: OPT }], ret: unboxed(callee.s) })
-    }
+    if f == ANY && c.conversion_signature(n.a) is .Some(conversion) { f = conversion }
     if callee.kind == .PropertyAccess && one_of(callee.s, "entries values") && c.n[callee.a].kind == .Identifier &&
         c.n[callee.a].s == "Object" && c.find_val("Object") == 0 && c.library.files.contains("es2017.object") {
         f = c.enumeration_signatures(n.t, callee.s == "entries")
@@ -3532,6 +3586,8 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             if c.overload_applies(call, id, given, context, receiver) { return Selection { signature: id } }
             continue
         }
+        // Parameters that no argument determines. The context of the call can.
+        let open: Vec<u64> = []
         // Each candidate owns its inferences. Use the same substitutions
         // for nested parameter types (such as T | readonly T[]) as for T.
         if explicit.is_empty() && !f.xs.is_empty() {
@@ -3554,7 +3610,11 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                 c.collect(mut inference, value, ty, DIRECT)
             }
             bindings = c.solution(inference, f.ret, bindings)
+            if context != 0 && context != ANY && context != UNKNOWN && context != VOID && c.overload_depth < 3 {
+                for slot in inference.slots { if !slot.found() && c.mentions(f.ret, slot.parameter, 0) { open.push(slot.parameter) } }
+            }
         }
+        let tentative = false
         let ok = c.accepts_receiver(call, receiver, if bindings.is_empty() { f.this_ty } else { c.subst(f.this_ty, bindings, true) }) && for i in 0..args.len() {
             let j = std.num.min(i, f.ps.len() - 1)
             let p = f.ps[j].ty
@@ -3613,7 +3673,11 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                     if c.is_k(constraint, .Tuple) && c.n[call.xs[i]].kind == .ArrayLiteral { continue }
                     if !c.ok(args[i], constraint) { break false }
                 }
-            } else if !c.ok(args[i], p) && !(c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p)) { break false }
+            } else if !c.ok(args[i], p) && !(c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p)) {
+                // Only the full inference below also uses the context.
+                if !open.any({ y => c.mentions(f.ps[j].ty, y, 0) }) { break false }
+                tentative = true
+            }
         } else { true }
         if ok {
             // Defer candidates requiring permissive any assignability until
@@ -3629,8 +3693,8 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                 let ty = if bindings.is_empty() { f.ps[i].ty } else { c.subst(f.ps[i].ty, bindings, false) }
                 if ty != ANY && ty != UNKNOWN { break false }
             } else { true }
-            if !subtype { fallbacks.push((id, move given)); continue }
-            if !trial || c.overload_applies(call, id, given, context, receiver) { return Selection { signature: id } }
+            if !subtype && !tentative { fallbacks.push((id, move given)); continue }
+            if !trial && !tentative || c.overload_applies(call, id, given, context, receiver) { return Selection { signature: id } }
         }
     }
     for (id, given) in fallbacks {
