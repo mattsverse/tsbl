@@ -21,6 +21,7 @@ Exits nonzero while anything differs.
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import argparse, collections, difflib, functools, hashlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile
+import content_mappers
 from upstream import materialize
 from upstream_cases import HarnessError, Upstream, compilation, decode, parse, rooted
 
@@ -89,6 +90,8 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
     let how = tsbl.modules.Resolution { root: "", node: false, allow_js: false, aliases: Map.new(), paths_dir: "", no_resolve: false }
     let paths: Vec<str> = []
     let isolated = false
+    let config = ""
+    let mapper = ""
     let bom = ""
     let i: u64 = 0
     while i < args.len() {
@@ -97,6 +100,7 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
         if arg == "--no-strict-nulls" { options.strict_nulls = false }
         else if arg == "--exact-optional" { options.exact_optional = true }
         else if arg == "--strip-internal" { options.strip_internal = true }
+        else if arg == "--mapper-config" { config = args[i].clone(); mapper = args[i + 1].clone(); i += 2 }
         else if arg == "--isolated" { isolated = true }
         else if arg == "--bom" { bom = "\\u{FEFF}" }
         else if arg == "--no-lib" { options.library = [] }
@@ -140,7 +144,23 @@ fn program(args: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError, std.M
     }
     how.names = true
     how.emit_declarations = true
-    let program = tsbl.modules.load_program(paths, how)?
+    let program = if config.is_empty() { tsbl.modules.load_program(paths, how)? } else {
+        let project = tsbl.config.load(config, how.config_dir, true)?
+        how.mappers = project.mappers.clone()
+        how.emit.rewrite_extensions = project.flags.lookup("--rewriteRelativeImportExtensions") ?? false
+        // Never start a command from a fixture. Only the local harness mapper may run.
+        let allowed = true
+        for at in 0..how.mappers.mappers.len() {
+            let cmd = how.mappers.mappers[at].exec.clone()
+            if cmd.len() != 1 || cmd[0] != "compiler-test-mapper" { allowed = false }
+            how.mappers.mappers[at].exec = [mapper.clone()]
+        }
+        let setting = tsbl.mappers.Setting {
+            config, allowed, options: tsbl.config.options_json(project.values, project.flags, project.aliases, how.config_dir)
+        }
+        let loaded = tsbl.mappers.load_mapped(paths, how, setting)?
+        loaded.program
+    }
     let files = program.files
     if isolated {
         for at in 0..files.len() {
@@ -164,7 +184,7 @@ def needed_sources():
         text = path.read_text()
         if own := re.search(r'^namespace tsbl\.(\w+)$', text, re.M):
             files[own[1]].append((path, text))
-    found, waiting = [], ['declarations']
+    found, waiting = [], ['declarations', 'config']
     seen = set(waiting)
     while waiting:
         for path, text in files[waiting.pop()]:
@@ -499,6 +519,9 @@ def lay_out(rows, work):
     roots = [rooted(name, test.directory) for name, _ in compiled.roots] + ['/.lib/' + f for f in compiled.lib_files]
     roots = [disk(r) for r in dict.fromkeys(roots) if re.search(r'\.[cm]?[tj]sx?$', r)]
     arguments = ['--root', work, *program_flags(test, compiled.options, disk), *roots]
+    if test.config and '"contentMappers"' in test.config[1] and str(settings.get('runexternalcode', '')).lower() == 'true':
+        commands = content_mappers.install(Path(work) / '.harness-mappers')
+        arguments += ['--mapper-config', disk(rooted(test.config[0], test.directory)), str(Path(commands, 'compiler-test-mapper'))]
     if str(settings.get('checkorder', '')).lower() == 'isolated':
         arguments.insert(0, '--isolated')
     if not roots or any('\n' in a or not a for a in arguments):
