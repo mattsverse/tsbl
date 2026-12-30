@@ -884,6 +884,34 @@ const last: "runtime" = null! as ReturnType<typeof setInterval>;
 const fail: "runtime" = setInterval("log()", 100);''',
 }, ['--strict'], ['main.ts(4,7): TS2322'], roots=('extra.d.ts', 'main.ts'))
 
+case('an unresolved imported callee supplies no parameter types to callbacks', {
+    'main.ts': """import { fn, type Input } from 'missing-types';
+fn(x => x);
+const api = fn();
+api.run(x => x);
+const item: Input = fn();
+item.on(({ e }) => e);
+declare function stuff(arg: Input): Input;
+stuff(x => x);""",
+}, ['--strict', '--module', 'preserve'], [
+    'main.ts(1,32): TS2307', 'main.ts(2,4): TS7006', 'main.ts(4,9): TS7006',
+    'main.ts(6,12): TS7031', 'main.ts(8,7): TS7006',
+])
+
+case('global augmentation preserves standard weak constructor signatures', {
+    'main.ts': """export {};
+declare global {
+    interface WeakRefConstructor { readonly field: string }
+    interface FinalizationRegistryConstructor {}
+}
+const ok: string = globalThis.WeakRef.field;
+const bad: number = globalThis.WeakRef.field;
+const ref = new globalThis.WeakRef({});
+new globalThis.FinalizationRegistry(() => {});
+const read = WeakRef.prototype.deref;
+new WeakRef(123);""",
+}, ['--strict', '--target', 'esnext'], ['main.ts(7,7): TS2322', 'main.ts(11,13): TS2345'])
+
 case('an imported constructor value preserves the global instance type', {
     'runtime.ts': """export const WeakRef: WeakRefConstructor = globalThis.WeakRef;
 export const FinalizationRegistry: FinalizationRegistryConstructor = globalThis.FinalizationRegistry;
