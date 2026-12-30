@@ -124,6 +124,20 @@ priv fn report(output: Output, start: Option<u64>, code: u64, message: str) need
     } else { std.sys.Stdio.eprintln("error TS$code: $message") }
 }
 
+/// Search from the invocation directory, independent of any source path.
+/// Return a relative spelling so diagnostics use the invocation directory.
+priv fn find_config() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cwd = std.path.resolve(".")?
+    let dir = cwd.clone()
+    loop {
+        let path = std.path.join(dir, "tsconfig.json")
+        if tsbl.modules.kind_of(path) == .Some(std.sys.FileKind.File) { return std.path.relative(cwd, path) }
+        let parent = std.path.parent(dir) ?? return ""
+        if parent == dir || parent.is_empty() { return "" }
+        dir = parent
+    }
+}
+
 /// The directory of a configuration file.
 priv fn config_directory(path: str) -> str {
     let dir = std.path.parent(path) ?? ""
@@ -552,6 +566,11 @@ priv fn isolated_issue(code: u64) -> bool {
 priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declarations: Option<tsbl.emit.Mapped>, diagnostics: Vec<tsbl.checker.Diagnostic>, output: Output, write: bool) -> bool
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let path = file.name()
+    // Resolve a project selected above the working directory back to the
+    // spelling a command-line user sees, without changing output paths.
+    let displayed = if !diagnostics.is_empty() && output.virtual_root.is_empty() && !output.config_dir.is_empty() &&
+        (path.starts_with("../") || path.starts_with("/")) { std.path.relative(output.cwd, absolute(output.cwd, path)) }
+        else { path.clone() }
     let source = file.text
     let p = origin()
     let batch = ""
@@ -568,7 +587,7 @@ priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declaratio
         } else { p = position(source, p, start) }
         if !batch.is_empty() { batch.push("\n") }
         let category = if d.suggestion { "suggestion" } else { "error" }
-        batch.push("$path(${p.line},${p.column}): $category ${if d.source.is_empty() { "TS" } else { d.source.clone() }}${d.code}: $message")
+        batch.push("$displayed(${p.line},${p.column}): $category ${if d.source.is_empty() { "TS" } else { d.source.clone() }}${d.code}: $message")
         if batch.len() >= 65536 { std.sys.Stdio.eprintln(batch); batch = "" }
     }
     if !batch.is_empty() { std.sys.Stdio.eprintln(batch) }
@@ -635,6 +654,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let output = Output { aliases: Map.new(), values: Map.new(), flags: Map.new() }
         let config_path = ""
         let diagnostics_path = ""
+        let ignore_config = false
         let args = std.os.args()
         let bools = tsbl.config.boolean_options()
         let values: Map<str, str> = Map.new()
@@ -644,6 +664,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         while i < args.len() {
             let arg = args[i].clone()
             i += 1
+            if arg == "--ignoreConfig" {
+                ignore_config = true
+                if i < args.len() && (args[i] == "true" || args[i] == "false" || args[i] == "null") {
+                    ignore_config = args[i] == "true"
+                    i += 1
+                }
+                continue
+            }
             if arg == "--suppressOutputPathCheck" {
                 output.suppress_path_check = true
                 if i < args.len() && (args[i] == "true" || args[i] == "false") {
@@ -749,8 +777,31 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             std.sys.Stdio.eprintln("error TS6230: Option 'composite' can only be specified in 'tsconfig.json' file or set to 'false' or 'null' on command line.")
             return 1
         }
-        if config_path.is_empty() && files.is_empty() && std.sys.Fs.exists("tsconfig.json")? { config_path = "tsconfig.json" }
-        if !config_path.is_empty() && !config_path.ends_with(".json") { config_path = std.path.join(config_path, "tsconfig.json") }
+        if !config_path.is_empty() {
+            if !files.is_empty() {
+                std.sys.Stdio.eprintln("error TS5042: Option 'project' cannot be mixed with source files on a command line.")
+                return 1
+            }
+            let kind = tsbl.modules.kind_of(config_path)
+            if kind == .Some(std.sys.FileKind.Dir) {
+                config_path = std.path.join(config_path, "tsconfig.json")
+                if tsbl.modules.kind_of(config_path) != .Some(std.sys.FileKind.File) {
+                    let path = std.path.resolve(config_path)?
+                    std.sys.Stdio.eprintln("error TS5081: Cannot find a tsconfig.json file at the current directory: $path.")
+                    return 1
+                }
+            } else if kind != .Some(std.sys.FileKind.File) {
+                let path = std.path.resolve(config_path)?
+                std.sys.Stdio.eprintln("error TS5058: The specified path does not exist: '$path'.")
+                return 1
+            }
+        } else if output.virtual_root.is_empty() && (!ignore_config || files.is_empty()) {
+            config_path = find_config()?
+            if !config_path.is_empty() && !files.is_empty() {
+                std.sys.Stdio.eprintln("error TS5112: tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.")
+                return 1
+            }
+        }
         // Virtual projects pass the already selected roots and options
         // separately from the configuration used for source positions.
         let source_path = if output.no_write && !diagnostics_path.is_empty() { diagnostics_path.clone() } else { config_path.clone() }
@@ -783,14 +834,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
         if !config_path.is_empty() {
-            if !files.is_empty() {
-                std.sys.Stdio.eprintln("error TS5042: Option 'project' cannot be mixed with source files on a command line.")
-                return 1
-            }
-            if !std.sys.Fs.exists(config_path)? {
-                std.sys.Stdio.eprintln("error TS5058: The specified path does not exist: '$config_path'.")
-                return 1
-            }
             output.config_dir = config_directory(config_path)
             output.base = output.config_dir.clone()
             let config = tsbl.config.load(config_path, output.base, output.case_sensitive)?
@@ -1144,12 +1187,12 @@ priv fn compile(files: Vec<str>, settings: Output, options: tsbl.checker.Options
             }
             if !found.is_empty() { roots.push(move found); continue }
         }
+        let reason = output.reasons.lookup(tsbl.modules.path_key(std.path.resolve(file)?, output.case_sensitive)) ?? tsbl.config.ROOT_FILE
         if !std.sys.Fs.exists(file)? {
-            std.sys.Stdio.eprintln("error TS6053: File '$file' not found.")
+            std.sys.Stdio.eprintln("error TS6053: File '$file' not found.\n  The file is in the program because:\n    $reason")
             status = failure
             continue
         }
-        let reason = output.reasons.lookup(tsbl.modules.path_key(std.path.resolve(file)?, output.case_sensitive)) ?? tsbl.config.ROOT_FILE
         if tsbl.modules.javascript(file) && !output.allow_js {
             std.sys.Stdio.eprintln("error TS6504: File '$file' is a JavaScript file. Did you mean to enable the 'allowJs' option?\n  The file is in the program because:\n    $reason")
             status = failure

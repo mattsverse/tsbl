@@ -155,6 +155,31 @@ with tempfile.TemporaryDirectory() as work:
     assert 'TS2322' in run('--noEmit','--strict',expected=2).stderr
     run('--noEmit','--project','tsconfig.json')
     assert 'TS5042' in run('-p','.','src/main.ts',expected=1).stderr
+    # Discovery starts in the invocation directory even for explicit input
+    # files. An explicit project has priority over automatic discovery.
+    conflict = ("error TS5112: tsconfig.json is present but will not be loaded if files are "
+                "specified on commandline. Use '--ignoreConfig' to skip this error.")
+    assert run('--noEmit','src/main.ts',expected=1).stderr.strip() == conflict
+    for value in ('false', 'null'):
+        assert run('--ignoreConfig',value,'src/main.ts',expected=1).stderr.strip() == conflict
+    for args in [('--ignoreConfig',), ('--ignoreConfig','true')]:
+        assert 'TS2322' in run('--noEmit',*args,'src/main.ts',expected=2).stderr
+    run('--noEmit','--ignoreConfig')
+    run('--noEmit','--ignoreConfig','-p','.')
+    assert 'TS5081' in run('-p','src',expected=1).stderr
+    assert 'TS5058' in run('-p','missing',expected=1).stderr
+    (root/'project.config').write_text('{"compilerOptions":{"strict":false},"files":["src/main.ts"]}')
+    run('--noEmit','-p','project.config')
+    absent = run('--ignoreConfig','--noEmit','absent.ts',expected=2).stderr
+    assert 'TS6053' in absent and 'Root file specified for compilation' in absent
+    work = root/'src'
+    assert run('--noEmit','main.ts',expected=1).stderr.strip() == conflict
+    run('--noEmit')
+    inherited = run('--noEmit','--strict',expected=2).stderr
+    assert inherited.startswith('main.ts(1,7): error TS2322:'), inherited
+    (work/'tsconfig.json').write_text('{"compilerOptions":{"strict":true},"files":["main.ts"]}')
+    assert 'TS2322' in run('--noEmit',expected=2).stderr
+    run('--noEmit','-p','..')
 print('Project checks passed')
 
 with tempfile.TemporaryDirectory() as work:
