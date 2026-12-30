@@ -260,7 +260,18 @@ def baselines(pattern):
         if roots:
             # When only one of several same-named inputs emits a file,
             # pair project roots before their dependencies.
-            candidates = [pair for _, pair in sorted(enumerate(candidates), key=lambda entry: units[entry[0]][0] not in roots)]
+            # A portability diagnostic withholds that file's declaration.
+            # The JS baseline drops directory names, but its companion
+            # diagnostics retain them. Keep every expected output.
+            withheld = set()
+            errors = path.with_suffix('.errors.txt')
+            if errors.is_file() and len(set(n for n, _ in candidates)) < len(candidates):
+                withheld = {posixpath.normpath(n) for n in re.findall(
+                    r'^(.+?)\(\d+,\d+\): error TS(?:2742|2883):', errors.read_text(errors='replace'), re.M)}
+            def priority(entry):
+                name = units[entry[0]][0]
+                return posixpath.normpath(name) in withheld, name not in roots
+            candidates = [pair for _, pair in sorted(enumerate(candidates), key=priority)]
         inputs = [(n, t) for n, t in candidates if SOURCE.search(n)]
         seen, sources = set(), []
         for name, body in inputs:
