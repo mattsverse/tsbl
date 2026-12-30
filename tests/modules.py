@@ -22,6 +22,27 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('a type query reads a const tuple across an import cycle', {
+    'main.ts': '''import type { Kind } from './keys';
+declare const key: 'query' | 'mutation';
+const table: Record<Kind, string[]> = { query: [], mutation: [] };
+table[key].includes('update');
+const wrong: Kind = 'missing';
+''',
+    'keys.ts': '''import type { Call } from './call';
+export const kinds = ['query', 'mutation'] as const;
+export type Kind = (typeof kinds)[number];
+export type Request = Call;
+''',
+    'call.ts': '''import type { Kind } from './keys';
+export interface Call { kind: Kind }
+export const valid: Kind = 'query';
+export const invalid: Kind = 123;
+''',
+}, ['--target', 'esnext', '--module', 'preserve', '--noUncheckedIndexedAccess'],
+     ['call.ts(4,14): TS2322', 'main.ts(5,7): TS2322'], prints=['"mutation" | "query"'])
+
+
 case('an earlier script sees class members assigned in a later script', {
     'use.js': 'Outer.Inner.extra=1;',
     'def.js': 'var Outer={}; Outer.Inner=class { method(){} };',
