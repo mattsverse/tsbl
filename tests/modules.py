@@ -999,6 +999,24 @@ case('WebAssembly types require a web host library', {
     'main.ts': 'type Missing = WebAssembly.Imports;',
 }, ['--strict', '--target', 'esnext', '--lib', 'esnext'], ['main.ts(1,16): TS2503'])
 
+case('an explicit generic factory result crosses an unlinked import cycle', {
+    'service.ts': """import {use} from './user';
+import {token} from './tokens';
+export const Service=token<Service>('storage');
+export interface Service {get():string}
+export const run=use;""",
+    'tokens.ts': """export interface Token<T>{ (t:unknown):void; id:T }
+export function token<T>(id:string):Token<T> { return null! }
+export interface Container { get<T>(id:Token<T>):T }""",
+    'user.ts': """import {Service} from './service';
+import {Container} from './tokens';
+export function use(container: Container): string {
+  const x = container.get(Service);
+  const bad:number=x.get();
+  return x.get();
+}""",
+}, ['--strict', '--module', 'preserve'], ['user.ts(5,9): TS2322'], roots=('service.ts',))
+
 case('an unresolved union bound cannot establish a conditional iterator', {
     'main.ts': """import type {AnyStore,Input, Config} from 'not-a-real-store';
 type Base = Config | AnyStore;
