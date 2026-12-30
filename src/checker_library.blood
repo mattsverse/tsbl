@@ -244,7 +244,7 @@ priv fn Checker.web_constructor(mut c: Checker, name: str) -> u64 {
 
 /// The constructor carries the ready states that its instances also expose.
 priv fn Checker.web_socket_constructor(mut c: Checker) -> u64 {
-    let instance = c.mk(Ty { kind: .Library, name: "WebSocket" })
+    let instance = c.platform_type("WebSocket")
     let address = c.union([STR, c.mk(Ty { kind: .Library, name: "URL" })])
     let protocols = c.union([STR, c.arr(STR)])
     let create = c.mk(Ty { kind: .Function, ps: [Prop { name: "url", ty: address }, Prop { name: "protocols", ty: protocols, fl: OPT }], ret: instance })
@@ -635,6 +635,12 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
     if owner == "Node" && one_of(key, "appendChild insertBefore removeChild replaceChild") {
         return Prop { name: key.clone(), ty: c.node_method(key), fl: METHOD }
     }
+    if owner == "WebSocket" && key == "send" {
+        return Prop { name: key.clone(), ty: c.library_member(c.platform_type(owner), key), fl: METHOD }
+    }
+    if owner == "GlobalEventHandlers" && key == "onerror" {
+        return Prop { name: key.clone(), ty: c.error_handler() }
+    }
     // WindowProxy is the Window of the embedded browsing context.
     // It does not expose the current realm's global variables.
     if one_of(owner, "HTMLIFrameElement HTMLFrameElement HTMLObjectElement") {
@@ -686,6 +692,26 @@ priv fn Checker.node_method(mut c: Checker, key: str) -> u64 {
     signature
 }
 
+/// The `OnErrorEventHandler` that global objects and elements share.
+pub fn Checker.error_handler(mut c: Checker) -> u64 {
+    let event = c.union([STR, c.platform_reference("Event")])
+    let error = c.mk(Ty { kind: .Library, name: "Error" })
+    let ps: Vec<Prop> = [Prop { name: "event", ty: event }]
+    for (name, ty) in [("source", STR), ("lineno", NUM), ("colno", NUM), ("error", error)] {
+        ps.push(Prop { name: name.clone(), ty, fl: OPT })
+    }
+    c.aliased(c.union([c.mk(Ty { kind: .Function, ps: move ps, ret: ANY }), NULL]), "OnErrorEventHandler", [])
+}
+
+/// The event handler of a named interface types the event of a function that
+/// is assigned to it. An element that declares its own handler as `this`
+/// would expand into the shape being built.
+pub fn Checker.element_handler(mut c: Checker, detail: str) -> u64 {
+    let comma = detail.find(",") ?? return ANY
+    if web_element(detail[0..comma]) { return ANY }
+    c.platform_detail('F', detail)
+}
+
 /// Materialize the structural type once per referenced element interface.
 /// Own properties precede inherited properties for missing-property errors.
 /// An interface that the program reopens can refer back to the elements
@@ -724,6 +750,7 @@ pub fn Checker.element_shape(mut c: Checker, name: str) -> u64 {
             let key = item[0..sep].clone()
             if !seen.insert(".$key") { continue }
             let field = c.web_property(owner, key, item.byte(sep+1), item.byte(sep+2))
+            if item.byte(sep+1) == 'F' { field.ty = c.element_handler(item[sep+3..item.len()].clone()) }
             if owner.ends_with("EventMap") && sep+3 < item.len() {
                 field.ty = c.element_shape(item[sep+3..item.len()].clone())
             }
@@ -761,7 +788,13 @@ priv fn Checker.web_field(mut c: Checker, owner: str, key: str, worker: bool, de
         let row = table[start..end]
         let i = row.find(" $key:") ?? continue
         let at = i + key.len() + 2
-        return .Some(c.web_property(owner, key, row.byte(at), row.byte(at + 1)))
+        let field = c.web_property(owner, key, row.byte(at), row.byte(at + 1))
+        let code = row.byte(at)
+        if code is 'e' | 'E' | 'F' {
+            let detail = row[at+2..row.find_from(" ", at) ?? row.len()].clone()
+            field.ty = if code == 'F' { c.element_handler(detail) } else { c.platform_detail(code, detail) }
+        }
+        return .Some(field)
     }
     for (start, end) in rows {
         let split = table.find_from("|", start) ?? end
@@ -812,7 +845,7 @@ pub fn Checker.platform_field(mut c: Checker, t: u64, key: str) -> Option<Prop> 
 /// mention one of the declarations supplied by this fragment.
 pub fn uses_document(source: str) -> bool {
     source.contains("createElement") || source.contains("querySelector") || source.contains("getElementById") ||
-        source.contains("closest") || source.contains("NodeList") ||
+        source.contains("closest") || source.contains("getBoundingClientRect") || source.contains(".matches(") || source.contains("NodeList") ||
         source.contains("TagNameMap") || source.contains("ElementCreationOptions")
 }
 
@@ -1418,6 +1451,19 @@ priv fn Checker.promise_handler_result(mut c: Checker, returned: u64) -> u64 {
     c.awaited(returned)
 }
 
+/// The fulfilled type that the context of a promise chain expects, or 0. The
+/// operand of await and the result of an async function can also be the value.
+priv fn Checker.chain_context(mut c: Checker, context: u64) -> u64 {
+    if context == 0 || context == ANY || context == UNKNOWN { return 0 }
+    let owner = c.sc[c.cur].func
+    if context == c.return_context && owner != 0 && has(c.n[owner].fl, ASYNC) { return context }
+    let values: Vec<u64> = []
+    for part in c.parts(context) {
+        if c.is_k(part, .Library) && one_of(c.ty[part].name, "Promise PromiseLike") && !c.ty[part].xs.is_empty() { values.push(c.ty[part].xs[0]) }
+    }
+    if values.is_empty() { 0 } else { c.union(values) }
+}
+
 /// Missing handlers forward the previous fulfillment or rejection. Only
 /// a handler that returns normally contributes to the next fulfilled type.
 pub fn Checker.promise_chain(mut c: Checker, call: Node, signature: Ty, context: u64) -> u64 {
@@ -1427,13 +1473,15 @@ pub fn Checker.promise_chain(mut c: Checker, call: Node, signature: Ty, context:
     if method != "then" || call.xs.is_empty() { values.push(item) }
     let explicit: Vec<u64> = []
     for y in call.ys { explicit.push(c.resolve(y)) }
+    let expected = if method == "finally" { 0 } else { c.chain_context(context) }
+    // Without handlers only the context has candidates for the result of then.
+    if method == "then" && call.xs.is_empty() && explicit.is_empty() && expected != 0 { values = [expected] }
     for i in 0..call.xs.len() {
         let success = i == 0 && method == "then"
         let params: Vec<Prop> = []
         if method != "finally" { params.push(Prop { name: if success { "value" } else { "reason" }, ty: if success { item } else { ANY } }) }
         let hint = if i < explicit.len() { explicit[i] }
-            else if method != "finally" && c.is_k(context, .Library) && one_of(c.ty[context].name, "Promise PromiseLike") && !c.ty[context].xs.is_empty() { c.ty[context].xs[0] }
-            else { ANY }
+            else if expected != 0 { expected } else { ANY }
         let cb = c.mk(Ty { kind: .Function, ps: move params, ret: hint })
         let arg = call.xs[i]
         if method != "finally" { c.dependencies.callbacks.insert(arg) }
@@ -1794,6 +1842,7 @@ pub fn Checker.builtin_requirements(c: Checker, base: u64) -> Vec<str> {
         if c.ty[base].readonly { "ReadonlyArray" } else { "Array" }
     } else { c.ty[base].name.clone() }
     if owner == "PromiseLike" { return ["then"] }
+    if owner == "ArrayBufferView" { return ["buffer", "byteLength", "byteOffset"] }
     if owner == "Promise" {
         let methods: Vec<str> = ["then", "catch"]
         if c.library.files.contains("es2018.promise") { methods.push("finally") }
@@ -2095,7 +2144,7 @@ pub fn Checker.event_type(mut c: Checker, constructor: bool) -> u64 {
     for key in ["bubbles", "cancelBubble", "cancelable", "composed", "defaultPrevented", "isTrusted", "returnValue"] {
         fields.push(Prop { name: key.clone(), ty: BOOL, fl: if one_of(key, "cancelBubble returnValue") { 0 } else { RO } })
     }
-    let target = c.mk(Ty { kind: .Library, name: "EventTarget" })
+    let target = c.platform_reference("EventTarget")
     for key in ["currentTarget", "srcElement", "target"] { fields.push(Prop { name: key.clone(), ty: c.union([target, NULL]), fl: RO }) }
     for key in ["timeStamp", "eventPhase"] { fields.push(Prop { name: key.clone(), ty: NUM, fl: RO }) }
     fields.push(Prop { name: "type", ty: STR, fl: RO })

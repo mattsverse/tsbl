@@ -219,7 +219,7 @@ tags = "ElementCreationOptions HTMLElementTagNameMap HTMLElementDeprecatedTagNam
 parts = [interface_lines(name) for name in tags.split()]
 parts.append(interface_lines("Document", ("createElement", "createElementNS", "getElementById")))
 parts.append(interface_lines("ParentNode", ("querySelector", "querySelectorAll")))
-parts.append(interface_lines("Element", ("closest",)))
+parts.append(interface_lines("Element", ("closest", "getBoundingClientRect", "matches")))
 # NodeListOf preserves the selected element in numeric reads, iteration,
 # and callback parameters. Both interfaces have a second iterable block.
 source = library("dom")

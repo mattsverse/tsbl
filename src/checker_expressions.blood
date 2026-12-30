@@ -309,6 +309,7 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
             return c.mk(Ty { kind: .Overloads, xs: [base, boxed] })
         }
         if n.s == "assign" && c.library.files.contains("es2015.core") { return c.assign_signatures(n.c) }
+        if n.s == "fromEntries" && c.library.files.contains("es2019.object") { return c.entries_signatures(n.c) }
         if n.s == "defineProperty" { return c.define_property() }
         if n.s == "defineProperties" { return c.define_properties() }
         if n.s == "create" { return c.create_object() }
@@ -1024,7 +1025,7 @@ priv fn Checker.expression_union(mut c: Checker, left: u64, right: u64, infer: b
         let parts = c.parts(c.union([left, right]))
         if parts.all({ t => c.is_k(t, .Array) }) { return c.reduced_union(parts) }
     }
-    if infer { c.inferred_union([left, right]) } else { c.union([left, right]) }
+    c.reduced_interfaces(if infer { c.inferred_union([left, right]) } else { c.union([left, right]) })
 }
 
 priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_end: u64) -> u64 {
@@ -1052,7 +1053,7 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
         if c.options.strict_nulls && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() && (want == 0 || n.kind == .Assignment && n.s == "&&") { b = c.arr(NEVER) }
         // A left operand that always decides the result supplies its type.
         if n.s == "||" && a != ANY && c.options.strict_nulls && c.falsy(a) == NEVER { return a }
-        return if a == ANY { ANY } else if n.s == "&&" { c.union([c.falsy(a), b]) } else { c.expression_union(c.truthy(a), b, false) }
+        return if a == ANY { ANY } else if n.s == "&&" { c.union([c.definitely_falsy(a), b]) } else { c.expression_union(c.truthy(a), b, false) }
     }
     if n.s == "??" {
         if c.condition_body != 0 { c.check_truth_test(n.a, a, c.condition_body) }
@@ -1860,10 +1861,11 @@ pub fn Checker.global_object(c: Checker, x: u64) -> bool {
 }
 
 /// A direct literal access retains the fresh object type, unlike a read
-/// through a variable whose initializer has already widened.
+/// through a variable whose initializer has already widened. Neither a const
+/// assertion nor satisfies changes the literal type.
 priv fn Checker.fresh_receiver(c: Checker, receiver: u64) -> bool {
     let x = receiver
-    while c.n[x].kind is .Parenthesized | .PropertyAccess { x = c.n[x].a }
+    while (c.n[x].kind is .Parenthesized | .PropertyAccess | .Satisfies) || c.n[x].kind == .As && c.n[x].b == 0 { x = c.n[x].a }
     c.n[x].kind == .ObjectLiteral
 }
 
@@ -2251,6 +2253,12 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
         else { c.err(at, 2493, "Tuple type '${c.show(o)}' of length '${y.xs.len()}' has no element at index '${key.name}'.") }
         return UNDEF
     }
+    if numeric && !writing && y.kind == .Object && !y.xs.is_empty() && y.xs.all({ part => c.is_k(part, .Array) }) {
+        let elements: Vec<u64> = []
+        for part in y.xs { elements.push(c.ty[part].xs[0]) }
+        let item = c.common_element(elements)
+        return if checked { c.union([item, UNDEF]) } else { item }
+    }
     if (y.kind is .Array | .Tuple) || text {
         if numeric {
             let item = if y.kind == .Array { c.array_item(o) } else if y.kind == .Tuple { c.element_type(o) ?? ANY } else { STR }
@@ -2520,16 +2528,6 @@ pub fn Checker.return_operand(mut c: Checker, x: u64, want: u64, target: u64, ow
     value
 }
 
-/// An `any` argument is assignable to every other argument, but only a
-/// target of `any` or `unknown` makes it a subtype.
-priv fn Checker.arguments_covered(mut c: Checker, s: u64, t: u64) -> bool {
-    if !c.is_k(s, .Library) || c.ty[s].xs.len() != c.ty[t].xs.len() { return true }
-    for i in 0..c.ty[s].xs.len() {
-        if c.ty[s].xs[i] == ANY && c.ty[t].xs[i] != ANY && c.ty[t].xs[i] != UNKNOWN { return false }
-    }
-    true
-}
-
 priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target: u64, owner: u64) -> u64 {
     let n = c.node(x)
     c.check_condition(n.a)
@@ -2566,8 +2564,8 @@ priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target
     if a != b && (c.is_k(a, .Reference) && c.is_k(b, .Reference) && c.ty[a].sym == c.ty[b].sym ||
         c.is_k(a, .Library) && c.is_k(b, .Library)) {
         let before = c.limited
-        let left = c.subtype(a, b) && c.arguments_covered(a, b)
-        let right = c.subtype(b, a) && c.arguments_covered(b, a)
+        let left = c.subtype(a, b)
+        let right = c.subtype(b, a)
         if c.limited == before && left != right { return if left { b } else { a } }
     }
     if a != b && c.is_k(a, .Function) && c.is_k(b, .Function) {
@@ -2895,8 +2893,7 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         // The operand may produce the contextual value synchronously
         // or through a thenable. Infer from the operand of Awaited<T>.
         let hint: u64 = 0
-        let returned = want == VOID && c.return_context == VOID && c.in_async()
-        if want != 0 && want != ANY && want != UNKNOWN && (want != VOID || returned) {
+        if want != 0 && want != ANY && want != UNKNOWN {
             let value = c.awaited(want)
             if c.is_k(value, .SignatureUtility) && c.ty[value].name == "Awaited" { value = c.ty[value].xs[0] }
             let promise = c.mk(Ty { kind: .Library, name: "PromiseLike", xs: [value] })
@@ -4368,6 +4365,21 @@ priv fn Checker.assign_signatures(mut c: Checker, token: u64) -> u64 {
     }
     signatures.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "target", ty: OBJECT }, Prop { name: "sources", ty: c.arr(ANY), fl: REST }], ret: ANY }))
     c.mk(Ty { kind: .Overloads, xs: move signatures })
+}
+
+/// ES2019 Object.fromEntries maps text to the values of the entries.
+/// Entries that are not pairs still give an object, of type any.
+priv fn Checker.entries_signatures(mut c: Checker, token: u64) -> u64 {
+    let id = c.add(Node { kind: .TypeParameter, s: "T", t: token })
+    c.defaults.insert(id, ANY)
+    let value = c.type_key(id)
+    let key = c.aliased(c.union([STR, NUM, SYMB]), "PropertyKey", [])
+    let entry = c.mk(Ty { kind: .Tuple, xs: [key, value], readonly: true })
+    let entries = c.mk(Ty { kind: .Library, name: "Iterable", xs: [entry] })
+    let result = c.mk(Ty { kind: .Object, ps: [Prop { name: "[]", ty: value, index_key: STR, index_name: "k" }] })
+    let loose = c.mk(Ty { kind: .Library, name: "Iterable", xs: [c.mk(Ty { kind: .Array, xs: [ANY], readonly: true })] })
+    let typed = c.mk(Ty { kind: .Function, ps: [Prop { name: "entries", ty: entries }], xs: [id], ret: result })
+    c.mk(Ty { kind: .Overloads, xs: [typed, c.mk(Ty { kind: .Function, ps: [Prop { name: "entries", ty: loose }], ret: ANY })] })
 }
 
 /// The tuple of an intersection of arrays with a single tuple, such as
