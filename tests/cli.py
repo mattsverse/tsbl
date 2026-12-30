@@ -842,7 +842,14 @@ with tempfile.TemporaryDirectory() as work:
     assert 'TS5069' in run('--isolatedDeclarations', src.name, expected=2).stderr
     src.write_text("export function f(x: number) { return x; } export const xs = [1,2]; export const y = f(2);")
     failure = run(*flags, expected=2)
-    assert re.findall(r'error TS(\d+):', failure.stderr) == ['9007', '9017', '9010'], failure.stderr
+    # TypeScript 7.1.2 points at the private parameter in a single return.
+    assert re.findall(r'error TS(\d+):', failure.stderr) == ['9039', '9017', '9010'], failure.stderr
+    assert "surface.ts(1,39): error TS9039: Type containing private name 'x'" in failure.stderr, failure.stderr
+    src.write_text("export function f(x: string) { return x.trim(); } "
+                   "export function g(x: unknown) { return typeof x === 'string'; } "
+                   "export function h(x: number) { return `n=${x}`; }")
+    failure = run(*flags, expected=2)
+    assert re.findall(r'error TS(\d+):', failure.stderr) == ['9013', '9007'], failure.stderr
     src.write_text("export const x = { name: 1 + 1, method() {} }; export class C { value = Math.random(); }")
     failure = run(*flags, expected=2)
     assert re.findall(r'error TS(\d+):', failure.stderr) == ['9013', '9008', '9012'], failure.stderr
