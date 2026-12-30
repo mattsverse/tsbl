@@ -977,6 +977,37 @@ case('augmentations add callable exports before import checking', {
     'extra.ts': 'export {}; declare module "./base" { function added(n: number): void; }\n',
     'main.ts': 'import { added } from "./base"; added("oops");\n',
 }, BUNDLER, ['main.ts(1,39): TS2345'], roots=('main.ts','extra.ts'))
+# The consumer is deliberately listed before its provider. The import
+# must see the provider's merged namespace and its inherited class members.
+stream_types = """declare module 'feed' {
+    import { Bus } from 'forward';
+    class Feed extends Bus { output: string; }
+    namespace Feed { export { Feed }; }
+    export = Feed;
+}"""
+bus_types = """declare module 'events' {
+    class Bus<T = string> { on(event: T): boolean; static ready(): number; }
+    import self = require('forward');
+    namespace Bus { export { self as Bus }; }
+    export = Bus;
+}
+declare module 'forward' { import events = require('events'); export = events; }"""
+feed_source = """import { Bus, Feed, ready } from 'feed';
+declare const f: Feed;
+const b: boolean = new Bus().on("ok");
+const n: number = ready();
+f.on(123);
+f.missing;
+const options: Partial<Feed> = { output: "ok", bad: true };"""
+for layout, declarations in [
+    ('same declaration file', {'types.d.ts': stream_types + '\n' + bus_types}),
+    ('different declaration files', {'feed.d.ts': stream_types, 'events.d.ts': bus_types}),
+]:
+    case('ambient class bases resolve through export assignments in the ' + layout, {
+        'main.ts': feed_source, **declarations,
+    }, [*BUNDLER, '--skipLibCheck'], ['main.ts(5,6): TS2345', 'main.ts(6,3): TS2339', 'main.ts(7,48): TS2353'],
+         roots=('main.ts', *declarations))
+
 case('an export assignment reopens its merged namespace', {
     'base.ts': 'class Base {} namespace Base { export const original = 1; } export = Base;',
     'main.ts': """import Base = require('./base');
