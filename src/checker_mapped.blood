@@ -128,6 +128,11 @@ pub fn Checker.copied_value(mut c: Checker, source: u64, key: u64, value: u64) -
     // cannot be written at all, even with an explicit undefined.
     if value != UNDEF && !(c.is_k(value, .Union) && c.ty[value].xs.contains(UNDEF)) { return value }
     let .Some(origin) = c.keyed_member(key) else { return value }
+    if c.is_k(source, .Tuple) {
+        // An optional slot holds its written type, as an optional field does.
+        let slot = std.num.parse_u64(origin.name) ?? std.u64.MAX
+        return if slot < c.ty[source].xs.len() && !c.ty[c.ty[source].xs[slot]].spread_element { c.ty[source].xs[slot] } else { value }
+    }
     let .Some(field) = c.prop(source, origin.name) else { return value }
     if has(field.fl, OPT) { field.ty } else { value }
 }
@@ -141,37 +146,307 @@ priv fn Checker.parameter_operand(c: Checker, x: u64) -> Option<u64> {
     .Some(c.syms[id].ty)
 }
 
+pub fn Checker.admits_undefined(c: Checker, t: u64) -> bool { t == UNDEF || c.is_k(t, .Union) && c.ty[t].xs.contains(UNDEF) }
+
+/// How many aliases and branches to follow in search of a written undefined.
+const PRESENCE_STEPS: u64 = 24
+
+/// What a result depends on, before tracing the origin of its undefined.
+@derive(Copy)
+priv struct Trace {
+    limited: u64
+    provisional: u64
+    lowest: u64
+    untyped: u64
+}
+
+/// The value was resolved in the same context just before, and depends on it
+/// already. A trace that meets something unfinished there keeps the undefined,
+/// so it adds no dependency that would stop the value from being reused.
+priv fn Checker.start_trace(c: Checker) -> Trace {
+    Trace { limited: c.limited, provisional: c.provisional, lowest: c.lowest, untyped: c.untyped }
+}
+priv fn Checker.end_trace(mut c: Checker, before: Trace) {
+    c.limited = before.limited
+    c.provisional = before.provisional
+    c.lowest = before.lowest
+    c.untyped = before.untyped
+}
+
 /// Only an absent property contributes the missing marker. Keep an
-/// explicit undefined from the declaration, including through Exclude.
+/// explicit undefined from the declaration, including through an alias.
 pub fn Checker.present_annotation(mut c: Checker, x: u64, value: u64) -> u64 {
-    if value != UNDEF && !(c.is_k(value, .Union) && c.ty[value].xs.contains(UNDEF)) { return value }
-    let body = c.node(x)
-    if body.kind == .UnionType {
-        // Only remove undefined if every occurrence comes from a missing
-        // key. An explicit alternative such as T[K] | undefined wins.
-        for part in body.xs {
-            let present = c.present_annotation(part, c.resolve(part))
-            if present == UNDEF || c.is_k(present, .Union) && c.ty[present].xs.contains(UNDEF) { return value }
-        }
-        return c.without(value, [UNDEF])
+    if !c.shows_undefined(value) { return value }
+    if c.n[x].kind == .IndexedAccessType { return c.present_read(c.node(x), value) }
+    c.quiet += 1
+    let floor = std.mem.replace(mut c.trace_floor, c.syms.len())
+    defer { c.quiet -= 1; c.trace_floor = floor }
+    if c.may_wait_with_undefined(value) {
+        let n = c.node(x)
+        if n.kind != .TypeName { return value }
+        let id = c.find_type(n.s)
+        let .Some((args, absent)) = c.traced_arguments(n, id, PRESENCE_STEPS) else { return value }
+        return c.present_application(n, id, args, absent) ?? value
     }
-    if body.kind == .TypeName && body.s == "Exclude" && body.xs.len() == 2 && c.global_type(body.s) {
-        let read = c.resolve(body.xs[0])
-        let present = c.present_annotation(body.xs[0], read)
-        return if present == read { value } else { c.utility(body.s, [present, c.resolve(body.xs[1])]) }
+    if !c.admits_undefined(value) { return value }
+    let before = c.start_trace()
+    let written = c.writes_undefined(x, PRESENCE_STEPS)
+    c.end_trace(before)
+    if written { value } else { c.without(value, [UNDEF]) }
+}
+
+/// Whether mapping `key` of `source` with the modifiers `flags` starts from an
+/// optional property or makes one.
+pub fn Checker.optional_origin(mut c: Checker, flags: u64, source: u64, key: u64) -> bool {
+    has(flags, OPT) || source != 0 && (c.ty[key].kind is .StringLiteral | .NumberLiteral | .UniqueSymbol) &&
+        c.keyed_member(key) is .Some(origin) && has(c.member_flags(source, origin.name) ?? 0, OPT)
+}
+
+/// The value that the template `n.b` of a mapped type gives to `key`, without
+/// the undefined that stands for a missing property of the source.
+pub fn Checker.present_template(mut c: Checker, n: Node, source: u64, key: u64, value: u64) -> u64 {
+    if !c.options.exact_optional { return value }
+    let present = if c.optional_origin(n.fl, source, key) { c.present_annotation(n.b, value) } else { value }
+    let body = c.n[n.b]
+    if body.kind == .IndexedAccessType && c.n[body.b].s == n.s && c.n[body.a].kind == .TypeName &&
+        c.n[n.a].kind == .KeyOf && c.n[body.a].s == c.n[c.n[n.a].a].s { return c.copied_value(source, key, present) }
+    present
+}
+
+/// The declared type of the properties that a deferred access reads.
+priv fn Checker.present_read(mut c: Checker, body: Node, value: u64) -> u64 {
+    // A mapping can copy the fields of an intersection directly,
+    // without assigning a name to the combined type.
+    let deferred = c.parameter_operand(body.b).is_some() || c.parameter_operand(body.a).is_some() ||
+        c.n[body.a].kind == .IntersectionType && c.n[body.a].xs.any({ part => c.parameter_operand(part).is_some() })
+    if !deferred { return value }
+    c.present_field(c.resolve(body.a), c.resolve(body.b), value)
+}
+
+priv fn Checker.present_field(mut c: Checker, owner: u64, key: u64, value: u64) -> u64 {
+    if c.ty[owner].kind is .Object | .Reference | .Tuple { return c.copied_value(owner, key, value) }
+    if !c.is_k(owner, .Union) { return value }
+    let fields: Vec<u64> = []
+    for part in c.parts(owner) {
+        if !(c.ty[part].kind is .Object | .Reference) { return value }
+        fields.push(c.copied_value(part, key, c.index_again(part, key, 0)))
     }
-    if body.kind != .IndexedAccessType { return value }
-    let owner = if c.n[body.a].kind == .IntersectionType {
-        // A mapping can copy the fields of an intersection directly,
-        // without assigning a name to the combined type.
-        if c.parameter_operand(body.b).is_none() && !c.n[body.a].xs.any({ part => c.parameter_operand(part).is_some() }) { return value }
-        c.resolve(body.a)
-    } else {
-        let .Some(bound) = c.parameter_operand(body.a) else { return value }
-        bound
+    c.union(fields)
+}
+
+/// Whether an undefined in the type written at `x` comes from more than the
+/// absence of an optional property. Missing properties behave like undefined
+/// in every comparison, so only the origin of the result has to be traced:
+/// through type arguments, the alternatives of a union and the branches that a
+/// condition selects. An origin that is not known counts as written.
+pub fn Checker.writes_undefined(mut c: Checker, x: u64, steps: u64) -> bool {
+    if steps == 0 { return true }
+    let n = c.node(x)
+    // Members are not part of the result, so only what selects it is resolved.
+    match n.kind {
+        .ObjectType | .ArrayType | .TupleType | .Function | .KeyOf | .Template => false,
+        .UnionType => n.xs.any({ part => c.writes_undefined(part, steps-1) }),
+        // One missing operand is enough to make the common value missing.
+        .IntersectionType => {
+            let value = c.resolve(x)
+            c.admits_undefined(value) && !n.xs.any({ part => c.admits_undefined(c.resolve(part)) && !c.writes_undefined(part, steps-1) })
+        },
+        .IndexedAccessType => {
+            let present = c.present_read(n, c.resolve(x))
+            c.shows_undefined(present)
+        },
+        .ConditionalType => c.branch_writes_undefined(n, steps-1),
+        // A homomorphic mapping passes the undefined of its operand through.
+        .MappedType => c.homomorphic_operand(n.a) && c.writes_undefined(c.n[n.a].a, steps-1),
+        .TypeName => c.name_writes_undefined(x, n, steps-1),
+        _ => c.shows_undefined(c.resolve(x)),
     }
-    if !(c.ty[owner].kind is .Object | .Reference) { return value }
-    c.copied_value(owner, c.resolve(body.b), value)
+}
+
+/// Whether the type written at `x` could write out an undefined, judged without
+/// resolving a condition. Most mappings only name their input, so that this
+/// settles the origin at once.
+pub fn Checker.may_write_undefined(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    match n.kind {
+        .ObjectType | .ArrayType | .TupleType | .Function | .KeyOf | .Template => false,
+        .UnionType | .IntersectionType => n.xs.any({ part => c.may_write_undefined(part) }),
+        .ConditionalType => !c.infer_nodes(n).is_empty() || c.may_write_undefined(n.c) || c.may_write_undefined(n.xs[0]),
+        .MappedType => c.homomorphic_operand(n.a) && c.may_write_undefined(c.n[n.a].a),
+        .TypeName => {
+            let id = c.find_type(n.s)
+            if id == 0 { !one_of(n.s, "never null number string boolean bigint symbol object") }
+            else { !(c.syms[id].kind is .TypeParameter | .Infer) || !c.known_absent(id) && c.shows_undefined(c.syms[id].ty) }
+        },
+        _ => true,
+    }
+}
+
+/// Whether the current trace bound this parameter to a missing property. A type
+/// resolved on the way starts a trace of its own, since it is kept by its
+/// arguments alone, which do not tell a missing property from undefined.
+priv fn Checker.known_absent(c: Checker, id: u64) -> bool { id >= c.trace_floor && c.syms[id].absent }
+
+/// Whether `t` has an undefined, or can hide one because it is not known yet.
+priv fn Checker.shows_undefined(c: Checker, t: u64) -> bool {
+    t == ANY || c.admits_undefined(t) || c.parts(t).any({ part => c.is_k(part, .Recursive) })
+}
+
+priv fn Checker.name_writes_undefined(mut c: Checker, x: u64, n: Node, steps: u64) -> bool {
+    let id = c.find_type(n.s)
+    if id == 0 {
+        // These library types select or map the alternatives of the first argument.
+        let selects = !n.xs.is_empty() && one_of(n.s, "Exclude Extract Partial Readonly Required") && c.global_type(n.s)
+        return c.shows_undefined(c.resolve(x)) && (!selects || c.writes_undefined(n.xs[0], steps))
+    }
+    if c.syms[id].kind is .TypeParameter | .Infer { return !c.known_absent(id) && c.shows_undefined(c.syms[id].ty) }
+    let .Some((args, absent)) = c.traced_arguments(n, id, steps) else { return c.shows_undefined(c.resolve(x)) }
+    let alias = c.syms[id].clone()
+    let parameters = c.n[alias.node].ys.clone()
+    for i in args.len()..parameters.len() {
+        let supplied = args.clone()
+        while supplied.len() < parameters.len() { supplied.push(ANY) }
+        args.push(c.with_args(alias.scope, parameters, supplied, c.n[parameters[i]].b))
+    }
+    c.application_writes_undefined(id, args, absent, steps)
+}
+
+/// The arguments written in the alias reference `n`, and whether the undefined
+/// of each one only stands for a missing property.
+priv fn Checker.traced_arguments(mut c: Checker, n: Node, id: u64, steps: u64) -> Option<(Vec<u64>, Vec<bool>)> {
+    if id == 0 || c.syms[id].kind != .TypeAlias || n.xs.is_empty() || n.xs.len() > c.n[c.syms[id].node].ys.len() { return .None }
+    let args: Vec<u64> = []
+    let absent: Vec<bool> = []
+    for arg in n.xs {
+        let ty = c.resolve(arg)
+        args.push(ty)
+        absent.push(c.admits_undefined(ty) && !c.writes_undefined(arg, steps))
+    }
+    .Some((args, absent))
+}
+
+/// The same for the alias `id` applied to `args`, some of which are `absent`.
+priv fn Checker.application_writes_undefined(mut c: Checker, id: u64, args: Vec<u64>, absent: Vec<bool>, steps: u64) -> bool {
+    let alias = c.syms[id].clone()
+    let declaration = c.node(alias.node)
+    // The body can apply the alias again, just as when it is resolved.
+    let outer = c.begin()
+    if alias.open == 0 { c.syms[id].open = c.open }
+    let started = c.alias_layers.contains(id)
+    if !started { c.alias_layers.insert(id, (c.lazy_layers, c.mapped_layers, args.clone())) }
+    let tracked = !c.alias_inputs.contains(id)
+    if tracked { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
+    let old = std.mem.replace(mut c.cur, alias.scope)
+    let mark = c.enter_types(0)
+    c.bind_tparams(declaration.ys, args)
+    for i in 0..absent.len() {
+        if !absent[i] { continue }
+        let bound = c.find_type(c.n[declaration.ys[i]].s)
+        c.syms[bound].absent = true
+    }
+    let written = c.writes_undefined(declaration.a, steps)
+    c.leave_types(mark)
+    c.cur = old
+    if tracked { c.alias_inputs.remove(id) }
+    if !started { c.alias_layers.remove(id) }
+    c.syms[id].open = alias.open
+    c.finish(outer)
+    written
+}
+
+/// Whether the type at `x` maps each alternative of the parameter `name` on its own.
+priv fn Checker.distributes_over(c: Checker, x: u64, name: str) -> bool {
+    let n = c.n[x]
+    if n.kind == .TypeName { return n.s == name && n.xs.is_empty() }
+    if n.kind == .MappedType { return c.n[n.a].kind == .KeyOf && c.distributes_over(c.n[n.a].a, name) }
+    if n.kind != .ConditionalType { return false }
+    if c.distributes_over(n.a, name) && c.n[n.a].kind == .TypeName { return true }
+    !c.spells(c.n[n.a], name) && !c.spells(c.n[n.b], name) && c.distributes_over(n.c, name) && c.distributes_over(n.xs[0], name)
+}
+
+/// Whether an alternative of `t` is an alias that waits for a read, and an
+/// undefined is visible beside it or in its arguments.
+priv fn Checker.may_wait_with_undefined(c: Checker, t: u64) -> bool {
+    let shown = c.admits_undefined(t)
+    c.parts(t).any({ part => c.is_k(part, .Recursive) && (shown || c.ty[part].xs.any({ arg => c.admits_undefined(arg) })) })
+}
+
+/// A recursive alias can wait for a read, which hides its undefined. If it
+/// treats the alternatives of its argument separately and keeps the undefined
+/// of a missing property as it is, apply it to the other alternatives alone.
+priv fn Checker.present_application(mut c: Checker, move n: Node, id: u64, args: Vec<u64>, absent: Vec<bool>) -> Option<u64> {
+    let declaration = c.node(c.syms[id].node)
+    if args.len() != declaration.ys.len() { return .None }
+    let slot = for i in 0..args.len() {
+        if absent[i] && c.distributes_over(declaration.a, c.n[declaration.ys[i]].s) { break i }
+    } else { return .None }
+    let inputs = args.clone()
+    inputs[slot] = UNDEF
+    let kept = c.named_instance(n.clone(), id, false, inputs.clone())
+    if c.settled_parts(kept) != UNDEF || c.application_writes_undefined(id, inputs, absent, PRESENCE_STEPS) { return .None }
+    inputs[slot] = c.without(args[slot], [UNDEF])
+    if inputs[slot] == NEVER { return .Some(NEVER) }
+    let present = c.named_instance(move n, id, false, move inputs)
+    if present == ANY { .None } else { .Some(present) }
+}
+
+/// The value of a mapped type's `template` for the property `key`, as
+/// `present_template` gives it, where substituting `m` instantiates it.
+pub fn Checker.present_instance(mut c: Checker, template: u64, m: Map<u64, u64>, all: bool, value: u64) -> u64 {
+    if !c.options.exact_optional { return value }
+    if !c.shows_undefined(value) { return value }
+    c.quiet += 1
+    let floor = std.mem.replace(mut c.trace_floor, c.syms.len())
+    defer { c.quiet -= 1; c.trace_floor = floor }
+    if c.may_wait_with_undefined(value) {
+        let x = c.t(template)
+        if !(x.kind is .ConditionalAlias | .Recursive) || x.sym == 0 || c.syms[x.sym].kind != .TypeAlias { return value }
+        let traced = c.instance_arguments(x.xs, m, all, PRESENCE_STEPS)
+        let name = Node { kind: .TypeName, s: c.syms[x.sym].name.clone(), t: c.n[c.syms[x.sym].node].t }
+        return c.present_application(move name, x.sym, traced.0, traced.1) ?? value
+    }
+    if !c.admits_undefined(value) { return value }
+    let before = c.start_trace()
+    let written = c.instance_writes_undefined(template, m, all, PRESENCE_STEPS)
+    c.end_trace(before)
+    if written { value } else { c.without(value, [UNDEF]) }
+}
+
+priv fn Checker.instance_arguments(mut c: Checker, xs: Vec<u64>, m: Map<u64, u64>, all: bool, steps: u64) -> (Vec<u64>, Vec<bool>) {
+    let args: Vec<u64> = []
+    let absent: Vec<bool> = []
+    for x in xs {
+        let ty = c.subst(x, m, all)
+        args.push(ty)
+        absent.push(c.admits_undefined(ty) && !c.instance_writes_undefined(x, m, all, steps))
+    }
+    (args, absent)
+}
+
+/// `writes_undefined` for the deferred type `t` that `m` instantiates.
+priv fn Checker.instance_writes_undefined(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool, steps: u64) -> bool {
+    let value = c.subst(t, m, all)
+    if !c.admits_undefined(value) { return c.shows_undefined(value) }
+    if steps == 0 { return true }
+    let x = c.t(t)
+    match x.kind {
+        .Union => x.xs.any({ part => c.instance_writes_undefined(part, m, all, steps-1) }),
+        .Object => x.xs.is_empty() || !x.xs.any({ part => c.admits_undefined(c.subst(part, m, all)) && !c.instance_writes_undefined(part, m, all, steps-1) }),
+        .Indexed => {
+            let present = c.present_field(c.subst(x.xs[0], m, all), c.subst(x.xs[1], m, all), value)
+            c.admits_undefined(present)
+        },
+        .Mapped => x.xs.len() != 4 || c.instance_writes_undefined(x.xs[0], m, all, steps-1),
+        .ConditionalAlias => {
+            let traced = c.instance_arguments(x.xs, m, all, steps-1)
+            c.application_writes_undefined(x.sym, traced.0, traced.1, steps-1)
+        },
+        .Conditional => {
+            let traced = c.instance_arguments(c.ty[x.captures].xs.clone(), m, all, steps-1)
+            c.condition_writes_undefined(x.sym, traced.0, traced.1, steps-1)
+        },
+        _ => true,
+    }
 }
 
 /// The keys of a mapped type with the names that its `as` clause gives them.
