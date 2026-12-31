@@ -4,6 +4,17 @@
 
 This suite checks one project per checkout with its dependencies installed. [Microsoft's native port announcement](https://devblogs.microsoft.com/typescript/typescript-native-port/) includes VS Code, Playwright and TypeORM. We took those three plus T3 Code, Drizzle ORM, date-fns and XState from [Oxc's tsrs project list](https://github.com/oxc-project/tsrs/blob/4e41eb73ea829ccc69af899fa52b660dc48e3ae6/bench/projects.json). The tRPC and Excalidraw pins come from [pingdotgg's benchmark apps](https://github.com/pingdotgg/ts-rust/tree/8ff1f8db21d4bd6d0aea28e3b28da1c7883b3fe5/scripts/bench-apps). Vitest's core package is an additional workload. Our machine, software versions and setup differ from published runs.
 
+## Diagnostic parity
+
+TSBL `3f11172` matched TypeScript 7.1.2 on [all ten pinned projects](diagnostics.json). Both compilers loaded the same 18,739 first-party files and reported the same 433 diagnostics, including continuation lines and repeated messages. The comparison checks the project config listed for each repository. It does not cover every package in the monorepos.
+
+The Linux release binary built with Blood 0.0.28 had SHA-256 `97a9eaf0981400f04c4b22eecdae14634391b0ab42575bf2dad9ee5775de1bac`. To reproduce the comparison from a [prepared snapshot](#run-a-revision-on-a-disposable-boat-sandbox), run
+
+```bash
+python3 bench/projects/boat.py --ref 3f11172 compare \
+  t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode
+```
+
 ## How to read the chart
 
 Each command runs from the repository root with `--noEmit -p <config>`. The three reference binaries also use `--pretty false`. There is one warm-up, then four fresh processes per compiler in balanced order. Each compiler appears once per position and once after each other compiler within rounds. Incremental projects use a fresh build-info file each time. TSBL has no persistent incremental state.
