@@ -1,7 +1,8 @@
 """Tests of the upstream comparison harness itself. They need the pinned checkout but no TSBL binary."""
 from pathlib import Path
-import json, subprocess, sys, tempfile, unittest
+import json, re, subprocess, sys, tempfile, unittest
 import content_mappers
+import skipped_cli
 import upstream as runner
 from upstream_cases import (HarnessError, Upstream, check_baseline, clean, compilation, decode, parse,
                             parse_baseline, parse_mapped, rooted, unsupported)
@@ -14,6 +15,35 @@ def build(text, settings=None):
     return test, compilation(UPSTREAM, test, UPSTREAM.configurations(text)[0][1] if settings is None else settings)
 
 def names(units): return [name for name, _ in units]
+
+class SkippedCli(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = skipped_cli.CliCases(TSC)
+
+    def test_removed_enum_keeps_other_variations(self):
+        text = '// @module: none\n// @target: es5, es2015'
+        values = self.cli.configurations(text)
+        self.assertEqual([opt['module'] for _, opt in values], ['none', 'none'])
+        self.assertEqual([name for name, _ in values], ['target=es5', 'target=es2015'])
+        with self.assertRaises(HarnessError):
+            self.cli.configurations('// @module: none,commonjs')
+
+    def test_removed_flags_and_root_selection(self):
+        text = '// @preserveValueImports: true\n// @filename: lib.ts\nexport {};\n// @filename: a.ts\nrequire("./lib");'
+        test = parse(text, 'input.ts')
+        flags = skipped_cli.arguments(self.cli, test, self.cli.configurations(text)[0][1],
+                                      {'preservevalueimports': 'preserveValueImports'}, lambda p: p)
+        self.assertEqual(flags[-4:], ['--preserveValueImports', 'true', '--ignoreConfig', rooted('a.ts', test.directory)])
+
+    def test_pinned_cli_selection(self):
+        commands = list(skipped_cli.cases(self.cli, re.compile('')))
+        self.assertEqual(len(commands), 1773)
+        self.assertEqual(len({case[0] for case in commands}), 1528)
+        listed = [case[0] for case in commands if case[2] == 'listed in skippedTests']
+        self.assertEqual((len(set(listed)), len(listed)), (42, 52))
+        self.assertEqual(len({(case[0], case[1]) for case in commands}), len(commands))
+
 
 class Cases(unittest.TestCase):
     def variants(self, text): return [name for name, _ in UPSTREAM.configurations(text)]

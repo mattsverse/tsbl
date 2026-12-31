@@ -63,6 +63,7 @@ python3 tests/declaration_maps.py .cache/tsbl --corpus
 python3 tests/sourcemaps.py --emitted .cache/tsbl
 python3 tests/upstream_test.py
 python3 tests/upstream.py --jobs 8
+python3 tests/skipped_cli.py --jobs 8
 ```
 
 ### Verified coverage
@@ -83,6 +84,10 @@ The [Boat runner](bench/projects/README.md) ran `bash scripts/check.sh` on compi
 The pinned compiler and conformance corpus includes 13,213 source fixtures. The diagnostic runner compares 14,133 active configurations from 12,947 fixtures. Upstream skips another 1,763 configurations, including all configurations of 266 fixtures. The declaration runner compares 3,002 outputs in upstream baselines and separately checks 9,988 single-file outputs against the npm compiler. These counts overlap and should not be added together.
 
 The diagnostic runner materializes virtual projects and runs each active compiler and conformance configuration in its own process. It compares the file, line, UTF-16 column, category, code and message chain against the reference baselines. It writes one JSON record per fixture to `.cache/diagnostics.jsonl` and exits nonzero while any active configuration differs. The log identifies ignored options, skipped configurations, and harness and execution failures. An exact match can include two empty diagnostic lists.
+
+For cases the upstream runner skips, `tests/skipped_cli.py` runs both TSBL and the pinned TypeScript 7.1.2 CLI with `--noEmit`. It compares the exit status and the complete ordered plain diagnostics, combining stdout and stderr with resolution tracing off. The run covers 1,773 invocations across 1,528 fixtures. Of these, 1,721 are individual configurations with removed settings. Expanding the other options in the 42 fixtures skipped by name gives another 52 invocations. The two suites together exercise all 13,213 source fixtures. The CLI comparison leaves the upstream skip counts intact.
+
+The CLI log is in `.cache/skipped-cli.jsonl`. A match can mean both compilers rejected an option before checking the source. In ten compiler API samples both report the missing legacy `typescript` module. Those cases give no evidence of API compatibility. Use `--filter REGEX` to rerun selected cases and `--tsc PATH` to point directly to the pinned native executable.
 
 The declaration runner uses the in-process Blood API and the fixture's virtual project layout. It uses a fresh checker per output in isolated mode. Editor-first mode models cached visibility queries for export assignments. It does not run an editor or a language server. The harness uses its own local implementation of TypeScript's test mapper. It compares declaration text after normalizing line endings, terminal newlines and the map trailer. The CLI declaration-map suite checks the files and map data independently.
 
