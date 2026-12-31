@@ -69,7 +69,8 @@ pub fn Checker.begin(mut c: Checker) -> Resolution {
     let outer = Resolution {
         entered: c.entered.len(), stops: c.stops.len(), level: c.open, lowest: c.lowest,
         provisional: c.provisional, limited: c.limited, unlinked: c.unlinked, links: c.links,
-        unsettled: c.unsettled, drafts: c.drafts, untyped: c.untyped, symbols: c.own_symbols,
+        unsettled: c.unsettled, drafts: c.drafts, untyped: c.untyped,
+        relied: c.relied, answers: c.answers, symbols: c.own_symbols,
     }
     c.own_symbols = c.syms.len()
     c.lowest = std.u64.MAX
@@ -119,10 +120,12 @@ priv fn Checker.close(mut c: Checker, outer: Resolution) -> Option<Reach> {
     let closed = c.lowest >= outer.level
     let links: u64 = if c.unlinked != outer.unlinked { c.links } else { 0 }
     let drafts: u64 = if c.unsettled != outer.unsettled { c.drafts } else { 0 }
-    let reach = Reach { depth: c.depth, limited: c.limited != outer.limited, links, drafts, untyped: c.untyped != outer.untyped }
+    let answers: u64 = if c.relied != outer.relied { c.answers } else { 0 }
+    let reach = Reach { depth: c.depth, limited: c.limited != outer.limited, links, drafts, answers, untyped: c.untyped != outer.untyped }
     if closed { c.stops.truncate(outer.stops) }
     c.lowest = if closed { outer.lowest } else { std.num.min(c.lowest, outer.lowest) }
-    if c.provisional == outer.provisional && (links == 0 || c.links == outer.links) && (drafts == 0 || c.drafts == outer.drafts) { .Some(reach) } else { .None }
+    if c.provisional == outer.provisional && (links == 0 || c.links == outer.links) && (drafts == 0 || c.drafts == outer.drafts) &&
+        (answers == 0 || c.answers == outer.answers) { .Some(reach) } else { .None }
 }
 /// Records that an answer stopped at an unfinished resolution.
 pub fn Checker.depend_on(mut c: Checker, level: u64, entry: u64) {
@@ -131,6 +134,7 @@ pub fn Checker.depend_on(mut c: Checker, level: u64, entry: u64) {
 }
 /// The level of the unfinished resolution of `entry`, or 0.
 pub fn Checker.level_of(c: Checker, entry: u64) -> u64 {
+    if entry >= DEFAULTS { return c.evaluating_defaults.lookup(entry - DEFAULTS) ?? 0 }
     if entry >= MEMBERS { return c.resolving_members.lookup(entry - MEMBERS) ?? 0 }
     if entry >= UNTYPED && entry < ASSUMED { return 0 }
     if entry >= ASSUMED { return if c.relations.lookup(c.assumptions[entry - ASSUMED]) is .Some(answer) { answer.open } else { 0 } }
@@ -152,7 +156,8 @@ pub fn Checker.reaches(c: Checker, known: Reach) -> bool {
 /// Whether the resolutions that are unfinished now are those that the result
 /// stopped at, as far as it entered any.
 pub fn Checker.finished(c: Checker, known: Reach) -> bool {
-    if known.links != 0 && known.links != c.links || known.drafts != 0 && known.drafts != c.drafts { return false }
+    if known.links != 0 && known.links != c.links || known.drafts != 0 && known.drafts != c.drafts ||
+        known.answers != 0 && known.answers != c.answers { return false }
     if known.untyped && !c.still_untyped(known) { return false }
     if c.open == 0 { return known.stops == 0 }
     if known.stops == 0 { return true }
@@ -223,6 +228,7 @@ pub fn Checker.reuse(mut c: Checker, known: Reach) {
     if known.limited { c.limited += 1 }
     if known.links != 0 { c.unlinked += 1 }
     if known.drafts != 0 { c.unsettled += 1 }
+    if known.answers != 0 { c.relied += 1 }
     if known.untyped { c.untyped += 1 }
     for i in 0..c.entries[known.entries].len() {
         let entry = c.entries[known.entries][i]
@@ -646,6 +652,24 @@ priv fn Checker.resumes_with(c: Checker, init: u64) -> bool {
     c.n[source].kind is .Yield | .Await
 }
 
+/// Whether the initializer of a constant can still be read from here, as deep
+/// as a type alias or a getter can. Its symbol stays open, so recursion ends on
+/// its own. Notes a refusal, which says nothing about the type.
+priv fn Checker.reads_initializer(mut c: Checker) -> bool {
+    if c.open >= 40 { c.limited += 1; return false }
+    true
+}
+
+/// The type of the literal `init` for a type query that comes before its
+/// declaration. The constants it reads can be declared later as well.
+priv fn Checker.queried_literal(mut c: Checker, init: u64) -> u64 {
+    c.forward_reads += 1
+    let ty = c.peek(init, 0)
+    c.forward_reads -= 1
+    if c.forward_reads == 0 { c.forward_types.clear() }
+    ty
+}
+
 /// The type of a constant that a closure reads before its declaration. The
 /// initializer can read other constants of its own scope in the same way.
 priv fn Checker.forward_constant(mut c: Checker, id: u64, init: u64) -> u64 {
@@ -654,7 +678,7 @@ priv fn Checker.forward_constant(mut c: Checker, id: u64, init: u64) -> u64 {
         c.provisional += 1
         return known
     }
-    if c.open >= 16 { return ANY }
+    if !c.reads_initializer() { return ANY }
     // The other initializer runs on its own, so its reads of the variable that
     // is being initialized are not that variable's direct reads of itself.
     let variable = c.initializing_variable
@@ -699,6 +723,12 @@ priv fn Checker.initializer_shape(mut c: Checker, init: u64) -> u64 {
         c.initializing_shape = next
     }
     c.initializing_shape
+}
+
+/// Marks a read of a variable inside its own initializer. The answer, and what
+/// relies on it, only holds until that initializer has been checked.
+pub fn Checker.note_initializing(mut c: Checker, id: u64) {
+    if id != 0 && (c.initializing_variable == id || c.initializing_bindings.contains(id)) { c.provisional += 1 }
 }
 
 /// The declaration of the value that the import `id` stands for.
@@ -767,6 +797,7 @@ pub fn Checker.literal_source(mut c: Checker, expr: u64) -> u64 {
 /// A type query can read an initializer declared later in the same scope.
 /// Keep the symbol open during inference to guard recursive initializers.
 pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
+    c.note_initializing(id)
     // Destructured and imported names are `any` until their source is checked.
     if c.conflicting_symbol_class(id) { return c.global_value_type("Symbol") }
     if c.syms[id].ty == ANY && c.import_source(id) is .Some(source) && (query || c.import_ready(source)) {
@@ -798,8 +829,6 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
     }
     // The declaration supplies its type later unless it has an annotation.
     let undeclared = s.kind != .Function && d.a == 0 && !forward
-    // These readings of an initializer depend on what is being checked.
-    let passing = c.js || c.initializing_variable != 0
     let outer = c.begin()
     c.syms[id].open = c.open
     let old = c.cur
@@ -862,8 +891,8 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
         // A type query can cross an import cycle before the declaration
         // pass binds the literal. Keep the tuple and object types of a
         // const assertion available to indexed accesses in that cycle.
-        else if query && (c.n[c.unparenthesized(d.b)].kind is .ObjectLiteral | .ArrayLiteral | .As | .Satisfies) && c.open < 16 {
-            r = c.peek(d.b, 0)
+        else if query && (c.n[c.unparenthesized(d.b)].kind is .ObjectLiteral | .ArrayLiteral | .As | .Satisfies) && c.reads_initializer() {
+            r = c.queried_literal(d.b)
         }
         // A closure can run after constants declared later in its
         // module. Follow their initializers once within a chain of reads.
@@ -879,7 +908,7 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
     let reach = c.finish(outer)
     if r == ANY && d.kind == .Variable && d.a == 0 { c.unfinished_reads += 1 }
     if undeclared {
-        if r == ANY || passing { c.provisional += 1 }
+        if r == ANY || c.js { c.provisional += 1 }
         else if id < c.own_symbols {
             c.untyped += 1
             c.entered.push(UNTYPED + id)
@@ -1136,6 +1165,7 @@ pub fn Checker.ident(mut c: Checker, n: Node) -> u64 {
         else if has(c.n[s.node].fl, TYPE_EXPORT) { c.err(n.t, 1362, "'${n.s}' cannot be used as a value because it was exported using 'export type'.") }
         else if has(c.n[s.node].fl, PURE_TYPE) { c.err(n.t, 2693, "'${n.s}' only refers to a type, but is being used as a value here."); return ANY }
     }
+    c.note_initializing(id)
     if (c.initializing_variable == id || c.initializing_bindings.contains(id)) && c.immediate_scope(s.func, true) && c.type_context == 0 {
         let annotated = c.n[s.node].a != 0
         if s.kind is .Let | .Const {
