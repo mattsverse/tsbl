@@ -877,6 +877,12 @@ priv fn Checker.array_text(c: Checker, element: u64, text: str) -> str {
     let named = item.alias != 0 && !c.ty[item.alias].expanded_alias && !c.ty[item.alias].origin && !(c.ty[item.alias].kind is .Keys | .Object)
     let group = item.kind == .TypeParameter && item.name.starts_with("infer ") || (item.kind is .Union | .Conditional | .Keys) || item.kind == .Object && !item.xs.is_empty() ||
         c.arrow_type(element) || item.readonly && (item.kind is .Tuple | .Array)
+    // The members of an enum that are all present go by its name.
+    if group && item.kind == .Union && item.xs.all({ part => c.is_k(part, .EnumLiteral) }) {
+        let names = item.xs.clone()
+        c.group_enum_members(mut names)
+        if names.len() == 1 { group = false }
+    }
     if !named && group { "($text)[]" } else { "$text[]" }
 }
 
@@ -1634,7 +1640,9 @@ pub fn Checker.object_alternatives(mut c: Checker, items: Vec<u64>) -> u64 {
         parts.any({ part => (c.ty[part].kind is .Object | .Reference) && !c.empty_shape(part) }) {
         return c.mk(Ty { kind: .Object, xs: items.clone() })
     }
-    if parts.any({ part => c.ty[part].kind is .TypeParameter | .Indexed | .Conditional | .ConditionalAlias }) &&
+    // Only a type parameter stays open beside each primitive alternative.
+    let open = parts.any({ part => !c.is_k(part, .TypeParameter) && part != NULL && part != UNDEF && !c.scalar(part) })
+    if open && parts.any({ part => c.ty[part].kind is .TypeParameter | .Indexed | .Conditional | .ConditionalAlias }) &&
         parts.any({ part => part == NULL || part == UNDEF || c.scalar(part) }) { return ANY }
     let products: Vec<Vec<u64>> = [[]]
     for item in items {
@@ -2468,19 +2476,26 @@ pub fn Checker.instance_method_receiver(c: Checker) -> bool {
         ((c.this_function != 0 && has(c.n[c.this_function].fl, CLASS_METHOD)) || (c.initializing != 0 && c.n[c.initializing].kind == .Property))
 }
 
+/// What `this` means as a type in the current scope, or any outside of a
+/// class and an interface.
+pub fn Checker.polymorphic_this(mut c: Checker) -> u64 {
+    let scope = c.cur
+    while scope != 0 {
+        // A conditional type that is instantiated again binds its receiver.
+        if c.sc[scope].types.lookup("this") is .Some(bound) { return c.syms[bound].ty }
+        let owner = c.sc[scope].member_owner
+        if owner != 0 { return c.receiver_parameter(owner) }
+        scope = c.sc[scope].parent
+    }
+    // Local aliases in a method body use the enclosing instance even
+    // when there is no active member-signature instantiation.
+    if c.instance_method_receiver() { c.receiver_parameter(c.this_ty) } else { ANY }
+}
+
 pub fn Checker.type_name(mut c: Checker, move n: Node) -> u64 {
     if n.s == "this" {
-        let scope = c.cur
-        while scope != 0 {
-            let owner = c.sc[scope].member_owner
-            if owner != 0 {
-                return c.receiver_parameter(owner)
-            }
-            scope = c.sc[scope].parent
-        }
-        // Local aliases in a method body use the enclosing instance even
-        // when there is no active member-signature instantiation.
-        if c.instance_method_receiver() { return c.receiver_parameter(c.this_ty) }
+        let receiver = c.polymorphic_this()
+        if receiver != ANY { return receiver }
     }
     let id = c.find_type(n.s)
     if c.conflicting_symbol_class(id) { return c.named_type(move n, 0, false) }
@@ -2870,7 +2885,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // object type, neither of which leads back to a declaration.
     let member_value = c.n[d.a].kind == .ConditionalType && !previous.0.is_empty() && !args.is_empty() &&
         c.selects_declared(previous.0[0]) && c.finite_member(args[0], 0) &&
-        !n.xs.is_empty() && c.selects_member(n.xs[0])
+        !n.xs.is_empty() && (c.selects_member(n.xs[0]) || c.n[n.xs[0]].kind == .ObjectType)
     // The elements of an array of declared types are smaller than the array,
     // but their members can hold such an array again. A member that waits
     // itself has no size of its own either. Both are resolved on a read.
@@ -4169,6 +4184,13 @@ pub fn Checker.member_key_type(mut c: Checker, p: Prop) -> u64 {
 /// The key of each member. `keyof` merges them, so that a `string` index hides
 /// the names beside it, but a mapped type goes through them one by one.
 pub fn Checker.listed_keys(mut c: Checker, t: u64) -> Option<Vec<u64>> {
+    // The names of an enum object are its keys. Reading a name back through
+    // a number does not make numbers keys as well.
+    if c.is_k(t, .EnumObject) {
+        let names = c.listed_keys(c.enum_shape(t)) ?? return .None
+        names.retain { key => key != NUM }
+        return .Some(names)
+    }
     let keys: Vec<u64> = []
     if t == STR || c.is_k(t, .StringLiteral) {
         keys.push(NUM)
@@ -4472,6 +4494,14 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         return c.union(parts)
     }
     if c.is_k(t, .SignatureUtility) && one_of(name, "Readonly Partial Required Pick Omit") { t = c.mapping_input(t) }
+    if c.is_k(t, .EnumObject) && one_of(name, "Readonly Partial Required Pick Omit") {
+        // Omit goes through keyof, which leaves out the reverse index.
+        let shape = c.t(c.enum_shape(t))
+        if name == "Omit" { shape.ps.retain { p => p.name != "[]" } }
+        let inputs = args.clone()
+        inputs[0] = c.mk(move shape)
+        return c.aliased(c.utility(name, inputs), name, args)
+    }
     // The homomorphic library utilities map each union alternative on
     // its own. Primitive constituents are the original values, not the
     // members of the corresponding boxed object.
@@ -4870,6 +4900,8 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
         if c.n[n.a].kind != .KeyOf && !c.is_k(keys, .Keys) { parts.push(keys) }
         return c.mk(Ty { kind: .Mapped, sym: n.fl, remapped: n.c != 0, xs: move parts })
     }
+    // A copy of an enum object has its readonly members and reverse index.
+    if c.is_k(source, .EnumObject) { source = c.enum_shape(source) }
     let props: Vec<Prop> = []
     c.concrete_key = true
     let names = c.member_keys(source, keys, c.n[n.a].kind == .KeyOf)
