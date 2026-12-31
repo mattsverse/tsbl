@@ -74,9 +74,15 @@ mkdir .cache
 ln -s "$HOME/reference/upstream" .cache/upstream
 ln -s "$HOME/project" .cache/reference
 blood --version
+printf 'Node '
+node --version
+grep '^PRETTY_NAME=' /etc/os-release
 uname -a
+grep -m1 '^model name' /proc/cpuinfo || true
+printf 'Available CPUs '
 nproc
 head -2 /proc/meminfo
+printf 'Stack limit in KiB '
 ulimit -s
 blood load --stage-only . --json
 blood check --json

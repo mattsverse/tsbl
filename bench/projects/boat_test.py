@@ -75,6 +75,16 @@ class SandboxTest(unittest.TestCase):
         self.assertTrue((self.output / "result.json").exists())
         self.assert_stopped()
 
+    def test_records_the_host_before_builds_and_measurements(self):
+        for mode in ("check", "consumers", "compare", "bench"):
+            with self.subTest(mode=mode):
+                script = boat.job(mode, [], 10, "a" * 64)
+                subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+                prelude = script.split("blood load --stage-only", 1)[0]
+                for command in ("blood --version", "node --version", "/etc/os-release",
+                                "uname -a", "/proc/cpuinfo", "nproc", "/proc/meminfo", "ulimit -s"):
+                    self.assertIn(command, prelude)
+
     @unittest.skipUnless(shutil.which("sha256sum"), "requires the Boat image's checksum command")
     def test_rejects_a_damaged_archive_before_starting_the_compiler(self):
         source = self.output / "source.tar.gz"

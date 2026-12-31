@@ -62,7 +62,7 @@ python3 bench/projects/boat.py --ref HEAD bench
 python3 bench/projects/boat.py check
 ```
 
-The runner archives committed files only. It checks the SHA-256 digest of the compressed archive on the machine before extraction. It logs Blood's source import and type check separately so a failure can be traced to the transfer, source store or compiler.
+The runner archives committed files only. Each machine records the Blood and Node versions, Linux release and kernel, CPU model and count, memory and stack limit in `run.log` before compilation. It checks the SHA-256 digest of the compressed archive on the machine before extraction. It logs Blood's source import and type check separately so a failure can be traced to the transfer, source store or compiler.
 
 `compare` checks complete diagnostic text and first-party files for the ten timed projects and three additional correctness projects. `bench` measures only the original ten to preserve comparability. Both accept individual project names. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
 
