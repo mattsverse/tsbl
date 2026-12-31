@@ -120,6 +120,14 @@ class Pretty(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertNotIn('b.ts', proc.stderr)
 
+    def test_missing_delete_operand(self):
+        self.write(a='delete', b='export const next = 1;\n')
+        frame = ('<96>a.ts<0>:<93>1<0>:<93>7<0> - <91>error<0><90> TS1109: <0>Expression expected.\n'
+                 '\n<7>1<0> delete\n<7> <0> <91>      ~<0>\n\n')
+        for files in ['a.ts'], ['a.ts', 'b.ts']:
+            self.expect(['--noEmit', *files], 'a.ts(1,7): error TS1109: Expression expected.\n')
+            self.expect(['--pretty', '--noEmit', *files], frame + SUMMARY)
+
     def test_files(self):
         self.write(b='missing;\n\n\n\n\n\n\n\n\n\nmissing;\n', a='let s: string = 1;\n')
         self.assertTrue(self.frames('--pretty', '--noEmit', 'b.ts', 'a.ts').endswith(
