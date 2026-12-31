@@ -32,11 +32,13 @@ Project content mappers can run external programs. TSBL requires the explicit `-
 
 ## Verification
 
-For a complete run, install the pinned references once and run the checks from the repository root after `blood load .`. The script verifies both reference versions, builds the release executable and stops on the first failed suite. Set `JOBS` to change the number of differential workers (default 3).
+For a complete run, install the pinned references once and run the checks from the repository root. Stage the package before checking it so the import and compilation steps report failures separately. The script verifies both reference versions, builds the release executable and stops on the first failed suite. Set `JOBS` to change the number of differential workers (default 3).
 
 ```sh
 npm install --prefix .cache/reference --ignore-scripts typescript@7.1.2
 git clone --depth 1 --branch v7.1.2 https://github.com/microsoft/TypeScript.git .cache/upstream
+blood load --stage-only .
+blood check
 ./scripts/check.sh
 ```
 
@@ -62,11 +64,11 @@ python3 tests/upstream.py --jobs 8
 
 ### Verified coverage
 
-`JOBS=4 ./scripts/check.sh` passed on compiler revision `bc8fd41` with Blood 0.0.25. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed as well as the comparisons below.
+The [Boat runner](bench/projects/README.md) ran `bash scripts/check.sh` on compiler revision `fa8d644` with Blood 0.0.28. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed along with the comparisons below.
 
 | Check | Matched or passed | Scope |
 | --- | ---: | --- |
-| Blood tests | 2,436 / 2,436 | Includes recursive mapped receiver regression |
+| Blood tests | 3,444 / 3,444 | No skips or refusals |
 | Diagnostics | 14,133 / 14,133 | Active configurations, none with ignored options |
 | Declaration text | 3,002 / 3,002 | Upstream baselines |
 | Declaration text | 9,988 / 9,988 | Single-file npm comparisons |
