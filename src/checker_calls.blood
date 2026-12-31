@@ -879,6 +879,10 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     let surrounding = c.inferred_parameters.len()
     defer { c.inferred_parameters.truncate(surrounding) }
     for slot in inference.slots { c.inferred_parameters.push(slot.parameter) }
+    let contexts = c.const_contexts.len()
+    defer { c.const_contexts.truncate(contexts) }
+    if !inference.slots.is_empty() { c.note_const_arguments(n, ps, ys) }
+    let exact_literals = c.const_contexts.len() > contexts
     let min: u64 = 0
     let rest = false
     for i in 0..ps.len() {
@@ -1519,7 +1523,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             if c.is_k(at, .Function) && c.ty[at].ret == ANY && c.is_k(pt, .Function) && c.n[inner].kind == .Function &&
                 c.returns_failure(c.node(inner), c.t(pt), m) && inference.slot(c.ty[pt].ret) is .Some(slot) { inference.slots[slot].failed = true }
             m = c.solution(inference, result, m0)
-            if !direct_const && !reverse_const && inference.from_literal && ys.any({ y => c.n[y].t > 0 && c.at(c.n[y].t-1) == "const" }) {
+            if !exact_literals && !direct_const && !reverse_const && inference.from_literal && ys.any({ y => c.n[y].t > 0 && c.at(c.n[y].t-1) == "const" }) {
                 // A `const` parameter keeps the literals that its constraint asks for.
                 let kept = m.clone()
                 for y in ys { if c.const_parameter(c.type_key(y)) && c.scalar(c.bounds.lookup(y) ?? UNKNOWN) { kept.insert(c.type_key(y), c.type_key(y)) } }
@@ -1543,8 +1547,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         m = c.solution(inference, result, m0)
     }
     if capture != 0 {
-        let supplied = if collected.any({ x => c.ty[x].spread_element }) { c.concrete_tuple(collected, false, tail) }
-            else { c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail }) }
+        let readonly = c.const_parameter(capture) && !c.has_mutable_array(c.base_constraint(capture))
+        let supplied = if collected.any({ x => c.ty[x].spread_element }) { c.concrete_tuple(collected, readonly, tail) }
+            else { c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail, readonly }) }
         c.collect(mut inference, supplied, capture, DIRECT)
         m = c.solution(inference, result, m0)
     }
@@ -1588,20 +1593,23 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     let missing_default = c.inferred_callback != 0 && ys.any({ y => c.defaults.contains(y) && !m.contains(c.type_key(y)) }) &&
         c.returned_call(n, c.inferred_callback)
     for y in ys { c.complete_argument(y, ys, mut m) }
-    // Only now is it known how many arguments a conditional rest takes.
-    if rest && !variable && c.is_conditional(rest_type) && !c.fixed[rest_type] {
-        let shape = c.subst(rest_type, m, true)
-        if c.misses_rest(shape, ps.len()-1, got) {
-            let least = ps.len()-1 + c.ty[shape].xs.len() - c.ty[shape].tuple_optional
-            let most = ps.len()-1 + c.ty[shape].xs.len()
-            let callee = c.node(n.a)
-            let at = if n.kind == .Call && callee.kind == .PropertyAccess { callee.c } else { n.t }
-            if c.ty[shape].tuple_rest != 0 { c.err(at, 2555, "Expected at least $least arguments, but got $got.") }
-            else {
-                let range = if least == most { "$least" } else { "$least-$most" }
-                c.err(at, 2554, "Expected $range arguments, but got $got.")
+    // Only now is it known how many arguments a generic rest takes. A type
+    // parameter can have taken its tuple from the callback it is passed to.
+    if rest && !c.fixed[rest_type] && c.is_conditional(rest_type) && !variable || capture != 0 {
+        let shape = c.subst(if capture != 0 { capture } else { rest_type }, m, true)
+        if c.rest_arity_error(n, shape, args, ps.len()-1, min) { return Arguments { types: m, denied: true } }
+        // A callback of the enclosing function takes whatever its caller passes.
+        if capture != 0 && c.is_k(shape, .TypeParameter) && !ys.contains(c.ty[shape].sym) { rest_type = shape; outer_rest = shape }
+        if capture != 0 && c.is_k(shape, .Array) {
+            for i in 0..checks.len() { if checks[i].index + 1 >= ps.len() && !args[checks[i].index].variable { checks[i].expected = c.ty[shape].xs[0] } }
+        }
+        if capture != 0 && c.is_k(shape, .Tuple) && !c.ty[shape].xs.any({ item => c.ty[item].spread_element }) {
+            for i in 0..checks.len() {
+                if checks[i].index + 1 < ps.len() || args[checks[i].index].variable { continue }
+                let slot = checks[i].index + 1 - ps.len()
+                if slot < c.ty[shape].xs.len() { checks[i].expected = c.tuple_item(shape, slot) }
+                else if c.ty[shape].tuple_rest != 0 { checks[i].expected = c.ty[shape].tuple_rest }
             }
-            return Arguments { types: m, denied: true }
         }
     }
     // When a callback is itself a type argument, its inferred signature
@@ -1760,7 +1768,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             else if items.is_empty() && spread != 0 { c.arr(spread) }
             else { c.mk(Ty { kind: .Tuple, xs: move items, tuple_rest: spread }) }
         let token = if args.len() <= start { n.t } else { c.n[args[start].node].t }
-        let expected = if grouped { shape } else if ys.is_empty() { rest_type } else { c.subst(rest_type, m, true) }
+        let expected = if grouped { shape } else if outer_rest != 0 { outer_rest } else if ys.is_empty() { rest_type } else { c.subst(rest_type, m, true) }
         if grouped && (start > first_rest || c.ty[shape].alias != 0) {
             // The argument list is checked against a fresh slice of the
             // rest tuple even when there were no fixed parameters.
@@ -1860,6 +1868,36 @@ priv fn Checker.misses_rest(c: Checker, shape: u64, leading: u64, got: u64) -> b
     // Without required elements, optional parameters before it can be left out too.
     let required = c.ty[shape].xs.len() - c.ty[shape].tuple_optional
     required != 0 && got < leading + required
+}
+
+/// Reports arguments that do not fit the length of `shape`, the rest tuple that
+/// a call inferred. It follows `leading` parameters, `least` of them required.
+priv fn Checker.rest_arity_error(mut c: Checker, call: Node, shape: u64, args: Vec<Argument>, leading: u64, least: u64) -> bool {
+    if !c.is_k(shape, .Tuple) || c.ty[shape].xs.any({ item => c.ty[item].spread_element }) { return false }
+    let tuple = c.t(shape)
+    let required = tuple.xs.len() - tuple.tuple_optional
+    while required != 0 && c.parts(tuple.xs[required-1]).contains(VOID) { required -= 1 }
+    // Without required elements, optional parameters before it can be left out too.
+    let min = if required == 0 { least } else { leading + required }
+    let max = leading + tuple.xs.len()
+    let got = args.len()
+    // A spread of unknown length has to start where the rest is optional.
+    let spread = for i in 0..got { if args[i].variable { break i } } else { got }
+    if spread < got {
+        if spread >= min && (tuple.tuple_rest != 0 || spread < max) { return false }
+        c.err(c.n[args[spread].node].t, 2556, "A spread argument must either have a tuple type or be passed to a rest parameter.")
+        return true
+    }
+    let excess = got > max && tuple.tuple_rest == 0
+    if got >= min && !excess { return false }
+    let callee = c.node(call.a)
+    let at = if excess { c.n[args[max].node].t } else if call.kind == .Call && callee.kind == .PropertyAccess { callee.c } else { call.t }
+    if tuple.tuple_rest != 0 { c.err(at, 2555, "Expected at least $min arguments, but got $got.") }
+    else {
+        let range = if min == max { "$min" } else { "$min-$max" }
+        c.argument_count_error(call, at, excess, "Expected $range arguments, but got $got.")
+    }
+    true
 }
 
 /// In an intersection one factor can give a literal its context
@@ -2379,7 +2417,7 @@ priv fn Checker.alternative_signature(mut c: Checker, x: u64, place: u64, ys: Ve
 /// Keep the possible property types of a conditional until the outer
 /// arguments have been inferred. Nested generic calls collect contextual
 /// inferences from each branch, even when the bound selects just one.
-priv fn Checker.literal_slot(mut c: Checker, slot: u64, name: str, mut path: Set<u64>) -> u64 {
+pub fn Checker.literal_slot(mut c: Checker, slot: u64, name: str, mut path: Set<u64>) -> u64 {
     if !c.is_conditional(slot) && !c.is_k(slot, .Union) { return c.open_slot(slot, name) }
     let y = c.t(slot)
     let guard = if y.kind == .ConditionalAlias { c.syms[y.sym].node } else { y.sym }
@@ -3484,6 +3522,8 @@ pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
         let result = y.ret
         if !y.xs.is_empty() {
             result = c.returned_callable(result, mut q)
+            // The receiver can bring in type parameters that this call does not infer.
+            c.keep_enclosing(result, y.xs, mut q)
         }
         let r = if y.xs.is_empty() { y.ret } else if outcome.adopted.is_empty() { c.subst(result, q, !c.is_conditional(result)) } else {
             let open = c.t(c.context_signature(c.subst(y.ret, q, false)))
