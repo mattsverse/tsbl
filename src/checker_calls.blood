@@ -856,28 +856,6 @@ priv fn Checker.mark_open_results(mut c: Checker, x: u64, t: u64, ys: Vec<u64>, 
     let _ = c.open_results.insert(inner)
 }
 
-/// Whether a rest parameter depends on the type parameters `ys` of its
-/// signature, and accepts any elements before they are known.
-priv fn Checker.open_rest(mut c: Checker, t: u64, ys: Vec<u64>, depth: u64) -> bool {
-    if depth > 6 || t == 0 { return false }
-    let shape = c.t(t)
-    if shape.kind == .TypeParameter {
-        if !ys.contains(shape.sym) { return false }
-        let bound = c.constraint_of(t)
-        return bound == ANY || c.is_k(bound, .Array) && c.ty[bound].xs[0] == ANY
-    }
-    if shape.kind == .SignatureUtility && one_of(shape.name, "Parameters ConstructorParameters") {
-        let source = shape.xs[0]
-        if !c.is_k(source, .TypeParameter) || !ys.contains(c.ty[source].sym) { return false }
-        let bound = c.constraint_of(source)
-        let signatures = c.call_signatures(bound, if shape.name == "Parameters" { "()" } else { "new" })
-        if signatures.len() != 1 || !c.is_k(signatures[0], .Function) || c.ty[signatures[0]].ps.len() != 1 { return false }
-        let rest = c.ty[signatures[0]].ps[0]
-        return has(rest.fl, REST) && (rest.ty == ANY || c.is_k(rest.ty, .Array) && c.ty[rest.ty].xs[0] == ANY)
-    }
-    (shape.kind is .Conditional | .ConditionalAlias) && !shape.xs.is_empty() && c.open_rest(shape.xs[0], ys, depth + 1)
-}
-
 pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64, receiver: Receiver = Receiver {}, guard: u64 = 0) -> Arguments {
     let step = std.mem.replace(mut c.overload_step, .None)
     let candidate = std.mem.replace(mut c.overload_candidate, 0)
@@ -890,7 +868,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         for y in ys { let key = c.type_key(y); if !m0.contains(key) { inference.slots.push(Inference { parameter: key }) } }
         // An async function can return a promise of its declared result.
         let promised = context != 0 && context == c.return_context && c.in_async() && c.is_k(result, .Library) && c.ty[result].name == "Promise"
-        if !inference.slots.is_empty() && context != 0 && context != ANY && context != UNKNOWN && (context != VOID || promised) && !c.ty[context].binding_pattern {
+        if !inference.slots.is_empty() && context != 0 && (context != ANY || c.nested_results.contains(n.a)) && context != UNKNOWN && (context != VOID || promised) && !c.ty[context].binding_pattern {
             inference.settled = true
             // Reading a generic object by a known key expects what its constraint declares.
             let wanted = context
@@ -1102,14 +1080,6 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         }
         let a = args[i].node
         if n.ys.is_empty() && !ys.is_empty() { c.mark_open_results(a, ps[std.num.min(i, ps.len()-1)].ty, ys, 0) }
-        // The elements of an array in a generic rest have the element type
-        // of its constraint as context, which can be any.
-        if rest && i + 1 >= ps.len() && args[i].ty == 0 && !ys.is_empty() && c.n[c.unparenthesized(a)].kind == .ArrayLiteral && c.open_rest(ps[ps.len()-1].ty, ys, 0) {
-            for element in c.n[c.unparenthesized(a)].xs.clone() {
-                let written = c.n[c.unparenthesized(element)]
-                if written.kind == .Call && written.ys.is_empty() { c.open_elements.insert(written.c) }
-            }
-        }
         // A uniform mapped type indexed by its own key exposes the
         // value parameter for both contextual typing and inference.
         if c.is_k(pt, .Indexed) && c.is_k(c.ty[pt].xs[0], .Mapped) {
@@ -1491,8 +1461,15 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 }
             }
         }
+        let nested: Vec<u64> = []
+        if args[i].ty == 0 && !inference.slots.is_empty() {
+            let declared = if rest && i + 1 >= ps.len() { ps[ps.len()-1].ty } else { parameter }
+            let position: Option<u64> = if rest && i + 1 >= ps.len() { .Some(i + 1 - ps.len()) } else { .None }
+            c.note_literal_contexts(inner, declared, position, inference, m, from_return, mut nested)
+        }
         let direct_const = c.const_parameter(pt) && inference.slot(pt).is_some() && (c.n[a].kind is .ArrayLiteral | .ObjectLiteral)
         let at = if args[i].ty != 0 { args[i].ty } else if direct_const || reverse_const { c.const_argument(a, hint) } else { c.ex(a, hint) }
+        for callee in nested { let _ = c.nested_results.remove(callee) }
         c.inferred_callback = previous_callback
         c.inferred_result = previous_result
         c.inferring = inferring
@@ -1645,7 +1622,6 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     // the context, defaults and constraints agreed on.
     let missing_default = c.inferred_callback != 0 && ys.any({ y => c.defaults.contains(y) && !m.contains(c.type_key(y)) }) &&
         c.returned_call(n, c.inferred_callback)
-    if c.open_elements.contains(n.c) && inference.slot(result) is .Some(i) && (!inference.slots[i].found() || inference.slots[i].priority == FROM_RETURN) { m.insert(result, ANY) }
     for y in ys { c.complete_argument(y, ys, mut m) }
     // Only now is it known how many arguments a generic rest takes. A type
     // parameter can have taken its tuple from the callback it is passed to.
@@ -3214,7 +3190,8 @@ pub fn Checker.indexed_methods(mut c: Checker, value: u64) -> Option<u64> {
     .Some(if present { methods } else { bound })
 }
 
-pub fn Checker.call(mut c: Checker, n: Node, context: u64) -> u64 {
+pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
+    let context = c.nested_results.lookup(n.a) ?? surrounding
     let site = std.mem.replace(mut c.call_token, c.leading_token(n))
     defer { c.leave_call(site) }
     let callee = c.node(n.a)
@@ -4369,7 +4346,8 @@ priv fn Checker.symbol_signature(mut c: Checker) -> u64 {
     c.mk(Ty { kind: .Function, ps: [Prop { name: "description", ty: description, fl: OPT }], ret: SYMB })
 }
 
-pub fn Checker.new_(mut c: Checker, n: Node, context: u64) -> u64 {
+pub fn Checker.new_(mut c: Checker, n: Node, surrounding: u64) -> u64 {
+    let context = c.nested_results.lookup(n.a) ?? surrounding
     let site = std.mem.replace(mut c.call_token, n.t)
     defer { c.leave_call(site) }
     if c.n[n.a].kind == .Identifier && c.n[n.a].s == "Array" && c.find_val("Array") == 0 && c.global_value("Array") {

@@ -1,0 +1,177 @@
+namespace tsbl.checker
+
+/// Records what each call inside literal argument `x` expects of its result
+/// while type arguments are being inferred. A literal reads its context through
+/// the constraint of a type that is still open, not through the candidates
+/// found so far, so in `f(value, [g()])` with `T extends any[]` the call `g()`
+/// can return anything. The literal as a whole is still checked against `T`.
+pub fn Checker.note_literal_contexts(mut c: Checker, x: u64, declared: u64, position: Option<u64>, inference: Inferences, m: Map<u64, u64>, from_return: Map<u64, u64>, mut nested: Vec<u64>) {
+    if !(c.n[x].kind is .ArrayLiteral | .ObjectLiteral | .Conditional) || c.fixed[declared] || !c.holds_call(x) { return }
+    let want = declared
+    let open = false
+    if position is .Some(index) {
+        want = if c.open_context(declared, inference) {
+            open = true
+            c.literal_bound(declared, inference, from_return)
+        } else { declared }
+        want = c.rest_context(want, index)
+    }
+    c.note_nested_contexts(x, want, open, inference, m, from_return, mut nested)
+}
+
+/// Whether a call is an element or a property of the literals in `x`.
+priv fn Checker.holds_call(c: Checker, x: u64) -> bool {
+    let inner = c.unparenthesized(x)
+    let n = c.n[inner]
+    match n.kind {
+        .Call | .New => true,
+        .ArrayLiteral | .ObjectLiteral => n.xs.any({ item => c.holds_call(item) }),
+        .PropertyAssignment => c.holds_call(n.a),
+        .Conditional => c.holds_call(n.b) || c.holds_call(n.c),
+        .NonNull => c.holds_call(n.a),
+        .Binary => one_of(n.s, "|| ??") && (c.holds_call(n.a) || c.holds_call(n.b)),
+        _ => false,
+    }
+}
+
+/// Whether the literal context `t` depends on what is still being inferred.
+priv fn Checker.open_context(mut c: Checker, t: u64, inference: Inferences) -> bool {
+    if c.fixed[t] { return false }
+    (c.ty[t].kind is .TypeParameter | .Indexed | .SignatureUtility | .Conditional | .ConditionalAlias) &&
+        c.free_parameters(t).any({ p => inference.slot(p).is_some() })
+}
+
+/// The constraint of an open context. What the result of the outer call is
+/// expected to be comes first, and `0` leaves the ordinary context in place.
+priv fn Checker.literal_bound(mut c: Checker, t: u64, inference: Inferences, from_return: Map<u64, u64>) -> u64 {
+    if c.free_parameters(t).any({ p => from_return.contains(p) && inference.slot(p).is_some() }) { return 0 }
+    c.open_bound(t, inference, 0)
+}
+
+/// What the constraints of the type parameters in `t` say about it, or `0`.
+priv fn Checker.open_bound(mut c: Checker, t: u64, inference: Inferences, depth: u64) -> u64 {
+    if depth > 8 { return 0 }
+    let limit: u64 = 0
+    match c.ty[t].kind {
+        .TypeParameter => { limit = c.constraint_of(t) },
+        .Conditional | .ConditionalAlias => {
+            let form = c.conditional_form(t)
+            if form == 0 { return 0 }
+            // The checked type can itself be an instantiation, such as the
+            // parameters of a constructor that is still being inferred.
+            let x = c.t(form)
+            if x.kind == .Conditional && x.distributes && !c.is_k(x.xs[0], .TypeParameter) && c.open_context(x.xs[0], inference) {
+                let checked = c.open_bound(x.xs[0], inference, depth + 1)
+                if checked != 0 { limit = c.distributed_over(x, checked) }
+            }
+            if limit == 0 { limit = c.conditional_constraint(t) }
+        },
+        .Indexed => {
+            let object = c.ty[t].xs[0]
+            let index = c.ty[t].xs[1]
+            if c.open_context(object, inference) { object = c.open_bound(object, inference, depth + 1) }
+            if c.open_context(index, inference) { index = c.open_bound(index, inference, depth + 1) }
+            if object == 0 || index == 0 { return 0 }
+            limit = c.index_again(object, index, 0)
+        },
+        _ => {
+            let bindings: Map<u64, u64> = Map.new()
+            for p in c.free_parameters(t) {
+                if inference.slot(p).is_none() { continue }
+                let bound = c.open_bound(p, inference, depth + 1)
+                if bound == 0 { return 0 }
+                bindings.insert(p, bound)
+            }
+            limit = c.subst(t, bindings, false)
+        },
+    }
+    if limit == 0 || limit == t { return 0 }
+    let parts: Vec<u64> = []
+    for part in c.parts(limit) {
+        let bound = if c.open_context(part, inference) { c.open_bound(part, inference, depth + 1) } else { part }
+        if bound == 0 { return 0 }
+        parts.push(bound)
+    }
+    c.union(parts)
+}
+
+/// The type of the rest argument at `index`. An alternative that is too short
+/// to have one says nothing about it.
+priv fn Checker.rest_context(mut c: Checker, t: u64, index: u64) -> u64 {
+    if t == ANY { return ANY }
+    let items: Vec<u64> = []
+    for part in c.parts(t) {
+        if c.is_k(part, .Array) { items.push(c.ty[part].xs[0]); continue }
+        if !c.is_k(part, .Tuple) || c.ty[part].xs.any({ item => c.ty[item].spread_element }) { return 0 }
+        if index < c.ty[part].xs.len() { items.push(c.tuple_item(part, index)) }
+        else if c.ty[part].tuple_rest != 0 { items.push(c.ty[part].tuple_rest) }
+    }
+    if items.is_empty() { 0 } else { c.union(items) }
+}
+
+/// Follows `declared`, the context of `x`, down to the calls in it. `through`
+/// tells whether it was already read from the constraint of an open type.
+priv fn Checker.note_nested_contexts(mut c: Checker, x: u64, declared: u64, through: bool, inference: Inferences, m: Map<u64, u64>, from_return: Map<u64, u64>, mut nested: Vec<u64>) {
+    if declared == 0 { return }
+    let inner = c.unparenthesized(x)
+    let n = c.node(inner)
+    // These expressions pass their own context on to their operands.
+    let operands: Vec<u64> = match n.kind {
+        .Conditional => [n.b, n.c],
+        .NonNull => [n.a],
+        .Binary => if one_of(n.s, "|| ??") { [n.a, n.b] } else { [] },
+        _ => [],
+    }
+    if !operands.is_empty() {
+        for operand in operands { c.note_nested_contexts(operand, declared, through, inference, m, from_return, mut nested) }
+        return
+    }
+    if n.kind is .Call | .New {
+        // The ordinary context already describes a call that no open type hides.
+        if !through { return }
+        let context = c.subst(declared, m, false)
+        // Properties beside this one can still settle what it mentions. The
+        // ordinary context includes what they contribute.
+        if !c.fixed[context] && c.free_parameters(context).any({ p => inference.slot(p).is_some() }) { return }
+        c.nested_results.insert(n.a, context)
+        nested.push(n.a)
+        return
+    }
+    if !(n.kind is .ArrayLiteral | .ObjectLiteral) || !c.holds_call(inner) { return }
+    let want = declared
+    let open = through
+    if c.is_k(want, .Union) && c.parts(want).any({ part => c.open_context(part, inference) }) {
+        let parts: Vec<u64> = []
+        for part in c.parts(want) {
+            let limit = if c.open_context(part, inference) { c.literal_bound(part, inference, from_return) } else { part }
+            if limit == 0 { return }
+            parts.push(limit)
+        }
+        want = c.union(parts)
+        open = true
+    } else if c.open_context(want, inference) {
+        want = c.literal_bound(want, inference, from_return)
+        open = true
+    }
+    if want == 0 { return }
+    if n.kind == .ObjectLiteral {
+        // Reading a property of `any` supplies no context.
+        if want == ANY || want == NEVER { return }
+        // The other properties select an alternative, as in the ordinary context.
+        if c.is_k(want, .Union) { return }
+        for item in n.xs {
+            let field = c.node(item)
+            if field.kind != .PropertyAssignment { continue }
+            let .Some(property) = c.prop(want, field.s) else { continue }
+            c.note_nested_contexts(field.a, property.ty, open, inference, m, from_return, mut nested)
+        }
+        return
+    }
+    let element = if want == ANY || want == NEVER { want } else { c.array_context(want) }
+    let spread = false
+    for i in 0..n.xs.len() {
+        if c.n[n.xs[i]].kind == .Spread { spread = true; continue }
+        let item = if c.is_k(want, .Tuple) { if spread { 0 } else { c.rest_context(want, i) } } else { element }
+        c.note_nested_contexts(n.xs[i], item, open, inference, m, from_return, mut nested)
+    }
+}
