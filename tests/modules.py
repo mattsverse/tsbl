@@ -22,6 +22,13 @@ def package(**fields): return json.dumps({'name': 'pkg', 'version': '1.0.0', **f
 def number(name='value'): return f'export declare const {name}: number;\n'
 
 
+case('module resolution follows the last valid leading check directive', {
+    'a.ts': '// @ts-nocheck-not\nimport x from "./absent";\nx();',
+    'b.js': '// @ts-nocheck\n// @ts-Check\nimport x from "./absent";\nx();',
+    'c.ts': '// @ts-check\n// @ts-NoCheck\nimport x from "./absent";\nx();',
+}, [*BUNDLER, '--allowJs', '--target', 'esnext'], ['a.ts(2,15): TS2307', 'b.js(3,15): TS2307'],
+     roots=('a.ts', 'b.js', 'c.ts'))
+
 for checker_flags in [[], ['--checkers', '1'], ['--singleThreaded']]:
     # Describing "outer" while checking b.ts demands only its inferred signatures.
     # A shared checker has already read the receiver when it visits a.ts.
