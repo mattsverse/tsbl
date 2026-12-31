@@ -53,6 +53,14 @@ priv fn Checker.parameter_mismatch(mut c: Checker, source: Ty, target: Ty, expla
         }
         // Compare a whole rest list when individual elements would lose
         // tuple correlations, required positions or named array properties.
+        let whole = has(target.ps[right].fl, REST) && i == right && i < a && c.leading_rest(target.ps[right].ty) ||
+            has(source.ps[left].fl, REST) && i == left && i < b && c.leading_rest(source.ps[left].ty)
+        if whole {
+            let from = c.argument_tuple(target, i)
+            let to = c.argument_tuple(source, i)
+            if !c.ok(from, to) && (c.options.strict_functions && !target.bivariant || !c.ok(to, from)) { return .Some(.Types(left, right, from, to)) }
+            break
+        }
         if has(target.ps[right].fl, REST) && i == right && i < a &&
             (c.tuple_alternatives(target.ps[right].ty) ||
              c.is_k(target.ps[right].ty, .TypeParameter) && a > b ||
@@ -1253,7 +1261,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if a.kind == .Library && one_of(a.name, "RegExpExecArray RegExpMatchArray TemplateStringsArray") {
             return (a.name != "TemplateStringsArray" || b.readonly) && c.ok(STR, b.xs[0])
         }
-        for x in a.xs { if (a.kind == .Array || a.kind == .Tuple) && !c.ok(x, b.xs[0]) { return false } }
+        for x in a.xs { if (a.kind == .Array || a.kind == .Tuple) && !c.ok(c.spread_value(x), b.xs[0]) { return false } }
         if a.tuple_optional != 0 && !c.ok(UNDEF, b.xs[0]) { return false }
         if a.tuple_rest != 0 && !c.ok(a.tuple_rest, b.xs[0]) { return false }
         return a.kind == .Array || a.kind == .Tuple || (a.kind == .Reference || a.kind == .Object && a.xs.is_empty()) && c.array_shaped(s, t)
@@ -1265,7 +1273,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             let methods = c.mk(Ty { kind: .Array, xs: [c.union(b.xs)], readonly: b.readonly })
             return c.array_shaped(s, methods) && c.ok(s, c.tuple_positions(t))
         }
-        if a.kind == .Tuple && !b.xs.any({ x => c.ty[x].spread_element }) && c.variadic_constraint(s) is .Some(bound) { return c.ok(bound, t) }
+        if c.compared_constraint(s, t) is .Some(bound) { return c.ok(bound, t) }
         if (a.kind is .Tuple | .Array) && b.xs.any({ x => c.ty[x].spread_element }) {
             return c.spread_mismatch(s, t, "").is_none()
         }
@@ -1277,10 +1285,12 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if a.kind != .Tuple || a.xs.len()-a.tuple_optional < b.xs.len()-b.tuple_optional { return false }
         if b.tuple_rest == 0 && a.xs.any({ x => c.ty[x].spread_element }) { return false }
         if b.tuple_rest == 0 && (a.xs.len() > b.xs.len() || a.tuple_rest != 0) { return false }
+        let required = b.xs.len()-b.tuple_optional
         for i in 0..a.xs.len() {
             let expected = if i >= b.xs.len() { b.tuple_rest } else if c.options.exact_optional { b.xs[i] } else { c.tuple_item(t, i) }
             let item = a.xs[i]
-            if c.ty[item].spread_element && i < b.xs.len() { return false }
+            // A rest can fill an optional position, but may be empty.
+            if c.ty[item].spread_element && (i < required || i < b.xs.len() && !c.is_k(c.ty[item].xs[0], .Array)) { return false }
             if !c.ok(c.spread_value(item), expected) { return false }
         }
         return a.tuple_rest == 0 || c.ok(a.tuple_rest, b.tuple_rest)
@@ -2595,6 +2605,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
     }
     if c.is_k(t, .Tuple) && (c.ty[s].kind is .Tuple | .Array) && c.ty[t].xs.any({ x => c.ty[x].spread_element }) {
         if c.single_variadic(s) is .Some(left) && c.single_variadic(t) is .Some(right) && !c.ok(left, right) { return c.nested_detail(left, right, pad) }
+        if c.compared_constraint(s, t) is .Some(bound) && !c.ok(bound, t) { return c.nested_detail(bound, t, pad) }
         if c.spread_mismatch(s, t, pad) is .Some(reason) { return "\n${pad}$reason" }
     }
     if c.is_k(t, .Tuple) && c.is_k(s, .Array) {
@@ -2613,7 +2624,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         let have = c.ty[s].xs.len()
         let need = c.ty[t].xs.len()
         let required = need - c.ty[t].tuple_optional
-        if c.variadic_constraint(s) is .Some(bound) && !c.ok(bound, t) { return c.nested_detail(bound, t, pad) }
+        if c.compared_constraint(s, t) is .Some(bound) && !c.ok(bound, t) { return c.nested_detail(bound, t, pad) }
         if c.ty[t].tuple_rest == 0 && c.ty[s].xs.any({ item => c.ty[item].spread_element }) {
             if have-1 < required { return "\n${pad}Target requires $required element(s) but source may have fewer." }
             return "\n${pad}Target allows only $need element(s) but source may have more."
@@ -2630,7 +2641,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         }
         if have > need && c.ty[t].tuple_rest == 0 { return "\n${pad}Source has $have element(s) but target allows only $need." }
         for i in 0..have {
-            if i < required && i >= have-c.ty[s].tuple_optional {
+            if i < required && (i >= have-c.ty[s].tuple_optional || c.ty[c.ty[s].xs[i]].spread_element) {
                 return "\n${pad}Source provides no match for required element at position $i in target."
             }
             let from = c.spread_value(c.ty[s].xs[i])
@@ -4893,7 +4904,9 @@ priv fn Checker.spread_mismatch(mut c: Checker, source: u64, target: u64, pad: s
         let x = b.xs[i]
         if c.ty[x].spread_element && c.is_k(c.ty[x].xs[0], .Array) { rest = i; break }
     }
-    let need = b.xs.len() - b.tuple_optional - (if rest < b.xs.len() { 1 } else { 0 })
+    let required = b.xs.len()-b.tuple_optional
+    let need: u64 = 0
+    for i in 0..b.xs.len() { if i != rest && (i < required || c.ty[b.xs[i]].spread_element) { need += 1 } }
     let have = a.xs.len()
     let open = a.kind == .Array || a.tuple_rest != 0 || a.xs.any({ x => c.ty[x].spread_element && c.is_k(c.ty[x].xs[0], .Array) })
     if !open && have < need { return .Some("Source has $have element(s) but target requires $need.") }
@@ -4907,12 +4920,13 @@ priv fn Checker.spread_mismatch(mut c: Checker, source: u64, target: u64, pad: s
         let variable = c.ty[x].spread_element && c.is_k(c.ty[x].xs[0], .TypeParameter)
         if c.ty[y].spread_element && j != rest && !variable { return .Some("Source provides no match for variadic element at position $j in target.") }
         if variable && !c.ty[y].spread_element { return .Some("Variadic element at position $i in source does not match element at position $j in target.") }
-        if !c.ty[y].spread_element && (a.kind == .Array || i >= have-a.tuple_optional || c.ty[x].spread_element) {
+        if j < required && !c.ty[y].spread_element && (a.kind == .Array || i >= have-a.tuple_optional || c.ty[x].spread_element) {
             return .Some("Source provides no match for required element at position $j in target.")
         }
-        let from = if c.ty[x].spread_element { c.ty[x].xs[0] } else { x }
-        let to = if c.ty[y].spread_element { c.ty[y].xs[0] } else { y }
-        if j == rest && !c.ty[x].spread_element { to = c.ty[to].xs[0] }
+        let from = if variable { c.ty[x].xs[0] } else if i < have && !c.ty[x].spread_element && !c.options.exact_optional { c.tuple_item(source, i) } else { c.spread_value(x) }
+        // Only a generic list is compared as a whole.
+        let to = if !c.ty[y].spread_element { if c.options.exact_optional { y } else { c.tuple_item(target, j) } }
+            else if j == rest && !variable { c.spread_value(y) } else { c.ty[y].xs[0] }
         if !c.ok(from, to) {
             if pad.is_empty() { return .Some("") }
             let position = if j == rest && count > b.xs.len() { "positions $j through ${j+count-b.xs.len()}" } else { "position $i" }
@@ -4932,36 +4946,44 @@ priv fn Checker.single_variadic(c: Checker, t: u64) -> Option<u64> {
 /// Expand the constraints of generic spreads independently. Even two
 /// occurrences of the same parameter can select different union arms
 /// when determining the apparent tuple used for assignability.
-priv fn Checker.variadic_constraint(mut c: Checker, source: u64) -> Option<u64> {
+pub fn Checker.variadic_constraint(mut c: Checker, source: u64) -> Option<u64> {
     let shape = c.t(source)
     if !shape.xs.any({ item => c.ty[item].spread_element && c.is_k(c.ty[item].xs[0], .TypeParameter) }) { return .None }
-    let rows: Vec<Vec<u64>> = [[]]
-    for item in shape.xs {
-        if !c.ty[item].spread_element {
-            for i in 0..rows.len() { rows[i].push(item) }
+    let rows: Vec<Vec<Prop>> = [[]]
+    let count = shape.xs.len()
+    for i in 0..count {
+        let item = shape.xs[i]
+        let spread = c.ty[item].spread_element
+        let name: str = if shape.ps.len() >= count { shape.ps[i].name.clone() } else { "" }
+        let element = Prop { name, ty: if spread { c.ty[item].xs[0] } else { item }, fl: if spread { REST } else if i >= count-shape.tuple_optional { OPT } else { 0 } }
+        if !spread || !c.is_k(element.ty, .TypeParameter) {
+            for i in 0..rows.len() { rows[i].push(element.clone()) }
             continue
         }
-        let bound = c.base_constraint(c.ty[item].xs[0])
-        let choices = c.parts(bound)
+        let choices = c.parts(c.base_constraint(element.ty))
         if rows.len() * choices.len() > 1024 { c.limited += 1; return .None }
-        let expanded: Vec<Vec<u64>> = []
+        let expanded: Vec<Vec<Prop>> = []
         for row in rows {
             for choice in choices {
+                if !(c.ty[choice].kind is .Array | .Tuple) { return .None }
                 let items = row.clone()
-                if c.is_k(choice, .Tuple) {
-                    if c.ty[choice].xs.any({ x => c.ty[x].spread_element }) { return .None }
-                    items.append_cloned(c.ty[choice].xs)
-                    if c.ty[choice].tuple_rest != 0 { items.push(c.tuple_spread(c.arr(c.ty[choice].tuple_rest))) }
-                } else if c.is_k(choice, .Array) { items.push(c.tuple_spread(choice)) }
-                else { return .None }
+                element.ty = choice
+                items.push(element.clone())
                 expanded.push(move items)
             }
         }
         rows = move expanded
     }
     let results: Vec<u64> = []
-    for row in rows { results.push(c.concrete_tuple(row, shape.readonly, shape.tuple_rest)) }
+    for row in rows { results.push(c.mk(c.expanded_tuple(row, shape.readonly, shape.tuple_rest))) }
     .Some(c.union(results))
+}
+
+/// The constraint that takes the place of the tuple `source`, which spreads a
+/// type parameter, in a comparison with a tuple that does not.
+priv fn Checker.compared_constraint(mut c: Checker, source: u64, target: u64) -> Option<u64> {
+    if !c.is_k(source, .Tuple) || c.ty[target].xs.any({ x => c.ty[x].spread_element && !c.is_k(c.ty[x].xs[0], .Array) }) { return .None }
+    c.variadic_constraint(source)
 }
 
 priv fn Checker.spread_value(c: Checker, item: u64) -> u64 {

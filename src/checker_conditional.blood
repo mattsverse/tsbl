@@ -17,8 +17,11 @@ pub struct TailCall {
     pub site: u64 = 0
     pub symbol: u64 = 0
     pub args: Vec<u64> = []
-    /// The arguments of the application that the chosen branch ends in.
-    pub next: Option<Vec<u64>> = .None
+    /// The aliases that this evaluation has entered, which stay unfinished.
+    pub members: Vec<u64> = []
+    /// The alias and the arguments of the application that the chosen branch
+    /// ends in.
+    pub next: Option<(u64, Vec<u64>)> = .None
 }
 
 pub fn Checker.is_conditional(c: Checker, t: u64) -> bool { c.ty[t].kind is .Conditional | .ConditionalAlias }
@@ -241,7 +244,9 @@ pub fn Checker.conditional_type(mut c: Checker, x: u64, n: Node) -> u64 {
         let direct = infer && c.is_k(part, .Reference) && c.is_k(against, .Reference) &&
             c.ty[part].sym == c.ty[against].sym && (c.n[n.b].kind is .TypeName | .OtherType) &&
             c.n[n.b].xs.len() == c.ty[part].xs.len() && c.n[n.b].xs.all({ arg => c.n[arg].kind == .InferType })
-        if (direct || c.condition_holds(part, against)) && (!infer || c.infer_branch(n, part, against)) { results.push(c.end_branch(n.c, last && !both)) }
+        // The list before a required parameter only has a length once it is
+        // inferred, so such a signature is compared after that.
+        if (direct || infer && c.infers_leading_rest(n) || c.condition_holds(part, against)) && (!infer || c.infer_branch(n, part, against)) { results.push(c.end_branch(n.c, last && !both)) }
         else if !both {
             c.cur = branch
             if widened && against != NEVER && c.some_fit(against, part) {
@@ -279,14 +284,71 @@ priv fn Checker.end_branch(mut c: Checker, x: u64, last: bool) -> u64 {
     if !last { return c.resolve(x) }
     let n = c.node(x)
     if n.kind == .ConditionalType { c.tail_call.site = x }
-    if n.kind != .TypeName || n.xs.len() != c.tail_call.args.len() || c.find_type(n.s) != c.tail_call.symbol { return c.resolve(x) }
+    if n.kind != .TypeName || n.xs.is_empty() { return c.resolve(x) }
+    let id = c.find_type(n.s)
+    if id != c.tail_call.symbol { return c.end_in_alias(x, id) }
+    if n.xs.len() != c.tail_call.args.len() { return c.resolve(x) }
     let next: Vec<u64> = []
     for arg in n.xs { next.push(c.resolve(arg)) }
     // An unknown or repeated input says how the recursion ends, which the
     // application itself has to find out.
     if next == c.tail_call.args || next.any({ arg => arg == ANY || c.generic(arg) || c.is_k(arg, .Tuple) && !c.free_parameters(arg).is_empty() }) { return c.resolve(x) }
-    c.tail_call.next = .Some(next)
+    c.tail_call.next = .Some((id, next))
     NEVER
+}
+
+/// Resolves a branch that ends in an application of another alias. Aliases
+/// that call each other recursively take a step here just as one that calls
+/// itself does, so their number does not limit how long the input can be.
+priv fn Checker.end_in_alias(mut c: Checker, x: u64, id: u64) -> u64 {
+    if id == 0 || c.syms[id].kind != .TypeAlias { return c.resolve(x) }
+    let entered = c.tail_call.members.contains(id)
+    let alias = c.n[c.syms[id].node]
+    if !entered && c.syms[id].open != 0 || c.n[alias.a].kind != .ConditionalType || c.n[x].xs.len() != alias.ys.len() ||
+        !entered && !c.ends_in(id, c.tail_call.members) { return c.resolve(x) }
+    let next: Vec<u64> = []
+    for arg in c.n[x].xs.clone() {
+        let value = c.resolve(arg)
+        if value != ANY { value = c.settled_parts(value) }
+        if value == ANY || c.generic(value) || c.deferred(value) || c.is_k(value, .Tuple) && !c.free_parameters(value).is_empty() { return c.resolve(x) }
+        next.push(value)
+    }
+    c.tail_call.next = .Some((id, next))
+    NEVER
+}
+
+/// Whether a branch of the conditional alias `id` ends in one of `targets`,
+/// possibly by way of further such aliases.
+priv fn Checker.ends_in(mut c: Checker, id: u64, targets: Vec<u64>) -> bool {
+    let reached: Vec<u64> = [id]
+    let at: u64 = 0
+    while at < reached.len() {
+        for next in c.branch_aliases(reached[at]) {
+            if targets.contains(next) { return true }
+            if !reached.contains(next) { reached.push(next) }
+        }
+        at += 1
+    }
+    false
+}
+
+/// The conditional aliases that the branches of the alias `id` end in.
+priv fn Checker.branch_aliases(mut c: Checker, id: u64) -> Vec<u64> {
+    if c.alias_branches.lookup(id) is .Some(known) { return known }
+    let found: Vec<u64> = []
+    let pending: Vec<u64> = [c.n[c.syms[id].node].a]
+    let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+    while !pending.is_empty() {
+        let n = c.node(pending.pop() ?? 0)
+        if n.kind == .ConditionalType { pending.push(n.c); pending.push(n.xs[0]); continue }
+        if n.kind != .TypeName || n.xs.is_empty() { continue }
+        let next = c.find_type(n.s)
+        if next == 0 || c.syms[next].kind != .TypeAlias || found.contains(next) { continue }
+        if c.n[c.n[c.syms[next].node].a].kind == .ConditionalType { found.push(next) }
+    }
+    c.cur = old
+    c.alias_branches.insert(id, found.clone())
+    found
 }
 
 /// The type of a library variable that a pattern probes for a constructor.
@@ -380,8 +442,11 @@ pub fn Checker.infer_branch(mut c: Checker, n: Node, part: u64, against: u64) ->
         (c.is_k(against, .Reference) && c.is_k(part, .Object) || against == ANY)
     let nested = pattern_node.kind == .ArrayType && (c.n[pattern_node.a].kind == .UnionType ||
         c.n[pattern_node.a].kind == .TypeName && !c.n[pattern_node.a].xs.is_empty() && c.find_type(c.n[pattern_node.a].s) != 0)
-    if !signatures && !generic && !structural && !nested && pattern_node.kind != .UnionType && !c.names_other_shape(n, part) {
-        return c.match_against(n.b, part, against)
+    let leading = c.infers_leading_rest(n)
+    if !leading && !signatures && !generic && !structural && !nested && pattern_node.kind != .UnionType && !c.names_other_shape(n, part) {
+        if !c.match_against(n.b, part, against) { return false }
+        c.default_infers(n)
+        return true
     }
     let infers = c.infer_nodes(n)
     let scope = c.enter_types(0)
@@ -413,7 +478,7 @@ pub fn Checker.infer_branch(mut c: Checker, n: Node, part: u64, against: u64) ->
     // A generic alias can constrain a hole even if the infer node has
     // no written bound. The solver substitutes that bound for an invalid
     // candidate. Check the input against the instantiated pattern then.
-    let settled = against != ANY && for i in 0..infers.len() {
+    let settled = !leading && against != ANY && for i in 0..infers.len() {
         let slot = candidates.slots[i]
         if slot.found() && (c.bounds.contains(infers[i]) || !slot.candidates.is_empty() && !slot.contra.is_empty()) { break false }
     } else { true }
@@ -1193,6 +1258,7 @@ priv fn Checker.distributed_constraint(mut c: Checker, form: Ty, original: u64) 
         // An enclosing condition has already ruled out some constituents.
         limit = c.known_constituents(checked, limit, form.xs[4])
     }
+    if (limit == 0 || limit == checked) && c.is_k(checked, .Tuple) { limit = c.variadic_constraint(checked) ?? 0 }
     if limit == 0 || limit == checked { limit = c.known_factors(checked) }
     // A mapped constraint can refer back to the same conditional alias.
     // Distributing over it again would only wrap it in another conditional.

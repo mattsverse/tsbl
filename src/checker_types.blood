@@ -1184,6 +1184,7 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
                 if c.ty[y.xs[i]].spread_element { p[i] = "...${c.show_path(mut path, c.ty[y.xs[i]].xs[0])}" }
             }
             for i in y.xs.len()-y.tuple_optional..y.xs.len() {
+                if c.ty[y.xs[i]].spread_element { continue }
                 let item = p[i].clone()
                 if !c.options.exact_optional { item = c.show_optional(y.xs[i], item) }
                 let grouped = c.is_k(y.xs[i], .Union) || c.arrow_type(y.xs[i]) || item != p[i] && item != "undefined"
@@ -2116,6 +2117,10 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                 // Any list can stand for `any`, and no list for `never`.
                 if item == NEVER { return NEVER }
                 item = c.arr(ANY)
+            } else if part.rest && item == ANY && c.n[part.node].kind == .InferType {
+                // Until it is matched, an `infer` stands for any elements. The
+                // ones that are written around it still have to fit.
+                item = c.arr(ANY)
             } else if part.rest && c.is_k(item, .Array) && !c.ty[item].element_limit {
                 // Only the elements count, not the name of an alias.
                 item = c.arr(c.ty[item].xs[0])
@@ -2164,7 +2169,10 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                     // when the input is readonly or has a named alias.
                     if r.is_empty() { return c.arr(c.ty[rest].xs[0]) }
                     tail = c.ty[rest].xs[0]
-                } else if c.is_k(rest, .TypeParameter) || c.position_mapping(rest) { r.push(c.tuple_spread(rest)) }
+                } else if c.is_k(rest, .TypeParameter) || c.position_mapping(rest) {
+                    r.push(c.tuple_spread(rest))
+                    if optional != 0 { optional += 1 }
+                }
                 else { return ANY }
             }
             let fields: Vec<Prop> = []
@@ -3364,7 +3372,9 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     let empty = joined && c.n[d.a].xs.any({ x =>
         c.n[x].kind == .ObjectType && c.n[x].xs.is_empty() || c.empty_shape(c.alias_parameter(d, args, x))
     })
-    let projected = collapsed || variadic || rhs == .Template || property || rhs == .MappedType && c.is_k(r, .Tuple) ||
+    // A mapped type gives a new list for a list, which has no other name.
+    let list = rhs == .MappedType && (c.ty[r].kind is .Array | .Tuple)
+    let projected = collapsed || variadic || list || rhs == .Template || property ||
         joined && (if empty { c.n[d.a].xs.any({ x => c.n[x].kind == .MappedType }) }
             else { c.parts(r).all({ part => c.ty[part].kind is .StringLiteral | .NumberLiteral }) })
     // A mapped boolean is the union of its two literal constituents.
@@ -3424,6 +3434,24 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
             r = c.named_alias(r, n.s, args, id)
             if expanded { r = c.hide_alias(r) }
         }
+    }
+    // The alias also names what it makes of each generic list in a tuple.
+    if list && c.is_k(r, .Tuple) && c.mapped_parameter(s.node) is .Some(slot) && slot < args.len() && c.is_k(args[slot], .Tuple) &&
+        c.ty[args[slot]].xs.len() == c.ty[r].xs.len() {
+        let named = c.t(r)
+        let changed = false
+        for i in 0..named.xs.len() {
+            if !c.ty[named.xs[i]].spread_element || !c.is_k(c.ty[named.xs[i]].xs[0], .Mapped) { continue }
+            let source = c.ty[args[slot]].xs[i]
+            if !c.ty[source].spread_element { continue }
+            let values = args.clone()
+            values[slot] = c.ty[source].xs[0]
+            let part = c.named_alias(c.ty[named.xs[i]].xs[0], n.s, values, id)
+            named.xs[i] = c.tuple_spread(part)
+            if i < named.ps.len() { named.ps[i].ty = part }
+            changed = true
+        }
+        if changed { r = c.mk(move named) }
     }
     // `{ [K in keyof T]: T[K] } & {}` shows the members of its result, which
     // still has to be told apart from the input that it was mapped from.
@@ -3637,15 +3665,37 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, a
 
 /// Evaluates the body of a conditional alias. A branch that applies the alias
 /// again is the next step, so it needs neither the native stack nor the depth
-/// that other nested types share.
+/// that other nested types share. The same goes for a branch that applies
+/// another alias which leads back to this one.
 priv fn Checker.tail_steps(mut c: Checker, id: u64, scope: u64, d: Node, initial: Vec<u64>) -> u64 {
     let args = initial.clone()
+    let symbol = id
+    let from = scope
+    let alias = d.clone()
+    let members: Vec<u64> = [id]
+    defer {
+        for i in 1..members.len() {
+            c.syms[members[i]].open = 0
+            c.alias_inputs.remove(members[i])
+            c.alias_layers.remove(members[i])
+        }
+    }
     for _ in 0..1000 {
-        let outer = std.mem.replace(mut c.tail_call, TailCall { site: d.a, symbol: id, args: args.clone() })
-        let r = c.with_args(scope, d.ys, args, d.a)
+        let outer = std.mem.replace(mut c.tail_call, TailCall { site: alias.a, symbol, args: args.clone(), members: members.clone() })
+        let r = c.with_args(from, alias.ys, args, alias.a)
         let call = std.mem.replace(mut c.tail_call, move outer)
         let .Some(next) = call.next else { return r }
-        args = next
+        args = next.1
+        if next.0 == symbol { continue }
+        symbol = next.0
+        from = c.syms[symbol].scope
+        alias = c.node(c.syms[symbol].node)
+        c.entered.push(symbol)
+        if members.contains(symbol) { continue }
+        members.push(symbol)
+        c.syms[symbol].open = c.open
+        c.alias_inputs.insert(symbol, (args.clone(), c.depth))
+        c.alias_layers.insert(symbol, (c.lazy_layers, c.mapped_layers, args.clone()))
     }
     c.provisional += 1
     c.tail_overflows += 1
@@ -4878,7 +4928,12 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
     }
     if (c.ty[t].kind is .Array | .Tuple) && one_of(name, "Readonly Partial Required") {
         let flags = if name == "Readonly" { RO } else if name == "Partial" { OPT } else { 8 }
-        let values = c.ty[t].xs.clone()
+        let values: Vec<u64> = []
+        for item in c.ty[t].xs.clone() {
+            if !c.ty[item].spread_element { values.push(item); continue }
+            let list = c.ty[item].xs[0]
+            values.push(if c.is_k(list, .Array) { c.ty[list].xs[0] } else { c.utility(name, [list]) })
+        }
         if c.ty[t].tuple_rest != 0 { values.push(c.ty[t].tuple_rest) }
         return c.mapped_sequence(t, flags, move values)
     }
@@ -4961,30 +5016,6 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
     c.aliased(c.mk(Ty { kind: .Object, ps: move props, key_source, partial_map: name == "Partial" }), name, args)
 }
 
-// Collect inference candidates in a scope visible only in the true branch.
-// A rest followed by required elements is bounded from both ends.
-// The parser stores spreads separately, in source order.
-priv fn Checker.match_middle_rest(mut c: Checker, n: Node, v: Ty) -> bool {
-    if v.kind != .Tuple || v.tuple_rest != 0 || v.tuple_optional != 0 || v.xs.len() < n.xs.len() { return false }
-    let spread = n.ys[0]
-    let start: u64 = 0
-    while start < n.xs.len() && c.n[n.xs[start]].t < c.n[spread].t { start += 1 }
-    let width = v.xs.len() - n.xs.len()
-    let items: Vec<u64> = []
-    let labels: Vec<Prop> = []
-    for j in start..start+width {
-        items.push(v.xs[j])
-        if j < v.ps.len() { labels.push(v.ps[j].clone()) }
-    }
-    if !c.match_pattern(spread, c.mk(Ty { kind: .Tuple, xs: move items, ps: move labels })) { return false }
-    for i in 0..n.xs.len() {
-        let pattern = n.xs[i]
-        let item = v.xs[if i < start { i } else { i + width }]
-        if !c.ok(item, c.resolve(pattern)) || !c.match_pattern(pattern, item) { return false }
-    }
-    true
-}
-
 /// The member of `value` that a property of an object pattern infers from.
 priv fn Checker.pattern_member(mut c: Checker, value: u64, property: Node) -> u64 {
     // A computed name such as `[key]` reads the member that its value names.
@@ -5001,6 +5032,58 @@ priv fn Checker.pattern_member(mut c: Checker, value: u64, property: Node) -> u6
     ANY
 }
 
+/// Infers from the properties of `value` to a mapped type `n` that maps `keys`,
+/// which may be inferred as well, to `template` under the names that `rename`
+/// gives them, if it is set.
+priv fn Checker.match_mapping(mut c: Checker, value: u64, keys: u64, template: u64, rename: u64, n: Node) -> bool {
+    let operand = c.node(keys)
+    // Infer the key set first. A broad index collects matching declared
+    // properties too, even when the source has no index signature.
+    let names = if operand.kind == .InferType { c.named_keys(value) } else {
+        // The source of a homomorphic mapping would have to be reversed.
+        for i in operand.t..operand.e { if c.at(i) == "infer" { return true } }
+        c.resolve(keys)
+    }
+    if operand.kind == .InferType && !c.match_pattern(keys, names) { return false }
+    if value == ANY { return c.match_pattern(template, UNKNOWN) }
+    if (c.ty[value].kind is .Array | .Tuple) && operand.kind == .KeyOf && rename == 0 && (c.ty[c.resolve(operand.a)].kind is .Array | .Tuple) {
+        // Such a mapping gives a list, whose elements the template describes.
+        return c.match_pattern(template, c.index_type(value, NUM, n.t))
+    }
+    if rename != 0 {
+        let mark = c.enter_types(0)
+        c.declare_type(n.s, .TypeParameter, keys, names)
+        names = c.resolve(rename)
+        c.leave_types(mark)
+    }
+    let values: Vec<u64> = []
+    for key in c.key_parts(names) {
+        if key == STR || key == NUM || key == SYMB {
+            for candidate in c.listed_keys(value) ?? [] {
+                if c.ok(candidate, key) || key == STR && c.ok(candidate, NUM) ||
+                    key == NUM && c.is_k(candidate, .StringLiteral) && tsbl.numeric.numeric_name(c.ty[candidate].name) {
+                    let item = c.index_type(value, candidate, n.t)
+                    // An index signature does not have the undefined of an optional property.
+                    if c.is_k(candidate, .StringLiteral) && c.options.strict_nulls {
+                        let name = c.ty[candidate].name.clone()
+                        if c.prop(value, name) is .Some(field) && has(field.fl, OPT) { item = c.without(item, [UNDEF]) }
+                    }
+                    values.push(item)
+                }
+            }
+            continue
+        }
+        // Only an optional property can be missing, which infers nothing.
+        if n.kind == .MappedType && has(n.fl, OPT) && !c.deferred(value) && !(c.listed_keys(value) ?? []).contains(key) { continue }
+        values.push(c.index_type(value, key, n.t))
+    }
+    if values.is_empty() { return true }
+    let found = c.union(values)
+    // The undefined of an optional property belongs to the mapped type.
+    if n.kind == .MappedType && has(n.fl, OPT) && c.options.strict_nulls { found = c.without(found, [UNDEF]) }
+    c.match_pattern(template, found)
+}
+
 /// Whether `n` is a tuple type with elements before its rest, all of them required.
 pub fn Checker.requires_elements(c: Checker, n: Node) -> bool {
     if n.kind != .TupleType || n.xs.is_empty() { return false }
@@ -5008,6 +5091,7 @@ pub fn Checker.requires_elements(c: Checker, n: Node) -> bool {
     true
 }
 
+/// Collects inference candidates in a scope visible only in the true branch.
 pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
     if x == 0 { return true }
     let n = c.node(x)
@@ -5021,10 +5105,11 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
     let v = c.t(value)
     // A non-distributive check still infers from each alternative of a
     // union inside the checked tuple. Combine the candidates by position.
-    if v.kind == .Union && (n.kind is .TypeName | .OtherType) && !n.xs.is_empty() {
+    if v.kind == .Union && ((n.kind is .TypeName | .OtherType) && !n.xs.is_empty() || c.tuple_node(n)) {
         for part in v.xs { if !c.match_pattern(x, part) { return false } }
         return true
     }
+    if c.tuple_node(n) { return c.match_tuple(n, value) }
     // In `infer U & Tag`, a matching constituent supplies Tag, and U
     // receives the rest. A single structural object stays whole.
     if n.kind == .IntersectionType && n.xs.any({ x => c.n[x].kind == .InferType }) { return c.match_intersection(n, value) }
@@ -5083,24 +5168,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
         }
     }
     if n.kind == .TypeName && n.s == "Record" && n.xs.len() == 2 && c.find_type(n.s) == 0 {
-        // Infer the key set first. A broad index collects matching declared
-        // properties too, even when the source has no index signature.
-        let infer_keys = c.n[n.xs[0]].kind == .InferType
-        let keys = if infer_keys { c.named_keys(value) } else { c.resolve(n.xs[0]) }
-        if infer_keys && !c.match_pattern(n.xs[0], keys) { return false }
-        if value == ANY { return c.match_pattern(n.xs[1], UNKNOWN) }
-        let values: Vec<u64> = []
-        for key in c.key_parts(keys) {
-            if key == STR || key == NUM || key == SYMB {
-                for candidate in c.listed_keys(value) ?? [] {
-                    if c.ok(candidate, key) || key == STR && c.ok(candidate, NUM) ||
-                        key == NUM && c.is_k(candidate, .StringLiteral) && tsbl.numeric.numeric_name(c.ty[candidate].name) {
-                        values.push(c.index_type(value, candidate, n.t))
-                    }
-                }
-            } else { values.push(c.index_type(value, key, n.t)) }
-        }
-        return c.match_pattern(n.xs[1], c.union(values))
+        return c.match_mapping(value, n.xs[0], n.xs[1], 0, n)
     }
     if n.kind == .ArrayType || n.kind == .TypeName && one_of(n.s, "Array ReadonlyArray") && n.xs.len() == 1 {
         let el = if v.kind == .Array { c.array_item(value) } else if v.kind == .Tuple { c.union(v.xs) } else { ANY }
@@ -5113,6 +5181,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
         let settled = c.then_value(value)
         return c.match_pattern(n.xs[0], if settled == 0 { UNKNOWN } else { settled })
     }
+    if n.kind == .MappedType { return c.match_mapping(value, n.a, n.b, n.c, n) }
     if n.kind == .ReadonlyType { return c.match_pattern(n.a, value) }
     if n.kind == .Template { return c.match_template(n, value) }
     if n.kind == .ObjectType {
@@ -5120,26 +5189,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
             let p = c.node(member)
             if !c.match_pattern(p.a, c.pattern_member(value, p)) { return false }
         }
-    } else if (n.kind is .TypeName | .TupleType | .OtherType | .UnionType | .IntersectionType) {
-        if n.kind == .TupleType && n.a != 0 {
-            let tail = ANY
-            if v.kind == .Tuple {
-                if v.xs.len() < n.xs.len() && (v.tuple_rest == 0 || c.requires_elements(n)) { return false }
-                tail = c.tuple_tail(value, n.xs.len())
-            } else if v.kind == .Array {
-                // An array can be empty, so it has none of the elements.
-                if c.requires_elements(n) { return false }
-                tail = value
-            }
-            if !c.match_pattern(n.a, tail) { return false }
-        } else if n.kind == .OtherType && c.at(n.t) == "[" {
-            if n.ys.len() == 1 && n.b == 0 && value != ANY {
-                return c.match_middle_rest(n, v)
-            }
-            for spread in n.ys {
-                if !c.match_pattern(spread, c.arr(UNKNOWN)) { return false }
-            }
-        }
+    } else if (n.kind is .TypeName | .OtherType | .UnionType | .IntersectionType) {
         // A type alias stores its arguments separately from the expanded
         // object's members. Use them only for the same declaration.
         let alias = v.alias
@@ -5149,7 +5199,7 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
             let ty = if matching && i < c.ty[alias].xs.len() { c.ty[alias].xs[i] }
                 else if v.kind == .Library && v.sym != 0 && v.alias != 0 && one_of(v.name, "Promise PromiseLike") { value }
                 else if (v.kind is .Reference | .Library | .Tuple) && i < v.xs.len() { v.xs[i] }
-                else if n.kind == .TupleType && v.kind == .Array { c.array_item(value) } else { ANY }
+                else { ANY }
             if !c.match_pattern(n.xs[i], ty) { return false }
         }
     }
@@ -5198,21 +5248,18 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
     }
     if n.c == 0 && (c.ty[source].kind is .Array | .Tuple) && c.n[c.n[n.a].a].kind == .TypeName {
         let values: Vec<u64> = []
-        for key in c.sequence_keys(source) {
+        let owner = c.n[n.a].a
+        for position in c.mapped_positions(source) {
             let mark = c.enter_types(0)
+            if position.source != source { c.declare_type(c.n[owner].s.clone(), .TypeParameter, owner, position.source) }
             // Map a variadic slot as a sequence, keeping its length open
             // until the underlying tuple parameter has been inferred.
-            if c.is_k(source, .Tuple) && values.len() < c.ty[source].xs.len() {
-                let item = c.ty[source].xs[values.len()]
-                if c.ty[item].spread_element && c.is_k(c.ty[item].xs[0], .TypeParameter) {
-                    let owner = c.n[n.a].a
-                    c.declare_type(c.n[owner].s.clone(), .TypeParameter, owner, c.ty[item].xs[0])
-                    values.push(c.tuple_spread(c.mapped_type(n, true)))
-                    c.leave_types(mark)
-                    continue
-                }
+            if position.whole {
+                values.push(c.mapped_type(n, true))
+                c.leave_types(mark)
+                continue
             }
-            c.declare_type(n.s, .TypeParameter, n.a, key)
+            c.declare_type(n.s, .TypeParameter, n.a, position.key)
             values.push(c.resolve(n.b))
             c.leave_types(mark)
         }
@@ -5606,7 +5653,7 @@ pub fn Checker.spread_at(mut c: Checker, t: u64, i: u64, checked: bool) -> Optio
 
 pub fn Checker.tuple_item(mut c: Checker, t: u64, i: u64) -> u64 {
     let element = c.ty[t].xs[i]
-    if i < c.ty[t].xs.len()-c.ty[t].tuple_optional { return element }
+    if i < c.ty[t].xs.len()-c.ty[t].tuple_optional || c.ty[element].spread_element { return element }
     c.union([element, UNDEF])
 }
 /// The elements of a tuple from `start` on, which stay optional and labeled.
@@ -5615,7 +5662,7 @@ priv fn Checker.tuple_tail(mut c: Checker, t: u64, start: u64) -> u64 {
     let from = std.num.min(start, tuple.xs.len())
     if from == tuple.xs.len() && tuple.tuple_rest != 0 { return c.arr(tuple.tuple_rest) }
     let labels = std.num.min(start, tuple.ps.len())
-    let optional = std.num.min(tuple.tuple_optional, tuple.xs.len() - from)
+    let optional = c.optional_suffix(tuple.xs.slice(from, tuple.xs.len()), tuple.tuple_optional)
     c.mk(Ty { kind: .Tuple, xs: tuple.xs.slice(from, tuple.xs.len()), ps: tuple.ps.slice(labels, tuple.ps.len()), tuple_optional: optional, tuple_rest: tuple.tuple_rest })
 }
 pub fn Checker.sequence_length(mut c: Checker, t: u64) -> u64 {
@@ -5626,36 +5673,77 @@ pub fn Checker.sequence_length(mut c: Checker, t: u64) -> u64 {
     c.union(sizes)
 }
 
-/// A homomorphic mapped type transforms elements, not the array methods.
-pub fn Checker.sequence_keys(mut c: Checker, source: u64) -> Vec<u64> {
-    if c.is_k(source, .Array) { return [NUM] }
-    let keys: Vec<u64> = []
-    for i in 0..c.ty[source].xs.len() { keys.push(c.lit(.StringLiteral, "$i")) }
-    if c.ty[source].tuple_rest != 0 { keys.push(NUM) }
-    keys
+/// What a homomorphic mapped type maps for one position of a list.
+@derive(Copy)
+pub struct MappedPosition {
+    /// The list that stands for the source, and the key in it.
+    pub source: u64
+    pub key: u64
+    /// Whether the position spreads a generic list, which is mapped whole.
+    pub whole: bool = false
 }
+
+/// A homomorphic mapped type transforms elements, not the array methods. Only
+/// the elements before the first spread have keys of their own. Any other one
+/// is mapped as the element of an array.
+pub fn Checker.mapped_positions(mut c: Checker, source: u64) -> Vec<MappedPosition> {
+    if c.is_k(source, .Array) { return [MappedPosition { source, key: NUM }] }
+    let positions: Vec<MappedPosition> = []
+    let tuple = c.t(source)
+    let fixed = true
+    for i in 0..tuple.xs.len() {
+        let item = tuple.xs[i]
+        if c.ty[item].spread_element {
+            fixed = false
+            let list = c.ty[item].xs[0]
+            positions.push(MappedPosition { source: list, key: NUM, whole: !c.is_k(list, .Array) })
+        } else if fixed { positions.push(MappedPosition { source, key: c.lit(.StringLiteral, "$i") }) }
+        else { positions.push(MappedPosition { source: c.arr(item), key: NUM }) }
+    }
+    if tuple.tuple_rest != 0 { positions.push(MappedPosition { source: c.arr(tuple.tuple_rest), key: NUM }) }
+    positions
+}
+
+/// The list that a mapped type with the modifiers `flags` makes of `source`.
+/// `values` has the type for each of its positions, which is the element type
+/// for a rest and the mapped list for a generic one.
 pub fn Checker.mapped_sequence(mut c: Checker, source: u64, flags: u64, move values: Vec<u64>) -> u64 {
     let shape = c.t(source)
-    // Mapping a tuple constructs a new list of slots. The input's name
-    // describes the original elements and modifiers.
-    if shape.kind == .Tuple { shape.alias = 0 }
-    if has(flags, RO) { shape.readonly = true }
-    if has(flags, 4) { shape.readonly = false }
-    if shape.tuple_rest != 0 { shape.tuple_rest = values.pop() ?? ANY }
-    if shape.kind == .Tuple {
-        for i in 0..std.num.min(shape.xs.len(), values.len()) {
-            if c.array_spread(shape.xs[i]) && !c.ty[values[i]].spread_element { values[i] = c.tuple_spread(c.arr(values[i])) }
-        }
-        if has(flags, OPT) { shape.tuple_optional = values.len() }
-        if has(flags, 8) {
-            if !c.options.exact_optional {
-                for i in values.len()-shape.tuple_optional..values.len() { values[i] = c.without(values[i], [UNDEF]) }
-            }
-            shape.tuple_optional = 0
-        }
-    } else if has(flags, OPT) { values[0] = c.union([values[0], UNDEF]) }
-    shape.xs = move values
-    c.mk(move shape)
+    let readonly = if has(flags, RO) { true } else if has(flags, 4) { false } else { shape.readonly }
+    let tuple = shape.kind == .Tuple
+    let strict = c.options.strict_nulls && !c.options.exact_optional
+    let fields: Vec<Prop> = []
+    let tail: u64 = 0
+    // An element after a spread is mapped as that of an array.
+    let open = false
+    for i in 0..values.len() {
+        let rest = i >= shape.xs.len() || !tuple
+        let spread = !rest && c.ty[shape.xs[i]].spread_element
+        let whole = spread && !c.is_k(c.ty[shape.xs[i]].xs[0], .Array)
+        let optional = !rest && !spread && i >= shape.xs.len()-shape.tuple_optional
+        if rest || spread { open = true }
+        let value = values[i]
+        if has(flags, OPT) && open && !whole && c.options.strict_nulls { value = c.union([value, UNDEF]) }
+        if has(flags, 8) && !whole && (if optional { strict } else { open && c.options.strict_nulls }) { value = c.without(value, [UNDEF]) }
+        if rest { tail = value; continue }
+        let name: str = if shape.ps.len() >= shape.xs.len() { shape.ps[i].name.clone() } else { "" }
+        let fl = if spread { REST } else if has(flags, OPT) || optional && !has(flags, 8) { OPT } else { 0 }
+        fields.push(Prop { name, ty: if spread && !whole { c.arr(value) } else { value }, fl })
+    }
+    if !tuple {
+        shape.readonly = readonly
+        shape.xs = [tail]
+        return c.mk(move shape)
+    }
+    let label = shape.ps.len() > shape.xs.len() && !shape.ps[shape.xs.len()].name.is_empty()
+    if tail != 0 && label {
+        // A label belongs to the rest as well, so it stays with its element.
+        fields.push(Prop { name: shape.ps[shape.xs.len()].name.clone(), ty: c.arr(tail), fl: REST })
+        tail = 0
+    }
+    let result = c.expanded_tuple(fields, readonly, tail)
+    if result.xs.is_empty() && result.tuple_rest != 0 { return c.mk(Ty { kind: .Array, xs: [result.tuple_rest], readonly }) }
+    c.mk(move result)
 }
 
 /// Check each impossible key even on an any receiver. Boolean has its own
@@ -5825,17 +5913,8 @@ priv fn Checker.contains_input(c: Checker, outer: u64, inner: u64) -> bool {
     // A tuple slice may have been interned after its parent. A strict
     // prefix or suffix still makes progress on every recursive step.
     // The outer input can still list each tuple of a distributed union.
-    if c.is_k(inner, .Tuple) && c.ty[inner].tuple_rest == 0 {
-        let count = c.ty[inner].xs.len()
-        for whole in c.parts(outer) {
-            if !c.is_k(whole, .Tuple) || c.ty[whole].tuple_rest != 0 || c.ty[whole].xs.len() <= count { continue }
-            for offset in [0u64, c.ty[whole].xs.len() - count] {
-                let same = for i in 0..count {
-                    if c.ty[inner].xs[i] != c.ty[whole].xs[i + offset] { break false }
-                } else { true }
-                if same { return true }
-            }
-        }
+    if c.ty[inner].kind is .Array | .Tuple {
+        for whole in c.parts(outer) { if c.is_k(whole, .Tuple) && c.shorter_list(whole, inner) { return true } }
     }
     c.contains_part(outer, inner)
 }
@@ -5907,6 +5986,8 @@ priv fn Checker.check_tuple_elements(mut c: Checker, token: u64) -> Map<u64, u64
 
 
 pub fn Checker.tuple_spread(mut c: Checker, source: u64) -> u64 {
+    // Whether the array was readonly says nothing about the elements it adds.
+    if c.is_k(source, .Array) && c.ty[source].readonly { return c.tuple_spread(c.arr(c.ty[source].xs[0])) }
     c.mk(Ty { kind: .Indexed, xs: [source, NUM], spread_element: true })
 }
 
@@ -5986,8 +6067,25 @@ pub fn Checker.expanded_tuple(mut c: Checker, elements: Vec<Prop>, readonly: boo
         tail = c.union(items)
         fields.truncate(suffix)
     }
+    // Without a required element after it, an array also takes in optional
+    // elements that follow it, whose values can be undefined.
+    let first = for i in 0..fields.len() { if has(fields[i].fl, REST) { break i } } else { fields.len() }
+    let after = fields.slice(first, fields.len())
+    if after.any({ p => has(p.fl, OPT) }) && after.all({ p => has(p.fl, OPT) || has(p.fl, REST) && c.is_k(p.ty, .Array) }) {
+        let items: Vec<u64> = if c.options.strict_nulls && !c.options.exact_optional { [UNDEF] } else { [] }
+        for part in after { items.push(if has(part.fl, REST) { c.ty[part.ty].xs[0] } else { part.ty }) }
+        if tail != 0 { items.push(tail) }
+        tail = c.union(items)
+        fields.truncate(first)
+    }
     let required = fields.len()
     while required > 0 && has(fields[required-1].fl, OPT) { required -= 1 }
+    if !fields.any({ p => has(p.fl, REST) && c.is_k(p.ty, .Array) }) {
+        // Nothing has to follow a generic list, so elements before it can
+        // still be optional.
+        while required > 0 && has(fields[required-1].fl, OPT | REST) { required -= 1 }
+        while required < fields.len() && has(fields[required].fl, REST) { required += 1 }
+    }
     let row: Vec<u64> = []
     let arrays = false
     let open = false

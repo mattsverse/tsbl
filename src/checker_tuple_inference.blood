@@ -1,0 +1,343 @@
+namespace tsbl.checker
+
+// ---------------------------------------------------------------- tuple inference
+//
+// A tuple can have elements on both sides of a rest. Inferring from one list
+// to another therefore pairs up the fixed elements at the start and those at
+// the end, and leaves what is between them to the rest of the target.
+
+@derive(Copy, Eq)
+priv enum SlotKind { Required, Optional, Rest, Variadic }
+
+/// One position of a list. An array is a list of one rest.
+priv struct Slot {
+    kind: SlotKind
+    /// The type of an element, the element type of a rest, or the list that a
+    /// variadic position spreads. In a pattern, the node of that type or 0.
+    ty: u64
+    name: str = ""
+    /// How many elements a variadic position takes, by the arguments of a call.
+    implied: Option<u64> = .None
+    /// How many elements a variadic position takes, by its constraint.
+    limit: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct SlotInference {
+    slot: u64
+    ty: u64
+    /// Whether optional elements after the slot could take some of `ty` as well.
+    speculative: bool = false
+}
+
+priv fn Slot.fixed(slot: Slot) -> bool { slot.kind is .Required | .Optional }
+
+priv fn fixed_start(slots: Vec<Slot>) -> u64 {
+    for i in 0..slots.len() { if !slots[i].fixed() { break i } } else { slots.len() }
+}
+
+priv fn fixed_end(slots: Vec<Slot>) -> u64 {
+    for i in 0..slots.len() { if !slots[slots.len()-1-i].fixed() { break i } } else { slots.len() }
+}
+
+/// The positions of an array or a tuple.
+priv fn Checker.list_slots(c: Checker, list: u64) -> Vec<Slot> {
+    if c.is_k(list, .Array) { return [Slot { kind: .Rest, ty: c.array_item(list) }] }
+    let tuple = c.t(list)
+    let count = tuple.xs.len()
+    let slots: Vec<Slot> = []
+    for i in 0..count {
+        let item = tuple.xs[i]
+        let name: str = if tuple.ps.len() >= count { tuple.ps[i].name.clone() } else { "" }
+        if !c.ty[item].spread_element {
+            slots.push(Slot { kind: if i >= count-tuple.tuple_optional { .Optional } else { .Required }, ty: item, name })
+            continue
+        }
+        let spread = c.ty[item].xs[0]
+        slots.push(if c.is_k(spread, .Array) { Slot { kind: .Rest, ty: c.ty[spread].xs[0], name } } else { Slot { kind: .Variadic, ty: spread, name } })
+    }
+    if tuple.tuple_rest != 0 {
+        let name: str = if tuple.ps.len() > count { tuple.ps[count].name.clone() } else { "" }
+        slots.push(Slot { kind: .Rest, ty: tuple.tuple_rest, name })
+    }
+    slots
+}
+
+/// The list with these positions. It is not readonly, whatever they come from.
+priv fn Checker.slot_list(mut c: Checker, slots: Vec<Slot>) -> u64 {
+    let count = slots.len()
+    if count == 1 && slots[0].kind == .Rest { return c.arr(slots[0].ty) }
+    let trailing = count != 0 && slots[count-1].kind == .Rest && fixed_start(slots) == count-1
+    let xs: Vec<u64> = []
+    let ps: Vec<Prop> = []
+    let optional: u64 = 0
+    for i in 0..count {
+        let slot = slots[i]
+        let list = if slot.kind == .Rest { c.arr(slot.ty) } else { slot.ty }
+        ps.push(Prop { name: slot.name.clone(), ty: list, fl: if slot.kind == .Optional { OPT } else if slot.fixed() { 0 } else { REST } })
+        if slot.kind == .Optional || optional != 0 && slot.kind == .Variadic { optional += 1 }
+        if trailing && i+1 == count { continue }
+        xs.push(if slot.fixed() { slot.ty } else { c.tuple_spread(list) })
+    }
+    if !ps.any({ p => !p.name.is_empty() }) { ps.clear() }
+    c.mk(Ty { kind: .Tuple, xs: move xs, ps: move ps, tuple_optional: optional, tuple_rest: if trailing { slots[count-1].ty } else { 0 } })
+}
+
+/// What a read of the position gives, which can be undefined if it is optional.
+priv fn Checker.slot_value(mut c: Checker, slot: Slot) -> u64 {
+    if slot.kind == .Optional { return c.union([slot.ty, UNDEF]) }
+    if slot.kind == .Variadic { c.index_type(slot.ty, NUM, 0) } else { slot.ty }
+}
+
+/// The union of the elements at these positions.
+priv fn Checker.slot_union(mut c: Checker, slots: Vec<Slot>) -> u64 {
+    let values: Vec<u64> = []
+    for slot in slots { values.push(c.slot_value(slot)) }
+    c.union(values)
+}
+
+/// The candidate that one element gives another.
+priv fn Checker.paired_slot(mut c: Checker, from: Slot, to: SlotKind) -> u64 {
+    if to != .Optional { return if from.fixed() { c.slot_value(from) } else { from.ty } }
+    if c.options.exact_optional || from.ty == UNDEF { return from.ty }
+    // The undefined of an optional element does not come from its type.
+    c.without(from.ty, [UNDEF])
+}
+
+/// What the positions of `target` infer from a tuple, or from an array if
+/// `array` is set. A position without an entry has nothing to infer from.
+priv fn Checker.slot_inferences(mut c: Checker, source: Vec<Slot>, array: bool, target: Vec<Slot>) -> Vec<SlotInference> {
+    let found: Vec<SlotInference> = []
+    let have = source.len()
+    let need = target.len()
+    if !array {
+        let least = source.filter({ slot => slot.kind == .Required }).len()
+        let required = target.filter({ slot => slot.kind == .Required }).len()
+        let open = target.any({ slot => !slot.fixed() })
+        // Tuples whose lengths cannot agree have nothing in common.
+        if !target.any({ slot => slot.kind == .Variadic }) && required > least { return found }
+        if !open && (source.any({ slot => !slot.fixed() }) || need < have) { return found }
+        let aligned = have == need && for i in 0..need {
+            if source[i].fixed() != target[i].fixed() || !source[i].fixed() && source[i].kind != target[i].kind { break false }
+        } else { true }
+        if aligned {
+            for i in 0..need { found.push(SlotInference { slot: i, ty: c.paired_slot(source[i], target[i].kind) }) }
+            return found
+        }
+    }
+    let start = std.num.min(fixed_start(source), fixed_start(target))
+    let end = if target.any({ slot => !slot.fixed() }) { std.num.min(fixed_end(source), fixed_end(target)) } else { 0 }
+    for i in 0..start { found.push(SlotInference { slot: i, ty: c.paired_slot(source[i], target[i].kind) }) }
+    let last = need-end
+    // Even an argument that is too short contributes candidates at
+    // both ends. They can overlap, leaving an empty middle tuple.
+    let stop = std.num.max(start, have-end)
+    if start < last {
+        let middle = last-start
+        let first = target[start]
+        if array || stop == start+1 && source[start].kind == .Rest {
+            // A single rest supplies every position that is left.
+            let item = source[start].ty
+            for i in start..last { found.push(SlotInference { slot: i, ty: if target[i].kind == .Variadic { c.arr(item) } else { c.paired_slot(source[start], target[i].kind) } }) }
+        } else if middle == 1 && first.kind == .Variadic {
+            found.push(SlotInference { slot: start, ty: c.slot_list(source.slice(start, stop)), speculative: target[need-1].kind == .Optional })
+        } else if middle == 1 && first.kind == .Rest {
+            if start < stop { found.push(SlotInference { slot: start, ty: c.slot_union(source.slice(start, stop)) }) }
+        } else if middle == 2 && first.kind == .Variadic && target[start+1].kind == .Variadic {
+            if first.implied is .Some(width) {
+                let split = std.num.min(start+width, stop)
+                found.push(SlotInference { slot: start, ty: c.slot_list(source.slice(start, split)) })
+                let fixed = fixed_start(source)
+                // A split beyond the fixed elements leaves what repeats after them.
+                let tail = if start+width <= fixed { c.slot_list(source.slice(split, stop)) }
+                    else if fixed < have { c.arr(c.slot_union(source.slice(fixed, have))) }
+                    else { c.slot_list([]) }
+                found.push(SlotInference { slot: start+1, ty: tail })
+            }
+        } else if middle == 2 && first.kind == .Variadic && target[start+1].kind == .Rest {
+            if first.limit is .Some(width) {
+                let split = std.num.min(start+width, stop)
+                found.push(SlotInference { slot: start, ty: c.slot_list(source.slice(start, split)) })
+                if split < stop { found.push(SlotInference { slot: start+1, ty: c.slot_union(source.slice(split, stop)) }) }
+            }
+        } else if middle == 2 && first.kind == .Rest && target[start+1].kind == .Variadic {
+            if target[start+1].limit is .Some(width) && start+width <= stop {
+                let split = stop-width
+                if start < split { found.push(SlotInference { slot: start, ty: c.slot_union(source.slice(start, split)) }) }
+                found.push(SlotInference { slot: start+1, ty: c.slot_list(source.slice(split, stop)) })
+            }
+        }
+    }
+    for i in 0..end { found.push(SlotInference { slot: need-1-i, ty: c.paired_slot(source[have-1-i], target[need-1-i].kind) }) }
+    found
+}
+
+/// Whether a list with the positions of `source` can have the length and the
+/// required elements of `target`, whatever their types are.
+priv fn slots_fit(source: Vec<Slot>, target: Vec<Slot>) -> bool {
+    let start = fixed_start(target)
+    let end = fixed_end(target)
+    let open = start < target.len()
+    if !open && (source.len() > target.len() || source.any({ slot => !slot.fixed() })) { return false }
+    if source.len() < target.filter({ slot => slot.kind == .Required }).len() { return false }
+    for i in 0..source.len() {
+        let j = if open && i >= start { target.len()-1-std.num.min(source.len()-1-i, end) } else { i }
+        if target[j].kind == .Required && source[i].kind != .Required { return false }
+        if target[j].kind == .Optional && source[i].kind == .Variadic { return false }
+    }
+    true
+}
+
+/// The number of elements of a tuple whose length is fixed.
+priv fn Checker.fixed_width(c: Checker, t: u64) -> Option<u64> {
+    if !c.is_k(t, .Tuple) || c.ty[t].tuple_rest != 0 || c.ty[t].xs.any({ x => c.ty[x].spread_element }) { return .None }
+    .Some(c.ty[t].xs.len())
+}
+
+/// Whether `n` is a tuple type, in either of the forms that the parser gives it.
+pub fn Checker.tuple_node(c: Checker, n: Node) -> bool { n.kind == .TupleType || n.kind == .OtherType && c.at(n.t) == "[" }
+
+/// The elements of a written tuple in source order. Only a tuple with a
+/// modifier outside of a comment has them on record.
+priv fn Checker.written_elements(c: Checker, n: Node) -> Vec<TupleElement> {
+    if c.tuple_elements.lookup(n.t) is .Some(known) { return known }
+    let elements: Vec<TupleElement> = []
+    for i in 0..n.xs.len() { elements.push(TupleElement { token: c.n[n.xs[i]].t, node: n.xs[i], rest: false, optional: i+n.b >= n.xs.len() }) }
+    for x in n.ys {
+        elements.push(TupleElement { token: c.n[x].t, node: x, rest: true, optional: false })
+    }
+    elements.sort_by({ a, b => std.Ord.cmp(a.token, b.token) })
+    elements
+}
+
+/// The positions of the tuple pattern `n`, with the node that each infers to.
+priv fn Checker.pattern_slots(mut c: Checker, n: Node) -> Vec<Slot> {
+    let slots: Vec<Slot> = []
+    for part in c.written_elements(n) {
+        if !part.rest {
+            slots.push(Slot { kind: if part.optional { .Optional } else { .Required }, ty: part.node })
+            continue
+        }
+        let x = part.node
+        while c.n[x].kind is .Parenthesized | .ReadonlyType { x = c.n[x].a }
+        let spread = c.node(x)
+        if spread.kind == .InferType {
+            let limit: Option<u64> = if spread.a == 0 { .None } else { c.fixed_width(c.resolve(spread.a)) }
+            slots.push(Slot { kind: .Variadic, ty: x, limit })
+        } else if spread.kind == .ArrayType { slots.push(Slot { kind: .Rest, ty: spread.a }) }
+        else if spread.kind == .TypeName && one_of(spread.s, "Array ReadonlyArray") && spread.xs.len() == 1 && c.find_type(spread.s) == 0 {
+            slots.push(Slot { kind: .Rest, ty: spread.xs[0] })
+        } else if c.tuple_node(spread) { for slot in c.pattern_slots(spread) { slots.push(slot.clone()) } }
+        else {
+            // A spread type without names to infer contributes its positions.
+            let list = c.resolve(x)
+            if (c.ty[list].kind is .Array | .Tuple) && spread.xs.is_empty() {
+                for slot in c.list_slots(list) { slots.push(Slot { kind: slot.kind, ty: 0 }) }
+            } else { slots.push(Slot { kind: .Variadic, ty: x }) }
+        }
+    }
+    slots
+}
+
+/// Whether a type is a tuple with an array before its last required element.
+pub fn Checker.leading_rest(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Tuple) && c.ty[t].xs.any({ x => c.ty[x].spread_element && c.is_k(c.ty[x].xs[0], .Array) })
+}
+
+/// Whether the pattern of `n` has a rest parameter that infers a list and the
+/// parameters after it, as in `(...args: [...infer I, infer L]) => void`.
+pub fn Checker.infers_leading_rest(c: Checker, n: Node) -> bool {
+    for x in n.a+1..n.b+1 {
+        let f = c.n[x]
+        if f.kind != .Function || f.xs.is_empty() { continue }
+        let last = c.n[f.xs[f.xs.len()-1]]
+        if !has(last.fl, REST) || last.a == 0 || c.n[last.a].kind != .OtherType || !c.tuple_node(c.n[last.a]) { continue }
+        if c.n[last.a].ys.any({ y => c.n[y].kind == .InferType }) { return true }
+    }
+    false
+}
+
+/// How many of the last elements `xs` are optional, given that the tuple they
+/// come from ended in `optional` such elements. A generic list after optional
+/// elements counts as one of them, but does not start them.
+pub fn Checker.optional_suffix(c: Checker, xs: Vec<u64>, optional: u64) -> u64 {
+    let count = std.num.min(optional, xs.len())
+    while count != 0 && c.ty[xs[xs.len()-count]].spread_element { count -= 1 }
+    count
+}
+
+/// Whether `inner` consists of the first or the last positions of the tuple
+/// `whole`, but not of all of them.
+pub fn Checker.shorter_list(c: Checker, whole: u64, inner: u64) -> bool {
+    let all = c.list_slots(whole)
+    let part = c.list_slots(inner)
+    if part.len() >= all.len() { return false }
+    [0u64, all.len()-part.len()].any({ offset =>
+        for i in 0..part.len() {
+            if all[i+offset].ty != part[i].ty || all[i+offset].fixed() != part[i].fixed() { break false }
+        } else { true }
+    })
+}
+
+/// Infers from `value` to the names in the tuple pattern `n`. Gives false if
+/// no list with the length of `value` matches it.
+pub fn Checker.match_tuple(mut c: Checker, n: Node, value: u64) -> bool {
+    let target = c.pattern_slots(n)
+    if !(c.ty[value].kind is .Array | .Tuple) {
+        if value == ANY { return true }
+        if c.deferred(value) && (c.ty[c.base_constraint(value)].kind is .Array | .Tuple) {
+            // All that is known of the elements of a generic list is that
+            // they are elements of that list.
+            return c.match_slots(target, [Slot { kind: .Rest, ty: c.mk(Ty { kind: .Indexed, xs: [value, NUM] }) }], true)
+        }
+        // Another object can still declare the positions as properties.
+        for i in 0..fixed_start(target) {
+            if c.index_member(value, "$i") is .Some(field) && !c.match_pattern(target[i].ty, c.receiver_member(value, field)) { return false }
+        }
+        return true
+    }
+    let source = c.list_slots(value)
+    if !c.matching_input && !slots_fit(source, target) { return false }
+    c.match_slots(target, source, c.is_k(value, .Array))
+}
+
+priv fn Checker.match_slots(mut c: Checker, target: Vec<Slot>, source: Vec<Slot>, array: bool) -> bool {
+    if c.matching_input && !array && !source.any({ slot => !slot.fixed() }) && !target.any({ slot => !slot.fixed() }) {
+        // Each position is a parameter, and either signature can have more.
+        for i in 0..std.num.min(source.len(), target.len()) {
+            if !c.match_pattern(target[i].ty, c.paired_slot(source[i], target[i].kind)) { return false }
+        }
+        return true
+    }
+    for found in c.slot_inferences(source, array, target) {
+        if !c.match_pattern(target[found.slot].ty, found.ty) { return false }
+    }
+    true
+}
+
+/// Gives the names of the pattern of `n` that nothing was inferred for their
+/// constraint. A spread name stands for a list even if it has none.
+pub fn Checker.default_infers(mut c: Checker, n: Node) {
+    for x in c.infer_nodes(n) {
+        let name = c.n[x].s.clone()
+        if c.sc[c.cur].types.contains(name) { continue }
+        let spread = for y in n.a+1..n.b+1 { if c.tuple_node(c.n[y]) && c.n[y].ys.contains(x) { break true } } else { false }
+        let _ = c.declare_type(name, .Infer, x, if c.n[x].a != 0 { c.resolve(c.n[x].a) } else if spread { c.arr(UNKNOWN) } else { UNKNOWN })
+    }
+}
+
+/// Infers from the list `source` to the type parameters in the tuple `target`.
+pub fn Checker.infer_to_tuple(mut c: Checker, mut n: Inferences, source: u64, target: u64) {
+    let slots = c.list_slots(target)
+    for i in 0..slots.len() {
+        if slots[i].kind != .Variadic || !c.is_k(slots[i].ty, .TypeParameter) { continue }
+        if c.inference_slot(n, slots[i].ty) is .Some(slot) {
+            slots[i].implied = n.slots[slot].implied_arity
+            slots[i].limit = c.fixed_width(c.base_constraint(slots[i].ty))
+        }
+    }
+    for found in c.slot_inferences(c.list_slots(source), c.is_k(source, .Array), slots) {
+        if found.speculative { c.infer_as(mut n, found.ty, slots[found.slot].ty, NAKED) }
+        else { c.infer_from(mut n, found.ty, slots[found.slot].ty) }
+    }
+}

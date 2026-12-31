@@ -967,8 +967,10 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             let shape = c.ty[rest_type]
             maximum = ps.len()-1 + shape.xs.len()
             spread_tuple = shape.xs.any({ x => c.ty[x].spread_element })
-            let required = shape.xs.len() - shape.tuple_optional
-            if required != 0 && !spread_tuple { min = ps.len()-1 + required }
+            // What follows a spread is compared with the list as a whole.
+            let required = if !spread_tuple { shape.xs.len() - shape.tuple_optional }
+                else { for i in 0..shape.xs.len() { if c.ty[shape.xs[i]].spread_element || i >= shape.xs.len()-shape.tuple_optional { break i } } else { 0 } }
+            if required != 0 { min = ps.len()-1 + required }
             variadic = spread_tuple || shape.tuple_rest != 0
         }
     }
@@ -1048,10 +1050,12 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         for i in 0..items.len() {
             if !c.ty[items[i]].spread_element { continue }
             let parameter = c.ty[items[i]].xs[0]
-            if inference.slot(parameter).is_some() && got >= ps.len()-1 + items.len()-1 {
+            // Only a list that ends the parameters can follow optional ones.
+            let omitted = if i+1 == items.len() && c.ty[rest_type].tuple_optional != 0 { c.ty[rest_type].tuple_optional-1 } else { 0 }
+            if inference.slot(parameter).is_some() && got+omitted >= ps.len()-1 + items.len()-1 {
                 spread_parameter = parameter
-                spread_start = ps.len()-1+i
                 spread_end = got-(items.len()-1-i)
+                spread_start = std.num.min(ps.len()-1+i, spread_end)
                 if spread_end < got && args[spread_end].variable { spread_end += 1 }
             }
             break
@@ -1649,7 +1653,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     for y in ys { c.complete_argument(y, ys, mut m) }
     // Only now is it known how many arguments a generic rest takes. A type
     // parameter can have taken its tuple from the callback it is passed to.
-    if rest && !c.fixed[rest_type] && c.is_conditional(rest_type) && !variable || capture != 0 {
+    if capture != 0 || rest && !variable && !c.fixed[rest_type] && (spread_tuple || c.is_conditional(rest_type)) {
         let shape = c.subst(if capture != 0 { capture_pattern } else { rest_type }, m, true)
         if c.rest_arity_error(n, shape, args, ps.len()-1, min) { return Arguments { types: m, denied: true } }
         // A callback of the enclosing function takes whatever its caller passes.
@@ -4623,22 +4627,10 @@ pub fn Checker.overload_arity(mut c: Checker, call: Node, signatures: Vec<u64>) 
     let above = std.u64.MAX
     let variadic = false
     for signature in signatures {
-        let f = c.ty[signature]
-        let required: u64 = 0
-        let rest = false
-        let count = f.ps.len()
-        for i in 0..f.ps.len() {
-            let p = f.ps[i]
-            if has(p.fl, REST) {
-                rest = true
-                if c.is_k(p.ty, .Tuple) {
-                    let tuple = c.ty[p.ty]
-                    count = i + tuple.xs.len()
-                    if tuple.xs.len() > tuple.tuple_optional { required = count - tuple.tuple_optional }
-                    rest = tuple.tuple_rest != 0
-                }
-            } else if !c.omittable(p) { required = i+1 }
-        }
+        let range = c.argument_range(c.ty[signature])
+        let required = range.required
+        let count = range.count
+        let rest = range.open
         if (got >= required || c.unfinished_call(call)) && (rest || got <= count) { return false }
         variadic = variadic || rest
         min = std.num.min(min, required)
@@ -4759,7 +4751,9 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             }
             for i in 0..args.len() {
                 let param = f.ps[std.num.min(i, f.ps.len() - 1)]
-                let ty = if has(param.fl, REST) && c.is_k(param.ty, .Array) { c.ty[param.ty].xs[0] } else { param.ty }
+                let ty = if has(param.fl, REST) && c.is_k(param.ty, .Array) { c.ty[param.ty].xs[0] }
+                    else if has(param.fl, REST) && c.is_k(param.ty, .Tuple) { c.rest_argument(param.ty, i+1-f.ps.len(), args.len()-1-i) ?? ANY }
+                    else { param.ty }
                 // A bare type parameter can infer the whole function value.
                 // Only defer callbacks that need a contextual signature.
                 if c.n[call.xs[i]].kind == .Function && !c.is_k(ty, .TypeParameter) { continue }
@@ -4793,7 +4787,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
             }
         }
         let tentative = false
-        let ok = c.accepts_receiver(call, receiver, if bindings.is_empty() { f.this_ty } else { c.subst(f.this_ty, bindings, true) }) && for i in 0..args.len() {
+        let ok = c.fills_rest(f, args.len()) && c.accepts_receiver(call, receiver, if bindings.is_empty() { f.this_ty } else { c.subst(f.this_ty, bindings, true) }) && for i in 0..args.len() {
             let j = std.num.min(i, f.ps.len() - 1)
             let p = f.ps[j].ty
             if has(f.ps[j].fl, REST) && c.is_conditional(p) {
@@ -4803,6 +4797,12 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                 p = c.subst(p, known, false)
             } else if !bindings.is_empty() { p = c.subst(p, bindings, false) }
             if has(f.ps[j].fl, REST) && c.is_k(p, .Array) { p = c.ty[p].xs[0] }
+            if has(f.ps[j].fl, REST) && c.is_k(f.ps[j].ty, .Tuple) {
+                p = c.rest_argument(f.ps[j].ty, i-j, args.len()-1-i) ?? break false
+                // Only the full inference gives a generic list its elements.
+                if c.is_k(p, .Indexed) && c.is_k(c.ty[p].xs[0], .TypeParameter) { p = c.index_type(c.base_constraint(c.ty[p].xs[0]), NUM, 0) }
+                if !bindings.is_empty() { p = c.subst(p, bindings, false) }
+            }
             // The type arguments can turn a conditional rest into a tuple,
             // which lists one parameter for each of its items.
             if has(f.ps[j].fl, REST) && c.is_conditional(f.ps[j].ty) && c.is_k(p, .Tuple) && !c.ty[p].xs.any({ item => c.ty[item].spread_element }) {
