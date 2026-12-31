@@ -630,6 +630,13 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         if a.kind == .Reference && b.xs.any({ x => c.ty[x].kind is .Reference | .Object }) {
             // Distribute a declared member just as for an anonymous
             // object, keeping the declaration owners of private fields.
+            if c.syms[a.sym].kind == .Class {
+                let shapes = b.xs.filter { x => (c.ty[x].kind is .Reference | .Object) && !c.lacks_declared(s, x) }
+                if shapes.len() < 2 { return false }
+                if shapes.len() < b.xs.len() {
+                    return c.each_variant_fits(Ty { kind: .Object, ps: c.members_of(s) }, c.union(shapes))
+                }
+            }
             return c.each_variant_fits(Ty { kind: .Object, ps: c.members_of(s) }, t)
         }
         if !(a.kind is .Object | .Tuple) { return false }
@@ -750,6 +757,113 @@ priv fn Checker.lacks_member(mut c: Checker, s: u64, t: u64) -> bool {
             // A lookup that gave up as well says nothing about the property.
             if c.prop(s, field.name).is_none() { return c.limited == limited }
         }
+    }
+    false
+}
+/// Whether the class instance `s` derives from the class of `t` with type
+/// arguments that fit. A class can fail to extend its base, which only the
+/// members tell unless its declaration has been checked. Until then the answer
+/// is only assumed during member or default resolution, when listing the
+/// members of `s` can lead back to it. It is not recorded for the pair, so that
+/// a comparison of finished types still finds the error.
+priv fn Checker.base_fits(mut c: Checker, s: u64, t: u64) -> bool {
+    if !c.is_k(s, .Reference) || !c.is_k(t, .Reference) || c.ty[s].omitted != 0 || c.ty[t].omitted != 0 { return false }
+    let class_ = c.ty[t].sym
+    if c.ty[s].sym == class_ || c.ty[t].xs.is_empty() || c.syms[class_].kind != .Class || !c.class_extends(c.ty[s].sym, class_) { return false }
+    // Assignability is not transitive. A redeclared member that fits its base
+    // says nothing about other types which that base fits.
+    let redeclared: u64 = 0
+    if c.open <= c.relation_path.len() || c.resolving_members.is_empty() && c.evaluating_defaults.is_empty() {
+        let .Some(count) = c.redeclaring_ancestors(c.ty[s].sym, class_) else { return false }
+        if count > 1 { return false }
+        redeclared = count
+    }
+    let seen: Set<u64> = Set.new()
+    c.quiet += 1
+    let base = c.inherited_instance(s, class_, "", mut seen)
+    c.quiet -= 1
+    base != 0 && (base == t || redeclared == 0 && c.instances_fit(base, t) == .Some(true))
+}
+
+/// The number of classes from `from` up to its ancestor `target` that redeclare
+/// an inherited member, once each was found to extend its base correctly.
+priv fn Checker.redeclaring_ancestors(c: Checker, from: u64, target: u64) -> Option<u64> {
+    let id = from
+    let count: u64 = 0
+    let seen: Set<u64> = Set.new()
+    while id != target {
+        let .Some(kept) = c.verified_classes.lookup(id) else { return .None }
+        let parents = c.inheritance.lookup(id) ?? []
+        if parents.is_empty() || !seen.insert(id) { return .None }
+        if !kept { count += 1 }
+        id = parents[0]
+    }
+    .Some(count)
+}
+
+/// Whether the declaration of `t` requires a property that `s` does not name.
+/// Listing the members of a class resolves the type of each one, which can
+/// lead back to this comparison. The names alone often rule out the relation.
+priv fn Checker.lacks_declared(mut c: Checker, s: u64, t: u64) -> bool {
+    if !c.is_k(s, .Reference) || c.syms[c.ty[s].sym].kind != .Class || c.ty[s].omitted != 0 { return false }
+    if !c.is_k(t, .Reference) || c.ty[t].omitted != 0 || c.ty[s].sym == c.ty[t].sym { return false }
+    if c.syms[c.ty[t].sym].kind != .Class { return false }
+    if !c.declares_names(c.ty[t].sym) || c.known_members(s).is_some() && c.known_members(t).is_some() { return false }
+    let limited = c.limited
+    for d in c.syms[c.ty[t].sym].decls.clone() {
+        for x in c.n[d].xs.clone() {
+            let item = c.node(x)
+            if !(item.kind is .Property | .Method) || has(item.fl, OPT | STATIC) || !c.plain_name(item) { continue }
+            let seen: Set<u64> = Set.new()
+            if !c.may_name(s, item.s, mut seen) { return c.limited == limited }
+        }
+    }
+    false
+}
+/// Whether the members of a class or interface are only those that the program
+/// declares for it.
+priv fn Checker.declares_names(c: Checker, id: u64) -> bool {
+    let symbol = c.syms[id]
+    (symbol.kind is .Class | .Interface) && !c.library_interface(id) && c.web_augmentation(symbol.name) != id &&
+        symbol.decls.all({ d => c.n[d].kind is .Class | .Interface })
+}
+/// Whether a member has a written name that no object has by default.
+priv fn Checker.plain_name(c: Checker, item: Node) -> bool {
+    item.c == 0 && !item.s.is_empty() && c.at(item.t) == item.s && !one_of(item.s, "() [] new constructor") &&
+        !one_of(item.s, "toString toLocaleString valueOf hasOwnProperty isPrototypeOf propertyIsEnumerable") &&
+        !one_of(item.s, "apply call bind name length arguments caller prototype")
+}
+/// Whether an instance can have a property, by the names that its declaration
+/// and bases give.
+priv fn Checker.may_name(mut c: Checker, t: u64, name: str, mut seen: Set<u64>) -> bool {
+    if t == ANY || c.depth > 20 { return true }
+    if !(c.ty[t].kind is .Reference | .Object | .Function) || !c.expanded_type(t) { return true }
+    if !c.is_k(t, .Reference) || c.known_members(t).is_some() { return c.prop(t, name).is_some() }
+    let ty = c.t(t)
+    if ty.omitted != 0 || !c.declares_names(ty.sym) || !seen.insert(t) { return true }
+    let symbol = c.syms[ty.sym].clone()
+    for d in symbol.decls {
+        for x in c.n[d].xs {
+            let item = c.n[x]
+            if item.s == name || item.c != 0 || item.kind == .IndexSignature { return true }
+            if item.kind == .Method && item.s == "constructor" && c.n[item.a].xs.any({ p => c.n[p].s == name }) { return true }
+        }
+        if c.class_expandos.contains(d) { return true }
+    }
+    let saved = c.cur
+    c.deepen()
+    c.quiet += 1
+    defer { c.depth -= 1; c.quiet -= 1; c.cur = saved }
+    for d in symbol.decls {
+        c.cur = c.augmentation_scopes.lookup(d) ?? symbol.scope
+        let n = c.node(d)
+        let mark = c.enter_types(0)
+        c.bind_tparams(n.ys, ty.xs)
+        let bases: Vec<u64> = []
+        if n.kind == .Interface { for h in c.n[n.b].xs.clone() { bases.push(c.interface_base(h)) } }
+        if n.kind == .Class && n.a != 0 { bases.push(c.inherited_base(n, false)) }
+        c.leave_types(mark)
+        if bases.any({ base => c.may_name(base, name, mut seen) }) { return true }
     }
     false
 }
@@ -882,7 +996,7 @@ priv fn Checker.ok_shape(mut c: Checker, source: u64, target: u64, prim: bool) -
         if answer.open != 0 { c.depend_on(answer.open, c.assumption(key)) }
         // This comparison keeps its answer at any depth. One that met no limit
         // is exact, and the levels that it needed count for what relies on it.
-        else if answer.reach is .Some(known) && (!known.limited || c.depth == known.depth) && c.finished(known) { c.reuse(known) }
+        else if answer.reach is .Some(known) && c.reaches(known) { c.reuse(known) }
         // Other answers hold as long as this comparison keeps them.
         else { c.relied += 1 }
         return answer.related
@@ -908,6 +1022,7 @@ priv fn Checker.ok_shape(mut c: Checker, source: u64, target: u64, prim: bool) -
         let comparison = c.recursive_comparison(key)
         if c.confirmed.lookup(comparison) is .Some(epoch) && (epoch == c.rebound || c.stable_sequence(key)) { return true }
     }
+    if c.base_fits(s, t) { return true }
     let start = c.tentative.len()
     if c.relation_path.len() >= 2 && c.expanding(c.relation_path, s, true) && c.expanding(c.relation_path, t, false) {
         c.tentative.push(key)
@@ -926,7 +1041,8 @@ priv fn Checker.ok_shape(mut c: Checker, source: u64, target: u64, prim: bool) -
         c.is_k(t, .Reference) && c.is_k(c.ty[s].xs[0], .Reference) && c.ty[c.ty[s].xs[0]].sym == c.ty[t].sym {
         related = c.ty[s].xs[0]
     }
-    let r = c.omissions_fit(related, t) || (c.instances_fit(related, t) ?? c.ok_struct(s, c.t(s), t, c.t(t), prim))
+    let r = c.omissions_fit(related, t) || (c.instances_fit(related, t) ??
+        !c.lacks_declared(s, t) && c.ok_struct(s, c.t(s), t, c.t(t), prim))
     c.depth -= 1
     // Recursive comparisons succeed provisionally. A failing sibling
     // invalidates those assumptions. Confirm them only at the root.
@@ -950,7 +1066,7 @@ priv fn Checker.ok_shape(mut c: Checker, source: u64, target: u64, prim: bool) -
     c.reliability = c.reliability | reliability
     c.relations.insert(key, answer.clone())
     if alone && answer.reach is .Some(reach) {
-        slot.depth = depth_key(reach)
+        slot.depth = reach.depth
         let answers = c.compared.remove(slot) ?? []
         answers.retain { other => if other.reach is .Some(old) { !replaces(reach, old) } else { false } }
         answers.push(move answer)
@@ -3178,6 +3294,8 @@ priv fn Checker.show_projection(mut c: Checker, t: u64) -> str {
 
 /// Reports why `s` is not assignable to `t`, at token `tok`.
 pub fn Checker.mismatch(mut c: Checker, tok: u64, s: u64, t: u64, arg: bool) {
+    // Explaining compares the members again, which nothing shows here.
+    if c.quiet != 0 { c.err(tok, 2322, ""); return }
     let problem = c.explain(s, t, arg)
     c.err(tok, problem.code, problem.message)
 }
@@ -3902,6 +4020,7 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
         }
     }
     if c.options.exact_optional && c.exact_optional_mismatch(s, t) && !c.ok(s, t) {
+        if c.quiet != 0 { c.err(tok, 2375, ""); return }
         let why = c.relation_detail(s, t, "  ")
         let suffix = "with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.$why"
         if arg { c.err(tok, 2379, "Argument of type '${c.show(s)}' is not assignable to parameter of type '${c.show(t)}' $suffix") }
