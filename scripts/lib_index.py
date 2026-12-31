@@ -346,14 +346,14 @@ with (root/'src/lib_index.blood').open('a') as out:
 # Compile monomorphic primitive signatures directly to Blood. Keep overloaded
 # and generic methods in the checker, where type argument inference is available.
 def primitive_methods(out):
-    types = {'bigint': 'BIG', 'number': 'NUM', 'string': 'STR', 'boolean': 'BOOL', 'any': 'ANY', 'void': 'VOID',
+    types = {'unknown': 'UNKNOWN', 'bigint': 'BIG', 'number': 'NUM', 'string': 'STR', 'boolean': 'BOOL', 'any': 'ANY', 'void': 'VOID',
              'any[]': 'c.arr(ANY)', 'number[]': 'c.arr(NUM)', 'string[]': 'c.arr(STR)',
              'Iterable<number>': 'c.mk(Ty { kind: .Library, name: "Iterable", xs: [NUM] })',
              'number | undefined': 'c.union([NUM, UNDEF])',
              'string | undefined': 'c.union([STR, UNDEF])'}
     signatures = defaultdict(lambda: defaultdict(set))
     for file in [*sorted(lib.glob('lib.es*.d.ts')), lib / 'lib.dom.d.ts', lib / 'lib.webworker.d.ts']:
-        for owner, body in re.findall(r'^interface (Console|DataView|Date|DateConstructor|Atomics|Math|String|Number)(?:<[^\n]*>)? \{\n(.*?)^\}', file.read_text(), re.M | re.S):
+        for owner, body in re.findall(r'^interface (Console|DataView|Date|DateConstructor|Atomics|Math|String|Number|NumberConstructor|StringConstructor)(?:<[^\n]*>)? \{\n(.*?)^\}', file.read_text(), re.M | re.S):
             for name, args, result in re.findall(r'^    (\w+)\((.*?)\): (.*?);$', body, re.M):
                 if owner == 'DateConstructor' and name == 'UTC' and file.name == 'lib.es2017.date.d.ts':
                     signatures['DateConstructor2017'][name].add((args, result))
@@ -383,7 +383,7 @@ def primitive_methods(out):
         print(f'    if owner == "{owner}" {{\n        return match member {{', file=out)
         for fields, names in groups.items():
             cases = ' | '.join(map(json.dumps, names))
-            print(f'            {cases} => c.mk(Ty {{ kind: .Function, {fields} }}),', file=out)
+            print(f'            {cases} => c.mk(Ty {{ kind: .Function, bivariant: true, {fields} }}),', file=out)
         print('            _ => 0,\n        }\n    }', file=out)
     print('    0\n}', file=out)
 
