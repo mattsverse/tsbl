@@ -135,8 +135,9 @@ def compare(item, args):
 
 
 def check_program(root, config, args, *, incremental=False, pattern=None, source=None):
-    tsc = [args.tsc, "--noEmit", *config, "--pretty", "false"]
-    tsbl = [args.tsbl, "--noEmit", *config]
+    flags = ["--noEmit", *config, "--pretty", "false"]
+    tsc = [args.tsc, *flags]
+    tsbl = [args.tsbl, *flags]
     reference_files = project_files(tsc, root, args.timeout)
     tests = type_tests(root, pattern, reference_files) if pattern else set()
     actual_files = project_files(tsbl, root, args.timeout)

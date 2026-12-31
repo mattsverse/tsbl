@@ -17,7 +17,9 @@ python3 bench/projects/boat.py --ref 3f11172 compare \
 
 ## How to read the chart
 
-Each command runs from the repository root with `--noEmit -p <config>`. The three reference binaries also use `--pretty false`. There is one warm-up, then four fresh processes per compiler in balanced order. Each compiler appears once per position and once after each other compiler within rounds. Incremental projects use a fresh build-info file each time. TSBL has no persistent incremental state.
+Each command runs from the repository root with `--noEmit -p <config>`. The runner requests `--pretty false` from all four compilers so that color settings cannot affect diagnostic counts. For the recorded run, TSBL emitted plain text by default and only the reference binaries needed the flag.
+
+There is one warm-up, then four fresh processes per compiler in balanced order. Each compiler appears once per position and once after each other compiler within rounds. Incremental projects use a fresh build-info file each time. TSBL has no persistent incremental state.
 
 The Linux helper uses a monotonic clock and wait4. CPU time includes user and system time on all threads. Peak RSS is the high-water mark of resident memory for one process. The chart uses the median of each metric. A failed warm-up, including a signal or missing project, gets no timing bar. Its recorded high-water mark is only a lower bound on what a complete check might need.
 

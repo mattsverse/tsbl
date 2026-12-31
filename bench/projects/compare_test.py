@@ -1,18 +1,29 @@
 """Regression tests for the full-project compatibility check."""
 
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import check_markers, diagnostics, difference, invoke, project_files, type_tests
+from compare import check_markers, check_program, diagnostics, difference, invoke, project_files, type_tests
 from pins import CORRECTNESS, TIMED
 
 
 class CompareTest(unittest.TestCase):
     message = "src/test.ts(4,2): error TS2322: Type 'A' is not assignable to type 'B'."
     detail = "  Types of property 'p' are incompatible.\n    Type 'string' is not assignable to type 'number'."
+
+    def test_project_and_terminal_colors_cannot_change_comparisons(self):
+        args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=5)
+        with patch("compare.invoke") as run, patch("compare.project_files", return_value={"a.ts"}) as files:
+            run.return_value = subprocess.CompletedProcess([], 2, self.message + "\n")
+            result = check_program(Path.cwd(), ["-p", "tsconfig.json"], args)
+        self.assertTrue(result["passed"])
+        commands = [[tool, "--noEmit", "-p", "tsconfig.json", "--pretty", "false"] for tool in ("tsc", "tsbl")]
+        self.assertEqual([call.args[0] for call in run.call_args_list], commands)
+        self.assertEqual([call.args[0] for call in files.call_args_list], commands)
 
     def test_consumers_check_intended_errors_with_multiplicity(self):
         with tempfile.TemporaryDirectory() as folder:

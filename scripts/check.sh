@@ -1,6 +1,9 @@
 #!/bin/sh
 # Run the pinned release checks from any directory. See README for prerequisites.
 set -eu
+# The plain-text comparisons parse diagnostics. The pretty suite sets color
+# variables explicitly for each case.
+unset FORCE_COLOR
 cd "$(dirname "$0")/.."
 jobs=${JOBS:-3}
 if [ "$(git -C .cache/upstream rev-parse HEAD)" != 715a8bf8d11b6ffac48be74167ea8caefa09e7a7 ] ||

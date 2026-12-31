@@ -24,9 +24,7 @@ ITEMS = json.loads((BASE / "repos.json").read_text())
 
 
 def measure(tool, root, config, incremental, headers=None, *, timeout=180):
-    cmd = [str(MEASURE), str(BIN[tool]), "--noEmit", "-p", config]
-    if tool != "tsbl":
-        cmd += ["--pretty", "false"]
+    cmd = [str(MEASURE), str(BIN[tool]), "--noEmit", "-p", config, "--pretty", "false"]
     if incremental and tool != "tsbl":
         info = BASE / ".bench.tsbuildinfo"
         info.unlink(missing_ok=True)
@@ -97,7 +95,7 @@ def run(item, preflight, *, timeout=180):
     coverage = {}
     for tool, exe in BIN.items():
         probe = subprocess.run(
-            [exe, "-p", config, "--noEmit", "--listFilesOnly"],
+            [exe, "-p", config, "--noEmit", "--pretty", "false", "--listFilesOnly"],
             cwd=root,
             capture_output=True,
             check=False,
