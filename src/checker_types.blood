@@ -734,6 +734,15 @@ priv fn Checker.order_name(c: Checker, t: u64) -> str {
     if (v.kind is .Reference | .Library) || c.recursive_alias(t) { v.name.clone() } else { "" }
 }
 
+/// Tuple flags are compared from left to right, with a rest element
+/// before a spread that still depends on a type parameter.
+priv fn Checker.tuple_slot_order(c: Checker, tuple: u64, i: u64) -> u64 {
+    let v = c.ty[tuple]
+    if i == v.xs.len() { return 2 }
+    if c.ty[v.xs[i]].spread_element { return if c.array_spread(v.xs[i]) { 2 } else { 3 } }
+    if i >= v.xs.len()-v.tuple_optional { 1 } else { 0 }
+}
+
 /// Order tuple alternatives by their shape and labels, then their elements.
 priv fn Checker.compare_tuples(c: Checker, left: u64, right: u64) -> std.Ordering {
     let a = c.ty[left]
@@ -742,8 +751,11 @@ priv fn Checker.compare_tuples(c: Checker, left: u64, right: u64) -> std.Orderin
     let count_a = a.xs.len() + (if a.tuple_rest == 0 { 0 } else { 1 })
     let count_b = b.xs.len() + (if b.tuple_rest == 0 { 0 } else { 1 })
     if count_a != count_b { return std.Ord.cmp(count_a, count_b) }
-    if a.xs.len() != b.xs.len() { return std.Ord.cmp(b.xs.len(), a.xs.len()) }
-    if a.tuple_optional != b.tuple_optional { return std.Ord.cmp(a.tuple_optional, b.tuple_optional) }
+    for i in 0..count_a {
+        let x = c.tuple_slot_order(left, i)
+        let y = c.tuple_slot_order(right, i)
+        if x != y { return std.Ord.cmp(x, y) }
+    }
     if a.ps.len() != b.ps.len() { return std.Ord.cmp(a.ps.len(), b.ps.len()) }
     for i in 0..a.ps.len() {
         if a.ps[i].name != b.ps[i].name { return std.Ord.cmp(a.ps[i].name, b.ps[i].name) }
@@ -852,7 +864,14 @@ pub fn Checker.order_named(c: Checker, mut items: Vec<u64>) {
         objects.push((c.order_name(items[i]), items[i]))
     }
     objects.sort_by { a, b =>
-        if a.0.is_empty() != b.0.is_empty() { std.Ord.cmp(a.0.is_empty(), b.0.is_empty()) } else { std.Ord.cmp(a.0, b.0) }
+        if a.0.is_empty() != b.0.is_empty() { return std.Ord.cmp(a.0.is_empty(), b.0.is_empty()) }
+        if a.0 == b.0 {
+            if a.0.is_empty() && c.is_k(a.1, .Tuple) && c.is_k(b.1, .Tuple) { return c.compare_tuples(a.1, b.1) }
+            if c.is_k(a.1, .Array) && c.is_k(b.1, .Array) && c.ty[a.1].alias == 0 && c.ty[b.1].alias == 0 {
+                return std.Ord.cmp(c.display_rank(c.ty[a.1].xs[0]), c.display_rank(c.ty[b.1].xs[0]))
+            }
+        }
+        std.Ord.cmp(a.0, b.0)
     }
     for i in 0..places.len() { items[places[i]] = objects[i].1 }
 }
@@ -1177,7 +1196,11 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
                     let label = part.name.clone()
                     if label.is_empty() { continue }
                     if has(part.fl, REST) { p[i] = "...$label: ${c.show_path(mut path, part.ty)}" }
-                    else if has(part.fl, OPT) { let item = c.show_path(mut path, y.xs[i]); p[i] = "$label?: ${c.show_optional(y.xs[i], item)}" }
+                    else if has(part.fl, OPT) {
+                        let item = c.show_path(mut path, y.xs[i])
+                        let value = if c.options.exact_optional { item.clone() } else { c.show_optional(y.xs[i], item) }
+                        p[i] = "$label?: $value"
+                    }
                     else { p[i] = "$label: ${p[i]}" }
                 }
             }
@@ -2047,6 +2070,16 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
     }
     if n.kind == .ReadonlyType {
         let t = c.resolve(n.a)
+        if c.is_k(t, .Union) && (c.n[n.a].kind is .TupleType | .OtherType) {
+            let values: Vec<u64> = []
+            for part in c.parts(t) {
+                if !(c.ty[part].kind is .Tuple | .Array) { return t }
+                let value = c.t(part)
+                value.readonly = true
+                values.push(c.mk(move value))
+            }
+            return c.union(values)
+        }
         if !(c.ty[t].kind is .Array | .Tuple) { return t }
         let value = c.t(t)
         value.readonly = true
@@ -2091,11 +2124,11 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                 if c.excessive_tuple(size, c.ty[item].xs.len(), n.t, false) { return ANY }
                 size += c.ty[item].xs.len()
             } else { size += 1 }
-            if part.rest && !(c.ty[item].kind is .Tuple | .Array | .TypeParameter) { return ANY }
+            if part.rest && !(c.ty[item].kind is .Tuple | .Array | .TypeParameter | .Union) { return ANY }
             let name: str = if labels.len() == parts.len() { labels[i].clone() } else { "" }
             elements.push(Prop { name, ty: item, fl: if part.rest { REST } else if part.optional { OPT } else { 0 } })
         }
-        return c.mk(c.expanded_tuple(elements, false, 0))
+        return c.tuple_product(elements, false, 0, n.t)
     }
     if n.kind == .UnionType || n.kind == .TupleType || n.kind == .IntersectionType {
         let r: Vec<u64> = []
@@ -2116,8 +2149,8 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                 // ones that are written before it still have to fit.
                 if rest == ANY && (c.spreads_argument(n.a) || c.n[n.a].kind == .InferType) { rest = c.arr(ANY) }
                 if rest == NEVER && c.spreads_argument(n.a) { return NEVER }
-                if c.is_k(rest, .Tuple) {
-                    if c.excessive_tuple(r.len(), c.ty[rest].xs.len(), n.t, false) { return ANY }
+                if c.is_k(rest, .Tuple) || c.is_k(rest, .Union) {
+                    if c.is_k(rest, .Tuple) && c.excessive_tuple(r.len(), c.ty[rest].xs.len(), n.t, false) { return ANY }
                     let labels = c.tuple_labels.lookup(n.t) ?? []
                     let elements: Vec<Prop> = []
                     for i in 0..r.len() {
@@ -2125,7 +2158,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                         elements.push(Prop { name, ty: r[i], fl: if i+optional >= r.len() { OPT } else { 0 } })
                     }
                     elements.push(Prop { name: "", ty: rest, fl: REST })
-                    return c.mk(c.expanded_tuple(elements, false, 0))
+                    return c.tuple_product(elements, false, 0, n.t)
                 } else if c.is_k(rest, .Array) {
                     // A tuple spread writes a new mutable sequence even
                     // when the input is readonly or has a named alias.
@@ -3323,7 +3356,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // individual slots. The resulting tuple no longer carries the alias.
     let tail = c.n[d.a].a
     let variadic = rhs == .TupleType && tail != 0 && c.n[tail].kind != .ArrayType ||
-        rhs == .OtherType && c.spreads_type(d.a)
+        rhs == .OtherType && c.spreads_type(d.a) || rhs == .ReadonlyType && c.is_k(r, .Union) && c.spreads_type(tail)
     // A non-nullish constraint preserves the name of the resulting
     // union. A mask that selects a subset of literals produces a fresh
     // union, as does a mapped object distributed over the input union.
@@ -5877,6 +5910,47 @@ pub fn Checker.tuple_spread(mut c: Checker, source: u64) -> u64 {
     c.mk(Ty { kind: .Indexed, xs: [source, NUM], spread_element: true })
 }
 
+/// A union in a spread position describes alternatives for the whole
+/// tuple. Each spread chooses independently, even when two use the same type.
+pub fn Checker.tuple_product(mut c: Checker, elements: Vec<Prop>, readonly: bool, tail: u64, token: u64) -> u64 {
+    let positions: Vec<u64> = []
+    let choices: Vec<u64> = []
+    for i in 0..elements.len() {
+        let field = elements[i]
+        if !has(field.fl, REST) || !c.is_k(field.ty, .Union) { continue }
+        if !c.ty[field.ty].xs.all({ t => c.ty[t].kind is .Array | .Tuple | .TypeParameter }) { return ANY }
+        positions.push(i)
+        choices.push(field.ty)
+    }
+    if positions.is_empty() { return c.mk(c.expanded_tuple(elements, readonly, tail)) }
+    if c.excessive_product(token, choices, false) { return ANY }
+    // A copy with no changes keeps the identity of the union.
+    if elements.len() == 1 && tail == 0 && c.ty[choices[0]].xs.all({ t => c.ty[t].readonly == readonly }) {
+        return choices[0]
+    }
+    let count: u64 = 1
+    for union in choices { count *= c.ty[union].xs.len() }
+    let results: Vec<u64> = []
+    let fields = elements.clone()
+    for i in 0..count {
+        let index = i
+        for j in 0..positions.len() {
+            let options = c.ty[choices[j]].xs
+            fields[positions[j]].ty = options[index % options.len()]
+            index /= options.len()
+        }
+        let size: u64 = 0
+        for field in fields {
+            if has(field.fl, REST) && c.is_k(field.ty, .Tuple) {
+                if c.excessive_tuple(size, c.ty[field.ty].xs.len(), token, false) { return ANY }
+                size += c.ty[field.ty].xs.len()
+            } else { size += 1 }
+        }
+        results.push(c.mk(c.expanded_tuple(fields, readonly, tail)))
+    }
+    c.union(results)
+}
+
 /// Expands the spreads among the elements of a tuple. A nested tuple passes on
 /// its labels and modifiers. An array takes in what follows it up to the last
 /// optional element, and an element before a required one is not optional.
@@ -5920,11 +5994,20 @@ pub fn Checker.expanded_tuple(mut c: Checker, elements: Vec<Prop>, readonly: boo
     for i in 0..fields.len() {
         if has(fields[i].fl, OPT) && i < required {
             fields[i].fl -= OPT
-            if c.options.strict_nulls && !c.options.exact_optional { fields[i].ty = c.union([fields[i].ty, UNDEF]) }
+            // The slot now has to appear. Its read type still includes
+            // undefined, even with exactOptionalPropertyTypes.
+            if c.options.strict_nulls { fields[i].ty = c.union([fields[i].ty, UNDEF]) }
         }
         if !has(fields[i].fl, REST) { row.push(fields[i].ty); continue }
         let source = fields[i].ty
-        if c.is_k(source, .Array) { arrays = true } else { open = true }
+        if c.is_k(source, .Array) {
+            arrays = true
+            // Only the elements of the rest array are copied into a tuple.
+            if c.ty[source].readonly || c.ty[source].alias != 0 {
+                source = c.arr(c.ty[source].xs[0])
+                fields[i].ty = source
+            }
+        } else { open = true }
         row.push(if (c.ty[source].kind is .TypeParameter | .Array) || c.position_mapping(source) { c.tuple_spread(source) } else { c.index_again(source, NUM, 0) })
     }
     // A single array before required elements is already in its final form.
