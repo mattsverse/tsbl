@@ -355,15 +355,17 @@ priv fn Checker.subst_inner(mut c: Checker, t: u64, m: Map<u64, u64>, all: bool,
     if x.kind == .Object && !x.xs.is_empty() {
         if x.xs.contains(NEVER) { return NEVER }
         if x.xs.contains(ANY) { return ANY }
-        if x.xs.len() == 2 && c.is_conditional(c.ty[t].xs[0]) && !c.deferred(x.xs[0]) {
-            let mask = x.xs[1]
-            if c.empty_shape(mask) { return c.without(x.xs[0], [NULL, UNDEF]) }
-            if c.is_k(mask, .Union) && c.ty[mask].xs.len() == 2 && c.ty[mask].xs.any({ part => c.empty_shape(part) }) {
-                if c.ty[mask].xs.contains(NULL) { return c.without(x.xs[0], [UNDEF]) }
-                if c.ty[mask].xs.contains(UNDEF) { return c.without(x.xs[0], [NULL]) }
+        if x.xs.len() == 2 && c.is_conditional(c.ty[t].xs[0]) && !c.deferred(x.xs[0]) && c.empty_shape(x.xs[1]) {
+            return c.without(x.xs[0], [NULL, UNDEF])
+        }
+        if x.xs.len() == 2 && c.options.strict_nulls {
+            for i in 0..2 {
+                let value = x.xs[1-i]
+                if !c.nullish_mask(x.xs[i]) || value == UNKNOWN || c.deferred(value) { continue }
+                return c.without(value, [if c.ty[x.xs[i]].xs.contains(NULL) { UNDEF } else { NULL }])
             }
         }
-        if c.options.strict_nulls && (x.xs.contains(NULL) || x.xs.contains(UNDEF)) && x.xs.any({ item => c.empty_shape(item) }) { return NEVER }
+        if x.xs != c.ty[t].xs && c.reduce_nullish(x.xs) == .Some(NEVER) { return NEVER }
         if c.reduce_scalars(x.xs) is .Some(reduced) { return reduced }
         x.xs = x.xs.filter { item => item != UNKNOWN }
         // An argument can rule out the literal tag of another constituent.
@@ -1444,18 +1446,14 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         // already came from these arguments. It cannot supply their context.
         let callee = c.unparenthesized(n.a)
         if n.kind == .Call && c.n[callee].kind == .Function && i < c.n[callee].xs.len() && c.n[c.n[callee].xs[i]].a == 0 { hint = 0 }
-        // A callback can infer its result from an object literal while
-        // the result constraint supplies context for nested methods.
-        if c.n[inner].kind == .Function && c.is_k(pt, .Function) && c.is_k(hint, .Function) &&
-            c.ty[hint].ret == ANY && inference.slot(c.ty[pt].ret).is_some() {
-            let callback_result = c.ty[pt].ret
-            if c.bounds.lookup(c.ty[callback_result].sym) is .Some(bound) {
-                let target = c.subst(bound, m, true)
-                if c.ty[target].kind is .Object | .Reference | .Mapped {
-                    let signature = c.t(hint)
-                    signature.ret = target
-                    hint = c.mk(move signature)
-                }
+        // A callback can infer its result from a literal while the result
+        // constraint supplies context for nested methods and tuples.
+        if c.n[inner].kind == .Function && c.is_k(pt, .Function) && c.is_k(hint, .Function) {
+            let target = c.constrained_result(inference, c.ty[pt].ret, c.ty[hint].ret, ys, m)
+            if target != 0 {
+                let signature = c.t(hint)
+                signature.ret = target
+                hint = c.mk(move signature)
             }
         }
         if c.n[inner].kind == .Function && c.is_k(pt, .Function) && inference.slot(c.ty[pt].ret).is_some() &&
@@ -2360,6 +2358,30 @@ priv fn Checker.open_returns(mut c: Checker, place: u64, inference: Inferences, 
     let signature = c.t(place)
     signature.ret = c.union(parts)
     c.mk(move signature)
+}
+
+/// The result of a callback as a context for its body, in which the type
+/// parameters without a candidate stand for their constraints. Returns 0 if
+/// `known`, the result that the callback already expects, says as much.
+priv fn Checker.constrained_result(mut c: Checker, inference: Inferences, result: u64, known: u64, ys: Vec<u64>, m: Map<u64, u64>) -> u64 {
+    if c.fixed[result] { return 0 }
+    let bindings = c.open_bindings(ys, m)
+    c.keep_visible(result, ys, mut bindings)
+    // A candidate that only this callback has seen is better context.
+    if known != ANY && known != c.subst(result, bindings, true) { return 0 }
+    let changed = false
+    for p in c.free_parameters(result) {
+        if bindings.contains(p) || inference.slot(p).is_none() { continue }
+        let bound = c.constraint_of(p)
+        if bound == 0 { continue }
+        let limits = m.clone()
+        c.keep_visible(bound, ys, mut limits)
+        let target = c.subst(bound, limits, true)
+        if !(c.ty[target].kind is .Object | .Reference | .Mapped | .Array | .Tuple | .Union) { continue }
+        bindings.insert(p, target)
+        changed = true
+    }
+    if changed { c.subst(result, bindings, true) } else { 0 }
 }
 
 /// Whether a literal has, at any depth, a call that relies on its context.
