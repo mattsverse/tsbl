@@ -146,11 +146,30 @@ write(
 resolvers = re.search(r"^interface PromiseWithResolvers<T> \{.*?^\}", library("es2024.promise"), re.S | re.M)
 assert resolvers
 resolvers = compact(resolvers.group(), library("es2024.promise").count("\n", 0, resolvers.start()) + 1)
-write(
-    "checker_promise_library.blood",
-    constant("RESOLVERS_LIBRARY", text(resolvers)),
-    f'const RESOLVERS_LINES: str = "{numbers(resolvers)}"\n',
-)
+promise = [constant("RESOLVERS_LIBRARY", text(resolvers)), f'const RESOLVERS_LINES: str = "{numbers(resolvers)}"\n']
+# The static members of PromiseConstructor come from independently selectable
+# libraries. Include their declarations without declaring the global value.
+loads = [
+    "pub fn Checker.load_promise_library(mut c: Checker, needed: bool) {",
+    "    if !needed { return }",
+    "    let declarations: Vec<u64> = []",
+    '    if c.library.files.contains("es2024.promise") {',
+    '        c.read_library(mut declarations, RESOLVERS_LIBRARY, "es2024.promise", RESOLVERS_LINES)',
+    "    }",
+]
+for path in sorted(libraries.glob("lib.es*.d.ts")):
+    if "interface PromiseConstructor {" not in path.read_text():
+        continue
+    edition = path.name[4:-5]
+    source = library(edition)
+    interface = re.search(r"^interface PromiseConstructor \{.*?^\}", source, re.S | re.M)
+    assert interface, edition
+    lines = compact(interface.group(), source.count("\n", 0, interface.start()) + 1)
+    key = "PROMISE_" + edition.removesuffix(".promise").replace(".", "_").upper()
+    promise.extend((constant(key, text(lines)), f'const {key}_LINES: str = "{numbers(lines)}"\n'))
+    loads.append(f'    if c.library.files.contains("{edition}") {{ c.read_library(mut declarations, {key}, "{edition}", {key}_LINES) }}')
+loads.extend(["    c.bind_library(declarations)", "}\n"])
+write("checker_promise_library.blood", *promise, "\n".join(loads))
 
 reflect = compact(library("es2015.reflect"))
 assert reflect[0][1] == "declare namespace Reflect {"
