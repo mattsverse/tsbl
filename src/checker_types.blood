@@ -396,6 +396,11 @@ pub fn Checker.widen(mut c: Checker, t: u64) -> u64 {
 }
 pub fn Checker.without(mut c: Checker, t: u64, f: Vec<u64>) -> u64 {
     if t == ANY || t == UNKNOWN { return t }
+    // What a waiting alias stands for can include null or undefined too.
+    if c.is_k(t, .Recursive) || c.is_k(t, .Union) && c.ty[t].xs.any({ part => c.is_k(part, .Recursive) }) {
+        let settled = c.settled_parts(t)
+        if settled != t && settled != ANY { return c.without(settled, f) }
+    }
     let r: Vec<u64> = []
     // Filtering a named constituent of a wider union can leave all
     // of its own members intact. Preserve its identity in that case.
@@ -1964,7 +1969,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         }
         if sym != 0 && c.syms[sym].kind == .Enum {
             let member = c.enum_member(sym, c.at(n.t+2))
-            if member != 0 { return c.qualified_enum_member(n, n.t+2, sym, member) }
+            if member != 0 { c.mark_reference(sym, n.t); return c.qualified_enum_member(n, n.t+2, sym, member) }
         }
         if value != 0 && (c.namespace_scopes.contains(value) || c.forward_class_types(value)) { return c.namespace_type(n, value) }
         // A parameter may shadow the imported value while the type name
@@ -3151,6 +3156,13 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
             c.maps_member(d.a, n) {
             return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
         }
+        // The owner of the member can be an anonymous object as well, which
+        // an outer application of the same mapping made.
+        if args.len() == d.ys.len() && c.n[d.a].kind == .ConditionalType && !args.is_empty() && !previous.0.is_empty() &&
+            previous.0 != args && c.parts(previous.0[0]).any({ part => c.is_k(part, .Object) }) && !args.any({ arg => arg == ANY || c.generic(arg) || c.deferred(arg) }) &&
+            c.maps_member(d.a, n) {
+            return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+        }
         // The array branch is lazy. Preserve the new arguments even if
         // they grow (for example T becomes [T]) until an element is read.
         let body = c.n[d.a]
@@ -3852,7 +3864,16 @@ priv fn Checker.maps_member(c: Checker, body: u64, reference: Node) -> bool {
         if n.kind == .ConditionalType { branches.push(n.c); branches.push(n.xs[0]) }
         else if n.kind == .MappedType && c.n[n.b].kind == .TypeName && c.n[n.b].t == reference.t { return true }
         // A branch can pass the mapped type on to another alias.
-        else if n.kind == .TypeName { branches.append_cloned(n.xs) }
+        else if n.kind == .TypeName {
+            branches.append_cloned(n.xs)
+            // Two aliases can also share the recursion, one that tests a
+            // member and one that maps the members back to that test.
+            let id = c.find_type(n.s)
+            if id != 0 && c.syms[id].kind == .TypeAlias {
+                let mapping = c.n[c.n[c.syms[id].node].a]
+                if mapping.kind == .MappedType && c.n[mapping.b].kind == .TypeName && c.n[mapping.b].t == reference.t { return true }
+            }
+        }
     }
     false
 }
@@ -3975,6 +3996,12 @@ pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
         let result = c.named_instance(Node { kind: .TypeName, s: name, t: token }, id, true, c.ty[t].xs.clone())
         c.quiet -= 1
         if alone { c.settling = false; c.depth = depth }
+        // A condition can select another alias that waits as well.
+        if result != t && c.depth < 20 && (c.waiting_condition(result) || c.waiting_mapping(result)) {
+            c.deepen()
+            result = c.unfold(result)
+            c.depth -= 1
+        }
         if c.is_k(result, .Recursive) { c.unfinished_aliases += 1; return ANY }
         if result != ANY && waiting && c.limited == limited { c.settled_conditions.insert(t, result) }
         return result
@@ -3998,11 +4025,57 @@ pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
     c.subst(ty, bindings, false)
 }
 
+/// The static property `key` of a class, if it is declared once with a written type.
+priv fn Checker.written_static(mut c: Checker, t: u64, key: str) -> Option<Prop> {
+    let symbol = c.syms[c.ty[t].sym].clone()
+    if symbol.kind != .Class || c.depth > 20 { return .None }
+    let fields = c.n[symbol.node].xs.filter { m => has(c.n[m].fl, STATIC) && c.n[m].s == key }
+    if fields.len() != 1 || c.n[fields[0]].kind != .Property || c.n[fields[0]].a == 0 { return .None }
+    // The written type can lead back to this property.
+    let edge = Relation { source: t, target: c.lit(.StringLiteral, key) }
+    if !c.pending_members.insert(edge) { return .None }
+    let old = c.cur
+    c.cur = symbol.scope
+    let mark = c.enter_types(0)
+    c.quiet += 1
+    c.deepen()
+    let built = c.member_types(fields, c.ty[t].sym, true)
+    c.depth -= 1
+    c.quiet -= 1
+    c.leave_types(mark)
+    c.cur = old
+    let _ = c.pending_members.remove(edge)
+    if built.is_empty() { .None } else { .Some(built[0].clone()) }
+}
+
+/// `field`, the member `key` of `t`, with the result that its body gives if a
+/// type names the member before its class has been checked.
+priv fn Checker.inferred_member(mut c: Checker, t: u64, key: str, field: Prop) -> Prop {
+    if field.name == "?" && c.resolving_members.contains(t) {
+        if c.unfinished_property(t, key, true) is .Some(.Some(own)) {
+            if c.is_k(own.ty, .Function) && c.ty[own.ty].ret == ANY && c.infer_member_result(c.ty[t].sym, key, false) &&
+                c.unfinished_property(t, key, true) is .Some(.Some(known)) { return known }
+            return own
+        }
+        return field.clone()
+    }
+    if field.owner == 0 || field.index_key != 0 || !(c.ty[t].kind is .Reference | .Constructor) ||
+        field.ty != ANY && !(c.is_k(field.ty, .Function) && c.ty[field.ty].ret == ANY) { return field.clone() }
+    if !c.infer_member_result(field.owner, key, c.is_k(t, .Constructor)) { return field.clone() }
+    c.index_member(t, key) ?? field.clone()
+}
+
 priv fn Checker.query_member(mut c: Checker, target: u64, key: str) -> Option<Prop> {
     // A type parameter has the members of its constraint.
     let receiver = if c.is_k(target, .TypeParameter) { c.apparent_receiver(target) } else { target }
     if !key.starts_with("#") {
-        if c.index_member(receiver, key) is .Some(field) { return .Some(field) }
+        let found = c.index_member(receiver, key)
+        if c.is_k(receiver, .Constructor) && (found is .None || found is .Some(open) && open.ty == ANY) {
+            // The signature of a static method can query a sibling before
+            // the static side is complete.
+            if c.written_static(receiver, key) is .Some(field) { return .Some(field) }
+        }
+        if found is .Some(field) { return .Some(c.inferred_member(receiver, key, field)) }
         if c.is_k(receiver, .Constructor) {
             let symbol = c.syms[c.ty[receiver].sym]
             let id = c.sc[symbol.scope].vals.lookup(symbol.name) ?? 0
@@ -4162,7 +4235,7 @@ priv fn Checker.query_type(mut c: Checker, n: Node) -> u64 {
         if narrowed is .Some(value) { ty = value }
         else if receiver && i == n.t+3 && c.sibling_member(ty, key) is .Some(value) { ty = value }
         else if c.query_member(ty, key) is .Some(p) {
-            if key.starts_with("#") { c.read_private(p.owner, key, c.is_k(ty, .Constructor)) }
+            if key.starts_with("#") || has(p.fl, PRIV) { c.read_private(p.owner, key, c.is_k(ty, .Constructor)) }
             let member = c.receiver_member(ty, p)
             ty = if has(p.fl, OPT) { c.union([member, UNDEF]) } else { member }
         } else {
@@ -4439,6 +4512,13 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
         c.ty[object_type].xs.any({ part => c.is_k(part, .TypeParameter) }) {
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
     }
+    // `Record<string, V>` has no member besides its index signature, so any
+    // string or number key reads `V`, even a generic one.
+    if c.is_k(object_type, .Object) && c.ty[c.ty[object_type].alias].name == "Record" && c.ty[c.ty[object_type].alias].sym == 0 &&
+        c.ty[c.ty[object_type].alias].xs.len() == 2 && c.ty[c.ty[object_type].alias].xs[0] == STR && c.is_k(index, .TypeParameter) {
+        let bound = c.constraint_of(index)
+        if bound != 0 && bound != ANY && c.ok(bound, c.union([STR, NUM])) { return c.ty[c.ty[object_type].alias].xs[1] }
+    }
     if c.deferred(object_type) && (!c.scalar_intersection(object_type) || c.generic(object_type)) || c.parts(index).any({ x => c.deferred(x) && (!c.scalar_intersection(x) || c.generic(x)) || (c.ty[x].kind is .TemplateLiteral | .StringMapping) && c.generic(x) }) {
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
     }
@@ -4522,7 +4602,8 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
                 let before = c.limited
                 if c.is_k(t, .Library) && c.ty[t].name == "typeof globalThis" && c.global_member(name, token) is .Some(value) {
                     results.push(value)
-                } else if c.index_member(t, name) is .Some(p) {
+                } else if c.index_member(t, name) is .Some(found) {
+                    let p = c.inferred_member(t, name, found)
                     if has(p.fl, PRIVATE_NAME) || has(p.fl, PRIV | PROT) && c.conflicting_access(object_type, name, p.owner) {
                         c.err(token, 2339, "Property '$name' does not exist on type '${c.show(object_type)}'.")
                         return ANY
@@ -4619,7 +4700,7 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
             for part in c.parts(t) { results.push(c.utility(name, [part])) }
             return c.union(results)
         }
-        let f = if name == "InstanceType" || name == "ConstructorParameters" { c.construct_signature(t) } else { c.inferred_signature(t) }
+        let f = if name == "InstanceType" || name == "ConstructorParameters" { c.constructor_signature(t, true) } else { c.inferred_signature(t) }
         if c.is_k(f, .Overloads) { f = c.ty[f].xs[c.ty[f].xs.len()-1] }
         if !c.is_k(f, .Function) { return ANY }
         // Utility types project a generic signature without a call site.
@@ -4767,7 +4848,9 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
     }
     for p in fields {
         if has(p.fl, PRIVATE_NAME) { continue }
-        if c.is_k(t, .Constructor) && (has(p.fl, PRIV | PROT) || p.name == "()" ||
+        // The keys of a class name only its public members.
+        if has(p.fl, PRIV | PROT) { continue }
+        if c.is_k(t, .Constructor) && (p.name == "()" ||
             p.name == "new" && has(p.fl, METHOD) && !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY)) { continue }
         let q = p.clone()
         q.ty = c.bound_method(t, p, c.receiver_member(t, p))
@@ -5234,7 +5317,11 @@ priv fn Checker.keeps_literal(mut c: Checker, value: u64, t: u64) -> bool {
     if kind == .TypeParameter {
         let bound = c.constraint_of(t)
         return bound != 0 && c.parts(bound).any({ limit =>
-            limit != t && (c.keeps_literal(value, limit) || c.parts(value).any({ part => c.widen(part) != part && c.widen(part) == limit }))
+            limit != t && (c.keeps_literal(value, limit) || c.parts(value).any({ part =>
+                // An enum member is also a literal of its underlying primitive.
+                let general = if c.is_k(part, .EnumLiteral) { c.widen(c.enum_value(part)) } else { c.widen(part) }
+                general != part && general == limit
+            }))
         })
     }
     c.parts(value).any({ part => match c.ty[part].kind {
@@ -5354,7 +5441,7 @@ pub fn Checker.widening(c: Checker, x: u64) -> bool {
             continue
         }
         if !(symbol.kind is .Const | .Let | .Var | .Parameter) || symbol.ty == 0 { return true }
-        if !c.parts(symbol.ty).any({ part => c.literal_property(part) }) { return true }
+        if !c.parts(symbol.ty).any({ part => c.literal_property(part) || c.is_k(part, .Enum) }) { return true }
     }
     return false
 }

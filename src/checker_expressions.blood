@@ -55,6 +55,8 @@ pub fn Checker.object(mut c: Checker, x: u64, t: u64, optional: bool) -> u64 {
     }
     let n = c.node(x)
     if t == UNKNOWN && c.options.strict_nulls {
+        // An optional link goes on only with a value that is not nullish.
+        if optional { return c.non_null_unknown() }
         let name = c.entity_path(x)
         if name.is_empty() { c.err(n.t, 2571, "Object is of type 'unknown'.") } else { c.err(n.t, 18046, "'$name' is of type 'unknown'.") }
         return ANY
@@ -213,6 +215,8 @@ pub fn Checker.merged_symbol(mut c: Checker, name: str) -> Option<u64> {
 }
 
 priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
+    let receiver = c.n[c.unparenthesized(n.a)]
+    if receiver.kind == .ElementAccess && receiver.b != 0 { let _ = c.member_receivers.insert(receiver.b) }
     if n.s == "exports" && c.commonjs_name(n.a, "module") { return c.module_exports() }
     if c.n[n.a].kind == .Identifier && c.n[n.a].s == "Symbol" && c.library.files.contains("es2015.symbol") && c.global_symbol_constructor() {
         if one_of(n.s, WELL_KNOWN_SYMBOLS) {
@@ -1789,7 +1793,7 @@ pub fn Checker.assign_path(mut c: Checker, x: u64, t: u64, source: u64, definite
             // a required element. Evaluate it before nested computed names.
             let assigned = if default_value == NEVER { value } else { c.with_default(value, default_value) }
             let flow = if c.n[dest].kind is .ArrayLiteral | .ObjectLiteral { assigned }
-                else if c.is_k(expected, .Union) { c.assignment_type(expected, assigned) }
+                else if c.ty[expected].kind is .Union | .Enum { c.assignment_type(expected, assigned) }
                 else { expected }
             c.assign_path(dest, flow, 0, definite, if fallback == 0 { read } else { "" })
         }
@@ -2233,6 +2237,7 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
         c.ty[c.ty[i].xs[0]].xs[0] == c.receiver_parameter(source) {
         source = c.receiver_parameter(source)
     }
+    c.receiver_index = c.member_receivers.contains(n.b)
     if c.generic_element(source, i, n.t, writing) is .Some(access) { return access }
     if c.is_k(o, .Mapped) && c.partial_mapped_access(o, i, n, writing) is .Some(value) { return value }
     if (c.ty[o].kind is .Mapped | .Object) && c.unmapped_name(o, i) {
@@ -3011,7 +3016,8 @@ pub fn Checker.expression(mut c: Checker, x: u64, expected: u64, asserted: bool)
             }
         }
         let parts: Vec<u64> = []
-        for t in c.parts(value) {
+        // What a waiting alias stands for can include null or undefined too.
+        for t in c.parts(c.settled_parts(value)) {
             if t == NULL || t == UNDEF || t == VOID && c.options.strict_nulls { continue }
             if (c.ty[t].kind is .Indexed | .TypeParameter) && c.options.strict_nulls { parts.push(c.present_parameter(t)); continue }
             if c.is_k(t, .TypeParameter) && c.bounds.lookup(c.ty[t].sym) is .Some(bound) {
@@ -3259,7 +3265,7 @@ pub fn Checker.expression(mut c: Checker, x: u64, expected: u64, asserted: bool)
                 // A literal whose spreads have no known shape is still an object.
                 else if v == ANY && c.is_k(t, .Union) && c.n[c.unparenthesized(n.b)].kind == .ObjectLiteral { c.without(t, [NULL, UNDEF]) }
                 else if exact { c.assignment_type(c.union([t, UNDEF]), v) }
-                else if t == BOOL || c.is_k(t, .Union) { c.assignment_type(t, v) }
+                else if t == BOOL || (c.ty[t].kind is .Union | .Enum) { c.assignment_type(t, v) }
                 else if left.kind == .ElementAccess && c.is_k(t, .Indexed) && (v == UNDEF || v == NULL) &&
                     !c.mapped_intersection_key(c.ty[t].xs[0], c.ty[t].xs[1]) { v }
                 else { t }, n.b, true)
@@ -3560,7 +3566,9 @@ pub fn Checker.expression(mut c: Checker, x: u64, expected: u64, asserted: bool)
                     let declared = if id == 0 { 0 } else { c.syms[id].ty }
                     if c.is_k(declared, .TypeParameter) && c.is_k(c.constraint_of(declared), .Union) {
                         let choices = c.parts(c.constraint_of(declared))
-                        if c.parts(input).all({ part => choices.contains(part) }) { origin = declared }
+                        // A concrete context reads the parameter through its constraint.
+                        let concrete = whole != 0 && whole != ANY && !c.deferred(whole) && !c.open_type(whole, 0)
+                        if !concrete && c.parts(input).all({ part => choices.contains(part) }) { origin = declared }
                     }
                 }
                 let source = c.spread_shape(origin)
@@ -3794,7 +3802,8 @@ pub fn Checker.expression(mut c: Checker, x: u64, expected: u64, asserted: bool)
             else if has(q.fl, REST) { accessors.insert(q.s.clone(), AccessorPair { setter: q.t }) }
             // The merged property of a union can absorb a literal into
             // any or its primitive. Each alternative still provides context.
-            let field_type = if constant { v } else { c.member_value(q.a, v, h) }
+            // The signature of a getter already settled its literals.
+            let field_type = if constant || has(q.fl, GET) { v } else { c.member_value(q.a, v, h) }
             if field_type != v && c.is_k(context, .Union) {
                 for part in c.parts(context) {
                     if c.prop(part, q.s) is .Some(p) && c.contextual_widen(v, p.ty) == v {
@@ -4234,7 +4243,10 @@ priv fn Checker.access_in(c: Checker, first: u64, limit: u64, x: u64) -> bool {
     for i in first..limit {
         if i < first+end-start || c.at(i) != tested.s { continue }
         for offset in 0..end-start {
-            if c.at(i-(end-start)+offset) != c.at(start+offset) { break }
+            // An optional link names the same member as a plain one.
+            let used = c.at(i-(end-start)+offset)
+            let guarded = c.at(start+offset)
+            if used != guarded && !(one_of(used, ". ?.") && one_of(guarded, ". ?.")) { break }
         } else { return true }
     }
     false

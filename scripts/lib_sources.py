@@ -228,11 +228,12 @@ tags = "ElementCreationOptions HTMLElementTagNameMap HTMLElementDeprecatedTagNam
 parts = [interface_lines(name) for name in tags.split()]
 parts.append(interface_lines("Document", ("createElement", "createElementNS", "getElementById")))
 parts.append(interface_lines("ParentNode", ("querySelector", "querySelectorAll")))
-parts.append(interface_lines("Element", ("closest", "getBoundingClientRect", "matches")))
+parts.append(interface_lines("Element", ("closest", "getAttribute", "getBoundingClientRect", "matches")))
 # NodeListOf preserves the selected element in numeric reads, iteration,
-# and callback parameters. Both interfaces have a second iterable block.
+# and callback parameters. An HTMLCollection does the same for `children`.
+# These interfaces have a second iterable block.
 source = library("dom")
-for block in re.finditer(r"^interface NodeList(?:Of)?\b[^\n]*\{\n.*?^\}", source, re.M | re.S):
+for block in re.finditer(r"^interface (?:NodeList(?:Of)?|HTMLCollection(?:Base|Of)?)\b[^\n]*\{\n.*?^\}", source, re.M | re.S):
     parts.append(compact(block.group(), source.count("\n", 0, block.start()) + 1))
 document = sum(sorted(parts), [])
 write(

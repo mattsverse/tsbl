@@ -832,6 +832,52 @@ pub struct Receiver { actual: u64 = 0, expected: u64 = 0 }
 /// arguments that its result keeps.
 priv struct Arguments { types: Map<u64, u64>, adopted: Vec<u64> = [], denied: bool = false, regular: bool = false }
 
+/// A closure without a result returns undefined where its context includes
+/// undefined, and void elsewhere. The context is the declared type, in which
+/// the type parameters `ys` are still open, not what they are inferred as.
+priv fn Checker.mark_open_results(mut c: Checker, x: u64, t: u64, ys: Vec<u64>, depth: u64) {
+    let inner = c.unparenthesized(x)
+    if c.n[inner].kind == .ObjectLiteral && depth < 3 {
+        for item in c.n[inner].xs.clone() {
+            let field = c.node(item)
+            if field.kind != .PropertyAssignment || field.s.is_empty() || field.s == "[]" { continue }
+            if c.prop(t, field.s) is .Some(p) { c.mark_open_results(field.a, p.ty, ys, depth + 1) }
+        }
+    }
+    if c.n[inner].kind != .Function || c.n[c.n[inner].b].kind != .Block { return }
+    let signature = c.context_signature_for(c.without(t, [NULL, UNDEF]), inner)
+    let open = false
+    if c.is_k(signature, .Function) {
+        let result = c.ty[signature].ret
+        if has(c.n[inner].fl, ASYNC) { result = c.awaited(result) }
+        open = !c.parts(result).contains(UNDEF) && ys.any({ y => c.mentions(result, c.type_key(y), 0) })
+    }
+    if !open { c.open_results.remove(inner); return }
+    let _ = c.open_results.insert(inner)
+}
+
+/// Whether a rest parameter depends on the type parameters `ys` of its
+/// signature, and accepts any elements before they are known.
+priv fn Checker.open_rest(mut c: Checker, t: u64, ys: Vec<u64>, depth: u64) -> bool {
+    if depth > 6 || t == 0 { return false }
+    let shape = c.t(t)
+    if shape.kind == .TypeParameter {
+        if !ys.contains(shape.sym) { return false }
+        let bound = c.constraint_of(t)
+        return bound == ANY || c.is_k(bound, .Array) && c.ty[bound].xs[0] == ANY
+    }
+    if shape.kind == .SignatureUtility && one_of(shape.name, "Parameters ConstructorParameters") {
+        let source = shape.xs[0]
+        if !c.is_k(source, .TypeParameter) || !ys.contains(c.ty[source].sym) { return false }
+        let bound = c.constraint_of(source)
+        let signatures = c.call_signatures(bound, if shape.name == "Parameters" { "()" } else { "new" })
+        if signatures.len() != 1 || !c.is_k(signatures[0], .Function) || c.ty[signatures[0]].ps.len() != 1 { return false }
+        let rest = c.ty[signatures[0]].ps[0]
+        return has(rest.fl, REST) && (rest.ty == ANY || c.is_k(rest.ty, .Array) && c.ty[rest.ty].xs[0] == ANY)
+    }
+    (shape.kind is .Conditional | .ConditionalAlias) && !shape.xs.is_empty() && c.open_rest(shape.xs[0], ys, depth + 1)
+}
+
 pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m0: Map<u64, u64>, result: u64, context: u64, receiver: Receiver = Receiver {}, guard: u64 = 0) -> Arguments {
     let step = std.mem.replace(mut c.overload_step, .None)
     let candidate = std.mem.replace(mut c.overload_candidate, 0)
@@ -1055,6 +1101,15 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             }
         }
         let a = args[i].node
+        if n.ys.is_empty() && !ys.is_empty() { c.mark_open_results(a, ps[std.num.min(i, ps.len()-1)].ty, ys, 0) }
+        // The elements of an array in a generic rest have the element type
+        // of its constraint as context, which can be any.
+        if rest && i + 1 >= ps.len() && args[i].ty == 0 && !ys.is_empty() && c.n[c.unparenthesized(a)].kind == .ArrayLiteral && c.open_rest(ps[ps.len()-1].ty, ys, 0) {
+            for element in c.n[c.unparenthesized(a)].xs.clone() {
+                let written = c.n[c.unparenthesized(element)]
+                if written.kind == .Call && written.ys.is_empty() { c.open_elements.insert(written.c) }
+            }
+        }
         // A uniform mapped type indexed by its own key exposes the
         // value parameter for both contextual typing and inference.
         if c.is_k(pt, .Indexed) && c.is_k(c.ty[pt].xs[0], .Mapped) {
@@ -1261,6 +1316,11 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 // `F extends (x: T) => void` takes its context from the constraint.
                 let bound = if inference.slot(pt).is_some() && c.is_k(pt, .TypeParameter) { c.constraint_of(pt) } else { 0 }
                 if bound != 0 && !(c.is_k(hint, .Function) && c.ty[hint].ps.any({ p => p.ty == SILENT_NEVER })) { place = bound }
+                // A nullable or callable interface offers its one signature.
+                if c.is_k(place, .Reference) || c.is_k(place, .Union) && c.without(place, [NULL, UNDEF]) != place {
+                    let signature = c.context_signature_for(c.without(place, [NULL, UNDEF]), inner)
+                    if c.is_k(signature, .Function) && c.ty[signature].xs.is_empty() { place = signature }
+                }
                 // Only an annotation that feeds another parameter can
                 // affect the contextual types needed to check the body.
                 if c.is_k(place, .Function) && (c.is_k(c.ty[place].ret, .Mapped) || c.shared_callback_input(inner, place)) {
@@ -1466,21 +1526,13 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 let branches: Vec<u64> = []
                 for part in c.parts(at) { branches.push(c.adopt_signature(mut inference, mut adopted, part, pt, result, known)) }
                 value = c.union(branches)
-            } else if c.n[a].kind == .ObjectLiteral && c.is_k(at, .Object) &&
-                c.ty[at].ps.any({ p => c.is_k(p.ty, .Function) && !c.ty[p.ty].xs.is_empty() }) {
+            } else if c.n[inner].kind == .ObjectLiteral && c.holds_generic_member(at, 0) {
                 // A generic function supplied as an object property takes
                 // the same parameter context as a direct callback argument.
                 // Only infer from this view, keeping the original property
                 // generic for the final compatibility check.
                 let known = c.solution(c.look_ahead(inference, args, ps, i, result, context), result, m0)
-                let object = c.t(at)
-                for j in 0..object.ps.len() {
-                    let fn_type = object.ps[j].ty
-                    if !c.is_k(fn_type, .Function) || c.ty[fn_type].xs.is_empty() { continue }
-                    let .Some(field) = c.prop(pt, object.ps[j].name) else { continue }
-                    object.ps[j].ty = c.adopt_signature(mut inference, mut adopted, fn_type, field.ty, result, known)
-                }
-                value = c.mk(move object)
+                value = c.adopt_members(mut inference, mut adopted, at, pt, result, known)
             }
             if args[i].ty == 0 { c.infer_annotations(mut inference, inner, pt) }
             let before = inference.clone()
@@ -1593,6 +1645,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     // the context, defaults and constraints agreed on.
     let missing_default = c.inferred_callback != 0 && ys.any({ y => c.defaults.contains(y) && !m.contains(c.type_key(y)) }) &&
         c.returned_call(n, c.inferred_callback)
+    if c.open_elements.contains(n.c) && inference.slot(result) is .Some(i) && (!inference.slots[i].found() || inference.slots[i].priority == FROM_RETURN) { m.insert(result, ANY) }
     for y in ys { c.complete_argument(y, ys, mut m) }
     // Only now is it known how many arguments a generic rest takes. A type
     // parameter can have taken its tuple from the callback it is passed to.
@@ -1939,6 +1992,17 @@ priv fn Checker.has_literal(c: Checker, x: u64) -> bool {
     n.kind is .ObjectLiteral | .ArrayLiteral
 }
 
+/// Whether the value of an argument can be an object or array written there.
+priv fn Checker.gives_literal(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    match n.kind {
+        .Parenthesized => c.gives_literal(n.a),
+        .Conditional => c.gives_literal(n.b) || c.gives_literal(n.c),
+        .Binary => one_of(n.s, "|| ?? &&") && (c.gives_literal(n.a) || c.gives_literal(n.b)),
+        _ => c.has_literal(x),
+    }
+}
+
 /// Records which candidates from an argument can widen or merge.
 priv fn Checker.describe_argument(mut c: Checker, mut n: Inferences, arg: Argument) {
     n.from_literal = arg.ty == 0 && c.has_literal(arg.node)
@@ -2065,6 +2129,46 @@ priv fn Checker.look_ahead(mut c: Checker, known: Inferences, args: Vec<Argument
         c.collect(mut ahead, value, ps[j].ty, DIRECT)
     }
     ahead
+}
+
+/// Whether an object literal has a generic function as a member, directly or
+/// within another literal.
+priv fn Checker.holds_generic_member(c: Checker, t: u64, depth: u64) -> bool {
+    depth < 5 && c.is_k(t, .Object) && (depth == 0 || c.ty[t].object_literal) && c.ty[t].ps.any({ p =>
+        c.is_k(p.ty, .Function) && !c.ty[p.ty].xs.is_empty() || c.holds_generic_member(p.ty, depth+1)
+    })
+}
+
+/// `t`, a member of a literal, with the generic functions that wait for the
+/// parameter types of their context in `slot` left open.
+priv fn Checker.waiting_members(mut c: Checker, t: u64, slot: u64, depth: u64) -> u64 {
+    if c.is_k(t, .Function) && !c.ty[t].xs.is_empty() {
+        let expected = c.without(slot, [NULL, UNDEF])
+        return if c.is_k(expected, .Function) && c.ty[expected].xs.is_empty() { c.waiting() } else { t }
+    }
+    if !c.holds_generic_member(t, depth) { return t }
+    let object = c.t(t)
+    for j in 0..object.ps.len() {
+        let place = c.open_slot(slot, object.ps[j].name)
+        if place != 0 { object.ps[j].ty = c.waiting_members(object.ps[j].ty, place, depth+1) }
+    }
+    c.mk(move object)
+}
+
+/// The type of an object literal whose generic functions, however deep, take
+/// the parameter types of their context in `slot`.
+priv fn Checker.adopt_members(mut c: Checker, mut n: Inferences, mut adopted: Vec<u64>, t: u64, slot: u64, result: u64, known: Map<u64, u64>) -> u64 {
+    let object = c.t(t)
+    for j in 0..object.ps.len() {
+        let member = object.ps[j].ty
+        let generic = c.is_k(member, .Function) && !c.ty[member].xs.is_empty()
+        if !generic && !c.holds_generic_member(member, 1) { continue }
+        let .Some(field) = c.prop(slot, object.ps[j].name) else { continue }
+        let place = c.without(field.ty, [NULL, UNDEF])
+        object.ps[j].ty = if generic { c.adopt_signature(mut n, mut adopted, member, place, result, known) }
+            else { c.adopt_members(mut n, mut adopted, member, place, result, known) }
+    }
+    c.mk(move object)
 }
 
 /// Instantiates a generic function argument for inference. The result of the
@@ -2309,10 +2413,7 @@ priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u
         let ty = c.partial_literal(q.a, place, m, recursive)
         // A generic function waits for the parameter types of its context,
         // which the other members of the literal can still supply.
-        if place != 0 && c.is_k(ty, .Function) && !c.ty[ty].xs.is_empty() {
-            let expected = c.without(place, [NULL, UNDEF])
-            if c.is_k(expected, .Function) && c.ty[expected].xs.is_empty() { ty = c.waiting() }
-        }
+        if place != 0 { ty = c.waiting_members(ty, place, 1) }
         fields.push(Prop { name: q.s.clone(), ty })
     }
     c.mk(Ty { kind: .Object, ps: move fields })
@@ -2777,7 +2878,7 @@ priv fn Checker.closed_bindings(mut c: Checker, ys: Vec<u64>, m: Map<u64, u64>) 
     let bindings = m.clone()
     for y in ys {
         let key = c.type_key(y)
-        if !bindings.contains(key) { bindings.insert(key, c.subst(c.defaults.lookup(y) ?? c.bounds.lookup(y) ?? UNKNOWN, bindings, true)) }
+        if !bindings.contains(key) { bindings.insert(key, c.subst(c.defaults.lookup(y) ?? c.bounds.lookup(y) ?? (if c.js { ANY } else { UNKNOWN }), bindings, true)) }
     }
     bindings
 }
@@ -3999,7 +4100,11 @@ pub fn Checker.named_base(mut c: Checker, declaration: Node) -> u64 {
 
 /// Resolve an inherited constructor in the scope that declared it. The same
 /// signature describes both a new expression and a constructor assignment.
-pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 {
+pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 { c.constructor_signature(ty, false) }
+
+/// The construct signature of `ty`. A class can declare several, of which
+/// `last` selects the final one, as inference from its type does.
+pub fn Checker.constructor_signature(mut c: Checker, ty: u64, last: bool) -> u64 {
     if !c.is_k(ty, .Constructor) {
         if c.index_member(ty, "new") is .Some(p) { return p.ty }
         return ANY
@@ -4020,7 +4125,9 @@ pub fn Checker.construct_signature(mut c: Checker, ty: u64) -> u64 {
         let ctor: u64 = 0
         for m in cur.xs {
             if c.n[m].s != "constructor" || c.n[m].kind != .Method { continue }
-            if ctor != 0 { return ANY }
+            // The implementation of overloads is not a signature of its own.
+            if ctor != 0 && last && c.n[c.n[m].a].b != 0 { continue }
+            if ctor != 0 && !last { return ANY }
             ctor = c.n[m].a
         }
         // A cyclic base contributes no inherited constructor. Preserve
@@ -4745,7 +4852,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                     }
                 }
             } else if !c.ok(args[i], p) {
-                if c.has_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p) { continue }
+                if c.gives_literal(call.xs[i]) && c.ok(c.peek(call.xs[i], p), p) { continue }
                 if (c.takes_callback(call.xs[i]) || c.infers_from_context(call.xs[i], p, firsts, i)) && c.ok(c.peek(call.xs[i], p), p) {
                     // The context supplied what this argument lacks. The full
                     // inference can still find a different type for it.
@@ -4775,6 +4882,7 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                     let target = c.without(f.ps[i].ty, [UNDEF])
                     if (c.ty[target].kind is .Reference | .Object) && !c.subtype(args[i], target) { break false }
                 }
+                if explicit.is_empty() && f.xs.is_empty() && !has(f.ps[i].fl, REST) && !c.literal_covered(args[i], f.ps[i].ty, 0) { break false }
                 // A function expression is deferred by peek. Its placeholder
                 // is not an any argument and the contextual check above
                 // already established whether this signature accepts it.
@@ -4784,6 +4892,17 @@ pub fn Checker.select_overload(mut c: Checker, call: Node, signatures: Vec<u64>,
                 let ty = if bindings.is_empty() { f.ps[i].ty } else { c.subst(f.ps[i].ty, bindings, false) }
                 if ty != ANY && ty != UNKNOWN { break false }
             } else { true }
+            // The arguments of a generic signature have to be subtypes of
+            // its instantiated parameters as well.
+            if subtype && explicit.is_empty() && !f.xs.is_empty() && !bindings.is_empty() && signatures.len() > 1 {
+                subtype = for i in 0..args.len() {
+                    let slot = f.ps[std.num.min(i, f.ps.len() - 1)]
+                    if !(c.ty[args[i]].kind is .Reference | .Array) || c.n[c.unparenthesized(call.xs[i])].kind == .ArrayLiteral { continue }
+                    let ty = c.subst(slot.ty, bindings, false)
+                    if has(slot.fl, REST) && c.is_k(ty, .Array) { ty = c.ty[ty].xs[0] }
+                    if !c.subtype_arguments(args[i], ty) { break false }
+                } else { true }
+            }
             if !subtype && !tentative { fallbacks.push((id, move given)); continue }
             if !trial && !tentative || c.overload_applies(call, id, given, context, receiver) { return Selection { signature: id } }
         }

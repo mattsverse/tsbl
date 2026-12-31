@@ -231,7 +231,7 @@ pub fn Checker.falsy(mut c: Checker, t: u64) -> u64 {
 }
 /// The values with which `a && b` ends early. A generic type names none.
 pub fn Checker.definitely_falsy(mut c: Checker, t: u64) -> u64 {
-    let parts = c.parts(c.falsy(t))
+    let parts = c.parts(c.falsy(c.settled_parts(t)))
     if !c.options.strict_nulls { return c.union(parts) }
     c.union(parts.filter { part => !(c.ty[part].kind is .TypeParameter | .Indexed | .Keys) })
 }
@@ -281,7 +281,7 @@ pub fn Checker.truthy(mut c: Checker, t: u64) -> u64 {
     if (c.ty[t].kind is .TypeParameter | .Indexed) && c.options.strict_nulls { return c.present_parameter(t) }
     if t == ANY { return ANY }
     let r: Vec<u64> = []
-    for p in c.parts(t) {
+    for p in c.parts(c.settled_parts(t)) {
         if p == BOOL { r.push(TRUE); continue }
         if c.truthy_boolean(p) is .Some(kept) { r.push(kept); continue }
         if c.ty[p].kind is .Enum | .EnumLiteral { r.push(c.enum_choices(p, true)); continue }
@@ -442,7 +442,8 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 if c.derived_instance(bound, ctor.sym, 0) {
                     if yes { matches.push(part) }
                 } else if !yes { matches.push(part) }
-                else if c.is_k(part, .Reference) && c.class_extends(ctor.sym, c.ty[part].sym) { matches.push(instance) }
+                else if c.is_k(part, .Reference) && c.class_extends(ctor.sym, c.ty[part].sym) ||
+                    c.is_k(part, .Library) && c.extends_library(instance, part, 0) { matches.push(instance) }
             }
             if !projected.is_empty() {
                 for item in matches { projected.push(item) }
@@ -828,7 +829,7 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
             let remaining = c.union([c.non_null_unknown(), if rt == NULL { UNDEF } else { NULL }])
             let parts: Vec<u64> = []
             for part in c.parts(c.without(cur, drop)) {
-                parts.push(if drop.contains(UNDEF) && c.partial_bound(part).is_some() { c.mk(Ty { kind: .Object, xs: [part, remaining] }) } else { part })
+                parts.push(if drop.contains(UNDEF) && c.partial_bound(part).is_some() { c.mk(Ty { kind: .Object, xs: [part, remaining] }) } else { c.exclude_nullish(part, rt) })
             }
             c.set_nar(k, c.union(parts))
         } else if !eq && c.options.strict_nulls && c.parts(cur).any({ part => c.is_k(part, .TypeParameter) || c.remaining_nullish(part).is_some() }) {
@@ -1146,7 +1147,7 @@ pub fn Checker.inferred_reference(mut c: Checker, x: u64, raw: u64) -> u64 {
 /// A runtime test can select among the branches of a conditional with
 /// a union constraint. An alias can recur with growing type arguments,
 /// so guard its declaration on the current path.
-priv fn Checker.conditional_alternatives(mut c: Checker, t: u64) -> u64 {
+pub fn Checker.conditional_alternatives(mut c: Checker, t: u64) -> u64 {
     if !c.is_conditional(t) && (!c.is_k(t, .Union) || !c.ty[t].xs.any({ p => c.is_conditional(p) })) { return t }
     let path: Set<u64> = Set.new()
     c.flow_choices(t, mut path)
@@ -1211,7 +1212,10 @@ pub fn Checker.discriminating(mut c: Checker, owner: u64, name: str) -> bool {
     let unit = false
     for part in c.parts(owner) {
         let .Some(field) = c.prop(part, name) else { continue }
-        let ty = if has(field.fl, OPT) { c.union([field.ty, UNDEF]) } else { field.ty }
+        // An index signature alone declares no property to test.
+        if field.index_key != 0 { continue }
+        let tag = c.unfold(field.ty)
+        let ty = if has(field.fl, OPT) { c.union([tag, UNDEF]) } else { tag }
         if first == 0 { first = ty } else if ty != first { differs = true }
         unit = unit || c.parts(ty).all({ value => (value is UNDEF | NULL | TRUE | FALSE | BOOL) ||
             (c.ty[value].kind is .StringLiteral | .NumberLiteral | .BigIntLiteral | .EnumLiteral | .Enum | .UniqueSymbol) })
@@ -1245,11 +1249,13 @@ pub fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     // the discriminant property on any actual object.
     if lit == UNDEF && eq && has(m.fl, OPT) { return }
     let source = c.peek(m.a, 0)
-    let u = c.apparent_receiver(c.indexed_union(source))
+    let u = c.settled_parts(c.apparent_receiver(c.conditional_alternatives(c.indexed_union(c.unfold(source)))))
     if !c.is_k(u, .Union) {
         // The last remaining variant can still be ruled out. A standalone
         // object with a literal property is not a discriminated union.
-        if lit == 0 || !c.declares_variants(m) { return }
+        if !c.declares_variants(m) { return }
+        let owner = c.n[c.unparenthesized(m.a)]
+        if owner.kind == .Identifier && !c.discriminating(c.syms[c.find_val(owner.s)].ty, m.s) { return }
     }
     if lit == 0 {
         // Alternatives that earlier guards removed still make the property a tag.
@@ -1261,6 +1267,7 @@ pub fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     let domain: u64 = 0
     for p in c.parts(u) {
         let prop = c.prop(p, m.s)
+        if prop is .Some(field) && c.recursive_alias(field.ty) { prop = .Some(Prop { ty: c.unfold(field.ty), ..field.clone() }) }
         // An unconstrained parameter may later be instantiated with the
         // literal, even though the literal cannot be assigned to T.
         if eq && lit != 0 && prop is .Some(field) && c.is_k(field.ty, .TypeParameter) {
@@ -1525,14 +1532,38 @@ pub fn Checker.stops_flow(c: Checker, x: u64) -> bool {
         let body = if n.kind == .For { n.c } else { n.b }
         return !c.breaks_to(body, "")
     }
-    if n.kind == .Switch && !n.xs.any({ y => c.n[y].a == 0 }) && !c.exhaustive_typeof(n) { return false }
+    if n.kind == .Switch && c.open_switch(x) { return false }
+    if n.kind == .Switch && c.ends_open(n) { return false }
     c.exits(x)
+}
+
+/// Whether only an inner switch without a default ends the last clause.
+priv fn Checker.ends_open(c: Checker, n: Node) -> bool {
+    if n.xs.is_empty() { return false }
+    let last = c.n[n.xs[n.xs.len()-1]].xs
+    last.any({ y => c.exits(y) && c.open_switch(y) }) && !last.any({ y => c.exits(y) && !c.open_switch(y) })
+}
+
+/// Whether completing `x` depends on an inner switch without a default.
+priv fn Checker.open_switch(c: Checker, x: u64) -> bool {
+    if x == 0 { return false }
+    let n = c.n[x]
+    match n.kind {
+        .Block => !n.xs.any({ y => c.exits(y) && !c.open_switch(y) }),
+        .If => c.open_switch(n.b) || c.open_switch(n.c),
+        .Try => c.open_switch(n.a) || c.open_switch(n.b) || c.open_switch(n.c),
+        .Label => c.open_switch(n.a),
+        .Switch => !n.xs.any({ y => c.n[y].a == 0 }) && !c.exhaustive_typeof(n),
+        _ => false,
+    }
 }
 
 /// Reachability is checked before the statement bodies. Restrict this
 /// early check to finite domains and case labels with literal values.
 priv fn Checker.closed_switch(mut c: Checker, n: Node) -> bool {
     if n.xs.is_empty() || !c.exits_switch(n) || c.n[n.a].kind != .Identifier { return false }
+    // Whether an inner switch covers its input is not known yet.
+    if c.ends_open(n) { return false }
     let input = c.peek(n.a, 0)
     let units = c.units(input)
     if units.is_empty() || !units.all({ t => c.case_literal(t) || c.is_k(t, .EnumLiteral) }) { return false }
@@ -1931,6 +1962,18 @@ pub fn Checker.same_case(c: Checker, unit: u64, label: u64) -> bool {
 /// For a true disjunction or a false conjunction either operand can decide
 /// the result. Only facts common to both alternatives survive, with their
 /// respective possible types joined at the original flow point.
+/// Joins two paths of a condition. A predicate can add an intersection of the
+/// declared type with its own, which the join drops if the plain type is there.
+priv fn Checker.join_guarded(mut c: Checker, left: u64, right: u64) -> u64 {
+    let joined = c.union([left, right])
+    if !c.is_k(joined, .Union) { return joined }
+    let parts = c.parts(joined)
+    let kept = parts.filter { part =>
+        !(c.is_k(part, .Object) && c.ty[part].xs.any({ factor => c.parts(factor).all({ choice => choice != part && parts.contains(choice) }) }))
+    }
+    if kept.len() == parts.len() { joined } else { c.union(kept) }
+}
+
 priv fn Checker.alternative_guards(mut c: Checker, n: Node, yes: bool) {
     let mark = c.nar.len()
     let writes = c.asg.len()
@@ -1960,7 +2003,7 @@ priv fn Checker.alternative_guards(mut c: Checker, n: Node, yes: bool) {
                 if c.is_k(other, .Object) && c.ty[other].ps.any({ p => p.index_key == STR && p.ty == ANY }) {
                     c.union([right, other])
                 } else { c.reduced_union([right, other]) }
-            } else { c.union([other, fact.ty]) }
+            } else { c.join_guarded(other, fact.ty) }
             joined.insert(fact.key.clone(), merged)
         }
     }
@@ -2025,6 +2068,21 @@ priv fn Checker.interface_derives(mut c: Checker, t: u64, target: u64, depth: u6
     false
 }
 
+/// Whether a class inherits from the library type `target`, such as Error.
+priv fn Checker.extends_library(mut c: Checker, t: u64, target: u64, depth: u64) -> bool {
+    if c.is_k(t, .Library) { return c.ok(t, target) }
+    if !c.is_k(t, .Reference) || depth > 20 { return false }
+    let symbol = c.syms[c.ty[t].sym].clone()
+    let n = c.node(symbol.node)
+    if n.kind != .Class || n.a == 0 { return false }
+    let old = std.mem.replace(mut c.cur, symbol.scope)
+    c.quiet += 1
+    let base = c.base_of(n, false)
+    c.quiet -= 1
+    c.cur = old
+    c.extends_library(base, target, depth + 1)
+}
+
 pub fn Checker.class_extends(c: Checker, from: u64, target: u64) -> bool {
     let id = from
     let seen: Set<u64> = Set.new()
@@ -2071,6 +2129,12 @@ pub fn Checker.assignment_type(mut c: Checker, declared: u64, value: u64) -> u64
     let values = c.parts(value)
     for part in c.parts(declared) {
         if part == BOOL && (value == TRUE || value == FALSE) { candidates.push(value) }
+        else if c.is_k(part, .Enum) && values.any({ item => c.is_k(item, .EnumLiteral) && c.ty[item].sym == c.ty[part].sym }) {
+            // An enum is the union of its members.
+            let members = c.units(part)
+            let kept = members.filter { member => values.any({ item => item == part || c.ok(item, member) }) }
+            if kept.len() == members.len() { candidates.push(part) } else { candidates.append_cloned(kept) }
+        }
         else if values.any({ item => c.ok(item, part) }) { candidates.push(part) }
     }
     let reduced = c.union(candidates)
@@ -2225,9 +2289,15 @@ pub fn Checker.join_writes(mut c: Checker, branch: u64, writes: u64, first: Map<
         // An untouched branch inherits the incoming flow type.
         let prior = c.last_narrow.lookup(key) ?? 0
         while prior > branch { prior = c.nar[prior - 1].previous }
+        let current = c.last_narrow.lookup(key) ?? 0
+        // What the enclosing function knows about a property does not
+        // reach the paths of a function that can run later.
+        if id == 0 {
+            if prior <= c.property_scope { prior = 0 }
+            if current <= c.property_scope { current = 0 }
+        }
         let incoming = if prior == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[prior - 1].clone() }
         let left = first.lookup(key) ?? incoming
-        let current = c.last_narrow.lookup(key) ?? 0
         let right = if other_stops { left.clone() } else if current == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[current-1].clone() }
         if id == 0 {
             if left.ty == 0 || right.ty == 0 || left.ty == ANY || right.ty == ANY { continue }

@@ -206,6 +206,7 @@ priv fn Checker.global_function(mut c: Checker, name: str) -> Option<u64> {
 priv fn Checker.dom_global(mut c: Checker, name: str) -> u64 {
     if c.timer_function(name) is .Some(timer) { return timer }
     if name == "document" { return c.platform_reference("Document") }
+    if name == "navigator" { return c.platform_reference("Navigator") }
     if web_element(name) {
         let instance = c.element_shape(name)
         let create = c.mk(Ty { kind: .Function, ret: instance })
@@ -711,8 +712,10 @@ priv fn Checker.web_method(mut c: Checker, owner: str, key: str) -> u64 {
         "attachShadow" => ("Element", "init:ShadowRootInit", "ShadowRoot"),
         "getRangeAt" => ("Selection", "index:number", "Range"),
         "createMediaStreamSource" => ("AudioContext", "mediaStream:MediaStream", "MediaStreamAudioSourceNode"),
+        "measureText" => ("CanvasText", "text:string", "TextMetrics"),
         _ => ("", "", ""),
     }
+    if owner == "HTMLCanvasElement" && key == "getContext" { return c.canvas_context_method() }
     if owner == "BaseAudioContext" && key == "createAnalyser" { return c.mk(Ty { kind: .Function, ret: c.platform_reference("AnalyserNode") }) }
     // A window that a program reopens reads its members from the tables.
     if one_of(owner, "Document Window") && key == "getSelection" { return c.selection_method() }
@@ -720,11 +723,15 @@ priv fn Checker.web_method(mut c: Checker, owner: str, key: str) -> u64 {
     if owner == results.0 {
         let colon = results.1.find(":") ?? 0
         let kind = results.1[colon+1..results.1.len()].clone()
-        let ty = if kind == "number" { NUM } else if kind.ends_with("Init") { c.element_shape(kind) } else { c.platform_reference(kind) }
+        let ty = if kind == "number" { NUM } else if kind == "string" { STR } else if kind.ends_with("Init") { c.element_shape(kind) } else { c.platform_reference(kind) }
         return c.mk(Ty { kind: .Function, ps: [Prop { name: results.1[0..colon].clone(), ty }], ret: c.platform_reference(results.2) })
     }
     if owner == "KeyframeEffect" && key == "getKeyframes" {
         return c.mk(Ty { kind: .Function, ret: c.arr(c.element_shape("ComputedKeyframe")) })
+    }
+    if owner == "MediaDevices" && one_of(key, "getDisplayMedia getUserMedia") {
+        let stream = c.mk(Ty { kind: .Library, name: "Promise", xs: [c.platform_reference("MediaStream")] })
+        return c.mk(Ty { kind: .Function, ps: [Prop { name: if key == "getUserMedia" { "constraints" } else { "options" }, ty: ANY, fl: OPT }], ret: stream })
     }
     if owner == "MediaStream" && one_of(key, "getTracks getAudioTracks getVideoTracks") {
         return c.mk(Ty { kind: .Function, ret: c.arr(c.platform_reference("MediaStreamTrack")) })
@@ -753,6 +760,7 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
         if signature != ANY { return Prop { name: key.clone(), ty: signature, fl: METHOD } }
     }
     if owner == "Window" && key == "document" { return Prop { name: key.clone(), ty: c.platform_reference("Document"), fl: RO } }
+    if owner == "Navigator" && key == "mediaDevices" { return Prop { name: key.clone(), ty: c.platform_reference("MediaDevices"), fl: RO } }
     if owner == "IdleDeadline" && key == "timeRemaining" {
         return Prop { name: key.clone(), ty: c.mk(Ty { kind: .Function, ret: NUM }), fl: METHOD }
     }
@@ -785,6 +793,10 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
     if owner == "Document" && key == "defaultView" {
         return Prop { name: key.clone(), ty: c.union([c.mk(Ty { kind: .Library, name: GLOBAL_WINDOW }), NULL]), fl: RO }
     }
+    if owner == "ParentNode" && key == "children" {
+        let collection = c.platform_reference("HTMLCollection")
+        if c.is_k(collection, .Reference) { return Prop { name: key.clone(), ty: collection, fl: RO } }
+    }
     // Every node other than a document belongs to one.
     if key == "ownerDocument" && code == 'r' { return Prop { name: key.clone(), ty: c.platform_reference("Document"), fl: RO } }
     let ty = match code {
@@ -814,6 +826,28 @@ pub fn Checker.web_property(mut c: Checker, owner: str, key: str, code: u8, flag
     // Reading the text of an element or a document fragment never gives null, but null clears it.
     let write_ty = if key == "textContent" && ty == STR { c.union([STR, NULL]) } else { 0 }
     Prop { name: key.clone(), ty, fl, write_ty }
+}
+
+/// The overloads of `HTMLCanvasElement.getContext`, whose result a program
+/// stores in properties and passes on.
+priv fn Checker.canvas_context_method(mut c: Checker) -> u64 {
+    let contexts: Vec<(str, str)> = [
+        ("2d", "CanvasRenderingContext2D"), ("bitmaprenderer", "ImageBitmapRenderingContext"),
+        ("webgl", "WebGLRenderingContext"), ("webgl2", "WebGL2RenderingContext"), ("webgpu", "GPUCanvasContext"),
+    ]
+    let results: Vec<u64> = []
+    let overloads: Vec<u64> = []
+    let options = Prop { name: "options", ty: ANY, fl: OPT }
+    for (id, name) in contexts {
+        let context = c.platform_reference(name)
+        results.push(context)
+        let ps: Vec<Prop> = [Prop { name: "contextId", ty: c.lit(.StringLiteral, id) }]
+        if id != "webgpu" { ps.push(options.clone()) }
+        overloads.push(c.mk(Ty { kind: .Function, ps: move ps, ret: c.union([context, NULL]) }))
+    }
+    results.push(NULL)
+    overloads.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "contextId", ty: STR }, options], ret: c.union(results) }))
+    c.mk(Ty { kind: .Overloads, xs: move overloads })
 }
 
 /// The methods of Node that return the node they are given, with its type.
@@ -985,7 +1019,8 @@ pub fn Checker.platform_field(mut c: Checker, t: u64, key: str) -> Option<Prop> 
 pub fn uses_document(source: str) -> bool {
     source.contains("createElement") || source.contains("querySelector") || source.contains("getElementById") ||
         source.contains("closest") || source.contains("getBoundingClientRect") || source.contains(".matches(") || source.contains("NodeList") ||
-        source.contains("TagNameMap") || source.contains("ElementCreationOptions")
+        source.contains("TagNameMap") || source.contains("ElementCreationOptions") || source.contains("HTMLCollection") ||
+        source.contains(".children") || source.contains("getAttribute(")
 }
 
 pub fn Checker.load_document(mut c: Checker, needed: bool) {
@@ -1643,6 +1678,8 @@ priv fn Checker.promise_handler_result(mut c: Checker, returned: u64) -> u64 {
                 parts.contains(c.ty[part].xs[0]) { return c.ty[part].xs[0] }
         }
     }
+    // An interface that extends Promise settles like one.
+    if c.parts(returned).any({ part => c.is_k(part, .Reference) }) { return c.unwrap_await(returned, 0, .Utility) }
     c.awaited(returned)
 }
 
@@ -1677,7 +1714,9 @@ pub fn Checker.promise_chain(mut c: Checker, call: Node, signature: Ty, context:
         if method != "finally" { params.push(Prop { name: if success { "value" } else { "reason" }, ty: if success { signature.xs[0] } else { ANY } }) }
         let hint = if i < explicit.len() { explicit[i] }
             else if expected != 0 { expected } else { ANY }
-        let cb = c.mk(Ty { kind: .Function, ps: move params, ret: hint })
+        // A handler can also return a promise of the expected value.
+        let returned = if i < explicit.len() || expected == 0 { hint } else { c.union([hint, c.mk(Ty { kind: .Library, name: "PromiseLike", xs: [hint] })]) }
+        let cb = c.mk(Ty { kind: .Function, ps: move params, ret: returned })
         let arg = call.xs[i]
         if method != "finally" { c.dependencies.callbacks.insert(arg) }
         let handler = c.ex(arg, cb)
@@ -1691,11 +1730,14 @@ pub fn Checker.promise_chain(mut c: Checker, call: Node, signature: Ty, context:
             values.push(result)
             // An omitted rejection handler retains the contextual result
             // candidate alongside the fulfillment callback's return type.
-            if success && call.xs.len() == 1 && hint != ANY && hint != 0 && !c.ok(result, hint) {
+            if success && call.xs.len() == 1 && hint != ANY && hint != 0 && (expected != 0 && explicit.is_empty() || !c.ok(result, hint)) {
                 values.append_cloned(c.parts(hint))
             }
         }
-        else if handler == NULL || handler == UNDEF { if success { values.push(item) } }
+        else if handler == NULL || handler == UNDEF {
+            // Nothing but the context has candidates for a missing handler.
+            if success { values.push(if expected != 0 { expected } else { item }) }
+        }
         else { values.push(ANY) }
     }
     let result = c.union(values)

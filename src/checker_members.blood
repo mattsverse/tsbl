@@ -129,6 +129,23 @@ priv fn Checker.settled_value(mut c: Checker, x: u64) -> Option<u64> {
     }
 }
 
+/// The result of a call that writes its type arguments, such as
+/// `derived<State>(reader => ...)`. It does not depend on the arguments, which
+/// can lead back to the field that the call initializes.
+priv fn Checker.written_call(mut c: Checker, x: u64) -> Option<u64> {
+    let n = c.node(c.unparenthesized(x))
+    if n.kind != .Call || n.ys.is_empty() || c.open >= 16 || n.xs.any({ arg => c.n[arg].kind == .Spread }) { return .None }
+    let callee = c.peek(n.a, 0)
+    let result: u64 = 0
+    for id in c.call_signatures(callee, "()") {
+        if !c.takes_type_arguments(id, n.ys.len()) || !c.takes_arguments(c.ty[id], n.xs.len()) { continue }
+        let value = c.ty[c.instantiate_query(id, n)].ret
+        if value == 0 || result != 0 && value != result { return .None }
+        result = value
+    }
+    if result == 0 { .None } else { .Some(result) }
+}
+
 /// What the setter of a property accepts.
 priv fn Checker.written_type(mut c: Checker, param: Node) -> u64 {
     let ty = c.resolve(param.a)
@@ -352,6 +369,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
                 let skipped = forward && c.open >= 16 && !c.forward_fields.contains(x) && c.n[c.syms[owner].node].ys.is_empty()
                 if skipped || c.initializing == x { c.provisional += 1 } else { c.unsettled += 1 }
                 if ty == ANY && c.initializing != x { ty = c.forward_fields.lookup(x) ?? ANY }
+                if ty == ANY && c.written_call(n.b) is .Some(value) { ty = value }
             }
         }
         if n.kind == .Property && n.a == 0 && n.b == 0 {
@@ -656,7 +674,7 @@ pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
         let iterator = if c.ty[base].name == "AsyncGenerator" { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }
         let methods: Vec<Prop> = []
         for name in [iterator, "next", "return", "throw"] {
-            methods.push(Prop { name: name.clone(), ty: c.library_member(base, name), fl: METHOD })
+            methods.push(Prop { name: name.clone(), ty: c.protocol_method(base, name), fl: METHOD })
         }
         return methods
     }
@@ -674,15 +692,24 @@ pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
     c.members_of(base)
 }
 
+/// A member that the library declares as a method, whose parameters are
+/// compared in either direction.
+priv fn Checker.protocol_method(mut c: Checker, base: u64, name: str) -> u64 {
+    let signature = c.t(c.library_member(base, name))
+    if signature.kind != .Function { return c.library_member(base, name) }
+    signature.bivariant = true
+    c.mk(move signature)
+}
+
 /// The protocol methods of the library's iterator objects, and the helpers
 /// that the selected edition adds to them.
 pub fn Checker.iterator_members(mut c: Checker, base: u64) -> Vec<Prop> {
     let asynchronous = c.ty[base].name == "AsyncIteratorObject"
     let methods: Vec<Prop> = []
     for name in [if asynchronous { "[Symbol.asyncIterator]" } else { "[Symbol.iterator]" }, "next"] {
-        methods.push(Prop { name: name.clone(), ty: c.library_member(base, name), fl: METHOD })
+        methods.push(Prop { name: name.clone(), ty: c.protocol_method(base, name), fl: METHOD })
     }
-    for name in ["return", "throw"] { methods.push(Prop { name: name.clone(), ty: c.library_member(base, name), fl: METHOD | OPT }) }
+    for name in ["return", "throw"] { methods.push(Prop { name: name.clone(), ty: c.protocol_method(base, name), fl: METHOD | OPT }) }
     let helpers = [("es2025.iterator", "map filter take drop flatMap reduce toArray forEach some every find"), ("esnext.iterator", "chunks join includes")]
     for (file, names) in helpers {
         if asynchronous || !c.library.files.contains(file) { continue }
@@ -2345,8 +2372,9 @@ pub fn Checker.pending_member(mut c: Checker, object: u64, key: u64) -> Option<u
 
 /// The property `name` of a class or an interface while its members are being
 /// built: one with a written type, one of its base, or `.Some(.None)` if there
-/// is none. Gives `.None` if only the finished members can tell.
-pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str) -> Option<Option<Prop>> {
+/// is none. Gives `.None` if only the finished members can tell. A method
+/// counts if `methods` is set, for a type that names it.
+pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str, methods: bool) -> Option<Option<Prop>> {
     if c.depth > 20 || !c.is_k(t, .Reference) || one_of(name, "() new [] ?") { return .None }
     let x = c.t(t)
     let symbol = c.syms[x.sym].clone()
@@ -2359,9 +2387,20 @@ pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str) -> Option<
         let member = c.n[m]
         if has(member.fl, STATIC) || member.kind == .StaticBlock { continue }
         if member.kind == .IndexSignature || member.c != 0 { return .None }
-        if member.kind == .Method && member.s == "constructor" && c.n[member.a].xs.any({ p => has(c.n[p].fl, ACC) && c.n[p].s == name }) { return .None }
+        if member.kind == .Method && member.s == "constructor" && c.n[member.a].xs.find({ p => has(c.n[p].fl, ACC) && c.n[p].s == name }) is .Some(p) {
+            // A parameter property has its written type as well.
+            if field != 0 || c.n[p].a == 0 || c.n[p].b != 0 { return .None }
+            field = m
+            continue
+        }
         if member.s != name { continue }
-        if field != 0 || member.kind != .Property || has(member.fl, REST | GET) { return .None }
+        if field != 0 || !(member.kind is .Property | .Method) || has(member.fl, REST | GET) { return .None }
+        // The body of a method gives its result later if nothing is written.
+        if member.kind == .Method {
+            if !methods || n.kind != .Class || !n.ys.is_empty() { return .None }
+            field = m
+            continue
+        }
         // The initializer of a sibling field can read one that has no written type.
         if member.a == 0 && (n.kind != .Class || member.b == 0 || !n.ys.is_empty()) { return .None }
         field = m
@@ -2459,6 +2498,8 @@ priv fn Checker.declared_member(mut c: Checker, t: u64, key: str, decl: u64, fie
         // Use the ordinary member builder to preserve accessor, visibility
         // and polymorphic this semantics without forcing sibling properties.
         let fields = c.member_types([field], c.ty[t].sym, false)
+        // A constructor declares all of its parameter properties.
+        if c.n[field].kind == .Method && c.n[field].s == "constructor" { fields.retain { p => p.name == key } }
         return if fields.is_empty() { .None } else { .Some(c.with_library_overloads(t, fields[0])) }
     }
     let parent = c.n[decl].a
