@@ -21,26 +21,28 @@ Each command runs from the repository root with `--noEmit -p <config>`. The thre
 
 The Linux helper uses a monotonic clock and wait4. CPU time includes user and system time on all threads. Peak RSS is the high-water mark of resident memory for one process. The chart uses the median of each metric. A failed warm-up, including a signal or missing project, gets no timing bar. Its recorded high-water mark is only a lower bound on what a complete check might need.
 
-The file counts come from TypeScript's `--listFilesOnly`. Project files exclude dependencies under node_modules and files outside the checkout. The other compilers can resolve different inputs. The error comparison counts identical first lines of errors including position, code and message, with multiplicity. It excludes continuations and warnings. Zero errors on two tools alone cannot establish equivalence. TSBL still misses checks and emits spurious errors, so speedup claims would be misleading.
+The file counts come from TypeScript's `--listFilesOnly`. Project files exclude dependencies under node_modules and files outside the checkout. The timed harness compares first lines of errors including position, code, message and multiplicity. The [separate comparison](diagnostics.json) also checks continuation lines for TSBL.
 
 ## Results and limitations
 
-Both Rust ports matched all 433 TypeScript error headers across the ten projects. On the first T3 Code run, pingdotgg's CLI also reported 31 Effect diagnostics. The recorded run disables the plugin in both the server config and its shared base for every compiler. No diagnostics were filtered out to achieve this match.
+All four compilers completed every project, loaded the same 18,739 first-party paths and matched all 433 TypeScript error headers. The TSBL binary timed here has the same SHA-256 digest as the binary used for the complete diagnostic comparison on `3f11172`. Dependency lists differ. TSBL uses a generated library index and models only some standard library members.
 
-All four compilers listed the same 18,739 first-party paths across the ten projects. Their dependency lists differ. TSBL uses a generated library index and models only some standard library members. The timed revision was `2198a8f`. Later checker fixes are outside the timed comparison.
-
-**All ten projects finished on all four compilers.** TSBL matched 430 of TypeScript's 433 error headers. It emitted 1,397 errors, including 967 extras. Its headers agreed exactly on Vitest, TypeORM, tRPC, Drizzle ORM and date-fns. It missed one error on T3 Code and two on XState. VS Code accounted for 746 of the extra errors.
+On the first T3 Code run, pingdotgg's CLI also reported 31 Effect diagnostics. The recorded run disables the plugin in both the server config and its shared base for every compiler. No diagnostics were filtered out.
 
 | Compiler | Wall seconds | CPU seconds | Highest median peak RSS in MiB |
 | --- | ---: | ---: | ---: |
-| TypeScript 7.1.2 | 35.165 | 122.779 | 4,379 |
-| Oxc tsrs 7.1.0 | 11.151 | 36.408 | 1,703 |
-| pingdotgg tsc-rs 0.9.1 | 7.532 | 25.702 | 2,260 |
-| TSBL built with Blood 0.0.28 | 1,004.676 | 1,004.418 | 4,875 |
+| TypeScript 7.1.2 | 26.696 | 94.089 | 4,469 |
+| Oxc tsrs 7.1.0 | 8.692 | 28.688 | 1,700 |
+| pingdotgg tsc-rs 0.9.1 | 6.039 | 20.847 | 2,258 |
+| TSBL built with Blood 0.0.28 | 398.689 | 398.607 | 4,843 |
 
 Wall and CPU totals sum the ten project medians. Memory is the maximum of the ten median high-water marks. Each process had a 1,200-second limit. The report retains individual results for every project.
 
+T3 Code (145.3 s), VS Code (88.0 s) and XState (63.4 s) account for 74% of TSBL wall time. TSBL averaged about one CPU core in use across these checks. TypeScript averaged 3.5 cores. The wall time ratio was 14.9 to 1, and the total CPU time ratio was 4.2 to 1.
+
 ## Earlier runs
+
+On revision `2198a8f`, TSBL matched 430 of 433 headers, emitted 967 extra errors and took 1,004.676 wall seconds. Commit `7c1345a` preserves those samples. The machines ran at different speeds, so the change in wall time includes variation in host performance.
 
 On revision `e0abc6e`, eight projects completed on every compiler. TSBL matched 342 of 423 error headers for those projects. The previous report and samples are available in commit `0a62f05`.
 
@@ -96,20 +98,22 @@ Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD 
 ```bash
 scratch=$(mktemp -d)
 mkdir "$scratch/compiler"
-revision=2198a8fe63ae58fa146960f2a2b26e2c462d1ae0
+revision=3f1117284a0c836c8b3fe1cbd7bd06b6bdaa33a6
 git archive "$revision" package.blood src | tar -xf - -C "$scratch/compiler"
-git archive "$revision" bench/measure.c bench/projects/{setup.py,repos.json,configure.py,run.py} | tar -xf - -C "$scratch"
+git archive "$revision" bench/measure.c bench/projects/{setup.py,pins.py,repos.json,correctness.json,configure.py,run.py} | tar -xf - -C "$scratch"
 git archive HEAD bench/projects/{report.py,results.meta.json} | tar -xf - -C "$scratch"
 cd "$scratch/compiler"
-blood load .
+blood load --stage-only . --json
+blood check --json
 blood build --release -o tsbl
 cp tsbl ..
 cd ..
 npm install --ignore-scripts typescript@7.1.2 tsrs@7.1.0 tsc-rs@0.9.1
 cc -O2 -Wall -o bench/measure bench/measure.c
 cd bench/projects
-python3 setup.py
-python3 configure.py
+projects=(t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode)
+python3 setup.py "${projects[@]}"
+python3 configure.py "${projects[@]}"
 python3 run.py --timeout 1200 --output results.json
 python3 report.py
 ```
