@@ -101,11 +101,16 @@ pub fn Checker.key(c: Checker, x: u64) -> str {
     }
     ""
 }
+/// Whether fact `slot` refines a property path outside the current function.
+/// A later call can observe a different value, so only a refinement made
+/// within the function applies there.
+priv fn Checker.outer_property_fact(c: Checker, key: str, slot: u64) -> bool {
+    c.property_scope != 0 && slot <= c.property_scope && key.contains(".")
+}
+
 pub fn Checker.narrowed(c: Checker, key: str) -> Option<u64> {
     let last = c.last_narrow.lookup(key) ?? 0
-    // A later call can observe a different property value. Only a
-    // refinement made within this function applies to a property path.
-    if c.property_scope != 0 && last <= c.property_scope && key.contains(".") { return .None }
+    if c.outer_property_fact(key, last) { return .None }
     // A write to an enclosing object invalidates earlier refinements of its properties.
     for i in 0..key.len() {
         if key.byte(i) != '.' { continue }
@@ -345,7 +350,8 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
         let r = if yes { c.truthy(t) } else { c.falsy_reference(t) }
         c.set_nar(c.access_path(x), r)
         if n.kind == .PropertyAccess && has(n.fl, OPT) && yes { c.set_nar(c.access_path(n.a), c.truthy(c.peek(n.a, 0))) }
-        if n.kind == .PropertyAccess { c.discriminate(n, 0, yes) }
+        let access = c.member_access(x)
+        if access.kind == .PropertyAccess { c.discriminate(access, 0, yes) }
         if n.kind == .Identifier { c.bound_condition(x, yes) }
     }
     if n.kind == .Call {
@@ -1223,24 +1229,29 @@ pub fn Checker.discriminating(mut c: Checker, owner: u64, name: str) -> bool {
     differs && unit
 }
 
-/// Whether the reference that owns member access `m` was declared with the
-/// alternatives of a union, of which guards can have left a single one.
-pub fn Checker.declares_variants(mut c: Checker, m: Node) -> bool {
-    let owner = c.node(c.unparenthesized(m.a))
+/// The type that the reference `x` was declared with, before any guard, or 0.
+pub fn Checker.declared_reference(mut c: Checker, x: u64) -> u64 {
+    let owner = c.node(c.unparenthesized(x))
     if owner.kind == .Identifier {
         let id = c.find_val(owner.s)
-        return id != 0 && c.is_k(c.syms[id].ty, .Union)
+        return if id == 0 { 0 } else { c.syms[id].ty }
     }
-    if !(owner.kind is .PropertyAccess | .ElementAccess) { return false }
+    if !(owner.kind is .PropertyAccess | .ElementAccess) { return 0 }
     let holder = c.without(c.peek(owner.a, 0), [NULL, UNDEF])
     if owner.kind == .ElementAccess {
         // A guard can also have narrowed one element of an array or tuple.
-        if !(c.ty[holder].kind is .Array | .Tuple) { return false }
-        let element = c.index_type(holder, c.peek(owner.b, 0), 0)
-        return c.is_k(element, .Union) && c.discriminating(element, m.s)
+        if !(c.ty[holder].kind is .Array | .Tuple) { return 0 }
+        return c.index_type(holder, c.peek(owner.b, 0), 0)
     }
-    if holder == ANY || holder == NEVER || c.is_k(holder, .Union) { return false }
-    c.prop(holder, owner.s) is .Some(field) && field.index_key == 0 && c.is_k(field.ty, .Union) && c.discriminating(field.ty, m.s)
+    if holder == ANY || holder == NEVER || c.is_k(holder, .Union) { return 0 }
+    if c.prop(holder, owner.s) is .Some(field) && field.index_key == 0 { field.ty } else { 0 }
+}
+
+/// Whether the reference that owns member access `m` was declared with the
+/// alternatives of a union, of which guards can have left a single one.
+pub fn Checker.declares_variants(mut c: Checker, m: Node) -> bool {
+    let declared = c.declared_reference(m.a)
+    c.is_k(declared, .Union) && (c.n[c.unparenthesized(m.a)].kind == .Identifier || c.discriminating(declared, m.s))
 }
 
 /// Filters the union that owns member access `m` by the member's type.
@@ -1253,13 +1264,14 @@ pub fn Checker.discriminate(mut c: Checker, m: Node, lit: u64, eq: bool) {
     if !c.is_k(u, .Union) {
         // The last remaining variant can still be ruled out. A standalone
         // object with a literal property is not a discriminated union.
-        if !c.declares_variants(m) { return }
-        let owner = c.n[c.unparenthesized(m.a)]
-        if owner.kind == .Identifier && !c.discriminating(c.syms[c.find_val(owner.s)].ty, m.s) { return }
+        // A declared union can narrow to an object with a string index
+        // signature. Its arbitrary keys do not identify a variant.
+        let declared = c.declared_reference(m.a)
+        if !c.is_k(declared, .Union) || !c.discriminating(declared, m.s) { return }
     }
     if lit == 0 {
         // Alternatives that earlier guards removed still make the property a tag.
-        let declared = if c.n[m.a].kind == .Identifier { c.syms[c.find_val(c.n[m.a].s)].ty } else { 0 }
+        let declared = c.declared_reference(m.a)
         let whole = if c.is_k(declared, .Union) && c.parts(u).all({ part => c.parts(declared).contains(part) }) { declared } else { u }
         if !c.discriminating(whole, m.s) { return }
     }
@@ -2289,16 +2301,10 @@ pub fn Checker.join_writes(mut c: Checker, branch: u64, writes: u64, first: Map<
         // An untouched branch inherits the incoming flow type.
         let prior = c.last_narrow.lookup(key) ?? 0
         while prior > branch { prior = c.nar[prior - 1].previous }
-        let current = c.last_narrow.lookup(key) ?? 0
-        // What the enclosing function knows about a property does not
-        // reach the paths of a function that can run later.
-        if id == 0 {
-            if prior <= c.property_scope { prior = 0 }
-            if current <= c.property_scope { current = 0 }
-        }
-        let incoming = if prior == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[prior - 1].clone() }
+        let incoming = if prior == 0 || c.outer_property_fact(key, prior) { Narrow { key: key.clone(), ty: declared } } else { c.nar[prior - 1].clone() }
         let left = first.lookup(key) ?? incoming
-        let right = if other_stops { left.clone() } else if current == 0 { Narrow { key: key.clone(), ty: declared } } else { c.nar[current-1].clone() }
+        let current = c.last_narrow.lookup(key) ?? 0
+        let right = if other_stops { left.clone() } else if current == 0 || c.outer_property_fact(key, current) { Narrow { key: key.clone(), ty: declared } } else { c.nar[current-1].clone() }
         if id == 0 {
             if left.ty == 0 || right.ty == 0 || left.ty == ANY || right.ty == ANY { continue }
             // An inherited property refinement does not describe a replacement

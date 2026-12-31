@@ -222,6 +222,23 @@ pub fn Checker.accessor_hint(mut c: Checker, members: Vec<u64>, setter: Node, co
     c.mk(Ty { kind: .Function, ps: [Prop { name: param.s.clone(), ty }], ret: VOID })
 }
 
+/// The property of class `owner` that constructor parameter `q` declares.
+priv fn Checker.parameter_property(mut c: Checker, q: Node, owner: u64) -> Prop {
+    let ty = c.resolve(q.a)
+    if has(q.fl, OPT) && !c.options.exact_optional { ty = c.union([ty, UNDEF]) }
+    Prop { name: q.s.clone(), ty, fl: q.fl & (RO | PRIV | PROT | OPT), owner }
+}
+
+/// Ends the resolution of the members of `t`. Once no table is unfinished,
+/// methods that had to be inferred without some of them are inferred again.
+priv fn Checker.leave_members(mut c: Checker, t: u64) {
+    c.resolving_members.remove(t)
+    if c.tentative_methods.is_empty() || !c.resolving_members.is_empty() { return }
+    for method in c.tentative_methods { c.rcache.remove(method) }
+    c.tentative_methods.clear()
+    c.drafts += 1
+}
+
 /// Properties declared by member nodes; `stat` selects the static side.
 pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool) -> Vec<Prop> {
     let r: Vec<Prop> = []
@@ -233,11 +250,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         if n.kind == .Method && n.s == "constructor" && !stat && has(c.n[n.a].fl, CLASS_METHOD) {
             for p in c.n[n.a].xs.clone() {
                 let q = c.node(p)
-                if has(q.fl, ACC) {
-                    let ty = c.resolve(q.a)
-                    if has(q.fl, OPT) && !c.options.exact_optional { ty = c.union([ty, UNDEF]) }
-                    r.push(Prop { name: q.s.clone(), ty, fl: q.fl & (RO | PRIV | PROT | OPT), owner })
-                }
+                if has(q.fl, ACC) { r.push(c.parameter_property(q, owner)) }
             }
             continue
         }
@@ -905,7 +918,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
             if has(p.fl, PRIV | PROT | PRIVATE_NAME) || has(p.fl, METHOD) && one_of(p.name, "() new") { continue }
             if !c.ok(c.member_key_type(p), y.omitted) { fields.push(p.clone()) }
         }
-        c.resolving_members.remove(t)
+        c.leave_members(t)
         c.finish(outer)
         return fields
     }
@@ -1015,7 +1028,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     c.depth -= 1
     c.quiet -= 1
     c.cur = old
-    c.resolving_members.remove(t)
+    c.leave_members(t)
     if c.conclude(outer) is .Some(reach) { c.store_members(t, reach, r) }
     r
 }
@@ -2311,7 +2324,7 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
     c.quiet -= 1
     c.leave_types(mark)
     c.cur = old
-    c.resolving_members.remove(t)
+    c.leave_members(t)
     if c.conclude(outer) is .Some(reach) {
         slot.depth = depth_key(reach)
         let results = c.fields.remove(slot) ?? []
@@ -2386,26 +2399,32 @@ pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str, methods: b
     let n = c.node(decl)
     if !(n.kind is .Class | .Interface) || n.kind == .Interface && c.n[n.b].xs.len() > 1 || c.circular_root(x.sym) { return .None }
     let field: u64 = 0
+    let parameter_property = false
     for m in n.xs {
         let member = c.n[m]
         if has(member.fl, STATIC) || member.kind == .StaticBlock { continue }
         if member.kind == .IndexSignature || member.c != 0 { return .None }
-        if member.kind == .Method && member.s == "constructor" && c.n[member.a].xs.find({ p => has(c.n[p].fl, ACC) && c.n[p].s == name }) is .Some(p) {
-            // A parameter property has its written type as well.
-            if field != 0 || c.n[p].a == 0 || c.n[p].b != 0 { return .None }
-            field = m
+        if member.kind == .Method && member.s == "constructor" {
+            let declared = c.n[member.a].xs.find({ p => has(c.n[p].fl, ACC) && c.n[p].s == name })
+            if declared is .Some(parameter) {
+                if field != 0 || c.n[parameter].a == 0 || !has(c.n[member.a].fl, CLASS_METHOD) { return .None }
+                field = parameter
+                parameter_property = true
+            }
             continue
         }
         if member.s != name { continue }
         if field != 0 || !(member.kind is .Property | .Method) || has(member.fl, REST | GET) { return .None }
-        // The body of a method gives its result later if nothing is written.
+        // A type query can ask us to infer the result of a method.
+        // For an ordinary lookup the result must already be known.
         if member.kind == .Method {
-            if !methods || n.kind != .Class || !n.ys.is_empty() { return .None }
+            if n.kind != .Class || !n.ys.is_empty() ||
+                !methods && c.n[member.a].a == 0 && (c.rcache.lookup(member.a) ?? ANY) == ANY { return .None }
             field = m
             continue
         }
         // The initializer of a sibling field can read one that has no written type.
-        if member.a == 0 && (n.kind != .Class || member.b == 0 || !n.ys.is_empty()) { return .None }
+        if member.kind == .Property && member.a == 0 && (n.kind != .Class || member.b == 0 || !n.ys.is_empty()) { return .None }
         field = m
     }
     if field == 0 {
@@ -2420,7 +2439,11 @@ pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str, methods: b
     let mark = c.enter_types(0)
     c.quiet += 1
     c.deepen()
-    let found = c.declared_member(t, name, decl, field)
+    let found: Option<Prop> = if parameter_property {
+        c.bind_tparams(c.n[decl].ys.clone(), x.xs)
+        c.sc[c.cur].member_owner = t
+        .Some(c.parameter_property(c.node(field), x.sym))
+    } else { c.declared_member(t, name, decl, field) }
     c.depth -= 1
     c.quiet -= 1
     c.leave_types(mark)
