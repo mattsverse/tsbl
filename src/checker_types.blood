@@ -988,7 +988,10 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
     }
     // A repeated union may still have other constituents to display.
     // Stop at the recursive arm, preserving the other alternatives.
-    if path.contains(t) {
+    // An instance reached again through an accessor keeps its name. Its
+    // arguments lead to the literal that ends the display.
+    let named = c.is_k(t, .Reference) && !c.ty[t].xs.is_empty() && path.any({ part => c.deferred_accessor(part) }) && path.filter({ part => part == t }).len() < 2
+    if path.contains(t) && !named {
         let query = c.is_k(t, .Recursive) && (c.syms[c.ty[t].sym].kind is .Var | .Let | .Const)
         let shape = if query { c.syms[c.ty[t].sym].ty } else { t }
         let expand = c.is_k(shape, .Union) && c.ty[shape].xs.any({ part => c.is_k(part, .Object) && path.contains(part) })
@@ -1020,6 +1023,10 @@ priv fn Checker.display_path(c: Checker, mut path: Vec<u64>, t: u64, qualify: bo
         }
         let name = if qualify && alias.sym != 0 && c.is_k(y.alias, .Tuple) && alias.name == c.syms[alias.sym].name { c.qualified_symbol(alias.sym) } else { alias.name.clone() }
         return if args.is_empty() { name } else { "$name<${std.text.join(args, ", ")}>" }
+    }
+    if c.deferred_accessor(t) {
+        let known = c.syms[y.sym].ty
+        return if known == 0 { c.left_out() } else { c.show_path(mut path, known) }
     }
     // A recursive typeof query denotes the variable's shape. Unions
     // expand through the query until one of their object arms repeats.
@@ -2117,6 +2124,8 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
             }
             return c.mk(Ty { kind: .Tuple, xs: move r, ps: move fields, tuple_rest: tail, tuple_optional: optional })
         }
+        // An intersection needs the members of an alias that was left for later.
+        for i in 0..r.len() { if c.waiting_condition(r[i]) { r[i] = c.settled_condition(r[i]) } }
         if r.contains(UNKNOWN) {
             r = r.filter { part => part != UNKNOWN }
             if r.is_empty() { return UNKNOWN }
@@ -2296,6 +2305,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         // An indexed recursive map over a fixed domain can keep its
         // key symbolic while the enclosing tuple length is still open.
         let table = c.node(n.a)
+        if table.kind == .MappedType { c.indexed_mappings.insert(table.t) }
         if table.kind == .MappedType && table.c == 0 && c.n[table.a].kind == .TypeName &&
             c.n[n.b].kind == .TypeName && c.n[table.a].s == c.n[n.b].s && c.n[table.b].kind == .TypeName {
             let alias = c.find_type(c.n[table.b].s)
@@ -2332,6 +2342,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         }
         if c.unfinished_access(n) is .Some(member) { return member }
         let t = c.resolve(n.a)
+        if c.deferred_accessor(t) { t = c.unfold(t) }
         let k = c.resolve(n.b)
         // A computed selector can reduce to a single key. Its property
         // keeps the same name as if the key had been written as a literal.
@@ -2370,7 +2381,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
             c.index_member(t, c.ty[k].name.clone()) is .Some(field) && c.is_k(field.ty, .Indexed) && c.ty[field.ty].xs[0] == t {
             return c.index_type(t, k, n.t)
         }
-        let access = if k == ANY && !c.any_keyword(n.b) { ANY } else { c.written_index(t, k, c.n[n.b].t) }
+        let access = if k == ANY && !c.any_keyword(n.b) { ANY } else { c.settled_accessor(c.written_index(t, k, c.n[n.b].t)) }
         // The constraint only validates the key. A type argument can give
         // the selected property a narrower type than its constraint does.
         if access != ANY && c.open_projection(t, k) {
@@ -3147,9 +3158,17 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         }
         // What an object, an array or a function holds is only read once the
         // alias has a type. Keep its name there instead of losing the type.
-        if args.len() == d.ys.len() && args == previous.0 && c.alias_layers.lookup(id) is .Some(start) && c.lazy_layers > start {
+        if args.len() == d.ys.len() && c.alias_layers.lookup(id) is .Some(start) && (c.leads_back(previous.0, args) || args == start.2) && (c.lazy_layers > start.0 || c.mapped_layers > start.1 && !args.contains(ANY)) {
             // An alias on the way here can need more than the name, and has to
             // resolve again once this one has its type.
+            c.depend_on(s.open, id)
+            return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+        }
+        // The same goes for a step to other arguments that are already known,
+        // such as `F<T[keyof T]>`. Each one is only taken when it is read. A
+        // mapped member takes a step at once if the input gets smaller by it.
+        if args.len() == d.ys.len() && body.kind == .ConditionalType && !args.any({ arg => arg == ANY || c.generic(arg) || c.deferred(arg) }) &&
+            c.alias_layers.lookup(id) is .Some(start) && (c.lazy_layers > start.0 || c.mapped_layers > start.1) && args.any({ arg => c.can_return(arg) }) {
             c.depend_on(s.open, id)
             return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
         }
@@ -3171,7 +3190,16 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // A condition tests the type that a waiting alias stands for, not the
     // reference to it.
     if c.n[d.a].kind == .ConditionalType {
-        for i in 0..args.len() { args[i] = c.settled_parts(args[i]) }
+        for i in 0..args.len() {
+            let unfinished = c.unfinished_aliases
+            let choice = c.settled_parts(args[i])
+            // Preserve a condition that needs a member still being resolved.
+            // A read of the member can apply it once the owner is complete.
+            if choice == ANY && c.unfinished_aliases != unfinished && c.lazy_layers + c.mapped_layers != 0 {
+                return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+            }
+            args[i] = choice
+        }
     }
     let key = Application { symbol: id, args: args.clone(), depth: ANY_DEPTH }
     for depth in [ANY_DEPTH, c.depth] {
@@ -3203,7 +3231,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     c.syms[id].open = c.open
     if !args.is_empty() { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
     let layers = c.alias_layers.lookup(id)
-    c.alias_layers.insert(id, c.lazy_layers)
+    c.alias_layers.insert(id, (c.lazy_layers, c.mapped_layers, args.clone()))
     let tail_before = c.tail_overflows
     let ended = c.endless_expansion.is_none()
     let collapsed = false
@@ -3628,10 +3656,14 @@ priv fn Checker.resolve_alias_part(mut c: Checker, id: u64, args: Vec<u64>, x: u
     // as a direct application can. Record them so that such a step is progress.
     let tracked = c.n[x].kind == .ConditionalType && !c.alias_inputs.contains(id) && !args.is_empty()
     if tracked { c.alias_inputs.insert(id, (args.clone(), c.depth)) }
+    // An application around this part has already recorded where it started.
+    let started = c.alias_layers.contains(id)
+    if !started { c.alias_layers.insert(id, (c.lazy_layers, c.mapped_layers, args.clone())) }
     let body = c.node(s.node)
     let r = if x == body.a && c.n[x].kind == .ConditionalType && !args.is_empty() { c.tail_steps(id, s.scope, body, args) }
         else { c.with_args(s.scope, ys, args, x) }
     if tracked { c.alias_inputs.remove(id) }
+    if !started { c.alias_layers.remove(id) }
     c.syms[id].open = 0
     c.finish(outer)
     r
@@ -3713,6 +3745,16 @@ priv fn Checker.waiting_mapping(c: Checker, t: u64) -> bool {
         c.n[c.n[c.syms[c.ty[t].sym].node].a].kind == .MappedType
 }
 
+/// The same for one that is not being resolved now, so that it has its type.
+pub fn Checker.finished_condition(c: Checker, t: u64) -> bool { c.waiting_condition(t) && c.syms[c.ty[t].sym].open == 0 }
+
+/// Whether `t` selects a member of such an alias, as in `F<T>["a"]["b"]`.
+priv fn Checker.finished_access(c: Checker, t: u64) -> bool {
+    let owner = t
+    while c.is_k(owner, .Indexed) { owner = c.ty[owner].xs[0] }
+    c.finished_condition(owner)
+}
+
 /// Whether some alternative of `t` is a declared type, whose members can
 /// have been interned in any order.
 priv fn Checker.selects_declared(c: Checker, t: u64) -> bool { c.parts(t).any({ part => c.is_k(part, .Reference) }) }
@@ -3736,6 +3778,24 @@ pub fn Checker.settled_parts(mut c: Checker, t: u64) -> u64 {
     let choices: Vec<u64> = []
     for part in c.parts(t) { choices.push(if c.waiting_condition(part) || c.waiting_mapping(part) { c.settled_condition(part) } else { part }) }
     c.union(choices)
+}
+
+/// Whether the members of `t` can lead back to `t`: those of a declared type,
+/// and those of a literal with such members or with an unfinished getter.
+priv fn Checker.can_return(c: Checker, t: u64) -> bool {
+    c.parts(t).any({ part => c.is_k(part, .Reference) || c.is_k(part, .Object) && c.ty[part].ps.any({ p =>
+        c.deferred_accessor(p.ty) || c.selects_declared(p.ty)
+    }) })
+}
+
+/// Whether applying an alias to `next` within its application to `inputs` comes
+/// back to `inputs`. A union is tested one alternative at a time.
+priv fn Checker.leads_back(c: Checker, inputs: Vec<u64>, next: Vec<u64>) -> bool {
+    if inputs.len() != next.len() { return false }
+    for i in 0..next.len() {
+        if next[i] != inputs[i] && !(c.is_k(next[i], .Union) && c.ty[next[i]].xs.contains(inputs[i])) { return false }
+    }
+    true
 }
 
 /// Whether `member`, selected from `owner`, can lead back to a declaration.
@@ -3857,6 +3917,12 @@ priv fn Checker.finished_reference(c: Checker, t: u64) -> bool {
 /// available. Keep the symbolic edge inside the shape, unfolding on reads.
 pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
     if c.is_k(t, .Indexed) && c.is_k(c.ty[t].xs[0], .Reference) { return c.index_bound(t) }
+    if c.is_k(t, .Indexed) && c.finished_access(t) {
+        // The access was written down while the alias had no type yet.
+        let access = c.t(t)
+        let owner = c.unfold(access.xs[0])
+        return if owner == ANY || owner == access.xs[0] { t } else { c.index_type(owner, access.xs[1], access.sym) }
+    }
     if c.is_k(t, .Union) && !c.reversals.is_empty() && c.ty[t].xs.any({ part => c.is_reversal(part) }) {
         let parts: Vec<u64> = []
         for part in c.parts(t) { parts.push(if c.is_reversal(part) { c.read_reversal(part) } else { part }) }
@@ -3871,6 +3937,7 @@ pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
         let result = c.union(expanded)
         return if result == ANY { t } else { result }
     }
+    if c.is_k(t, .Union) && c.ty[t].xs.any({ part => c.finished_condition(part) }) { return c.settled_union(t) }
     if !c.is_k(t, .Recursive) { return t }
     if c.is_reversal(t) { return c.read_reversal(t) }
     let id = c.ty[t].sym
@@ -3891,11 +3958,11 @@ pub fn Checker.unfold(mut c: Checker, t: u64) -> u64 {
         let result = c.named_instance(Node { kind: .TypeName, s: name, t: token }, id, true, c.ty[t].xs.clone())
         c.quiet -= 1
         if alone { c.settling = false; c.depth = depth }
-        if c.is_k(result, .Recursive) { return ANY }
+        if c.is_k(result, .Recursive) { c.unfinished_aliases += 1; return ANY }
         if result != ANY && waiting && c.limited == limited { c.settled_conditions.insert(t, result) }
         return result
     }
-    let ty = c.syms[id].ty
+    let ty = if c.syms[id].kind == .Accessor { c.accessor_type(id) } else { c.syms[id].ty }
     if ty == 0 && id == c.initializing_variable && c.n[c.n[c.syms[id].node].b].kind == .ObjectLiteral {
         return if c.initializing_shape != 0 { c.initializing_shape } else { c.sym_type(id) }
     }
@@ -4163,6 +4230,7 @@ pub fn Checker.named_keys(mut c: Checker, owner: u64) -> u64 {
 }
 
 pub fn Checker.key_type(mut c: Checker, t: u64) -> u64 {
+    if c.deferred_accessor(t) { return c.key_type(c.unfold(t)) }
     if t == ANY || t == NEVER { return c.union([STR, NUM, SYMB]) }
     if c.is_k(t, .Indexed) && c.ty[t].sym != 0 {
         // The keys of `T[K]` do not depend on where it is written.
@@ -4292,11 +4360,16 @@ priv fn Checker.valued_keys(mut c: Checker, index: u64) -> Vec<u64> {
 }
 
 pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u64) -> u64 {
+    if c.deferred_accessor(object_type) { return c.index_type(c.unfold(object_type), index, token) }
     // Defer generic lookups until a call supplies the receiver and key.
     if object_type == ANY || index == ANY { return ANY }
     if object_type == NEVER || index == NEVER { return NEVER }
     if c.is_k(object_type, .Union) && c.is_k(index, .StringLiteral) && c.ty[object_type].xs.all({ x => c.is_k(x, .ConditionalAlias) }) {
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
+    }
+    if c.finished_condition(object_type) {
+        let settled = c.unfold(object_type)
+        if settled != ANY { return c.index_type(settled, index, token) }
     }
     if c.recursive_alias(object_type) { return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token }) }
     // `T & {}` is as open as `T`. A constraint does not list its properties yet.
@@ -4952,7 +5025,10 @@ priv fn Checker.mapped_type(mut c: Checker, n: Node, symbolic: bool) -> u64 {
     for (key, mapped) in targets {
         let mark = c.enter_types(0)
         c.declare_type(n.s, .TypeParameter, n.a, key)
+        let layer: u64 = if c.indexed_mappings.contains(n.t) { 0 } else { 1 }
+        c.mapped_layers += layer
         let value = c.resolve(n.b)
+        c.mapped_layers -= layer
         if c.options.exact_optional && (value == UNDEF || c.is_k(value, .Union) && c.ty[value].xs.contains(UNDEF)) {
             let optional = has(n.fl, OPT) || source != 0 && c.is_k(key, .StringLiteral) && has(c.member_flags(source, c.ty[key].name.clone()) ?? 0, OPT)
             if optional { value = c.present_annotation(n.b, value) }
@@ -5345,6 +5421,7 @@ pub fn Checker.invalid_index(mut c: Checker, index: u64, token: u64, expression:
 /// A written indexed access or a computed binding must have a matching
 /// signature. Internal queries may probe absent signatures without an error.
 pub fn Checker.written_index(mut c: Checker, object: u64, index: u64, tok: u64) -> u64 {
+    if c.deferred_accessor(object) { return c.written_index(c.unfold(object), index, tok) }
     let bad = !c.deferred(object) && c.invalid_index(index, tok, false)
     for part in c.parts(index) {
         let unique = c.is_k(part, .UniqueSymbol)
