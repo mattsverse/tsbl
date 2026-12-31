@@ -46,6 +46,8 @@ priv fn Checker.forward_field(mut c: Checker, x: u64, id: u64) -> u64 {
     c.initialize(initializing)
     c.this_ty = receiver
     c.forward_fields.insert(x, ty)
+    // Whatever read the field in the meantime saw any.
+    if ty != ANY { c.drafts += 1 }
     ty
 }
 
@@ -143,8 +145,9 @@ priv fn Checker.getter_type(mut c: Checker, members: Vec<u64>, member: Node) -> 
         c.unsettled += 1
         return c.instantiate_return(t, c.cur)
     }
+    // Without a body to infer now, the answer holds until inference records one.
+    if getter.b == 0 || c.quiet > 0 { c.unsettled += 1; return ANY }
     c.provisional += 1
-    if getter.b == 0 || c.quiet > 0 { return ANY }
     c.record_inferred(id, ANY)
     c.quiet += 1
     let inferred = c.func_body(id, 0)
@@ -203,6 +206,7 @@ pub fn Checker.accessor_hint(mut c: Checker, members: Vec<u64>, setter: Node, co
 pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool) -> Vec<Prop> {
     let r: Vec<Prop> = []
     let grouped: Set<str> = Set.new()
+    let indexes: Map<u64, u64> = Map.new()
     for x in xs {
         let n = c.node(x)
         if n.kind == .StaticBlock { continue }
@@ -246,6 +250,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
             // An index signature over a union declares one index for each
             // key domain, including the three members of PropertyKey.
             let value = c.resolve(n.a)
+            indexes.insert(n.a, value)
             let parameter = if n.xs.is_empty() { "x" } else { c.n[n.xs[0]].s.clone() }
             for key in c.parts(c.resolve(n.c)) {
                 if r.any({ p => p.index_key == key && p.name == name }) { continue }
@@ -342,8 +347,10 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
                 // Whether a field can be inferred early depends on what is
                 // being checked, and its own initializer reports the cycle.
                 let forward = b != .Class && owner != 0 && !stat && c.initializing != x
-                if forward || c.initializing == x { c.provisional += 1 } else { c.unsettled += 1 }
                 if forward { ty = c.forward_field(x, owner) }
+                // A field that was too deep to infer here can still be inferred elsewhere.
+                let skipped = forward && c.open >= 16 && !c.forward_fields.contains(x) && c.n[c.syms[owner].node].ys.is_empty()
+                if skipped || c.initializing == x { c.provisional += 1 } else { c.unsettled += 1 }
                 if ty == ANY && c.initializing != x { ty = c.forward_fields.lookup(x) ?? ANY }
             }
         }
@@ -390,10 +397,12 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         c.record_key(mut field, n.t)
         r.push(move field)
     }
-    c.check_indexes(xs, r, stat)
+    c.check_indexes(xs, r, stat, indexes)
     r
 }
-priv fn Checker.check_indexes(mut c: Checker, xs: Vec<u64>, props: Vec<Prop>, stat: bool) {
+/// `known` has the types of the index signatures in `xs` that the caller has resolved.
+/// Resolving them again here would repeat it once more for each level of nesting.
+priv fn Checker.check_indexes(mut c: Checker, xs: Vec<u64>, props: Vec<Prop>, stat: bool, known: Map<u64, u64>) {
     if c.quiet > 0 { return }
     let indices: Vec<u64> = []
     for x in xs {
@@ -403,7 +412,7 @@ priv fn Checker.check_indexes(mut c: Checker, xs: Vec<u64>, props: Vec<Prop>, st
     for i in indices {
         let idx = c.node(i)
         let keys = c.parts(c.resolve(idx.c))
-        let target = c.resolve(idx.a)
+        let target = if known.lookup(idx.a) is .Some(ty) { ty } else { c.resolve(idx.a) }
         for key in keys {
             if key != STR && key != NUM && key != SYMB && !c.pattern(key) && !c.is_k(key, .TypeParameter) { continue }
             for j in indices {
@@ -413,7 +422,7 @@ priv fn Checker.check_indexes(mut c: Checker, xs: Vec<u64>, props: Vec<Prop>, st
                     if other_key == key {
                         c.err(idx.t, 2374, "Duplicate index signature for type '${c.show(key)}'.")
                     } else if key == STR && (other_key == NUM || c.pattern(other_key)) || c.pattern(key) && c.pattern(other_key) && c.ok(other_key, key) {
-                        let t = c.resolve(other.a)
+                        let t = if known.lookup(other.a) is .Some(ty) { ty } else { c.resolve(other.a) }
                         if !c.ok(t, target) {
                             c.err(other.t, 2413, "'${c.show(other_key)}' index type '${c.show(t)}' is not assignable to '${c.show(key)}' index type '${c.show(target)}'.")
                         }
@@ -515,7 +524,7 @@ priv fn Checker.listed(c: Checker, t: u64) -> bool {
     if c.ty[t].statics != 0 { return true }
     for depth in [ANY_DEPTH, c.depth] {
         for known in c.members.get_view(MembersAt { ty: t, depth }) ?? continue {
-            if known.reach.stops == 0 && known.reach.links == 0 && known.reach.drafts == 0 && c.reaches(known.reach) { return true }
+            if known.reach.stops == 0 && known.reach.links == 0 && known.reach.drafts == 0 && !known.reach.untyped && c.reaches(known.reach) { return true }
         }
     }
     false
@@ -1556,7 +1565,7 @@ pub fn Checker.combined_indexes(mut c: Checker, n: Node, me: u64) {
     for d in c.syms[sym].decls {
         for x in c.n[d].xs { if !has(c.n[x].fl, STATIC) { local.push(x) } }
     }
-    if c.syms[sym].decls.len() > 1 { c.check_indexes(local, props, false) }
+    if c.syms[sym].decls.len() > 1 { c.check_indexes(local, props, false, Map.new()) }
     for idx in props {
         if idx.name != "[]" || idx.index_key != STR && idx.index_key != NUM && idx.index_key != SYMB { continue }
         let site = n.t
@@ -2225,19 +2234,24 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
     // and aliases between nodes. Reuse its depth only when the new receiver
     // is already a strict subtree of the previous receiver.
     let saved_depth = c.depth
+    let bounded = false
+    let limits = c.limited
     if c.depth > 3 && !c.ty[t].xs.is_empty() {
         for parent in c.field_path {
             if parent.name == key && c.ty[parent.ty].sym == id &&
                 c.smaller_input(parent.ty, t) {
                 // A bailout at the instantiation limit depends on the
                 // entire active stack and cannot be cached by depth alone.
-                if c.open >= 100 { c.provisional += 1 }
+                if c.open >= 100 { bounded = true }
                 else { c.depth = parent.depth }
                 break
             }
         }
     }
-    defer { c.depth = saved_depth }
+    defer {
+        c.depth = saved_depth
+        if bounded && c.limited != limits { c.provisional += 1 }
+    }
     let slot = FieldAt { ty: t, name: key.clone(), depth: ANY_DEPTH }
     for depth in [ANY_DEPTH, c.depth] {
         slot.depth = depth
@@ -2395,6 +2409,8 @@ pub struct AliasesAside {
     path: Set<Application>
     depth: u64
     entered: u64
+    bounded: bool
+    limited: u64
 }
 
 /// Sets those aliases aside, if `t` is such an interface. Each interface is
@@ -2410,10 +2426,10 @@ pub fn Checker.aliases_aside(mut c: Checker, t: u64) -> Option<AliasesAside> {
         levels: move levels,
         inputs: std.mem.replace(mut c.alias_inputs, Map.new()),
         path: std.mem.replace(mut c.mapped_path, Set.new()),
-        depth: c.depth, entered: c.entered.len(),
+        depth: c.depth, entered: c.entered.len(), bounded: c.open >= 40, limited: c.limited,
     }
     // The limit of the outer types does not apply either, up to a bound on the native stack.
-    if c.open >= 40 { c.provisional += 1 } else { c.depth = std.num.min(c.depth, 1) }
+    if !aside.bounded { c.depth = std.num.min(c.depth, 1) }
     .Some(move aside)
 }
 
@@ -2422,11 +2438,12 @@ pub fn Checker.restore_aliases(mut c: Checker, move aside: AliasesAside) {
     c.alias_inputs = move aside.inputs
     c.mapped_path = move aside.path
     c.depth = aside.depth
+    if aside.bounded && c.limited != aside.limited { c.provisional += 1 }
     // Nothing here depends on whether a generic alias is in progress.
     let kept: Vec<u64> = []
     for i in aside.entered..c.entered.len() {
         let entry = c.entered[i]
-        if entry >= ASSUMED || c.syms[entry].kind != .TypeAlias || c.n[c.syms[entry].node].ys.is_empty() { kept.push(entry) }
+        if entry >= UNTYPED || c.syms[entry].kind != .TypeAlias || c.n[c.syms[entry].node].ys.is_empty() { kept.push(entry) }
     }
     c.entered.truncate(aside.entered)
     for entry in kept { c.entered.push(entry) }
@@ -2581,12 +2598,14 @@ priv fn Checker.collect_keys(mut c: Checker, id: u64, stat: bool, mut seen: Set<
             // An index signature contributes its key type, not a named field.
             if item.kind == .IndexSignature {
                 if c.recursive_index(x, id) {
+                    c.loose_keys += 1
                     if !c.index_queries.contains(x) { c.index_queries.insert(x, .Keys) }
                     if c.index_queries.lookup(x) == .Some(.Keys) { return false }
                     continue
                 }
                 let visiting: Set<u64> = Set.new()
                 if c.index_needs_keys(item.a, id, mut visiting) {
+                    c.loose_keys += 1
                     if c.querying_types && !c.index_queries.contains(x) {
                         // If the alias was requested first, evaluating the
                         // index value re-enters it. A direct keyof query
@@ -2617,6 +2636,8 @@ priv fn Checker.collect_keys(mut c: Checker, id: u64, stat: bool, mut seen: Set<
             }
             if c.at(item.t).starts_with("#") { continue }
             let name = c.resolved_member_name(c.node(x))
+            // The enum, constant or import that gives the name can still be bound later.
+            if name == "[]" { c.loose_keys += 1 }
             let field = Prop { name, fl: c.n[x].fl, ty: ANY, owner: id }
             c.record_key(mut field, c.n[x].t)
             fields.push(move field)

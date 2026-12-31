@@ -1351,10 +1351,10 @@ priv fn Checker.use_constraints(mut c: Checker, ys: Vec<u64>) {
     c.provisional = outer.provisional
     c.unlinked = outer.unlinked
     c.unsettled = outer.unsettled
+    c.untyped = outer.untyped
     c.stops.truncate(outer.stops)
     c.limited = outer.limited
     c.lowest = outer.lowest
-    c.deepest = outer.deepest
     c.entered.truncate(outer.entered)
 }
 /// Each instantiation of the declaration around a parameter gives its bound anew.
@@ -2048,9 +2048,9 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         if n.s == "false" { return FALSE }
         return if c.kind(n.t) == "string" { c.lit(.StringLiteral, unquote(n.s)) } else { c.lit(.NumberLiteral, n.s) }
     }
-    if n.kind is .OtherType | .TupleType && c.at(n.t) == "[" { c.check_tuple_elements(n.t) }
+    let rests: Map<u64, u64> = if n.kind is .OtherType | .TupleType && c.at(n.t) == "[" { c.check_tuple_elements(n.t) } else { Map.new() }
     if n.kind == .OtherType && !n.ys.is_empty() && c.tuple_elements.lookup(n.t) is .Some(parts) {
-        let resolved = parts.map { part => if part.rest { c.resolve(part.node) } else { c.resolve_lazily(part.node) } }
+        let resolved = parts.map { part => if rests.lookup(part.node) is .Some(rest) { rest } else if part.rest { c.resolve(part.node) } else { c.resolve_lazily(part.node) } }
         let spreads: Vec<u64> = []
         for i in 0..parts.len() {
             if parts[i].rest { spreads.push(resolved[i]) }
@@ -2094,7 +2094,7 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
             let tail: u64 = 0
             let optional = n.b
             if n.a != 0 {
-                let rest = c.resolve(n.a)
+                let rest = if rests.lookup(n.a) is .Some(known) { known } else { c.resolve(n.a) }
                 // An `infer` stands for any elements until it is matched, but the
                 // ones that are written before it still have to fit.
                 if rest == ANY && (c.spreads_argument(n.a) || c.n[n.a].kind == .InferType) { rest = c.arr(ANY) }
@@ -2949,11 +2949,16 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // Reuse the projection depth for a strictly smaller input, independent of how many
     // helper aliases were needed to project it from the parent.
     let depth = c.depth
+    let bounded = false
     if nested && previous.1 <= 3 && c.is_k(reduced, .Object) && c.fixed[reduced] && !c.ty[reduced].ps.is_empty() {
-        if c.open >= 40 { c.provisional += 1 }
+        if c.open >= 40 { bounded = true }
         else { c.depth = std.num.min(depth, previous.1) }
     }
-    defer { c.depth = depth }
+    let limits = c.limited
+    defer {
+        c.depth = depth
+        if bounded && c.limited != limits { c.provisional += 1 }
+    }
     if args.len() < d.ys.len() {
         c.entered.push(id)
         // A recursive reference to an object type stays a reference, so its
@@ -3901,6 +3906,14 @@ priv fn Checker.settled_alias(c: Checker, t: u64) -> u64 {
     if symbol.open != 0 || symbol.ty == 0 || symbol.ty == ANY || c.is_k(symbol.ty, .Recursive) { t } else { symbol.ty }
 }
 
+/// `t`, or the type of the alias without parameters that it refers to, unless
+/// that alias is still being resolved.
+priv fn Checker.closed_alias(mut c: Checker, t: u64) -> u64 {
+    if !c.recursive_alias(t) || !c.finished_reference(t) { return t }
+    let target = c.unfold(t)
+    if target == ANY { t } else { target }
+}
+
 /// `t`, or the type of the alias that it names from inside its declaration.
 pub fn Checker.alias_target(mut c: Checker, t: u64) -> u64 {
     if t != 0 && (c.recursive_alias(t) || c.is_k(t, .Union)) { c.unfold(t) } else { t }
@@ -4201,7 +4214,26 @@ priv fn Checker.query_type(mut c: Checker, n: Node) -> u64 {
     ty
 }
 
-pub fn Checker.named_keys(mut c: Checker, owner: u64) -> u64 {
+pub fn Checker.named_keys(mut c: Checker, alias: u64) -> u64 {
+    let owner = c.closed_alias(alias)
+    if !(c.ty[owner].kind is .Reference | .Constructor) { return c.listed_key_type(owner) }
+    let results = c.known_keys.lookup(owner) ?? []
+    if results.find({ known => c.reaches(known.reach) }) is .Some(known) {
+        c.reuse(known.reach)
+        return known.ty
+    }
+    let loose = c.loose_keys
+    let outer = c.begin()
+    let ty = c.listed_key_type(owner)
+    if c.conclude(outer) is .Some(reach) && c.loose_keys == loose && !reach.limited {
+        results.retain { other => !replaces(reach, other.reach) }
+        results.push(Resolved { ty, reach })
+        c.known_keys.insert(owner, move results)
+    }
+    ty
+}
+
+priv fn Checker.listed_key_type(mut c: Checker, owner: u64) -> u64 {
     let keys = c.key_type(owner)
     if c.is_k(keys, .Union) {
         let domain = c.ty[owner].key_source
@@ -4397,7 +4429,11 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
         let settled = c.unfold(object_type)
         if settled != ANY { return c.index_type(settled, index, token) }
     }
-    if c.recursive_alias(object_type) { return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token }) }
+    if c.recursive_alias(object_type) {
+        let target = c.closed_alias(object_type)
+        if target != object_type { return c.index_type(target, index, token) }
+        return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
+    }
     // `T & {}` is as open as `T`. A constraint does not list its properties yet.
     if c.is_k(object_type, .Object) && c.ty[object_type].xs.len() == 2 && c.ty[object_type].xs.any({ part => c.empty_shape(part) }) &&
         c.ty[object_type].xs.any({ part => c.is_k(part, .TypeParameter) }) {
@@ -5651,32 +5687,37 @@ pub fn Checker.spread_context(mut c: Checker, t: u64, before: u64, after: u64) -
     .None
 }
 
-priv fn Checker.check_tuple_elements(mut c: Checker, token: u64) {
-    if c.quiet != 0 { return }
-    let .Some(elements) = c.tuple_elements.lookup(token) else { return }
+/// Reports misplaced elements of the tuple at `token` and returns the types of the
+/// rest elements that this resolved, so that nested tuples do not resolve them twice.
+priv fn Checker.check_tuple_elements(mut c: Checker, token: u64) -> Map<u64, u64> {
+    let rests: Map<u64, u64> = Map.new()
+    if c.quiet != 0 { return rests }
+    let .Some(elements) = c.tuple_elements.lookup(token) else { return rests }
     let optional = false
     let rest = false
     for part in elements {
         if part.rest {
             let item = c.resolve(part.node)
+            rests.insert(part.node, item)
             let bound = if c.is_k(item, .TypeParameter) { c.base_constraint(item) } else { item }
             let array = c.mk(Ty { kind: .Array, xs: [ANY], readonly: true })
             if bound != ANY && bound != NEVER && !c.implied_fits(item, array) && !(c.ty[bound].kind is .Array | .Tuple | .Mapped | .Indexed | .Conditional | .ConditionalAlias | .SignatureUtility | .Reference | .Union | .Object) {
                 c.err(part.token, 2574, "A rest element type must be an array type.")
-                return
+                return rests
             }
             if c.is_k(item, .Array) || c.is_k(item, .Tuple) && c.ty[item].tuple_rest != 0 {
-                if rest { c.grammar_error(part.token, 1265, "A rest element cannot follow another rest element."); return }
+                if rest { c.grammar_error(part.token, 1265, "A rest element cannot follow another rest element."); return rests }
                 rest = true
             }
         } else if part.optional {
-            if rest { c.grammar_error(part.token, 1266, "An optional element cannot follow a rest element."); return }
+            if rest { c.grammar_error(part.token, 1266, "An optional element cannot follow a rest element."); return rests }
             optional = true
         } else if optional {
             c.grammar_error(part.token, 1257, "A required element cannot follow an optional element.")
-            return
+            return rests
         }
     }
+    rests
 }
 
 

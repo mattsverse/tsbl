@@ -42,6 +42,7 @@ pub fn Checker.forget_types(mut c: Checker) {
     if !c.mappings.is_empty() { c.mappings.clear() }
     if !c.members.is_empty() { c.members.clear() }
     if !c.fields.is_empty() { c.fields.clear() }
+    if !c.known_keys.is_empty() { c.known_keys.clear() }
     if !c.compared.is_empty() { c.compared.clear() }
     if !c.variances.is_empty() { c.variances.clear() }
     if !c.growing_aliases.is_empty() { c.growing_aliases.clear() }
@@ -66,38 +67,61 @@ pub fn Checker.begin(mut c: Checker) -> Resolution {
     if c.open == 0 { c.entered.clear(); c.stops.clear() }
     c.open += 1
     let outer = Resolution {
-        entered: c.entered.len(), stops: c.stops.len(), level: c.open, lowest: c.lowest, deepest: c.deepest,
+        entered: c.entered.len(), stops: c.stops.len(), level: c.open, lowest: c.lowest,
         provisional: c.provisional, limited: c.limited, unlinked: c.unlinked, links: c.links,
-        unsettled: c.unsettled, drafts: c.drafts,
+        unsettled: c.unsettled, drafts: c.drafts, untyped: c.untyped, symbols: c.own_symbols,
     }
+    c.own_symbols = c.syms.len()
     c.lowest = std.u64.MAX
-    c.deepest = c.depth
     outer
 }
 /// Returns the reach of the result if it is valid in any context.
 pub fn Checker.finish(mut c: Checker, outer: Resolution) -> Option<Reach> {
-    let closed = c.lowest >= outer.level
+    let closed = c.lowest >= outer.level && c.untyped == outer.untyped
     let reach = c.close(outer)
     if closed { reach } else { .None }
 }
 /// Returns the reach of the result, which can be limited to contexts with the
 /// same unfinished resolutions. The caller has already closed its own.
 pub fn Checker.conclude(mut c: Checker, outer: Resolution) -> Option<Reach> {
+    let lasting = c.untyped == outer.untyped || c.leave_untyped(outer)
     let entries = c.entries_since(outer.entered)
     let closed = c.lowest >= outer.level
     let stops = if closed { 0 } else { c.stops_since(outer.stops) }
     let .Some(reach) = c.close(outer) else { return .None }
-    .Some(Reach { entries, stops, ..reach })
+    if lasting { .Some(Reach { entries, stops, ..reach }) } else { .None }
+}
+/// Forgets the names without a type that the current resolution declared, which
+/// repeating it declares again. Returns whether the others outlive the result:
+/// `leave_types` drops the names in a temporary scope.
+priv fn Checker.leave_untyped(mut c: Checker, outer: Resolution) -> bool {
+    let kept: Vec<u64> = []
+    let outside = false
+    let lasting = true
+    for i in outer.entered..c.entered.len() {
+        let entry = c.entered[i]
+        if entry >= UNTYPED && entry < ASSUMED {
+            let id = entry - UNTYPED
+            if id >= c.own_symbols { continue }
+            outside = true
+            if c.syms[id].scope >= c.temporary { lasting = false }
+        }
+        kept.push(entry)
+    }
+    c.entered.truncate(outer.entered)
+    for entry in kept { c.entered.push(entry) }
+    if !outside { c.untyped = outer.untyped }
+    lasting
 }
 priv fn Checker.close(mut c: Checker, outer: Resolution) -> Option<Reach> {
     c.open -= 1
+    c.own_symbols = outer.symbols
     let closed = c.lowest >= outer.level
     let links: u64 = if c.unlinked != outer.unlinked { c.links } else { 0 }
     let drafts: u64 = if c.unsettled != outer.unsettled { c.drafts } else { 0 }
-    let reach = Reach { depth: c.depth, levels: std.num.max(c.deepest, c.depth) - c.depth, limited: c.limited != outer.limited, links, drafts }
+    let reach = Reach { depth: c.depth, limited: c.limited != outer.limited, links, drafts, untyped: c.untyped != outer.untyped }
     if closed { c.stops.truncate(outer.stops) }
     c.lowest = if closed { outer.lowest } else { std.num.min(c.lowest, outer.lowest) }
-    c.deepest = std.num.max(c.deepest, outer.deepest)
     if c.provisional == outer.provisional && (links == 0 || c.links == outer.links) && (drafts == 0 || c.drafts == outer.drafts) { .Some(reach) } else { .None }
 }
 /// Records that an answer stopped at an unfinished resolution.
@@ -108,6 +132,7 @@ pub fn Checker.depend_on(mut c: Checker, level: u64, entry: u64) {
 /// The level of the unfinished resolution of `entry`, or 0.
 pub fn Checker.level_of(c: Checker, entry: u64) -> u64 {
     if entry >= MEMBERS { return c.resolving_members.lookup(entry - MEMBERS) ?? 0 }
+    if entry >= UNTYPED && entry < ASSUMED { return 0 }
     if entry >= ASSUMED { return if c.relations.lookup(c.assumptions[entry - ASSUMED]) is .Some(answer) { answer.open } else { 0 } }
     c.syms[entry].open
 }
@@ -119,24 +144,31 @@ pub fn Checker.assumption(mut c: Checker, key: Relation) -> u64 {
     c.assumption_ids.insert(key, id)
     id
 }
-pub fn Checker.deepen(mut c: Checker) {
-    c.depth += 1
-    c.deepest = std.num.max(c.deepest, c.depth)
-}
-/// A complete resolution is reusable if its deepest step still fits.
+pub fn Checker.deepen(mut c: Checker) { c.depth += 1 }
+/// Whether the result would come out the same here. One that met no limit is exact at any depth.
 pub fn Checker.reaches(c: Checker, known: Reach) -> bool {
-    (known.limited && c.depth == known.depth || !known.limited && (c.depth <= known.depth || c.depth + known.levels <= 12)) && c.finished(known)
+    (!known.limited || c.depth == known.depth) && c.finished(known)
 }
 /// Whether the resolutions that are unfinished now are those that the result
 /// stopped at, as far as it entered any.
 pub fn Checker.finished(c: Checker, known: Reach) -> bool {
     if known.links != 0 && known.links != c.links || known.drafts != 0 && known.drafts != c.drafts { return false }
+    if known.untyped && !c.still_untyped(known) { return false }
     if c.open == 0 { return known.stops == 0 }
+    if known.stops == 0 { return true }
     for stop in c.entries[known.stops] { if c.level_of(stop) == 0 { return false } }
     for entry in c.entries[known.entries] {
-        if c.level_of(entry) != 0 && (known.stops == 0 || !c.entries[known.stops].contains(entry)) { return false }
+        if c.level_of(entry) != 0 && !c.entries[known.stops].contains(entry) { return false }
     }
     true
+}
+/// Whether the names that the result read as `any` would all read the same now.
+pub fn Checker.still_untyped(c: Checker, known: Reach) -> bool {
+    c.entries[known.entries].all({ entry => entry < UNTYPED || entry >= ASSUMED || c.reads_any(entry - UNTYPED) })
+}
+priv fn Checker.reads_any(c: Checker, id: u64) -> bool {
+    if c.syms[id].ty != ANY && c.syms[id].ty != 0 || c.forward_scopes.contains(c.syms[id].scope) && c.forward_inferred(id) { return false }
+    if c.import_source(id) is .Some(source) { !c.import_ready(source) } else { true }
 }
 /// Stores what was entered since `start` once and returns its index in `entries`.
 pub fn Checker.entries_since(mut c: Checker, start: u64) -> u64 {
@@ -178,12 +210,16 @@ pub fn Checker.reuse(mut c: Checker, known: Reach) {
     if known.limited { c.limited += 1 }
     if known.links != 0 { c.unlinked += 1 }
     if known.drafts != 0 { c.unsettled += 1 }
-    for i in 0..c.entries[known.entries].len() { c.entered.push(c.entries[known.entries][i]) }
+    if known.untyped { c.untyped += 1 }
+    for i in 0..c.entries[known.entries].len() {
+        let entry = c.entries[known.entries][i]
+        c.entered.push(entry)
+        if entry >= UNTYPED && entry < ASSUMED && c.syms[entry - UNTYPED].kind == .Import { c.unlinked_reads += 1 }
+    }
     for i in 0..c.entries[known.stops].len() {
         let stop = c.entries[known.stops][i]
         c.depend_on(c.level_of(stop), stop)
     }
-    c.deepest = std.num.max(c.deepest, c.depth + known.levels)
 }
 pub fn Checker.find_val(c: Checker, s: str) -> u64 {
     let i = c.cur
@@ -600,7 +636,11 @@ priv fn Checker.resumes_with(c: Checker, init: u64) -> bool {
 /// The type of a constant that a closure reads before its declaration. The
 /// initializer can read other constants of its own scope in the same way.
 priv fn Checker.forward_constant(mut c: Checker, id: u64, init: u64) -> u64 {
-    if c.forward_types.lookup(id) is .Some(known) { return known }
+    if c.forward_types.lookup(id) is .Some(known) {
+        // What the initializer depended on is not known here.
+        c.provisional += 1
+        return known
+    }
     if c.open >= 16 { return ANY }
     // The other initializer runs on its own, so its reads of the variable that
     // is being initialized are not that variable's direct reads of itself.
@@ -690,8 +730,14 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
         if ty != ANY { return ty }
     }
     let forward = c.forward_scopes.contains(c.syms[id].scope) && (c.syms[id].ty == 0 || c.syms[id].ty == ANY) && c.forward_inferred(id)
+    // Repeating the current resolution declares its own names again, with the same types.
     if c.syms[id].ty == ANY && !forward {
-        c.provisional += 1
+        // A query also reads an import whose source becomes known without being typed.
+        if query && c.syms[id].kind == .Import && c.import_source(id).is_none() { c.provisional += 1 }
+        else if id < c.own_symbols {
+            c.untyped += 1
+            c.entered.push(UNTYPED + id)
+        }
         if c.syms[id].kind == .Import { c.unlinked_reads += 1 }
     }
     if c.syms[id].ty != 0 && !forward { return c.syms[id].ty }
@@ -705,7 +751,9 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
         return ANY
     }
     // The declaration supplies its type later unless it has an annotation.
-    if s.kind != .Function && d.a == 0 && !forward { c.provisional += 1 }
+    let undeclared = s.kind != .Function && d.a == 0 && !forward
+    // These readings of an initializer depend on what is being checked.
+    let passing = c.js || c.initializing_variable != 0
     let outer = c.begin()
     c.syms[id].open = c.open
     let old = c.cur
@@ -778,6 +826,13 @@ pub fn Checker.symbol_type(mut c: Checker, id: u64, query: bool) -> u64 {
     c.syms[id].open = 0
     let reach = c.finish(outer)
     if r == ANY && d.kind == .Variable && d.a == 0 { c.unfinished_reads += 1 }
+    if undeclared {
+        if r == ANY || passing { c.provisional += 1 }
+        else if id < c.own_symbols {
+            c.untyped += 1
+            c.entered.push(UNTYPED + id)
+        }
+    }
     if forward && r != ANY && reach is .Some(known) && !known.limited && known.links == 0 && known.drafts == 0 { c.syms[id].ty = r }
     if d.kind == .Variable && has(d.fl, AMBIENT) && d.a != 0 && d.b == 0 && reach is .Some(known) && !known.limited && known.links == 0 && known.drafts == 0 {
         c.syms[id].ty = r

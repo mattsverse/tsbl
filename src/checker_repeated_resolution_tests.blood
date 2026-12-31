@@ -1,0 +1,188 @@
+namespace tsbl.checker
+
+// A computation that starts over for each use of its parts takes exponential
+// time in the nesting of a type. The sources here are small, and nested deeply
+// enough that they only finish if every part is computed once.
+
+/// `start`, then `depth` times what goes around it.
+priv fn deeply(before: str, start: str, after: str, depth: u64) -> str {
+    let text = start.clone()
+    for _ in 0..depth { text = "$before$text$after" }
+    text
+}
+
+test "a finished result holds while what it entered is resolved again" {
+    let c = new_checker(Options {}, false)
+    let first = c.begin()
+    c.entered.push(MEMBERS + NUM)
+    let .Some(closed) = c.conclude(first) else { assert false; return }
+    let outer = c.begin()
+    c.resolving_members.insert(NUM, c.open)
+    assert c.reaches(closed)
+    // One that stopped at the unfinished members only holds until they are finished.
+    let second = c.begin()
+    c.entered.push(MEMBERS + NUM)
+    c.depend_on(1, MEMBERS + NUM)
+    let .Some(stopped) = c.conclude(second) else { assert false; return }
+    assert c.reaches(stopped)
+    c.resolving_members.remove(NUM)
+    assert c.reaches(closed) && !c.reaches(stopped)
+    let _ = c.finish(outer)
+}
+
+test "only a result that met a limit depends on the depth" {
+    let c = new_checker(Options {}, false)
+    let first = c.begin()
+    let .Some(exact) = c.conclude(first) else { assert false; return }
+    let second = c.begin()
+    c.limited += 1
+    let .Some(limited) = c.conclude(second) else { assert false; return }
+    assert c.reaches(exact) && c.reaches(limited)
+    c.depth = 90
+    assert c.reaches(exact) && !c.reaches(limited)
+}
+
+test "a result that read a name without a type holds until the name has one" {
+    let c = new_checker(Options {}, false)
+    let id = c.declare("x", .Let, ANY, 0, 0)
+    let first = c.begin()
+    assert c.symbol_type(id, false) == ANY
+    let .Some(inner) = c.conclude(first) else { assert false; return }
+    let second = c.begin()
+    c.reuse(inner)
+    let .Some(reach) = c.conclude(second) else { assert false; return }
+    assert inner.untyped && reach.untyped && c.reaches(inner) && c.reaches(reach)
+    // Without a list of the names, the result is not known to hold later.
+    let third = c.begin()
+    c.reuse(inner)
+    assert c.finish(third).is_none()
+    c.syms[id].ty = NUM
+    assert !c.reaches(inner) && !c.reaches(reach)
+}
+
+test "names that a result declared itself do not limit its use" {
+    let c = new_checker(Options {}, false)
+    let first = c.begin()
+    let id = c.declare("x", .Let, ANY, 0, 0)
+    // A resolution further in still depends on the name.
+    let second = c.begin()
+    assert c.symbol_type(id, false) == ANY
+    let .Some(inner) = c.conclude(second) else { assert false; return }
+    assert inner.untyped
+    let .Some(reach) = c.conclude(first) else { assert false; return }
+    assert !reach.untyped
+    c.syms[id].ty = NUM
+    assert c.reaches(reach) && !c.reaches(inner)
+}
+
+test "a result is not kept if it read a name that leaves with its scope" {
+    let c = new_checker(Options {}, false)
+    let outer = c.begin()
+    let mark = c.enter_types(0)
+    let id = c.declare("x", .Parameter, ANY, 0, 0)
+    let inner = c.begin()
+    assert c.symbol_type(id, false) == ANY
+    assert c.conclude(inner).is_none()
+    c.leave_types(mark)
+    // The scope belongs to the outer resolution, which can be repeated.
+    let .Some(reach) = c.conclude(outer) else { assert false; return }
+    assert !reach.untyped && c.reaches(reach)
+}
+
+test "deeply nested index signatures are resolved once" {
+    let source = deeply("{ [k: string]: ", "{ a: string }", " }", 40)
+    assert codes("declare const x: $source; const y: string = x.a.b.c;") == "2322"
+    assert codes("type A = { [k: string]: { b: string }; a: { b: number } };") == "2411"
+    assert codes("type A = { [k: string]: { b: string }; [k: number]: { b: number } };") == "2413"
+}
+
+test "deeply nested rest elements are resolved once" {
+    let source = deeply("[null?, ...(", "{ a: string }", ")[]]", 40)
+    assert codes("declare const x: $source; const y: string = x[0];") == "2322"
+    assert codes("type A = [...string]; type B = [...number[], ...string[]]; type C = [a?: 1, b: 2];") == "2574 1265 1257"
+}
+
+test "interfaces that extend instances of their type arguments are resolved once" {
+    let source = """
+    type Flat<T> = { [K in keyof T]: T[K] } & {};
+    interface Issue { message: string }
+    interface Base<I, O, E> { kind: "schema"; type: string; types?: { input: I; output: O; issue: E } }
+    type Any = Base<unknown, unknown, Issue>;
+    type In<S extends Any> = NonNullable<S["types"]>["input"];
+    type Out<S extends Any> = NonNullable<S["types"]>["output"];
+    type Err<S extends Any> = NonNullable<S["types"]>["issue"];
+    interface Entries { [key: string]: Any | Opt<Any> }
+    interface Str extends Base<string, string, Issue & { type: "string" }> { type: "string" }
+    interface Num extends Base<number, number, Issue & { type: "number" }> { type: "number" }
+    interface Opt<W extends Any> extends Base<In<W> | undefined, Out<W> | undefined, Err<W>> { type: "optional"; wrapped: W }
+    interface Arr<W extends Any> extends Base<In<W>[], Out<W>[], Err<W>> { type: "array"; item: W }
+    type OptKeys<E extends Entries> = { [K in keyof E]: E[K] extends Opt<any> ? K : never }[keyof E];
+    type InE<E extends Entries> = Flat<{ [K in Exclude<keyof E, OptKeys<E>>]: In<E[K]> } & { [K in OptKeys<E>]?: In<E[K]> }>;
+    type OutE<E extends Entries> = Flat<{ [K in Exclude<keyof E, OptKeys<E>>]: Out<E[K]> } & { [K in OptKeys<E>]?: Out<E[K]> }>;
+    type ErrE<E extends Entries> = { [K in keyof E]: Err<E[K]> }[keyof E];
+    interface Obj<E extends Entries> extends Base<InE<E>, OutE<E>, ErrE<E>> { type: "object"; entries: E }
+    declare const str: Str, num: Num;
+    declare function opt<const W extends Any>(w: W): Opt<W>;
+    declare function arr<const W extends Any>(w: W): Arr<W>;
+    declare function obj<const E extends Entries>(e: E): Obj<E>;
+    declare function parse<const S extends Any>(s: S): Out<S>;
+    const a = obj({ x: str, y: opt(num), z: arr(str) });
+    const b = obj({ p: a, q: opt(a), r: arr(a) });
+    const c = obj({ p: b, q: opt(b), r: arr(b) });
+    const d = obj({ p: c, q: opt(c), r: arr(c) });
+    const e = obj({ p: d, q: opt(d), r: arr(d) });
+    const v = parse(e);
+    const good: string = v.p.p.p.p.x;
+    const bad: number = v.p.p.p.p.x;
+    """
+    assert codes(source) == "2322"
+    assert message_in(source) == "Type 'string' is not assignable to type 'number'."
+}
+
+test "a pick from a mapped intersection infers to the constituent with the property" {
+    let source = """
+    interface Config<V> { init: V; other?: boolean }
+    declare function f<V = object, E = {}>(x: Pick<Readonly<Config<V> & E>, 'init'>): V;
+    """
+    assert message_in("$source const r = f({ init: 1 }); const s: null = r;") == "Type 'number' is not assignable to type 'null'."
+}
+
+test "a type predicate is compared with its parameter once" {
+    let source = "class A { is(x: string): x is number; is(x: any): boolean { return true; } } declare const a: A;"
+    assert codes("$source a.is('');") == "2677"
+    assert codes("$source const m = a.is; m(''); a.no;").split(" ").filter({ code => code == "2677" }).len() == 1
+}
+
+test "the keys of a class follow names that are bound later" {
+    let source = """
+    interface Keys { [Name.B]: 1; [Name.A]: 2; [late]: 3; plain: 4 }
+    const enum Name { A = 'a', B = 'b', A2 = A }
+    declare const late: unique symbol;
+    const a: keyof Keys = Name.A;
+    const c: keyof Keys = late;
+    const d: keyof Keys = 'c';
+    class K { [Name.A] = 1; other = 2 }
+    const e: keyof K = Name.A;
+    const f: keyof K = Name.B;
+    """
+    assert codes(source) == "2322 2322"
+}
+
+test "the length and keys of a recursive array alias are read from its type" {
+    let source = """
+    type List<T = unknown> = readonly T[];
+    type Extract1<O extends List, A extends unknown[] = [], N extends 1[] = []> =
+        `$${N["length"]}` extends keyof O ? Extract1<O, [...A, O[`$${N["length"]}`]], [...N, 1]> : A;
+    type Base<O extends List> = number extends O["length"] ? "list" : "0" extends keyof O ? Extract1<O> : "none";
+    type One<O> = O extends List ? Base<O> : never;
+    type Zero<O> = O extends List ? "0" extends keyof O ? "zero" : "no" : never;
+    type Structure = Obj | Arr;
+    type Obj = { [K in string]?: Json };
+    type Arr = Json[];
+    type Json = Structure | string | null;
+    """
+    for alias in ["Structure", "Json", "Arr[number]"] {
+        assert message_in("$source const a: 1 = null! as One<$alias>;") == "Type '\"list\"' is not assignable to type '1'."
+        assert message_in("$source const a: 1 = null! as Zero<$alias>;") == "Type '\"no\"' is not assignable to type '1'."
+    }
+}
