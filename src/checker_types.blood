@@ -1586,44 +1586,78 @@ priv fn Checker.interface_tags(mut c: Checker, id: u64) -> Vec<Prop> {
         for member in c.n[declaration].xs.clone() {
             let field = c.node(member)
             if field.kind != .Property || has(field.fl, OPT) || field.a == 0 { continue }
-            let written = c.n[field.a]
-            let choices: Vec<u64> = if written.kind == .UnionType { written.xs.clone() } else { [field.a] }
             let literals: Vec<u64> = []
-            for x in choices {
-                let item = c.node(x)
-                if item.kind == .LiteralType { literals.push(c.resolve(x)); continue }
-                // A property typed with the entire enum can also be a
-                // discriminant. Compare the set of its constant values,
-                // without resolving all the other fields of the interface.
-                if item.kind == .TypeName && item.xs.is_empty() && !c.n[declaration].ys.any({ p => c.n[p].s == item.s }) {
-                    let owner = c.type_at_scope(c.syms[id].scope, item.s)
-                    if owner == 0 || c.syms[owner].kind != .Enum { break }
-                    let cases: Vec<u64> = []
-                    for group in c.syms[owner].decls.clone() {
-                        if c.n[group].kind != .Enum { continue }
-                        for member in c.n[group].xs.clone() { cases.push(c.tag_value(c.enum_literal(owner, member))) }
-                    }
-                    if cases.is_empty() || !cases.all({ value => c.case_literal(value) }) { break }
-                    literals.push(c.union(cases))
-                    continue
-                }
-                if item.kind != .OtherType || c.at(item.t+1) != "." || c.at(item.t+3) == "." { break }
-                // Compare the values of enum tags in the declaration's
-                // scope. Distinct names can designate the same constant.
-                let owner = c.type_at_scope(c.syms[id].scope, item.s)
-                if owner == 0 || c.syms[owner].kind != .Enum {
-                    if owner == 0 || c.syms[owner].kind == .TypeParameter && c.syms[owner].ty == ANY { settled = false }
-                    break
-                }
-                let index = c.enum_member(owner, c.at(item.t+2))
-                if index == 0 { break }
-                literals.push(c.tag_value(c.enum_literal(owner, index)))
+            if c.declared_literals(field.a, id, declaration, mut literals, [], mut settled) {
+                tags.push(Prop { name: field.s.clone(), ty: c.union(literals) })
             }
-            if literals.len() == choices.len() { tags.push(Prop { name: field.s.clone(), ty: c.union(literals) }) }
         }
     }
     if settled { c.declared_tags.insert(id, tags.clone()) }
     tags
+}
+
+/// Collects the literals that an annotation allows, following the names of
+/// enums and of aliases without parameters. Gives false if it allows anything
+/// else. Reading the declarations leaves the types in them unresolved, so an
+/// interface can be asked for its tags while a cycle through it is open.
+priv fn Checker.declared_literals(mut c: Checker, x: u64, owner: u64, declaration: u64, mut literals: Vec<u64>, path: Vec<u64>, mut settled: bool) -> bool {
+    let item = c.node(x)
+    if item.kind == .UnionType {
+        for part in item.xs {
+            if !c.declared_literals(part, owner, declaration, mut literals, path, mut settled) { return false }
+        }
+        return true
+    }
+    if item.kind == .LiteralType { literals.push(c.resolve(x)); return true }
+    if !item.xs.is_empty() || !(item.kind is .TypeName | .OtherType) { return false }
+    let scope = c.syms[owner].scope
+    let target: u64 = 0
+    if item.kind == .TypeName {
+        // A type parameter hides the outer types of the same name.
+        if c.n[declaration].ys.any({ p => c.n[p].s == item.s }) { return false }
+        target = c.type_at_scope(scope, item.s)
+        if target == 0 { return false }
+    } else {
+        if c.at(item.t+1) != "." { return false }
+        // Compare the values of enum tags in the declaration's
+        // scope. Distinct names can designate the same constant.
+        let left = c.type_at_scope(scope, item.s)
+        if left != 0 && c.syms[left].kind == .Enum {
+            if c.at(item.t+3) == "." { return false }
+            let index = c.enum_member(left, c.at(item.t+2))
+            if index == 0 { return false }
+            literals.push(c.tag_value(c.enum_literal(left, index)))
+            return true
+        }
+        let current = std.mem.replace(mut c.cur, scope)
+        target = c.qualified_declaration(item)
+        c.cur = current
+        if target == 0 {
+            if left == 0 || c.syms[left].kind == .TypeParameter && c.syms[left].ty == ANY { settled = false }
+            return false
+        }
+    }
+    let symbol = c.syms[target]
+    if symbol.kind == .Import { settled = false; return false }
+    if symbol.kind == .Enum {
+        // A property typed with the entire enum can also be a
+        // discriminant. Compare the set of its constant values,
+        // without resolving all the other fields of the interface.
+        let cases: Vec<u64> = []
+        for group in symbol.decls.clone() {
+            if c.n[group].kind != .Enum { continue }
+            for member in c.n[group].xs.clone() { cases.push(c.tag_value(c.enum_literal(target, member))) }
+        }
+        if cases.is_empty() || !cases.all({ value => c.case_literal(value) }) { return false }
+        literals.append_cloned(cases)
+        return true
+    }
+    let alias = symbol.node
+    if symbol.kind != .TypeAlias || c.n[alias].kind != .TypeAlias || c.n[alias].a == 0 || !c.n[alias].ys.is_empty() ||
+        path.contains(target) || c.failed_aliases.contains(target) { return false }
+    let visited = path.clone()
+    visited.push(target)
+    c.declared_literals(c.n[alias].a, target, alias, mut literals, visited, mut settled)
 }
 
 /// Whether an annotation spells out literals, directly or by the name of an
@@ -4758,6 +4792,14 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
         // `(S | T)[K]` reads the property of whichever constituent a call supplies.
         for part in c.parts(object_type) { results.push(c.index_type(part, index, token)) }
         return c.union(results)
+    }
+    if c.is_k(object_type, .Union) {
+        let positions: Vec<u64> = []
+        for key in c.valued_keys(index) {
+            if !(c.ty[key].kind is .NumberLiteral | .StringLiteral) || !tsbl.numeric.numeric_name(c.ty[key].name) { break }
+            let .Some(item) = c.union_position(object_type, std.num.parse_u64(c.ty[key].name) ?? std.u64.MAX, false) else { break }
+            positions.push(item)
+        } else { return c.union(positions) }
     }
     for part in c.parts(object_type) {
         if part == ANY || c.is_k(part, .TypeParameter) { return ANY }

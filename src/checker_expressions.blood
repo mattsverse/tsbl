@@ -1154,6 +1154,47 @@ priv fn Checker.expression_union(mut c: Checker, left: u64, right: u64, infer: b
     c.reduced_interfaces(if infer { c.inferred_union([left, right]) } else { c.union([left, right]) })
 }
 
+/// The operands of a conditional or logical expression join by subtype, so a
+/// tuple adds nothing to an array that holds all of its elements. Reading a
+/// position of the result is then an index access that can miss.
+priv fn Checker.absorb_tuples(mut c: Checker, joined: u64, operands: Vec<u64>) -> u64 {
+    if !c.is_k(joined, .Union) { return joined }
+    let fresh = operands.any({ x => c.lists_objects(x) })
+    let parts = c.parts(joined)
+    let arrays = parts.filter { part => c.is_k(part, .Array) }
+    if arrays.is_empty() { return joined }
+    let kept: Vec<u64> = []
+    for part in parts {
+        let covered = c.is_k(part, .Tuple) && for array in arrays {
+            if c.holds_elements(array, part, fresh) { break true }
+        } else { false }
+        if !covered { kept.push(part) }
+    }
+    if kept.len() == parts.len() { joined } else { c.union(kept) }
+}
+
+/// Whether every element of a tuple is a subtype of the element of an array.
+/// An object literal with excess properties is none while it is fresh.
+priv fn Checker.holds_elements(mut c: Checker, array: u64, tuple: u64, fresh: bool) -> bool {
+    if c.ty[tuple].readonly && !c.ty[array].readonly { return false }
+    let target = c.array_item(array)
+    let elements = c.element_type(tuple) ?? return false
+    for element in c.parts(elements) {
+        if !c.subtype(element, target) { return false }
+        if !fresh || !c.ty[element].object_literal || !(c.ty[target].kind is .Object | .Reference) { continue }
+        for field in c.ty[element].ps.clone() {
+            if c.prop(target, field.name).is_none() { return false }
+        }
+    }
+    true
+}
+
+/// Whether an operand writes out an array of object literals.
+priv fn Checker.lists_objects(c: Checker, x: u64) -> bool {
+    let operand = c.n[c.unparenthesized(x)]
+    operand.kind == .ArrayLiteral && operand.xs.any({ item => c.n[c.unparenthesized(item)].kind == .ObjectLiteral })
+}
+
 priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_end: u64) -> u64 {
     if n.s == "&&" || n.s == "||" {
         c.check_condition(n.a)
@@ -1179,7 +1220,7 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
         if c.options.strict_nulls && c.n[n.b].kind == .ArrayLiteral && c.n[n.b].xs.is_empty() && (want == 0 || n.kind == .Assignment && n.s == "&&") { b = c.arr(NEVER) }
         // A left operand that always decides the result supplies its type.
         if n.s == "||" && a != ANY && c.options.strict_nulls && c.falsy(a) == NEVER { return a }
-        return if a == ANY { ANY } else if n.s == "&&" { c.union([c.definitely_falsy(a), b]) } else { c.expression_union(c.truthy(a), b, false) }
+        return if a == ANY { ANY } else if n.s == "&&" { c.union([c.definitely_falsy(a), b]) } else { c.absorb_tuples(c.expression_union(c.truthy(a), b, false), [n.a, n.b]) }
     }
     if n.s == "??" {
         if c.condition_body != 0 { c.check_truth_test(n.a, a, c.condition_body) }
@@ -1230,7 +1271,7 @@ priv fn Checker.binary_rhs(mut c: Checker, n: Node, want: u64, a: u64, guarded_e
             return c.reduced_union([present, b])
         }
         if c.is_k(present, .Function) && c.is_k(b, .Function) { return c.reduced_union([present, b]) }
-        return c.expression_union(present, b, true)
+        return c.absorb_tuples(c.expression_union(present, b, true), [n.a, n.b])
     }
     let b = c.ex(n.b, if n.s == "," || n.kind == .Assignment { want } else { 0 })
     if (a == SILENT_NEVER || b == SILENT_NEVER) && one_of(n.s, "+ - * ** / % << >> >>> | ^ &") { return SILENT_NEVER }
@@ -1747,6 +1788,13 @@ priv fn Checker.write_target(mut c: Checker, x: u64, mode: AccessMode) -> u64 {
     if n.kind == .ArrayLiteral || n.kind == .ObjectLiteral { return ANY }
     c.ex(x, 0)
 }
+/// The element of a union of arrays and tuples that a property name selects.
+pub fn Checker.named_position(mut c: Checker, t: u64, name: str) -> Option<u64> {
+    let index = std.num.parse_u64(name) ?? return .None
+    if c.options.no_lib || "$index" != name { return .None }
+    c.union_position(t, index, c.options.unchecked_index)
+}
+
 /// Object patterns can pick numeric elements and methods from arrays,
 /// including a tuple produced by a rest element.
 pub fn Checker.sequence_binding(mut c: Checker, t: u64, item: Node, fallback: bool) -> u64 {
@@ -1825,7 +1873,8 @@ pub fn Checker.assign_path(mut c: Checker, x: u64, t: u64, source: u64, definite
                     value = c.position_type(t, i, c.n[dest].t, item.kind == .Assignment, source, c.element_type(t) ?? ANY)
                 } else if key != 0 { value = c.binding_index(t, key, c.n[item.c].t, item.t) }
                 else if item.kind == .PropertyAssignment {
-                    if c.ty[t].kind is .Array | .Tuple { value = c.sequence_binding(t, item, fallback != 0) }
+                    if c.named_position(t, item.s) is .Some(element) { value = element }
+                    else if c.ty[t].kind is .Array | .Tuple { value = c.sequence_binding(t, item, fallback != 0) }
                     else if c.ty[t].kind is .Primitive | .StringLiteral | .NumberLiteral | .BigIntLiteral { value = c.binding_property(t, item, false) }
                     else if c.prop(c.apparent_receiver(t), item.s) is .Some(field) {
                         c.check_abstract_read(source, item.t, field)
@@ -2328,10 +2377,10 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
     let numeric = c.widen(i) == NUM || key.kind == .StringLiteral && tsbl.numeric.numeric_name(key.name)
     let at = c.n[n.b].t
     let checked = !writing && c.options.unchecked_index
-    if literal && numeric && c.tuple_alternatives(o) &&
-        (!writing || !y.xs.any({ part => c.ty[part].readonly })) {
+    if literal && numeric && (!writing || !y.xs.any({ part => c.ty[part].readonly })) {
         let position = std.num.parse_u64(key.name) ?? std.u64.MAX
-        if position != std.u64.MAX { return c.tuple_binding(o, position, at, false) }
+        if c.union_position(o, position, checked) is .Some(item) { return item }
+        if position != std.u64.MAX && c.tuple_alternatives(o) { return c.tuple_binding(o, position, at, false) }
     }
     if y.kind == .Library && (y.name == GLOBAL_WINDOW || y.name == "Window") {
         if numeric { return c.mk(Ty { kind: .Library, name: "Window" }) }
@@ -2799,7 +2848,7 @@ priv fn Checker.conditional_expression(mut c: Checker, x: u64, want: u64, target
             if c.call_subtype(right.ty, left.ty) { return a }
         }
     }
-    let result = c.instance_union([a, b]) ?? c.expression_union(a, b, true)
+    let result = c.absorb_tuples(c.instance_union([a, b]) ?? c.expression_union(a, b, true), [n.b, n.c])
     if c.case_literal(result) || c.is_k(result, .Union) && c.ty[result].xs.any({ part => c.case_literal(part) }) {
         let regular_a = c.regular_alternatives(n.b, a)
         let regular_b = c.regular_alternatives(n.c, b)
