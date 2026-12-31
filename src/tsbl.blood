@@ -1,33 +1,8 @@
 namespace tsbl
 
-@derive(Copy)
-priv struct Position { line: u64, column: u64, offset: u64, after_cr: bool }
-
-priv fn origin() -> Position {
-    Position { line: 1, column: 1, offset: 0, after_cr: false }
-}
-
-// Diagnostics use one-based UTF-16 columns. The scanner uses UTF-8 byte offsets.
-priv fn position(source: str, previous: Position, offset: u64) -> Position {
-    let start = if previous.offset <= offset { previous } else { origin() }
-    let line = start.line
-    let column = start.column
-    let after_cr = start.after_cr
-    for c in source[start.offset..offset].chars() {
-        if c == 13 || c == 10 || c == 8232 || c == 8233 {
-            if !(after_cr && c == 10) { line += 1 }
-            column = 1
-        } else {
-            column += if c > 65535 { 2 } else { 1 }
-        }
-        after_cr = c == 13
-    }
-    Position { line, column, offset, after_cr }
-}
-
 test "diagnostics count CRLF once and astral characters twice" {
     let source = "a\r\n😀b"
-    let pos = position(source, position(source, origin(), 2), source.len())
+    let pos = tsbl.report.position(source, tsbl.report.position(source, tsbl.report.origin(), 2), source.len())
     assert pos.line == 2
     assert pos.column == 4
 }
@@ -116,12 +91,20 @@ priv fn Output.reference(mut output: Output, config: tsbl.config.Project) needs 
     output.mapper_places = config.mapper_places.clone()
 }
 
-/// Prints an error about the configuration, at `start` if that is known.
-priv fn report(output: Output, start: Option<u64>, code: u64, message: str) needs { std.sys.Stdio } {
-    if start is .Some(offset) {
-        let pos = position(output.syntax.source, origin(), offset)
-        std.sys.Stdio.eprintln("${output.syntax.path}(${pos.line},${pos.column}): error TS$code: $message")
-    } else { std.sys.Stdio.eprintln("error TS$code: $message") }
+/// Reports an error without a place.
+priv fn fault(mut log: tsbl.report.Log, code: u64, message: str) needs { std.sys.Stdio } {
+    log.add(tsbl.report.Entry { code, message: message.clone() })
+}
+
+/// The value or the key at `start` in a configuration file.
+priv fn config_place(mut log: tsbl.report.Log, path: str, source: str, start: u64) -> tsbl.report.Place {
+    tsbl.report.Place.Range { source: log.open(path, source), start, length: tsbl.config.value_length(source, start) }
+}
+
+/// Reports an error about the configuration, at `start` if that is known.
+priv fn report(mut log: tsbl.report.Log, output: Output, start: Option<u64>, code: u64, message: str) needs { std.sys.Stdio } {
+    let place = if start is .Some(offset) { config_place(mut log, output.syntax.path, output.syntax.source, offset) } else { tsbl.report.Place.Run }
+    log.add(tsbl.report.Entry { place, code, message: message.clone() })
 }
 
 /// Search from the invocation directory, independent of any source path.
@@ -160,7 +143,7 @@ priv fn root_reasons(config: tsbl.config.Project, output: Output, files: Vec<str
 /// Reports source files outside the root directory, and an output layout that depends on where the
 /// configuration file is. Ported from `CommonSourceDirectory` and its callers in
 /// `internal/compiler/program.go`.
-priv fn layout_errors(files: Vec<tsbl.modules.File>, output: Output) -> bool needs { std.sys.Stdio } {
+priv fn layout_errors(mut log: tsbl.report.Log, files: Vec<tsbl.modules.File>, output: Output) -> bool needs { std.sys.Stdio } {
     let declared = output.declaration && !output.declaration_dir.is_empty()
     let rooted = output.values.contains("--rootDir")
     let laid_out = !output.dir.is_empty() || rooted || output.values.contains("--sourceRoot") || output.values.contains("--mapRoot") || declared
@@ -173,7 +156,7 @@ priv fn layout_errors(files: Vec<tsbl.modules.File>, output: Output) -> bool nee
             volumes.insert(tsbl.modules.path_key(tsbl.modules.volume(output.virtual_root, absolute(output.cwd, file.path)), output.case_sensitive))
         }
         if volumes.len() > 1 {
-            option_error(output, "outDir", "", 5009, "Cannot find the common subdirectory path for the input files.")
+            option_error(mut log, output, "outDir", "", 5009, "Cannot find the common subdirectory path for the input files.")
             return true
         }
     }
@@ -200,18 +183,19 @@ priv fn layout_errors(files: Vec<tsbl.modules.File>, output: Output) -> bool nee
         let message = "File '$path' is not under 'rootDir' '$base'. 'rootDir' is expected to contain all source files."
         if importer(files, i) is .Some(place) {
             if changed || !output.blocked.is_empty() { continue }
-            let pos = position(files[place.file].text, origin(), place.start)
-            std.sys.Stdio.eprintln("${files[place.file].name()}(${pos.line},${pos.column}): error TS6059: $message")
+            let from = files[place.file]
+            let source = log.open(from.name(), from.text)
+            log.add(tsbl.report.Entry { place: .Range { source, start: place.start, length: place.end - place.start }, code: 6059, message })
         } else if file.root {
             let reason = output.reasons.lookup(tsbl.modules.path_key(path, output.case_sensitive)) ?? tsbl.config.ROOT_FILE
-            std.sys.Stdio.eprintln("error TS6059: $message\n  The file is in the program because:\n    $reason")
-        } else { std.sys.Stdio.eprintln("error TS6059: $message") }
+            fault(mut log, 6059, "$message\n  The file is in the program because:\n    $reason")
+        } else { fault(mut log, 6059, "$message") }
     }
     if changed {
         let other = tsbl.config.dotted(std.path.relative(base, common))
         let name = std.path.file_name(output.syntax.path) ?? output.syntax.path
         let (first, second) = if output.dir.is_empty() { ("declarationDir", "") } else { ("outDir", "declarationDir") }
-        option_error(output, first, second, 5011, "The common source directory of '$name' is '$other'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.\n  Visit https://aka.ms/ts6 for migration information.")
+        option_error(mut log, output, first, second, 5011, "The common source directory of '$name' is '$other'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.\n  Visit https://aka.ms/ts6 for migration information.")
         return true
     }
     failed
@@ -225,7 +209,7 @@ priv fn within(base: str, path: str, case_sensitive: bool) -> bool {
 }
 
 @derive(Copy)
-priv struct Reference { file: u64, start: u64 }
+priv struct Reference { file: u64, start: u64, end: u64 }
 
 /// Finds the first specifier that refers to the file `target`.
 priv fn importer(files: Vec<tsbl.modules.File>, target: u64) -> Option<Reference> {
@@ -233,36 +217,33 @@ priv fn importer(files: Vec<tsbl.modules.File>, target: u64) -> Option<Reference
         let file = files[i]
         for token in file.tokens {
             if token.kind != .String || token.end - token.start < 2 { continue }
-            if file.target(file.text[token.start+1..token.end-1], token.start) == .Some(target) { return .Some(Reference { file: i, start: token.start }) }
+            if file.target(file.text[token.start+1..token.end-1], token.start) == .Some(target) { return .Some(Reference { file: i, start: token.start, end: token.end }) }
         }
     }
     .None
 }
 
 /// Prints what is wrong with the content mappers of a configuration.
-priv fn mapper_errors(config: tsbl.config.Project) -> bool needs { std.sys.Stdio } {
-    for issue in config.mapper_issues { notify(config.mapper_origin, tsbl.mappers.Notice { start: issue.start, code: issue.code.to_i64(), message: issue.message.clone() }) }
+priv fn mapper_errors(mut log: tsbl.report.Log, config: tsbl.config.Project) -> bool needs { std.sys.Stdio } {
+    for issue in config.mapper_issues { notify(mut log, config.mapper_origin, tsbl.mappers.Notice { start: issue.start, code: issue.code.to_i64(), message: issue.message.clone() }) }
     !config.mapper_issues.is_empty()
 }
 
 /// Prints an error about a content mapper, in the configuration file if it has a position.
-priv fn notify(file: tsbl.config.Origin, notice: tsbl.mappers.Notice) needs { std.sys.Stdio } {
-    let code = "${if notice.source.is_empty() { "TS" } else { notice.source.clone() }}${notice.code}"
-    let place = if notice.start is .Some(start) {
-        let pos = position(file.source, origin(), start)
-        "${file.path}(${pos.line},${pos.column}): "
-    } else { "" }
-    std.sys.Stdio.eprintln("${place}error $code: ${notice.message}")
+priv fn notify(mut log: tsbl.report.Log, file: tsbl.config.Origin, notice: tsbl.mappers.Notice) needs { std.sys.Stdio } {
+    let place = if notice.start is .Some(start) { config_place(mut log, file.path, file.source, start) } else { tsbl.report.Place.Run }
+    let (prefix, code) = tsbl.mappers.numbered(notice.source, notice.code)
+    log.add(tsbl.report.Entry { place, prefix, code, message: notice.message.clone() })
 }
 
 /// Prints an error at the key of an option.
-priv fn option_error(output: Output, name: str, other: str, code: u64, message: str) needs { std.sys.Stdio } {
-    report(output, output.syntax.locate(true, name, other), code, message)
+priv fn option_error(mut log: tsbl.report.Log, output: Output, name: str, other: str, code: u64, message: str) needs { std.sys.Stdio } {
+    report(mut log, output, output.syntax.locate(true, name, other), code, message)
 }
 
 /// Prints an error at the value of an option.
-priv fn value_error(output: Output, name: str, code: u64, message: str) needs { std.sys.Stdio } {
-    report(output, output.syntax.locate(false, name, ""), code, message)
+priv fn value_error(mut log: tsbl.report.Log, output: Output, name: str, code: u64, message: str) needs { std.sys.Stdio } {
+    report(mut log, output, output.syntax.locate(false, name, ""), code, message)
 }
 
 priv fn list_value(output: Output, key: str) -> Vec<str> {
@@ -426,7 +407,7 @@ priv fn output_name(output: Output, dest: str, dir: str) -> str {
 }
 
 // Check every output against the complete set of inputs before writing.
-priv fn output_conflicts(files: Vec<tsbl.modules.File>, output: Output) -> Set<str>
+priv fn output_conflicts(mut log: tsbl.report.Log, files: Vec<tsbl.modules.File>, output: Output) -> Set<str>
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if output.no_emit || output.stdout || output.no_write && output.suppress_path_check { return Set.new() }
     let inputs: Set<str> = Set.new()
@@ -459,11 +440,11 @@ priv fn output_conflicts(files: Vec<tsbl.modules.File>, output: Output) -> Set<s
         for dest in destinations {
             let first = planned.insert(dest.clone())
             if first && std.sys.Fs.exists(dest)? && inputs.contains(std.path.resolve(dest)?) {
-                std.sys.Stdio.eprintln("error TS5055: Cannot write file '$dest' because it would overwrite input file.$advice")
+                fault(mut log, 5055, "Cannot write file '$dest' because it would overwrite input file.$advice")
                 let _ = blocked.insert(dest.clone())
             }
             if !first {
-                std.sys.Stdio.eprintln("error TS5056: Cannot write file '$dest' because it would be overwritten by multiple input files.")
+                fault(mut log, 5056, "Cannot write file '$dest' because it would be overwritten by multiple input files.")
                 let _ = blocked.insert(dest.clone())
             }
         }
@@ -471,7 +452,7 @@ priv fn output_conflicts(files: Vec<tsbl.modules.File>, output: Output) -> Set<s
     blocked
 }
 
-priv fn write_output(path: str, dest: str, text: str, output: Output, dir: str) -> bool
+priv fn write_output(mut log: tsbl.report.Log, path: str, dest: str, text: str, output: Output, dir: str) -> bool
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if !output.blocked.is_empty() {
         let target = output_name(output, dest, dir)
@@ -489,7 +470,7 @@ priv fn write_output(path: str, dest: str, text: str, output: Output, dir: str) 
     if !dir.is_empty() {
         let source = absolute(output.cwd, path)
         if output.case_sensitive && !within(output.base, source, true) && within(output.base, source, false) {
-            std.sys.Stdio.eprintln("error TS6059: File '$path' is not under 'rootDir' '${output.base}'. 'rootDir' is expected to contain all source files.")
+            fault(mut log, 6059, "File '$path' is not under 'rootDir' '${output.base}'. 'rootDir' is expected to contain all source files.")
             return true
         }
         let parent = std.path.parent(file) ?? ""
@@ -563,7 +544,7 @@ priv fn isolated_issue(code: u64) -> bool {
     code >= 9007 && code <= 9023 || code == 9025 || code == 9026 || code == 9037 || code == 9038 || code == 9039
 }
 
-priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declarations: Option<tsbl.emit.Mapped>, diagnostics: Vec<tsbl.checker.Diagnostic>, output: Output, write: bool) -> bool
+priv fn finish(mut log: tsbl.report.Log, file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declarations: Option<tsbl.emit.Mapped>, diagnostics: Vec<tsbl.checker.Diagnostic>, output: Output, write: bool) -> bool
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let path = file.name()
     // Resolve a project selected above the working directory back to the
@@ -572,28 +553,29 @@ priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declaratio
         (path.starts_with("../") || path.starts_with("/")) { std.path.relative(output.cwd, absolute(output.cwd, path)) }
         else { path.clone() }
     let source = file.text
-    let p = origin()
-    let batch = ""
-    let before = true
+    let read = if file.mapped is .Some(m) { m.text.clone() } else { "" }
     for d in diagnostics {
         let start = d.start
         let message = d.message.clone()
+        let length = std.num.min(d.extent ?? file.token_length(start), source.len() - start)
+        let original = false
         if file.mapped is .Some(m) {
             let found = tsbl.mappers.place(file, m, d)
-            if found.original != before { p = origin(); before = found.original }
+            original = found.original
             start = found.start
             message = found.message
-            p = position(if found.original { m.text } else { source }, p, start)
-        } else { p = position(source, p, start) }
-        if !batch.is_empty() { batch.push("\n") }
-        let category = if d.suggestion { "suggestion" } else { "error" }
-        batch.push("$displayed(${p.line},${p.column}): $category ${if d.source.is_empty() { "TS" } else { d.source.clone() }}${d.code}: $message")
-        if batch.len() >= 65536 { std.sys.Stdio.eprintln(batch); batch = "" }
+            if original { length = found.length }
+        }
+        log.add(tsbl.report.Entry {
+            place: .Range { source: if original { log.open(displayed, read, true) } else { log.open(displayed, source) }, start, length },
+            category: if d.suggestion { .Suggestion } else { .Error },
+            prefix: if d.source.is_empty() { "TS" } else { d.source.clone() }, code: d.code, message,
+        })
     }
-    if !batch.is_empty() { std.sys.Stdio.eprintln(batch) }
+    log.flush()
     if write && can_emit(file, output) {
         if path.ends_with(".json") {
-            if write_output(path, path, source, output, output.dir)? { return true }
+            if write_output(mut log, path, path, source, output, output.dir)? { return true }
             return !diagnostics.is_empty()
         }
         if !output.declaration_only && file.mapped.is_none() {
@@ -607,12 +589,12 @@ priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declaratio
                     source_root: output.values.lookup("--sourceRoot") ?? "", map_root: output.values.lookup("--mapRoot") ?? ""
                 }
                 let map = tsbl.sourcemaps.generate_emitted(names, source, js, javascript, output.inline_sources)
-                if output.source_map && write_output(path, "$name.map", map, output, output.dir)? { return true }
+                if output.source_map && write_output(mut log, path, "$name.map", map, output, output.dir)? { return true }
                 let url = if output.inline_map { tsbl.sourcemaps.inline_url(map) } else { names.url() }
                 if !js.is_empty() && !js.ends_with("\n") { js.push(if output.values.lookup("--newLine") == .Some("crlf") { "\r\n" } else { "\n" }) }
                 js.push("//# sourceMappingURL=$url")
             }
-            if write_output(path, jsx_path(path, output), js, output, output.dir)? { return true }
+            if write_output(mut log, path, jsx_path(path, output), js, output, output.dir)? { return true }
         }
         if output.declaration && (!output.stdout || output.declaration_only) {
             let dir = if output.declaration_dir.is_empty() { output.dir.clone() } else { output.declaration_dir.clone() }
@@ -636,12 +618,12 @@ priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declaratio
                         }
                         tsbl.sourcemaps.generate_emitted(names, m.text, text, tsbl.emit.Mapped { text: made.text.clone(), marks }, false)
                     } else { tsbl.sourcemaps.generate_emitted(names, source, text, made, false) }
-                    if write_output(path, "$name.map", map, output, dir)? { return true }
+                    if write_output(mut log, path, "$name.map", map, output, dir)? { return true }
                     if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
                     text.push("//# sourceMappingURL=${names.url()}")
                 }
                 let content = if output.values.lookup("--newLine") == .Some("crlf") { text.replace("\r\n", "\n").replace("\n", "\r\n") } else { text.clone() }
-                if write_output(path, declaration_name(output, file), content, output, dir)? { return true }
+                if write_output(mut log, path, declaration_name(output, file), content, output, dir)? { return true }
             }
         }
     }
@@ -650,539 +632,570 @@ priv fn finish(file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declaratio
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
-        let files: Vec<str> = []
-        let output = Output { aliases: Map.new(), values: Map.new(), flags: Map.new() }
-        let config_path = ""
-        let diagnostics_path = ""
-        let ignore_config = false
-        let args = std.os.args()
-        let bools = tsbl.config.boolean_options()
-        let values: Map<str, str> = Map.new()
-        let flags: Map<str, bool> = Map.new()
-        let case_sensitive: Option<bool> = .None
-        let i: u64 = 0
-        while i < args.len() {
-            let arg = args[i].clone()
-            i += 1
-            if arg == "--ignoreConfig" {
-                ignore_config = true
-                if i < args.len() && (args[i] == "true" || args[i] == "false" || args[i] == "null") {
-                    ignore_config = args[i] == "true"
-                    i += 1
-                }
-                continue
-            }
-            if arg == "--suppressOutputPathCheck" {
-                output.suppress_path_check = true
-                if i < args.len() && (args[i] == "true" || args[i] == "false") {
-                    output.suppress_path_check = args[i] == "true"
-                    i += 1
-                }
-                continue
-            }
-            if arg == "--checkers" {
-                let value = if i == args.len() { "" } else { args[i].clone() }
-                let count = std.num.parse_i64(value) ?? {
-                    std.sys.Stdio.eprintln("error TS6044: Compiler option 'checkers' expects an argument.")
-                    return 1
-                }
-                if count < 1 {
-                    std.sys.Stdio.eprintln("error TS5002: Option 'checkers' requires value to be greater than '1'.")
-                    return 1
-                }
-                // The native checker currently has one shared instance.
-                // Do not silently run requests for multiple workers serially.
-                if count > 1 {
-                    std.sys.Stdio.eprintln("Unsupported checker count: TSBL currently supports one checker.")
-                    return 1
-                }
-                values.insert(arg.clone(), "1")
-                i += 1
-                continue
-            }
-            if arg == "--noWrite" {
-                output.no_write = true
-                if i < args.len() && args[i] == "true" { i += 1 }
-                continue
-            }
-            // The compiler has no such option. Its test harness picks a file system that behaves this way.
-            if arg == "--useCaseSensitiveFileNames" {
-                case_sensitive = .Some(i == args.len() || args[i] != "false")
-                if i < args.len() && (args[i] == "true" || args[i] == "false") { i += 1 }
-                continue
-            }
-            if arg == "--runExternalCode" {
-                output.external_code = true
-                if i < args.len() && (args[i] == "true" || args[i] == "false") {
-                    output.external_code = args[i] == "true"
-                    i += 1
-                }
-                continue
-            }
-            if arg == "--composite" && i < args.len() && args[i] == "null" {
-                flags.insert(move arg, false)
-                i += 1
-                continue
-            }
-            if arg == "-d" { flags.insert("--declaration", true); continue }
-            if arg == "--captureSuggestions" || arg.starts_with("--") && bools.contains(arg[2..arg.len()]) {
-                let value = true
-                if i < args.len() && (args[i] == "true" || args[i] == "false") {
-                    value = args[i] == "true"
-                    i += 1
-                }
-                flags.insert(move arg, value)
-                continue
-            }
-            if arg.starts_with("--") && (arg == "--checkOrder" || arg == "--maxNodeModuleJsDepth" || tsbl.config.string_options().contains(arg[2..arg.len()])) {
-                if i == args.len() {
-                    std.sys.Stdio.eprintln("error TS6044: Compiler option '$arg' expects an argument.")
-                    return 1
-                }
-                values.insert(arg.clone(), args[i].clone())
-                i += 1
-                continue
-            }
-            if arg == "-p" || arg == "--project" || arg == "--outDir" || arg == "--virtualRoot" || arg == "--configDiagnostics" {
-                if i == args.len() {
-                    std.sys.Stdio.eprintln("error TS6044: Compiler option '$arg' expects an argument.")
-                    return 1
-                }
-                if arg == "--virtualRoot" { output.virtual_root = std.path.resolve(if args[i].is_empty() { "." } else { args[i] })? }
-                else if arg == "--configDiagnostics" { diagnostics_path = args[i].clone() }
-                else if arg == "--outDir" { output.dir = args[i].clone() }
-                else { config_path = args[i].clone() }
+        let log = tsbl.report.Log {}
+        let status = try run(mut log)
+        log.finish()
+        status?
+    }
+}
+
+/// Whether an option consumes the argument after it, whatever that is.
+priv fn takes_value(option: str) -> bool {
+    if option is "-p" | "--project" | "--outDir" | "--virtualRoot" | "--configDiagnostics" | "--checkers" | "--checkOrder" | "--maxNodeModuleJsDepth" { return true }
+    option.starts_with("--") && tsbl.config.string_options().contains(option[2..option.len()])
+}
+
+/// Runs the compiler and returns the exit status.
+priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let output = Output { aliases: Map.new(), values: Map.new(), flags: Map.new() }
+    let config_path = ""
+    let diagnostics_path = ""
+    let ignore_config = false
+    log.cwd = std.path.resolve(".")?
+    let args = std.os.args()
+    let bools = tsbl.config.boolean_options()
+    let values: Map<str, str> = Map.new()
+    let flags: Map<str, bool> = Map.new()
+    let case_sensitive: Option<bool> = .None
+    let request = tsbl.report.requested(args, { option => takes_value(option) })
+    let terminal = tsbl.report.terminal()
+    log.style = tsbl.report.style(request, .None, terminal)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if tsbl.report.names_pretty(arg) {
+            // `requested` has read the value.
+            if i < args.len() && args[i] is "true" | "false" | "null" { i += 1 }
+            continue
+        }
+        if arg == "--ignoreConfig" {
+            ignore_config = true
+            if i < args.len() && (args[i] == "true" || args[i] == "false" || args[i] == "null") {
+                ignore_config = args[i] == "true"
                 i += 1
             }
-            else if arg == "--stdout" { output.stdout = true }
-            else if arg == "--version" || arg == "-v" {
-                std.sys.Stdio.write_out("TSBL (TypeScript 7.1.2 compatibility target)\n")?
-                return 0
+            continue
+        }
+        if arg == "--suppressOutputPathCheck" {
+            output.suppress_path_check = true
+            if i < args.len() && (args[i] == "true" || args[i] == "false") {
+                output.suppress_path_check = args[i] == "true"
+                i += 1
             }
-            else if arg == "--help" || arg == "-h" {
-                std.sys.Stdio.write_out("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]\n")?
-                return 0
-            } else if arg.starts_with("-") {
-                std.sys.Stdio.eprintln("Unknown option '$arg'")
+            continue
+        }
+        if arg == "--checkers" {
+            let value = if i == args.len() { "" } else { args[i].clone() }
+            let count = std.num.parse_i64(value) ?? {
+                fault(mut log, 6044, "Compiler option 'checkers' expects an argument.")
                 return 1
-            } else { files.push(arg.clone()) }
-        }
-        if values.lookup("--lib") is .Some(libs) {
-            let invalid = false
-            for item in libs.split(",") {
-                if item.trim().is_empty() || tsbl.libindex.valid_option(item.trim()) { continue }
-                std.sys.Stdio.eprintln("error TS6046: ${tsbl.libindex.option_message()}")
-                invalid = true
             }
-            if invalid { return 1 }
+            if count < 1 {
+                fault(mut log, 5002, "Option 'checkers' requires value to be greater than '1'.")
+                return 1
+            }
+            // The native checker currently has one shared instance.
+            // Do not silently run requests for multiple workers serially.
+            if count > 1 {
+                log.note("Unsupported checker count: TSBL currently supports one checker.")
+                return 1
+            }
+            values.insert(arg.clone(), "1")
+            i += 1
+            continue
         }
-        // A virtual program supplies already parsed compiler options. On
-        // the command line composite may only be disabled or cleared.
-        if (flags.lookup("--composite") ?? false) && !(output.no_write && !output.virtual_root.is_empty()) {
-            std.sys.Stdio.eprintln("error TS6230: Option 'composite' can only be specified in 'tsconfig.json' file or set to 'false' or 'null' on command line.")
+        if arg == "--noWrite" {
+            output.no_write = true
+            if i < args.len() && args[i] == "true" { i += 1 }
+            continue
+        }
+        // The compiler has no such option. Its test harness picks a file system that behaves this way.
+        if arg == "--useCaseSensitiveFileNames" {
+            case_sensitive = .Some(i == args.len() || args[i] != "false")
+            if i < args.len() && (args[i] == "true" || args[i] == "false") { i += 1 }
+            continue
+        }
+        if arg == "--runExternalCode" {
+            output.external_code = true
+            if i < args.len() && (args[i] == "true" || args[i] == "false") {
+                output.external_code = args[i] == "true"
+                i += 1
+            }
+            continue
+        }
+        if arg == "--composite" && i < args.len() && args[i] == "null" {
+            flags.insert(move arg, false)
+            i += 1
+            continue
+        }
+        if arg == "-d" { flags.insert("--declaration", true); continue }
+        if arg == "--captureSuggestions" || arg.starts_with("--") && bools.contains(arg[2..arg.len()]) {
+            let value = true
+            if i < args.len() && (args[i] == "true" || args[i] == "false") {
+                value = args[i] == "true"
+                i += 1
+            }
+            flags.insert(move arg, value)
+            continue
+        }
+        if arg.starts_with("--") && (arg == "--checkOrder" || arg == "--maxNodeModuleJsDepth" || tsbl.config.string_options().contains(arg[2..arg.len()])) {
+            if i == args.len() {
+                fault(mut log, 6044, "Compiler option '$arg' expects an argument.")
+                return 1
+            }
+            values.insert(arg.clone(), args[i].clone())
+            i += 1
+            continue
+        }
+        if arg == "-p" || arg == "--project" || arg == "--outDir" || arg == "--virtualRoot" || arg == "--configDiagnostics" {
+            if i == args.len() {
+                fault(mut log, 6044, "Compiler option '$arg' expects an argument.")
+                return 1
+            }
+            if arg == "--virtualRoot" { output.virtual_root = std.path.resolve(if args[i].is_empty() { "." } else { args[i] })? }
+            else if arg == "--configDiagnostics" { diagnostics_path = args[i].clone() }
+            else if arg == "--outDir" { output.dir = args[i].clone() }
+            else { config_path = args[i].clone() }
+            i += 1
+        }
+        else if arg == "--stdout" { output.stdout = true }
+        else if arg == "--version" || arg == "-v" {
+            std.sys.Stdio.write_out("TSBL (TypeScript 7.1.2 compatibility target)\n")?
+            return 0
+        }
+        else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]\n")?
+            return 0
+        } else if arg.starts_with("-") {
+            log.note("Unknown option '$arg'")
+            return 1
+        } else { files.push(arg.clone()) }
+    }
+    if values.lookup("--lib") is .Some(libs) {
+        let invalid = false
+        for item in libs.split(",") {
+            if item.trim().is_empty() || tsbl.libindex.valid_option(item.trim()) { continue }
+            fault(mut log, 6046, "${tsbl.libindex.option_message()}")
+            invalid = true
+        }
+        if invalid { return 1 }
+    }
+    // A virtual program supplies already parsed compiler options. On
+    // the command line composite may only be disabled or cleared.
+    if (flags.lookup("--composite") ?? false) && !(output.no_write && !output.virtual_root.is_empty()) {
+        fault(mut log, 6230, "Option 'composite' can only be specified in 'tsconfig.json' file or set to 'false' or 'null' on command line.")
+        return 1
+    }
+    if !config_path.is_empty() {
+        if !files.is_empty() {
+            fault(mut log, 5042, "Option 'project' cannot be mixed with source files on a command line.")
             return 1
         }
-        if !config_path.is_empty() {
-            if !files.is_empty() {
-                std.sys.Stdio.eprintln("error TS5042: Option 'project' cannot be mixed with source files on a command line.")
-                return 1
-            }
-            let kind = tsbl.modules.kind_of(config_path)
-            if kind == .Some(std.sys.FileKind.Dir) {
-                config_path = std.path.join(config_path, "tsconfig.json")
-                if tsbl.modules.kind_of(config_path) != .Some(std.sys.FileKind.File) {
-                    let path = std.path.resolve(config_path)?
-                    std.sys.Stdio.eprintln("error TS5081: Cannot find a tsconfig.json file at the current directory: $path.")
-                    return 1
-                }
-            } else if kind != .Some(std.sys.FileKind.File) {
+        let kind = tsbl.modules.kind_of(config_path)
+        if kind == .Some(std.sys.FileKind.Dir) {
+            config_path = std.path.join(config_path, "tsconfig.json")
+            if tsbl.modules.kind_of(config_path) != .Some(std.sys.FileKind.File) {
                 let path = std.path.resolve(config_path)?
-                std.sys.Stdio.eprintln("error TS5058: The specified path does not exist: '$path'.")
+                fault(mut log, 5081, "Cannot find a tsconfig.json file at the current directory: $path.")
                 return 1
             }
-        } else if output.virtual_root.is_empty() && (!ignore_config || files.is_empty()) {
-            config_path = find_config()?
-            if !config_path.is_empty() && !files.is_empty() {
-                std.sys.Stdio.eprintln("error TS5112: tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.")
-                return 1
-            }
+        } else if kind != .Some(std.sys.FileKind.File) {
+            let path = std.path.resolve(config_path)?
+            fault(mut log, 5058, "The specified path does not exist: '$path'.")
+            return 1
         }
-        // Virtual projects pass the already selected roots and options
-        // separately from the configuration used for source positions.
-        let source_path = if output.no_write && !diagnostics_path.is_empty() { diagnostics_path.clone() } else { config_path.clone() }
-        let some_path = if !source_path.is_empty() { source_path.clone() } else { files.get_cloned(0) ?? "." }
-        let disk_sensitive = tsbl.modules.disk_case_sensitive(std.path.resolve(some_path)?)
-        output.case_sensitive = case_sensitive ?? disk_sensitive
-        output.emulate_case = output.case_sensitive != disk_sensitive
-        let invalid_options = false
-        if !source_path.is_empty() && std.sys.Fs.exists(source_path)? {
-            let source = tsbl.modules.read_source(source_path)?
-            output.syntax = tsbl.config.syntax(source_path, source)
-            for issue in tsbl.config.option_issues(source) {
-                report(output, .Some(issue.start), issue.code, issue.message)
-                invalid_options = true
-            }
-            if config_path.is_empty() {
-                // Only the configuration can hold `paths`. Most other options are already arguments.
-                output.config_dir = config_directory(source_path)
-                output.base = output.config_dir.clone()
-                let config = tsbl.config.load(source_path, output.base, output.case_sensitive)?
-                if flags.lookup("--rewriteRelativeImportExtensions") == .Some(true) { config.mapper_issues.retain({ i => i.code != 18120 }) }
-                if mapper_errors(config) { invalid_options = true }
-                output.reference(config)?
-                output.aliases = config.aliases.clone()
-                output.paths_dir = config.paths_dir.clone()
-                if !values.contains("--types") {
-                    if config.values.lookup("--types") is .Some(types) { values.insert("--types", types.clone()) }
-                }
-                output.reasons = root_reasons(config, output, files)?
-            }
+    } else if output.virtual_root.is_empty() && (!ignore_config || files.is_empty()) {
+        config_path = find_config()?
+        if !config_path.is_empty() && !files.is_empty() {
+            fault(mut log, 5112, "tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.")
+            return 1
         }
-        if !config_path.is_empty() {
-            output.config_dir = config_directory(config_path)
+    }
+    // Virtual projects pass the already selected roots and options
+    // separately from the configuration used for source positions.
+    let source_path = if output.no_write && !diagnostics_path.is_empty() { diagnostics_path.clone() } else { config_path.clone() }
+    let some_path = if !source_path.is_empty() { source_path.clone() } else { files.get_cloned(0) ?? "." }
+    let disk_sensitive = tsbl.modules.disk_case_sensitive(std.path.resolve(some_path)?)
+    output.case_sensitive = case_sensitive ?? disk_sensitive
+    output.emulate_case = output.case_sensitive != disk_sensitive
+    let invalid_options = false
+    if !source_path.is_empty() && std.sys.Fs.exists(source_path)? {
+        let source = tsbl.modules.read_source(source_path)?
+        output.syntax = tsbl.config.syntax(source_path, source)
+        for issue in tsbl.config.option_issues(source) {
+            report(mut log, output, .Some(issue.start), issue.code, issue.message)
+            invalid_options = true
+        }
+        if config_path.is_empty() {
+            // Only the configuration can hold `paths`. Most other options are already arguments.
+            output.config_dir = config_directory(source_path)
             output.base = output.config_dir.clone()
-            let config = tsbl.config.load(config_path, output.base, output.case_sensitive)?
-            if !config.error.is_empty() { std.sys.Stdio.eprintln(config.error); return 1 }
-            if mapper_errors(config) { invalid_options = true }
+            let config = tsbl.config.load(source_path, output.base, output.case_sensitive)?
+            if flags.lookup("--rewriteRelativeImportExtensions") == .Some(true) { config.mapper_issues.retain({ i => i.code != 18120 }) }
+            if mapper_errors(mut log, config) { invalid_options = true }
             output.reference(config)?
             output.aliases = config.aliases.clone()
             output.paths_dir = config.paths_dir.clone()
-            if output.dir.is_empty() { output.dir = config.out_dir.clone() }
-            for key in ["--allowJs", "--checkJs"] {
-                if flags.lookup(key) is .Some(value) { config.flags.insert(key.clone(), value) }
-            }
-            files = tsbl.config.roots(config, output.base)?
-            if files.is_empty() {
-                std.sys.Stdio.eprintln("error TS18003: No inputs were found in config file '$config_path'.")
-                return 1
+            if !values.contains("--types") {
+                if config.values.lookup("--types") is .Some(types) { values.insert("--types", types.clone()) }
             }
             output.reasons = root_reasons(config, output, files)?
-            for name in tsbl.config.string_options() {
-                let key = "--$name"
-                if !values.contains(key) {
-                    if config.values.lookup(key) is .Some(value) {
-                        values.insert(key.clone(), value.clone())
-                    }
-                }
-            }
-            if !values.contains("--maxNodeModuleJsDepth") {
-                if config.values.lookup("--maxNodeModuleJsDepth") is .Some(value) { values.insert("--maxNodeModuleJsDepth", value.clone()) }
-            }
-            for option in bools {
-                let key = "--$option"
-                if !flags.contains(key) {
-                    if config.flags.lookup(key) is .Some(value) { flags.insert(key.clone(), value) }
-                }
-            }
         }
-        output.infer_base = output.config_dir.is_empty() && !values.contains("--rootDir")
-        for finding in tsbl.config.mapping_issues(output.syntax, output.aliases) {
-            report(output, finding.start, finding.code, finding.message)
-            invalid_options = true
-        }
-        // TypeScript 7 records a skipped emit only when errors prevent a
-        // requested emit. --noEmit never requests one. The internal fixture
-        // runner uses --noWrite and a binary success/error status.
-        output.no_emit = flags.lookup("--noEmit") ?? false
-        output.no_emit_on_error = flags.lookup("--noEmitOnError") ?? false
-        let diagnostic_status: u8 = if output.no_write || !output.no_emit && output.no_emit_on_error { 1 } else { 2 }
-        if values.lookup("--newLine") is .Some(style) {
-            let line = style.lower()
-            if line != "lf" && line != "crlf" {
-                std.sys.Stdio.eprintln("error TS6046: Argument for '--newLine' option must be: 'crlf', 'lf'.")
-                return 1
-            }
-            values.insert("--newLine", line)
-        }
-        // Command-line options and config files share the same case-insensitive
-        // choices. Normalize them once before checking and emitting the project.
-        for option in ["--module", "--moduleResolution", "--moduleDetection", "--jsx"] {
-            if values.lookup(option) is .Some(value) { values.insert(option.clone(), value.lower()) }
-        }
-        output.values = values.clone()
-        output.flags = flags.clone()
-        if values.lookup("--rootDir") is .Some(root) { output.base = root.clone() }
-        output.declaration = flags.lookup("--declaration") ?? flags.lookup("--composite") ?? false
-        output.declaration_map = flags.lookup("--declarationMap") ?? false
-        if flags.lookup("--composite") ?? false {
-            for (name, code, message) in [("--declaration", 6304u64, "Composite projects may not disable declaration emit."), ("--incremental", 6379u64, "Composite projects may not disable incremental compilation.")] {
-                if flags.lookup(name) != .Some(false) { continue }
-                option_error(output, "declaration", "", code, message)
-                invalid_options = true
-            }
-        }
-        if (flags.lookup("--incremental") ?? false) && output.config_dir.is_empty() && (values.lookup("--tsBuildInfoFile") ?? "").is_empty() {
-            report(output, .None, 5074, "Option '--incremental' is only valid with a known configuration file (like 'tsconfig.json') or when '--tsBuildInfoFile' is explicitly provided.")
-            invalid_options = true
-        }
-        let verbatim = flags.lookup("--verbatimModuleSyntax") ?? false
-        if (verbatim || (flags.lookup("--isolatedModules") ?? false)) && flags.lookup("--preserveConstEnums") == .Some(false) {
-            let name = if verbatim { "verbatimModuleSyntax" } else { "isolatedModules" }
-            option_error(output, name, "preserveConstEnums", 5091, "Option 'preserveConstEnums' cannot be disabled when '$name' is enabled.")
-            invalid_options = true
-        }
-        output.source_map = flags.lookup("--sourceMap") ?? false
-        output.inline_map = flags.lookup("--inlineSourceMap") ?? false
-        output.inline_sources = flags.lookup("--inlineSources") ?? false
-        if output.source_map && output.inline_map {
-            option_error(output, "sourceMap", "inlineSourceMap", 5053, "Option 'sourceMap' cannot be specified with option 'inlineSourceMap'.")
-            invalid_options = true
-        }
-        if output.inline_sources && !output.source_map && !output.inline_map {
-            option_error(output, "inlineSources", "", 5051, "Option 'inlineSources can only be used when either option '--inlineSourceMap' or option '--sourceMap' is provided.")
-            invalid_options = true
-        }
-        if values.contains("--sourceRoot") && !output.source_map && !output.inline_map {
-            option_error(output, "sourceRoot", "", 5051, "Option 'sourceRoot can only be used when either option '--inlineSourceMap' or option '--sourceMap' is provided.")
-            invalid_options = true
-        }
-        if values.contains("--mapRoot") {
-            if output.inline_map {
-                option_error(output, "mapRoot", "inlineSourceMap", 5053, "Option 'mapRoot' cannot be specified with option 'inlineSourceMap'.")
-                invalid_options = true
-            }
-            if !output.source_map && !(flags.lookup("--declarationMap") ?? false) {
-                option_error(output, "mapRoot", "sourceMap", 5069, "Option 'mapRoot' cannot be specified without specifying option 'sourceMap' or option 'declarationMap'.")
-                invalid_options = true
-            }
-        }
-        if output.source_map && output.stdout {
-            std.sys.Stdio.eprintln("Use --inlineSourceMap for output on stdout.")
-            return 1
-        }
-        output.declaration_only = flags.lookup("--emitDeclarationOnly") ?? false
-        output.strip_internal = flags.lookup("--stripInternal") ?? false
-        if values.lookup("--declarationDir") is .Some(dir) { output.declaration_dir = dir.clone() }
-        let isolated_declarations = flags.lookup("--isolatedDeclarations") ?? false
-        if !output.declaration && isolated_declarations {
-            option_error(output, "isolatedDeclarations", "declaration", 5069, "Option 'isolatedDeclarations' cannot be specified without specifying option 'declaration' or option 'composite'.")
-            invalid_options = true
-        }
-        for (name, given) in [("declarationDir", !output.declaration_dir.is_empty()), ("emitDeclarationOnly", output.declaration_only)] {
-            if output.declaration || !given { continue }
-            option_error(output, name, "declaration", 5069, "Option '$name' cannot be specified without specifying option 'declaration' or option 'composite'.")
-            invalid_options = true
-        }
-        if !output.declaration && output.declaration_map {
-            option_error(output, "declarationMap", "declaration", 5069, "Option 'declarationMap' cannot be specified without specifying option 'declaration' or option 'composite'.")
-            invalid_options = true
-        }
-        if output.declaration_map && output.stdout && output.declaration_only {
-            std.sys.Stdio.eprintln("Use --outDir or --declarationDir instead of --stdout to get the maps of declarations.")
-            return 1
-        }
-        output.rewrite = flags.lookup("--rewriteRelativeImportExtensions") ?? false
-        output.no_check = flags.lookup("--noCheck") ?? false
-        output.allow_js = flags.lookup("--allowJs") ?? flags.lookup("--checkJs") ?? false
-        let status: u8 = if invalid_options { diagnostic_status } else { 0 }
-        if output.allow_js && isolated_declarations {
-            option_error(output, "allowJs", "isolatedDeclarations", 5053, "Option 'allowJs' cannot be specified with option 'isolatedDeclarations'.")
-            status = diagnostic_status
-        }
-        if !output.allow_js && (flags.lookup("--checkJs") ?? false) {
-            option_error(output, "checkJs", "allowJs", 5052, "Option 'checkJs' cannot be specified without specifying option 'allowJs'.")
-            status = diagnostic_status
-        }
-        output.no_resolve = flags.lookup("--noResolve") ?? false
-        if files.is_empty() || (output.stdout && (output.no_emit || files.len() != 1)) {
-            std.sys.Stdio.eprintln("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]")
-            return 1
-        }
-        let strict = flags.lookup("--strict") ?? true
-        let nulls = flags.lookup("--strictNullChecks") ?? strict
-        output.strict_nulls = nulls
-        let target = script_target(values)
-        let default_module = if target == 9999 { "esnext" } else if target >= 2022 { "es2022" }
-            else if target >= 2020 { "es2020" } else { "es2015" }
-        let module_kind = values.lookup("--module") ?? default_module
-        let resolution = values.lookup("--moduleResolution") ?? ""
-        let modes: Vec<str> = ["node16", "node18", "node20", "nodenext"]
-        let node_module = modes.contains(module_kind)
-        let mode = if !resolution.is_empty() { resolution.clone() } else if node_module { module_kind.clone() } else { "bundler" }
-        output.commonjs = module_kind == "commonjs"
-        output.node_module = node_module
-        for option in ["allowSyntheticDefaultImports", "esModuleInterop"] {
-            if flags.lookup("--$option") == .Some(false) {
-                value_error(output, option, 5108, "Option '$option=false' has been removed. Please remove it from your configuration.")
-                status = diagnostic_status
-            }
-        }
-        output.json = flags.lookup("--resolveJsonModule") ?? (mode == "bundler" || mode == "preserve" || module_kind == "nodenext" || module_kind == "node20")
-        let node_resolution = modes.contains(mode)
-        if mode == "bundler" && !module_kind.starts_with("es") && !output.commonjs && module_kind != "preserve" {
-            value_error(output, "moduleResolution", 5095, "Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.")
-            status = diagnostic_status
-        }
-        if (flags.lookup("--allowImportingTsExtensions") ?? false) && !output.no_emit && !output.declaration_only && !output.rewrite {
-            value_error(output, "allowImportingTsExtensions", 5096, "Option 'allowImportingTsExtensions' can only be used when one of 'noEmit', 'emitDeclarationOnly', or 'rewriteRelativeImportExtensions' is set.")
-            status = diagnostic_status
-        }
-        if (flags.lookup("--emitDecoratorMetadata") ?? false) && !(flags.lookup("--experimentalDecorators") ?? false) {
-            option_error(output, "emitDecoratorMetadata", "experimentalDecorators", 5052, "Option 'emitDecoratorMetadata' cannot be specified without specifying option 'experimentalDecorators'.")
-            status = diagnostic_status
-        }
-        if node_module && !node_resolution {
-            let name = if module_kind == "nodenext" { "NodeNext" } else { "Node${module_kind[4..module_kind.len()]}" }
-            let required = if name == "NodeNext" { "NodeNext" } else { "Node16" }
-            value_error(output, "moduleResolution", 5109, "Option 'moduleResolution' must be set to '$required' (or left unspecified) when option 'module' is set to '$name'.")
-            status = diagnostic_status
-        }
-        if !node_module && node_resolution {
-            let required = if mode == "nodenext" { "NodeNext" } else { "Node16" }
-            value_error(output, "module", 5110, "Option 'module' must be set to '$required' when option 'moduleResolution' is set to '$required'.")
-            status = diagnostic_status
-        }
-        if flags.contains("--downlevelIteration") {
-            option_error(output, "downlevelIteration", "", 5102, "Option 'downlevelIteration' has been removed. Please remove it from your configuration.")
-            status = diagnostic_status
-        }
-        for option in ["jsxFactory", "jsxFragmentFactory"] {
-            let code: u64 = if option == "jsxFactory" { 5067 } else { 18035 }
-            let name = values.lookup("--$option") ?? ""
-            if name.is_empty() || !tsbl.emit.entity_parts(name).is_empty() { continue }
-            value_error(output, option, code, "Invalid value for '$option'. '$name' is not a valid identifier or qualified-name.")
-            status = diagnostic_status
-        }
-        let react_namespace = values.lookup("--reactNamespace") ?? ""
-        if !react_namespace.is_empty() && tsbl.emit.entity_parts(react_namespace).len() != 1 {
-            value_error(output, "reactNamespace", 5059, "Invalid value for '--reactNamespace'. '$react_namespace' is not a valid identifier.")
-            status = diagnostic_status
-        }
-        let jsx_mode = values.lookup("--jsx") ?? ""
-        let automatic = jsx_mode == "react-jsx" || jsx_mode == "react-jsxdev"
-        if values.contains("--jsxFragmentFactory") && !values.contains("--jsxFactory") {
-            option_error(output, "jsxFragmentFactory", "jsxFactory", 5052, "Option 'jsxFragmentFactory' cannot be specified without specifying option 'jsxFactory'.")
-            status = diagnostic_status
-        }
-        if values.contains("--reactNamespace") && values.contains("--jsxFactory") {
-            option_error(output, "reactNamespace", "jsxFactory", 5053, "Option 'reactNamespace' cannot be specified with option 'jsxFactory'.")
-            status = diagnostic_status
-        }
-        for option in ["jsxFactory", "jsxFragmentFactory", "jsxImportSource"] {
-            if values.contains("--$option") && (automatic && option != "jsxImportSource" || jsx_mode == "react" && option == "jsxImportSource") {
-                option_error(output, option, "", 5089, "Option '$option' cannot be specified when option 'jsx' is '$jsx_mode'.")
-                status = diagnostic_status
-            }
-        }
-        if (values.lookup("--target") ?? "").lower() == "es5" {
-            value_error(output, "target", 5108, "Option 'target=ES5' has been removed. Please remove it from your configuration.")
-            return diagnostic_status
-        }
-        if invalid_options && target == 0 { target = 9999 }
-        if target != 9999 && (target < 2015 || target > 2026) {
-            std.sys.Stdio.eprintln("error TS6046: Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext'.")
-            return 1
-        }
-        let top_level = node_module || module_kind == "es2022" || module_kind == "esnext" || module_kind == "preserve" || module_kind == "system"
-        let no_lib = flags.lookup("--noLib") ?? false
-        if no_lib && values.contains("--lib") {
-            option_error(output, "lib", "noLib", 5053, "Option 'lib' cannot be specified with option 'noLib'.")
-            status = diagnostic_status
-        }
-        let library: Vec<str> = []
-        if values.lookup("--lib") is .Some(libs) {
-            for item in libs.split(",") { library.push(tsbl.libindex.named_library(item)) }
-        } else { library.push(tsbl.libindex.default_library(target)) }
-        if no_lib { library.clear() }
-        let options = tsbl.checker.Options {
-            current_directory: std.path.resolve(".")?,
-            no_lib, library, wildcard_types: list_value(output, "--types").contains("*"),
-            bind_call_apply: flags.lookup("--strictBindCallApply") ?? strict,
-            strict_functions: flags.lookup("--strictFunctionTypes") ?? strict,
-            node_resolution, target,
-            force_modules: values.lookup("--moduleDetection") == .Some("force"),
-            legacy_modules: values.lookup("--moduleDetection") == .Some("legacy"),
-            node_version: if module_kind == "node16" { 16 }
-                else if module_kind == "node18" { 18 }
-                else if module_kind == "node20" { 20 }
-                else if node_module { 99 } else { 0 },
-            erasable: flags.lookup("--erasableSyntaxOnly") ?? false,
-            verbatim: flags.lookup("--verbatimModuleSyntax") ?? false,
-            shared_checker: values.lookup("--checkers") == .Some("1") || (flags.lookup("--singleThreaded") ?? false),
-            check_order: match values.lookup("--checkOrder") ?? "default" {
-                "reverse" => .Reverse,
-                "isolated" => .Isolated,
-                "editorfirst" => .EditorFirst,
-                "typesfirst" => .TypesFirst,
-                _ => .Default,
-            },
-            capture_suggestions: output.no_write && (flags.lookup("--captureSuggestions") ?? false),
-            isolated_declarations,
-            isolated: flags.lookup("--isolatedModules") ?? false,
-            commonjs: output.commonjs,
-            preserve_module: module_kind == "preserve",
-            no_emit: output.no_emit,
-            emits_first: output.no_write && !output.no_emit && ((values.lookup("--checkOrder") ?? "default") is "default" | "reverse"),
-            import_helpers: flags.lookup("--importHelpers") ?? false,
-            es_module: module_kind.starts_with("es"),
-            string_export_names: !(module_kind is "es6" | "es2015" | "es2020"),
-            dynamic_imports: module_kind != "es6" && module_kind != "es2015" && module_kind != "none",
-            deferred_imports: module_kind == "esnext" || module_kind == "preserve",
-            source_imports: module_kind == "esnext" || module_kind == "preserve" || module_kind == "nodenext",
-            import_meta: node_module || top_level || module_kind == "es2020",
-            import_attributes: module_kind == "esnext" || module_kind == "preserve" || node_module && module_kind != "node16",
-            top_level_await: top_level && target >= 2017,
-            jsx_enabled: values.contains("--jsx"),
-            react_jsx: jsx_mode == "react",
-            jsx_modules: automatic,
-            jsx_factory: values.lookup("--jsxFactory") ?? "",
-            jsx_fragment: values.lookup("--jsxFragmentFactory") ?? "",
-            jsx_namespace: values.lookup("--reactNamespace") ?? "React",
-            jsx_source: values.lookup("--jsxImportSource") ?? "",
-            jsx_runtime: if jsx_mode == "react-jsxdev" { "jsx-dev-runtime" } else if automatic || values.contains("--jsxImportSource") { "jsx-runtime" } else { "" },
-            preserve_jsx: values.lookup("--jsx") == .Some("preserve"),
-            always_strict: flags.lookup("--alwaysStrict") ?? strict,
-            define_fields: flags.lookup("--useDefineForClassFields") ?? (target >= 2022),
-            unreachable: flags.lookup("--allowUnreachableCode") == .Some(false),
-            allow_umd: flags.lookup("--allowUmdGlobalAccess") ?? false,
-            allow_unreachable: flags.lookup("--allowUnreachableCode") == .Some(true),
-            unused_labels: flags.lookup("--allowUnusedLabels") == .Some(false),
-            preserve_const_enums: flags.lookup("--preserveConstEnums") ?? false,
-            legacy_decorators: flags.lookup("--experimentalDecorators") ?? false, metadata: flags.lookup("--emitDecoratorMetadata") ?? false,
-            unknown_catch: flags.lookup("--useUnknownInCatchVariables") ?? strict,
-            no_fallthrough: flags.lookup("--noFallthroughCasesInSwitch") ?? false,
-            implicit_this: flags.lookup("--noImplicitThis") ?? strict,
-            exact_optional: flags.lookup("--exactOptionalPropertyTypes") ?? false,
-            unchecked_index: flags.lookup("--noUncheckedIndexedAccess") ?? false,
-            index_access: flags.lookup("--noPropertyAccessFromIndexSignature") ?? false,
-            implicit_any: flags.lookup("--noImplicitAny") ?? strict,
-            strict_nulls: nulls,
-            strict_iterator_return: flags.lookup("--strictBuiltinIteratorReturn") ?? strict,
-            property_init: flags.lookup("--strictPropertyInitialization") ?? strict,
-            no_unused_locals: flags.lookup("--noUnusedLocals") ?? false,
-            no_unused_parameters: flags.lookup("--noUnusedParameters") ?? false,
-            no_implicit_override: flags.lookup("--noImplicitOverride") ?? false,
-            no_error_truncation: flags.lookup("--noErrorTruncation") ?? false,
-            no_implicit_returns: flags.lookup("--noImplicitReturns") ?? false,
-            check_side_effects: flags.lookup("--noUncheckedSideEffectImports") ?? true,
-            check_js: flags.lookup("--checkJs") ?? false,
-            plain_js: flags.lookup("--checkJs") is .None,
-            rewrite_extensions: output.rewrite,
-            dynamic_rewrite: if output.rewrite && !(flags.lookup("--disableDynamicImportExtensionRewriting") ?? false) { .Some(output.mappers.dynamic()) } else { .None },
-            allow_ts_extensions: flags.lookup("--allowImportingTsExtensions") ?? false,
-            skip_lib_check: flags.lookup("--skipLibCheck") ?? false,
-            skip_default_lib_check: flags.lookup("--skipDefaultLibCheck") ?? false,
-        }
-        if !nulls && options.exact_optional {
-            option_error(output, "exactOptionalPropertyTypes", "strictNullChecks", 5052, "Option 'exactOptionalPropertyTypes' cannot be specified without specifying option 'strictNullChecks'.")
-            status = diagnostic_status
-        }
-        if !nulls && (flags.lookup("--strictPropertyInitialization") ?? false) {
-            option_error(output, "strictPropertyInitialization", "strictNullChecks", 5052, "Option 'strictPropertyInitialization' cannot be specified without specifying option 'strictNullChecks'.")
-            status = diagnostic_status
-        }
-        if !output.emulate_case { return compile(files, output, options, status, diagnostic_status)? }
-        let top = if output.virtual_root.is_empty() { "/" } else { output.virtual_root.clone() }
-        provide { tsbl.modules.CasedFs(top, std.path.resolve(".")?, output.case_sensitive) } { compile(files, output, options, status, diagnostic_status)? }
     }
+    if !config_path.is_empty() {
+        output.config_dir = config_directory(config_path)
+        output.base = output.config_dir.clone()
+        let config = tsbl.config.load(config_path, output.base, output.case_sensitive)?
+        if config.error is .Some(error) {
+            fault(mut log, error.code, error.message)
+            return 1
+        }
+        if mapper_errors(mut log, config) { invalid_options = true }
+        output.reference(config)?
+        output.aliases = config.aliases.clone()
+        output.paths_dir = config.paths_dir.clone()
+        if output.dir.is_empty() { output.dir = config.out_dir.clone() }
+        for key in ["--allowJs", "--checkJs"] {
+            if flags.lookup(key) is .Some(value) { config.flags.insert(key.clone(), value) }
+        }
+        log.style = tsbl.report.style(request, config.flags.lookup("--pretty"), terminal)
+        files = tsbl.config.roots(config, output.base)?
+        if files.is_empty() {
+            log.compiled = true
+            fault(mut log, 18003, "No inputs were found in config file '$config_path'.")
+            return 1
+        }
+        output.reasons = root_reasons(config, output, files)?
+        for name in tsbl.config.string_options() {
+            let key = "--$name"
+            if !values.contains(key) {
+                if config.values.lookup(key) is .Some(value) {
+                    values.insert(key.clone(), value.clone())
+                }
+            }
+        }
+        if !values.contains("--maxNodeModuleJsDepth") {
+            if config.values.lookup("--maxNodeModuleJsDepth") is .Some(value) { values.insert("--maxNodeModuleJsDepth", value.clone()) }
+        }
+        for option in bools {
+            let key = "--$option"
+            if !flags.contains(key) {
+                if config.flags.lookup(key) is .Some(value) { flags.insert(key.clone(), value) }
+            }
+        }
+    }
+    output.infer_base = output.config_dir.is_empty() && !values.contains("--rootDir")
+    for finding in tsbl.config.mapping_issues(output.syntax, output.aliases) {
+        report(mut log, output, finding.start, finding.code, finding.message)
+        invalid_options = true
+    }
+    // TypeScript 7 records a skipped emit only when errors prevent a
+    // requested emit. --noEmit never requests one. The internal fixture
+    // runner uses --noWrite and a binary success/error status.
+    output.no_emit = flags.lookup("--noEmit") ?? false
+    output.no_emit_on_error = flags.lookup("--noEmitOnError") ?? false
+    let diagnostic_status: u8 = if output.no_write || !output.no_emit && output.no_emit_on_error { 1 } else { 2 }
+    if values.lookup("--newLine") is .Some(style) {
+        let line = style.lower()
+        if line != "lf" && line != "crlf" {
+            fault(mut log, 6046, "Argument for '--newLine' option must be: 'crlf', 'lf'.")
+            return 1
+        }
+        values.insert("--newLine", line)
+    }
+    // Command-line options and config files share the same case-insensitive
+    // choices. Normalize them once before checking and emitting the project.
+    for option in ["--module", "--moduleResolution", "--moduleDetection", "--jsx"] {
+        if values.lookup(option) is .Some(value) { values.insert(option.clone(), value.lower()) }
+    }
+    output.values = values.clone()
+    output.flags = flags.clone()
+    if values.lookup("--rootDir") is .Some(root) { output.base = root.clone() }
+    output.declaration = flags.lookup("--declaration") ?? flags.lookup("--composite") ?? false
+    output.declaration_map = flags.lookup("--declarationMap") ?? false
+    if flags.lookup("--composite") ?? false {
+        for (name, code, message) in [("--declaration", 6304u64, "Composite projects may not disable declaration emit."), ("--incremental", 6379u64, "Composite projects may not disable incremental compilation.")] {
+            if flags.lookup(name) != .Some(false) { continue }
+            option_error(mut log, output, "declaration", "", code, message)
+            invalid_options = true
+        }
+    }
+    if (flags.lookup("--incremental") ?? false) && output.config_dir.is_empty() && (values.lookup("--tsBuildInfoFile") ?? "").is_empty() {
+        report(mut log, output, .None, 5074, "Option '--incremental' is only valid with a known configuration file (like 'tsconfig.json') or when '--tsBuildInfoFile' is explicitly provided.")
+        invalid_options = true
+    }
+    let verbatim = flags.lookup("--verbatimModuleSyntax") ?? false
+    if (verbatim || (flags.lookup("--isolatedModules") ?? false)) && flags.lookup("--preserveConstEnums") == .Some(false) {
+        let name = if verbatim { "verbatimModuleSyntax" } else { "isolatedModules" }
+        option_error(mut log, output, name, "preserveConstEnums", 5091, "Option 'preserveConstEnums' cannot be disabled when '$name' is enabled.")
+        invalid_options = true
+    }
+    output.source_map = flags.lookup("--sourceMap") ?? false
+    output.inline_map = flags.lookup("--inlineSourceMap") ?? false
+    output.inline_sources = flags.lookup("--inlineSources") ?? false
+    if output.source_map && output.inline_map {
+        option_error(mut log, output, "sourceMap", "inlineSourceMap", 5053, "Option 'sourceMap' cannot be specified with option 'inlineSourceMap'.")
+        invalid_options = true
+    }
+    if output.inline_sources && !output.source_map && !output.inline_map {
+        option_error(mut log, output, "inlineSources", "", 5051, "Option 'inlineSources can only be used when either option '--inlineSourceMap' or option '--sourceMap' is provided.")
+        invalid_options = true
+    }
+    if values.contains("--sourceRoot") && !output.source_map && !output.inline_map {
+        option_error(mut log, output, "sourceRoot", "", 5051, "Option 'sourceRoot can only be used when either option '--inlineSourceMap' or option '--sourceMap' is provided.")
+        invalid_options = true
+    }
+    if values.contains("--mapRoot") {
+        if output.inline_map {
+            option_error(mut log, output, "mapRoot", "inlineSourceMap", 5053, "Option 'mapRoot' cannot be specified with option 'inlineSourceMap'.")
+            invalid_options = true
+        }
+        if !output.source_map && !(flags.lookup("--declarationMap") ?? false) {
+            option_error(mut log, output, "mapRoot", "sourceMap", 5069, "Option 'mapRoot' cannot be specified without specifying option 'sourceMap' or option 'declarationMap'.")
+            invalid_options = true
+        }
+    }
+    if output.source_map && output.stdout {
+        log.note("Use --inlineSourceMap for output on stdout.")
+        return 1
+    }
+    output.declaration_only = flags.lookup("--emitDeclarationOnly") ?? false
+    output.strip_internal = flags.lookup("--stripInternal") ?? false
+    if values.lookup("--declarationDir") is .Some(dir) { output.declaration_dir = dir.clone() }
+    let isolated_declarations = flags.lookup("--isolatedDeclarations") ?? false
+    if !output.declaration && isolated_declarations {
+        option_error(mut log, output, "isolatedDeclarations", "declaration", 5069, "Option 'isolatedDeclarations' cannot be specified without specifying option 'declaration' or option 'composite'.")
+        invalid_options = true
+    }
+    for (name, given) in [("declarationDir", !output.declaration_dir.is_empty()), ("emitDeclarationOnly", output.declaration_only)] {
+        if output.declaration || !given { continue }
+        option_error(mut log, output, name, "declaration", 5069, "Option '$name' cannot be specified without specifying option 'declaration' or option 'composite'.")
+        invalid_options = true
+    }
+    if !output.declaration && output.declaration_map {
+        option_error(mut log, output, "declarationMap", "declaration", 5069, "Option 'declarationMap' cannot be specified without specifying option 'declaration' or option 'composite'.")
+        invalid_options = true
+    }
+    if output.declaration_map && output.stdout && output.declaration_only {
+        log.note("Use --outDir or --declarationDir instead of --stdout to get the maps of declarations.")
+        return 1
+    }
+    output.rewrite = flags.lookup("--rewriteRelativeImportExtensions") ?? false
+    output.no_check = flags.lookup("--noCheck") ?? false
+    output.allow_js = flags.lookup("--allowJs") ?? flags.lookup("--checkJs") ?? false
+    let status: u8 = if invalid_options { diagnostic_status } else { 0 }
+    if output.allow_js && isolated_declarations {
+        option_error(mut log, output, "allowJs", "isolatedDeclarations", 5053, "Option 'allowJs' cannot be specified with option 'isolatedDeclarations'.")
+        status = diagnostic_status
+    }
+    if !output.allow_js && (flags.lookup("--checkJs") ?? false) {
+        option_error(mut log, output, "checkJs", "allowJs", 5052, "Option 'checkJs' cannot be specified without specifying option 'allowJs'.")
+        status = diagnostic_status
+    }
+    output.no_resolve = flags.lookup("--noResolve") ?? false
+    if files.is_empty() || (output.stdout && (output.no_emit || files.len() != 1)) {
+        log.note("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]")
+        return 1
+    }
+    let strict = flags.lookup("--strict") ?? true
+    let nulls = flags.lookup("--strictNullChecks") ?? strict
+    output.strict_nulls = nulls
+    let target = script_target(values)
+    let default_module = if target == 9999 { "esnext" } else if target >= 2022 { "es2022" }
+        else if target >= 2020 { "es2020" } else { "es2015" }
+    let module_kind = values.lookup("--module") ?? default_module
+    let resolution = values.lookup("--moduleResolution") ?? ""
+    let modes: Vec<str> = ["node16", "node18", "node20", "nodenext"]
+    let node_module = modes.contains(module_kind)
+    let mode = if !resolution.is_empty() { resolution.clone() } else if node_module { module_kind.clone() } else { "bundler" }
+    output.commonjs = module_kind == "commonjs"
+    output.node_module = node_module
+    for option in ["allowSyntheticDefaultImports", "esModuleInterop"] {
+        if flags.lookup("--$option") == .Some(false) {
+            value_error(mut log, output, option, 5108, "Option '$option=false' has been removed. Please remove it from your configuration.")
+            status = diagnostic_status
+        }
+    }
+    output.json = flags.lookup("--resolveJsonModule") ?? (mode == "bundler" || mode == "preserve" || module_kind == "nodenext" || module_kind == "node20")
+    let node_resolution = modes.contains(mode)
+    if mode == "bundler" && !module_kind.starts_with("es") && !output.commonjs && module_kind != "preserve" {
+        value_error(mut log, output, "moduleResolution", 5095, "Option 'bundler' can only be used when 'module' is set to 'preserve', 'commonjs', or 'es2015' or later.")
+        status = diagnostic_status
+    }
+    if (flags.lookup("--allowImportingTsExtensions") ?? false) && !output.no_emit && !output.declaration_only && !output.rewrite {
+        value_error(mut log, output, "allowImportingTsExtensions", 5096, "Option 'allowImportingTsExtensions' can only be used when one of 'noEmit', 'emitDeclarationOnly', or 'rewriteRelativeImportExtensions' is set.")
+        status = diagnostic_status
+    }
+    if (flags.lookup("--emitDecoratorMetadata") ?? false) && !(flags.lookup("--experimentalDecorators") ?? false) {
+        option_error(mut log, output, "emitDecoratorMetadata", "experimentalDecorators", 5052, "Option 'emitDecoratorMetadata' cannot be specified without specifying option 'experimentalDecorators'.")
+        status = diagnostic_status
+    }
+    if node_module && !node_resolution {
+        let name = if module_kind == "nodenext" { "NodeNext" } else { "Node${module_kind[4..module_kind.len()]}" }
+        let required = if name == "NodeNext" { "NodeNext" } else { "Node16" }
+        value_error(mut log, output, "moduleResolution", 5109, "Option 'moduleResolution' must be set to '$required' (or left unspecified) when option 'module' is set to '$name'.")
+        status = diagnostic_status
+    }
+    if !node_module && node_resolution {
+        let required = if mode == "nodenext" { "NodeNext" } else { "Node16" }
+        value_error(mut log, output, "module", 5110, "Option 'module' must be set to '$required' when option 'moduleResolution' is set to '$required'.")
+        status = diagnostic_status
+    }
+    if flags.contains("--downlevelIteration") {
+        option_error(mut log, output, "downlevelIteration", "", 5102, "Option 'downlevelIteration' has been removed. Please remove it from your configuration.")
+        status = diagnostic_status
+    }
+    for option in ["jsxFactory", "jsxFragmentFactory"] {
+        let code: u64 = if option == "jsxFactory" { 5067 } else { 18035 }
+        let name = values.lookup("--$option") ?? ""
+        if name.is_empty() || !tsbl.emit.entity_parts(name).is_empty() { continue }
+        value_error(mut log, output, option, code, "Invalid value for '$option'. '$name' is not a valid identifier or qualified-name.")
+        status = diagnostic_status
+    }
+    let react_namespace = values.lookup("--reactNamespace") ?? ""
+    if !react_namespace.is_empty() && tsbl.emit.entity_parts(react_namespace).len() != 1 {
+        value_error(mut log, output, "reactNamespace", 5059, "Invalid value for '--reactNamespace'. '$react_namespace' is not a valid identifier.")
+        status = diagnostic_status
+    }
+    let jsx_mode = values.lookup("--jsx") ?? ""
+    let automatic = jsx_mode == "react-jsx" || jsx_mode == "react-jsxdev"
+    if values.contains("--jsxFragmentFactory") && !values.contains("--jsxFactory") {
+        option_error(mut log, output, "jsxFragmentFactory", "jsxFactory", 5052, "Option 'jsxFragmentFactory' cannot be specified without specifying option 'jsxFactory'.")
+        status = diagnostic_status
+    }
+    if values.contains("--reactNamespace") && values.contains("--jsxFactory") {
+        option_error(mut log, output, "reactNamespace", "jsxFactory", 5053, "Option 'reactNamespace' cannot be specified with option 'jsxFactory'.")
+        status = diagnostic_status
+    }
+    for option in ["jsxFactory", "jsxFragmentFactory", "jsxImportSource"] {
+        if values.contains("--$option") && (automatic && option != "jsxImportSource" || jsx_mode == "react" && option == "jsxImportSource") {
+            option_error(mut log, output, option, "", 5089, "Option '$option' cannot be specified when option 'jsx' is '$jsx_mode'.")
+            status = diagnostic_status
+        }
+    }
+    if (values.lookup("--target") ?? "").lower() == "es5" {
+        value_error(mut log, output, "target", 5108, "Option 'target=ES5' has been removed. Please remove it from your configuration.")
+        log.compiled = true
+        return diagnostic_status
+    }
+    if invalid_options && target == 0 { target = 9999 }
+    if target != 9999 && (target < 2015 || target > 2026) {
+        fault(mut log, 6046, "Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext'.")
+        return 1
+    }
+    let top_level = node_module || module_kind == "es2022" || module_kind == "esnext" || module_kind == "preserve" || module_kind == "system"
+    let no_lib = flags.lookup("--noLib") ?? false
+    if no_lib && values.contains("--lib") {
+        option_error(mut log, output, "lib", "noLib", 5053, "Option 'lib' cannot be specified with option 'noLib'.")
+        status = diagnostic_status
+    }
+    let library: Vec<str> = []
+    if values.lookup("--lib") is .Some(libs) {
+        for item in libs.split(",") { library.push(tsbl.libindex.named_library(item)) }
+    } else { library.push(tsbl.libindex.default_library(target)) }
+    if no_lib { library.clear() }
+    let options = tsbl.checker.Options {
+        current_directory: std.path.resolve(".")?,
+        measure: log.style.frames,
+        no_lib, library, wildcard_types: list_value(output, "--types").contains("*"),
+        bind_call_apply: flags.lookup("--strictBindCallApply") ?? strict,
+        strict_functions: flags.lookup("--strictFunctionTypes") ?? strict,
+        node_resolution, target,
+        force_modules: values.lookup("--moduleDetection") == .Some("force"),
+        legacy_modules: values.lookup("--moduleDetection") == .Some("legacy"),
+        node_version: if module_kind == "node16" { 16 }
+            else if module_kind == "node18" { 18 }
+            else if module_kind == "node20" { 20 }
+            else if node_module { 99 } else { 0 },
+        erasable: flags.lookup("--erasableSyntaxOnly") ?? false,
+        verbatim: flags.lookup("--verbatimModuleSyntax") ?? false,
+        shared_checker: values.lookup("--checkers") == .Some("1") || (flags.lookup("--singleThreaded") ?? false),
+        check_order: match values.lookup("--checkOrder") ?? "default" {
+            "reverse" => .Reverse,
+            "isolated" => .Isolated,
+            "editorfirst" => .EditorFirst,
+            "typesfirst" => .TypesFirst,
+            _ => .Default,
+        },
+        capture_suggestions: output.no_write && (flags.lookup("--captureSuggestions") ?? false),
+        isolated_declarations,
+        isolated: flags.lookup("--isolatedModules") ?? false,
+        commonjs: output.commonjs,
+        preserve_module: module_kind == "preserve",
+        no_emit: output.no_emit,
+        emits_first: output.no_write && !output.no_emit && ((values.lookup("--checkOrder") ?? "default") is "default" | "reverse"),
+        import_helpers: flags.lookup("--importHelpers") ?? false,
+        es_module: module_kind.starts_with("es"),
+        string_export_names: !(module_kind is "es6" | "es2015" | "es2020"),
+        dynamic_imports: module_kind != "es6" && module_kind != "es2015" && module_kind != "none",
+        deferred_imports: module_kind == "esnext" || module_kind == "preserve",
+        source_imports: module_kind == "esnext" || module_kind == "preserve" || module_kind == "nodenext",
+        import_meta: node_module || top_level || module_kind == "es2020",
+        import_attributes: module_kind == "esnext" || module_kind == "preserve" || node_module && module_kind != "node16",
+        top_level_await: top_level && target >= 2017,
+        jsx_enabled: values.contains("--jsx"),
+        react_jsx: jsx_mode == "react",
+        jsx_modules: automatic,
+        jsx_factory: values.lookup("--jsxFactory") ?? "",
+        jsx_fragment: values.lookup("--jsxFragmentFactory") ?? "",
+        jsx_namespace: values.lookup("--reactNamespace") ?? "React",
+        jsx_source: values.lookup("--jsxImportSource") ?? "",
+        jsx_runtime: if jsx_mode == "react-jsxdev" { "jsx-dev-runtime" } else if automatic || values.contains("--jsxImportSource") { "jsx-runtime" } else { "" },
+        preserve_jsx: values.lookup("--jsx") == .Some("preserve"),
+        always_strict: flags.lookup("--alwaysStrict") ?? strict,
+        define_fields: flags.lookup("--useDefineForClassFields") ?? (target >= 2022),
+        unreachable: flags.lookup("--allowUnreachableCode") == .Some(false),
+        allow_umd: flags.lookup("--allowUmdGlobalAccess") ?? false,
+        allow_unreachable: flags.lookup("--allowUnreachableCode") == .Some(true),
+        unused_labels: flags.lookup("--allowUnusedLabels") == .Some(false),
+        preserve_const_enums: flags.lookup("--preserveConstEnums") ?? false,
+        legacy_decorators: flags.lookup("--experimentalDecorators") ?? false, metadata: flags.lookup("--emitDecoratorMetadata") ?? false,
+        unknown_catch: flags.lookup("--useUnknownInCatchVariables") ?? strict,
+        no_fallthrough: flags.lookup("--noFallthroughCasesInSwitch") ?? false,
+        implicit_this: flags.lookup("--noImplicitThis") ?? strict,
+        exact_optional: flags.lookup("--exactOptionalPropertyTypes") ?? false,
+        unchecked_index: flags.lookup("--noUncheckedIndexedAccess") ?? false,
+        index_access: flags.lookup("--noPropertyAccessFromIndexSignature") ?? false,
+        implicit_any: flags.lookup("--noImplicitAny") ?? strict,
+        strict_nulls: nulls,
+        strict_iterator_return: flags.lookup("--strictBuiltinIteratorReturn") ?? strict,
+        property_init: flags.lookup("--strictPropertyInitialization") ?? strict,
+        no_unused_locals: flags.lookup("--noUnusedLocals") ?? false,
+        no_unused_parameters: flags.lookup("--noUnusedParameters") ?? false,
+        no_implicit_override: flags.lookup("--noImplicitOverride") ?? false,
+        no_error_truncation: flags.lookup("--noErrorTruncation") ?? false,
+        no_implicit_returns: flags.lookup("--noImplicitReturns") ?? false,
+        check_side_effects: flags.lookup("--noUncheckedSideEffectImports") ?? true,
+        check_js: flags.lookup("--checkJs") ?? false,
+        plain_js: flags.lookup("--checkJs") is .None,
+        rewrite_extensions: output.rewrite,
+        dynamic_rewrite: if output.rewrite && !(flags.lookup("--disableDynamicImportExtensionRewriting") ?? false) { .Some(output.mappers.dynamic()) } else { .None },
+        allow_ts_extensions: flags.lookup("--allowImportingTsExtensions") ?? false,
+        skip_lib_check: flags.lookup("--skipLibCheck") ?? false,
+        skip_default_lib_check: flags.lookup("--skipDefaultLibCheck") ?? false,
+    }
+    if !nulls && options.exact_optional {
+        option_error(mut log, output, "exactOptionalPropertyTypes", "strictNullChecks", 5052, "Option 'exactOptionalPropertyTypes' cannot be specified without specifying option 'strictNullChecks'.")
+        status = diagnostic_status
+    }
+    if !nulls && (flags.lookup("--strictPropertyInitialization") ?? false) {
+        option_error(mut log, output, "strictPropertyInitialization", "strictNullChecks", 5052, "Option 'strictPropertyInitialization' cannot be specified without specifying option 'strictNullChecks'.")
+        status = diagnostic_status
+    }
+    if !output.emulate_case { return compile(mut log, files, output, options, status, diagnostic_status)? }
+    let top = if output.virtual_root.is_empty() { "/" } else { output.virtual_root.clone() }
+    provide { tsbl.modules.CasedFs(top, std.path.resolve(".")?, output.case_sensitive) } { compile(mut log, files, output, options, status, diagnostic_status)? }
 }
 
 /// Compiles the root `files` and returns the exit status. `earlier` is that of earlier errors, and
 /// `failure` that of errors in the program.
-priv fn compile(files: Vec<str>, settings: Output, options: tsbl.checker.Options, earlier: u8, failure: u8) -> u8
+priv fn compile(mut log: tsbl.report.Log, files: Vec<str>, settings: Output, options: tsbl.checker.Options, earlier: u8, failure: u8) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let output = settings.clone()
     let status = earlier
+    log.compiled = true
     let roots: Vec<str> = []
     for file in files {
         if tsbl.modules.extension(file).is_empty() && !(std.path.file_name(file) ?? "").contains(".") {
@@ -1195,18 +1208,18 @@ priv fn compile(files: Vec<str>, settings: Output, options: tsbl.checker.Options
         }
         let reason = output.reasons.lookup(tsbl.modules.path_key(std.path.resolve(file)?, output.case_sensitive)) ?? tsbl.config.ROOT_FILE
         if !std.sys.Fs.exists(file)? {
-            std.sys.Stdio.eprintln("error TS6053: File '$file' not found.\n  The file is in the program because:\n    $reason")
+            fault(mut log, 6053, "File '$file' not found.\n  The file is in the program because:\n    $reason")
             status = failure
             continue
         }
         if tsbl.modules.javascript(file) && !output.allow_js {
-            std.sys.Stdio.eprintln("error TS6504: File '$file' is a JavaScript file. Did you mean to enable the 'allowJs' option?\n  The file is in the program because:\n    $reason")
+            fault(mut log, 6504, "File '$file' is a JavaScript file. Did you mean to enable the 'allowJs' option?\n  The file is in the program because:\n    $reason")
             status = failure
             continue
         }
         let full = std.path.resolve(file)?
         if output.mappers.unclaimed(full) {
-            std.sys.Stdio.eprintln("error TS18140: ${tsbl.modules.unclaimed_message(full)}\n  The file is in the program because:\n    $reason")
+            fault(mut log, 18140, "${tsbl.modules.unclaimed_message(full)}\n  The file is in the program because:\n    $reason")
             status = failure
             continue
         }
@@ -1215,7 +1228,7 @@ priv fn compile(files: Vec<str>, settings: Output, options: tsbl.checker.Options
         let leaf = parts[parts.len()-1]
         if tsbl.modules.extension(file).is_empty() && !tsbl.modules.javascript(file) && !file.ends_with(".json") && leaf.contains(".") {
             let supported = tsbl.modules.supported_extensions(output.allow_js, output.mappers)
-            std.sys.Stdio.eprintln("error TS6054: File '$file' has an unsupported extension. The only supported extensions are $supported.\n  The file is in the program because:\n    $reason")
+            fault(mut log, 6054, "File '$file' has an unsupported extension. The only supported extensions are $supported.\n  The file is in the program because:\n    $reason")
             status = failure
             continue
         }
@@ -1223,7 +1236,7 @@ priv fn compile(files: Vec<str>, settings: Output, options: tsbl.checker.Options
     }
     if status != 0 && output.no_emit_on_error { output.no_emit = true }
     if !roots.is_empty() {
-        match project(roots, output, options)? {
+        match project(mut log, roots, output, options)? {
             .Clean => {}
             .Errors => status = failure
             // The compiler reports output that it held back like output it never made.
@@ -1232,17 +1245,22 @@ priv fn compile(files: Vec<str>, settings: Output, options: tsbl.checker.Options
     }
     status
 }
+/// Reports an error in a file of the standard library, whose text isn't part of the program.
+priv fn library_error(mut log: tsbl.report.Log, error: (str, u64, u64, u64, str)) needs { std.sys.Stdio } {
+    log.add(tsbl.report.Entry { place: .Listed { path: error.0.clone(), line: error.1, column: error.2 }, code: error.3, message: error.4.clone() })
+}
+
 /// How a program went. `Withheld` stands for errors that kept declarations from being written.
 @derive(Copy)
 priv enum Outcome { Clean, Errors, Withheld }
-priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options) -> Outcome
+priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, options: tsbl.checker.Options) -> Outcome
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let output = settings.clone()
     let resolved = resolution(output, options)
     let loaded = tsbl.mappers.load_mapped(paths, resolved, mapper_setting(output)?)?
     let program = loaded.program
     let files = program.files
-    for notice in loaded.notices { notify(output.mapper_origin, notice) }
+    for notice in loaded.notices { notify(mut log, output.mapper_origin, notice) }
     if output.flags.lookup("--listFilesOnly") ?? false {
         let cwd = std.path.resolve(".")?
         for file in files {
@@ -1260,8 +1278,8 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
     let diagnostics: Vec<tsbl.checker.Diagnostic> = if output.no_check { checked.diagnostics.filter { d => isolated_issue(d.code) } } else { checked.diagnostics }
     output.cwd = std.path.resolve(".")?
     if !output.no_emit { output.base = source_base(files, output) }
-    output.blocked = output_conflicts(files, output)?
-    let misplaced = layout_errors(files, output)
+    output.blocked = output_conflicts(mut log, files, output)?
+    let misplaced = layout_errors(mut log, files, output)
     let conflict = !output.blocked.is_empty()
     let i: u64 = 0
     let errors = conflict || misplaced || !loaded.notices.is_empty()
@@ -1285,7 +1303,7 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
         while i < diagnostics.len() && diagnostics[i].start <= file.offset + file.text.len() {
             if checking && (parsed || !diagnostics[i].grammar) || output.no_check && isolated_emit {
                 let d = diagnostics[i]
-                local.push(tsbl.checker.Diagnostic { start: d.start - file.offset, length: d.length, suggestion: d.suggestion, code: d.code, message: d.message.clone() })
+                local.push(tsbl.checker.Diagnostic { start: d.start - file.offset, length: d.length, extent: d.extent, suggestion: d.suggestion, code: d.code, message: d.message.clone() })
             }
             i += 1
         }
@@ -1294,13 +1312,13 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
         local.retain({ d => !tsbl.modules.owns(d.code) })
         for issue in file.issues {
             if issue.global {
-                std.sys.Stdio.eprintln("error TS${issue.code}: ${issue.message}")
+                fault(mut log, issue.code, issue.message)
                 errors = true
                 continue
             }
             if !checking { continue }
             if (issue.code == 2307 || issue.code == 2882) && checked.deferred_modules.contains(file.offset + issue.start) { continue }
-            local.push(tsbl.checker.Diagnostic { start: issue.start, code: issue.code, message: issue.message.clone() })
+            local.push(tsbl.checker.Diagnostic { start: issue.start, extent: issue.length, code: issue.code, message: issue.message.clone() })
         }
         let messages = if checking {
             for issue in grammar { local.push(issue.clone()) }
@@ -1330,14 +1348,11 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
         }
         reports.push(move messages)
     }
-    let library_errors: Vec<(str, u64, u64, str)> = []
+    let library_errors: Vec<(str, u64, u64, u64, str)> = []
     while i < diagnostics.len() {
         let d = diagnostics[i]
-        let message = "error TS${d.code}: ${d.message}"
-        if d.library_site is .Some(site) {
-            let path = "lib.${site.0}.d.ts"
-            library_errors.push((path.clone(), site.1, site.2, "$path(${site.1},${site.2}): $message"))
-        } else { std.sys.Stdio.eprintln(message) }
+        if d.library_site is .Some(site) { library_errors.push(("lib.${site.0}.d.ts", site.1, site.2, d.code, d.message.clone())) }
+        else { fault(mut log, d.code, d.message) }
         errors = true
         i += 1
     }
@@ -1347,6 +1362,8 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
         } else { errors = true }
     }
     let write = !output.no_emit && !output.no_write && !(errors && output.no_emit_on_error)
+    // Nothing that emits output should be able to hold back what is known by now.
+    log.flush()
     let print_types = write && output.declaration && (!output.stdout || output.declaration_only)
     // Without output, check inferred types for cycles and inaccessible names. Like the
     // compiler, this looks for them once everything else is right. Computed keys can also require a value from another file.
@@ -1391,7 +1408,7 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
         let file = files[j]
         if !reports[j].is_empty() {
             while next_library < library_errors.len() && std.Ord.cmp(library_errors[next_library].0, file.name()) == .Less {
-                std.sys.Stdio.eprintln(library_errors[next_library].3)
+                library_error(mut log, library_errors[next_library])
                 next_library += 1
             }
         }
@@ -1405,10 +1422,10 @@ priv fn project(paths: Vec<str>, settings: Output, options: tsbl.checker.Options
             refer_to_extra(files, file, output, mut made)
             types = .Some(move made)
         }
-        if finish(file, js, types, reports[j], output, write && !(errors && output.no_emit_on_error))? { errors = true }
+        if finish(mut log, file, js, types, reports[j], output, write && !(errors && output.no_emit_on_error))? { errors = true }
     }
     while next_library < library_errors.len() {
-        std.sys.Stdio.eprintln(library_errors[next_library].3)
+        library_error(mut log, library_errors[next_library])
         next_library += 1
     }
     if withheld { .Withheld } else if errors { .Errors } else { .Clean }

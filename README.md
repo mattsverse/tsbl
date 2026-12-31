@@ -28,6 +28,8 @@ blood build --release -o .cache/tsbl
 .cache/tsbl example.ts
 ```
 
+Diagnostics go to standard error. Use `--pretty` to include source lines, underlines and an error summary, or `--pretty false` for plain output. By default, TSBL checks whether standard error is a terminal. Some underlines differ from TypeScript's, and TSBL omits related locations and source lines for library files.
+
 Project content mappers can run external programs. TSBL requires the explicit `--runExternalCode` command-line flag to start them. Enable this only for projects and mapper commands you trust.
 
 ## Verification
@@ -46,6 +48,7 @@ To run individual suites, use the commands below. The CLI tests use Node to exec
 
 ```sh
 python3 tests/cli.py
+python3 tests/pretty.py .cache/tsbl .cache/reference/node_modules/.bin/tsc
 python3 tests/modules.py
 python3 tests/mappers.py
 python3 tests/emit.py

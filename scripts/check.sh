@@ -17,6 +17,7 @@ blood build --release -o "$binary"
 for suite in cli modules mappers; do
     python3 "tests/$suite.py" "$binary"
 done
+python3 tests/pretty.py "$binary" .cache/reference/node_modules/.bin/tsc
 python3 tests/upstream_test.py
 python3 bench/projects/compare_test.py
 python3 bench/projects/boat_test.py

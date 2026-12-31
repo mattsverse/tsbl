@@ -1,0 +1,234 @@
+/// How much text each diagnostic underlines. Many checks know only the token where a finding starts, so
+/// this looks for the node that the compiler would have reported there. Ported from
+/// `GetErrorRangeForNode` in `internal/scanner/utilities.go`.
+namespace tsbl.checker
+
+/// What a diagnostic is about, if the check that found it recorded only a token.
+@derive(Copy, Eq)
+priv enum Subject {
+    /// The token, or everything between two brackets.
+    Token,
+    /// The largest expression or type that starts there.
+    Value,
+    /// A value that doesn't fit, or else the target of the assignment or the name of the declaration.
+    Assigned,
+    /// The arguments of a call, or everything that `new` creates an object with.
+    Creation,
+    /// A type assertion.
+    Assertion,
+    /// A property with its value.
+    Assignment,
+    /// An opening or closing tag of JSX.
+    Tag,
+    /// A keyword with the brackets after it.
+    Clause,
+    /// An index signature.
+    Signature,
+    Statement,
+}
+
+priv fn subject(code: u64) -> Subject {
+    match code {
+        1062 | 2348 | 2461 | 2474 | 2488 | 2495 | 2504 | 2548 | 2549 | 2537 | 2538 | 2589 | 2684 | 2698 | 2845 | 7008 | 7036 | 9011 | 9013 | 17019 | 17020 | 18033 => .Value,
+        2322 | 2345 | 2739 | 2740 | 2741 => .Assigned,
+        2554 | 2555 | 2674 => .Creation,
+        2352 | 7059 => .Assertion,
+        2783 => .Assignment,
+        2875 | 7026 | 17004 => .Tag,
+        1323 | 1340 | 1454 | 2410 | 2823 | 2856 => .Clause,
+        2374 | 2411 | 2413 | 7062 => .Signature,
+        1104 | 1105 | 1107 | 1115 | 1116 | 1156 | 1194 | 1202 | 1203 | 2303 | 2309 | 2343 | 2440 => .Statement,
+        _ => .Token,
+    }
+}
+
+priv fn statement(kind: NodeKind) -> bool {
+    kind is .TypeAlias | .Break | .Continue | .Enum | .ExportAssignment | .ExpressionStatement | .ReExport | .Import | .LocalExport | .Namespace | .VariableStatement | .With | .NamespaceExport
+}
+
+/// Nodes that are part of something larger, without a value or a type of their own.
+priv fn fragment(kind: NodeKind) -> bool {
+    kind is .Missing | .Unknown | .Block | .Label | .Parameter | .Property | .Method | .PropertyAssignment | .BindingElement | .Heritage | .Variable |
+        .TypeParameter | .Decorator | .EnumMember | .IndexSignature | .FunctionDeclaration | .Interface | .Debugger | .DoWhile | .For | .ForOf | .If |
+        .Return | .Switch | .Throw | .Try | .While | .Case | .Empty | .StaticBlock
+}
+
+/// Like `err`, for a finding about the tokens from `tok` up to `end`.
+pub fn Checker.err_over(mut c: Checker, tok: u64, end: u64, code: u64, m: str) {
+    let count = c.out.len()
+    c.err(tok, code, m)
+    if c.out.len() > count { c.reach(count, end) }
+}
+
+pub fn Checker.grammar_error_over(mut c: Checker, tok: u64, end: u64, code: u64, m: str) {
+    let count = c.out.len()
+    c.grammar_error(tok, code, m)
+    if c.out.len() > count { c.reach(count, end) }
+}
+
+/// Makes the diagnostic at `index` cover everything before the token `end`. A node that the end of the
+/// file cuts off can end after the last token.
+pub fn Checker.reach(mut c: Checker, index: u64, end: u64) {
+    let start = c.out[index].start
+    let last = std.num.min(end, c.tok.len())
+    if last == 0 || c.tok[last - 1].end <= start { return }
+    c.out[index].extent = .Some(c.tok[last - 1].end - start)
+}
+
+/// The token after an expression, or after the part of it that `expression_token` finds.
+pub fn Checker.expression_end(c: Checker, x: u64) -> u64 {
+    let token = c.expression_token(x)
+    if token == c.n[x].t { c.n[x].e } else { token + 1 }
+}
+
+/// The token after the bracket that closes the one at `open`.
+priv fn Checker.after_bracket(c: Checker, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..c.tok.len() {
+        let text = c.at(i)
+        if text is "(" | "[" | "{" | "$${" { depth += 1 }
+        if text is ")" | "]" | "}" { depth -= 1; if depth == 0 { return i + 1 } }
+    }
+    open + 1
+}
+
+/// The token after the `>` of a tag. An attribute can contain that sign, so this starts after the last one.
+priv fn Checker.after_tag(c: Checker, token: u64, nodes: Vec<u64>) -> u64 {
+    let i = token
+    for x in nodes {
+        let n = c.n[x]
+        if n.kind != .Jsx { continue }
+        for y in n.xs { i = std.num.max(i, c.n[y].e) }
+        break
+    }
+    while i < c.tok.len() { i += 1; if c.at(i - 1) == ">" { return i } }
+    token + 1
+}
+
+/// The token after the value at `token` or the target that it's assigned to.
+priv fn Checker.assigned_end(c: Checker, token: u64, nodes: Vec<u64>) -> u64 {
+    if c.at(token) == "with" { return c.subject_end(token, nodes, .Clause) }
+    let arrow = nodes.any({ x => c.n[x].kind == .Function && has(c.n[x].fl, ARROW) })
+    if !arrow && nodes.any({ x => c.n[x].kind is .Variable | .Property | .PropertyAssignment | .BindingElement | .Parameter }) {
+        return c.subject_end(token, nodes, .Token)
+    }
+    let largest: u64 = 0
+    for x in nodes {
+        let n = c.n[x]
+        if !statement(n.kind) && !fragment(n.kind) && n.e > token && (largest == 0 || n.e > c.n[largest].e) { largest = x }
+    }
+    while c.n[largest].kind == .Assignment { largest = c.n[largest].a }
+    if largest == 0 { c.subject_end(token, nodes, .Token) } else { std.num.max(c.n[largest].e, token + 1) }
+}
+
+/// The token after what a diagnostic at `token` is about. `nodes` are those that start there.
+priv fn Checker.subject_end(c: Checker, token: u64, nodes: Vec<u64>, about: Subject) -> u64 {
+    if about == .Assigned { return c.assigned_end(token, nodes) }
+    // `module.exports = value` stands for an export without being a statement of its own.
+    if about == .Statement && c.at(token) == "module" { return c.subject_end(token, nodes, .Value) }
+    let bracket = if c.at(token) is "(" | "[" | "{" { c.after_bracket(token) } else { token + 1 }
+    let largest = bracket
+    let smallest: u64 = 0
+    for x in nodes {
+        let n = c.n[x]
+        let fits = match about {
+            .Value => !statement(n.kind) && !fragment(n.kind)
+            .Assertion => n.kind == .As
+            .Assignment => n.kind == .PropertyAssignment
+            .Signature => n.kind == .IndexSignature
+            .Statement => statement(n.kind)
+            .Creation => n.kind == .New
+            .Token | .Tag | .Clause | .Assigned => false
+        }
+        if !fits || n.e <= token { continue }
+        largest = std.num.max(largest, n.e)
+        if smallest == 0 || n.e < smallest { smallest = n.e }
+    }
+    match about {
+        .Token | .Assigned => bracket
+        .Value => largest
+        .Assertion | .Assignment | .Creation => if smallest == 0 { bracket } else { smallest }
+        .Signature | .Statement => if smallest != 0 && c.at(largest) == ";" { largest + 1 } else { largest }
+        .Tag => c.after_tag(token, nodes)
+        .Clause => if c.at(token + 1) is "(" | "{" { c.after_bracket(token + 1) } else { token + 1 }
+    }
+}
+
+/// Where a range ends that covers exactly one node, because the compiler underlines only part of some.
+/// A long arrow function gets its first line, and an expression without a name its first token.
+priv fn Checker.shortened(c: Checker, token: u64, end: u64, nodes: Vec<u64>) -> u64 {
+    for x in nodes {
+        let n = c.n[x]
+        if n.e != end { continue }
+        if n.kind is .Yield | .Class { return token + 1 }
+        if n.kind != .Function { continue }
+        if !has(n.fl, ARROW) { return token + 1 }
+        if n.b == 0 || c.n[n.b].kind != .Block { continue }
+        for i in token + 1..end { if c.nl(i) { return i } }
+    }
+    end
+}
+
+/// For each file, the token after its last one. The program is one list of tokens, and `file_ends` has the
+/// offset where each file stops.
+priv fn Checker.token_limits(c: Checker, file_ends: Vec<u64>) -> Vec<u64> {
+    let limits: Vec<u64> = []
+    let i: u64 = 0
+    for end in file_ends {
+        while i < c.tok.len() && c.tok[i].start < end { i += 1 }
+        limits.push(i)
+    }
+    limits.push(c.tok.len())
+    limits
+}
+
+/// The first of the ascending `limits` after `token`.
+priv fn limit_after(limits: Vec<u64>, token: u64) -> u64 {
+    let low: u64 = 0
+    let high = limits.len() - 1
+    while low < high {
+        let middle = (low + high) / 2
+        if limits[middle] <= token { low = middle + 1 } else { high = middle }
+    }
+    limits[low]
+}
+
+/// Finds out how much each diagnostic covers. Only code frames show that, so other output does without.
+/// A node without an end can run on into the next file, but a diagnostic stays in its own.
+fn Checker.find_extents(mut c: Checker, file_ends: Vec<u64>) {
+    let nodes: Map<u64, Vec<u64>> = Map.new()
+    for d in c.out { if d.library_site.is_none() && d.start != std.u64.MAX { nodes.insert(d.start, []) } }
+    if nodes.is_empty() { return }
+    let tokens: Map<u64, u64> = Map.new()
+    for i in 0..c.tok.len() { if nodes.contains(c.tok[i].start) && !tokens.contains(c.tok[i].start) { tokens.insert(c.tok[i].start, i) } }
+    let ends: Map<u64, u64> = Map.new()
+    for i in 1..c.n.len() {
+        let t = c.n[i].t
+        if t >= c.tok.len() || c.n[i].kind == .Missing { continue }
+        let start = c.tok[t].start
+        if tokens.lookup(start) != .Some(t) { continue }
+        let list = nodes.lookup(start) ?? []
+        list.push(i)
+        nodes.insert(start, move list)
+        let end = c.n[i].e
+        if end > 0 && end <= c.tok.len() { ends.insert(c.tok[end - 1].end, end) }
+    }
+    let limits = c.token_limits(file_ends)
+    for index in 0..c.out.len() {
+        let start = c.out[index].start
+        let .Some(token) = tokens.lookup(start) else { continue }
+        let here = nodes.lookup(start) ?? []
+        let end = if c.out[index].extent is .Some(length) { ends.lookup(start + length) ?? 0 } else { c.subject_end(token, here, subject(c.out[index].code)) }
+        if end > token { c.reach(index, c.shortened(token, end, here)) }
+        let limit = limit_after(limits, token)
+        if start + (c.out[index].extent ?? 0) > c.tok[limit - 1].end { c.reach(index, limit) }
+    }
+}
+
+/// The token after the return type of `n`, or after its name if that's what `site` is.
+pub fn Checker.annotation_end(c: Checker, n: Node, site: u64) -> u64 {
+    if n.a == 0 { return site + 1 }
+    let end = c.n[n.a].e
+    for i in site..c.n[n.a].t { if c.at(i) == "(" && c.at(end) == ")" { end += 1 } }
+    end
+}
