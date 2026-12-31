@@ -64,11 +64,11 @@ python3 tests/upstream.py --jobs 8
 
 ### Verified coverage
 
-The [Boat runner](bench/projects/README.md) ran `bash scripts/check.sh` on compiler revision `fa8d644` with Blood 0.0.28. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed along with the comparisons below.
+The [Boat runner](bench/projects/README.md) ran `bash scripts/check.sh` on compiler revision `3f11172` with Blood 0.0.28. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed along with the comparisons below.
 
 | Check | Matched or passed | Scope |
 | --- | ---: | --- |
-| Blood tests | 3,444 / 3,444 | No skips or refusals |
+| Blood tests | 3,634 / 3,634 | No skips or refusals |
 | Diagnostics | 14,133 / 14,133 | Active configurations, none with ignored options |
 | Declaration text | 3,002 / 3,002 | Upstream baselines |
 | Declaration text | 9,988 / 9,988 | Single-file npm comparisons |
