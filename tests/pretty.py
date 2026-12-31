@@ -91,6 +91,15 @@ class Pretty(unittest.TestCase):
         self.assertIn('error TS5052: ', output)
         self.assertIn(' '*(output.splitlines()[2].index('"checkJs"')) + '~'*9 + '\n', output)
 
+    def test_removed_options(self):
+        self.config(dict(target='es5', baseUrl='src', alwaysStrict=False), files=['a.ts'])
+        self.write(a=SOURCE)
+        result = self.frames('--pretty', '--noEmit')
+        self.assertIn('error TS5102: ', result)
+        self.assertIn('"paths": {"*": ["./src/*"]}', result)
+        self.assertEqual(result.count('error TS5108:'), 2)
+        self.assertNotIn('TS2322', result)
+
     def test_multiple_lines(self):
         self.write(a='declare function f(o: { a: 1; b: 2; c: 3; d: 4 }): void;\n\nf(\n\t[\n\t\t1,\n\t\t2,\n\t\t3,\n\t],\n\t2);\nf([\n  1,\n]);\n')
         output = self.frames('--pretty', '--noEmit', 'a.ts')

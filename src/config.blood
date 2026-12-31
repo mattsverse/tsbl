@@ -11,6 +11,8 @@ pub struct Project {
     pub exclude: Vec<str> = []
     pub references: Vec<str> = []
     pub parents: Vec<str> = []
+    /// Diagnostics on a base config still refer to the file it came from.
+    pub inherited_issues: Vec<InheritedIssues> = []
     pub defined: Set<str>
     pub aliases: Map<str, Vec<str>>
     pub paths_dir: str = "."
@@ -100,7 +102,26 @@ pub fn parse(source: str) -> Project fails { std.json.Bad } {
     if root.get_field("contentMappers")?.is_some() { result.defined.insert("contentMappers") }
     if root.get_field("compilerOptions")? is .Some(opts) {
         if opts.get_field("paths")? is .Some(paths) {
-            result.aliases = paths.decode()?
+            // Keep the valid substitutions of a malformed mapping. The
+            // original token tells mapping_issues whether it was an array.
+            result.aliases = paths.decode() catch {
+                std.json.Bad { .. } => {
+                    let recovered: Map<str, Vec<str>> = Map.new()
+                    let entries = paths
+                    while entries.next_field()? is .Some(field) {
+                        let name = json_string("\"${std.text.from_utf8_lossy(field.key_raw)}\"")
+                        let list = field.value
+                        let targets: Vec<str> = []
+                        if list.raw()?.starts_with("[") {
+                            while list.next_elem()? is .Some(item) {
+                                if item.raw()?.starts_with("\"") { targets.push(item.decode()?) }
+                            }
+                        }
+                        recovered.insert(move name, move targets)
+                    }
+                    move recovered
+                }
+            }
             result.defined.insert("paths")
         }
         if opts.get_field("lib")? is .Some(libs) {
@@ -109,7 +130,11 @@ pub fn parse(source: str) -> Project fails { std.json.Bad } {
         }
         for name in string_options() {
             if name == "lib" || list_options().contains(name) { continue }
-            if opts.opt_str(name)? is .Some(value) { result.values.insert("--$name", value.clone()) }
+            // An unrecognized choice has a diagnostic in option_issues.
+            // It does not override an inherited or default value.
+            if opts.opt_str(name)? is .Some(value) && choice_error(name, value).is_none() {
+                result.values.insert("--$name", value.clone())
+            }
         }
         for name in list_options() {
             if opts.get_field(name)? is .Some(list) {
@@ -284,7 +309,7 @@ pub fn boolean_options() -> Vec<str> {
 
 /// TypeScript 7.1 retains ignoreDeprecations as a string option. This
 /// release accepts the value without a version check.
-pub fn string_options() -> Vec<str> { ["ignoreDeprecations", "newLine", "mapRoot", "sourceRoot", "module", "moduleResolution", "jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "reactNamespace", "target", "declarationDir", "rootDir", "lib", "moduleDetection", "moduleSuffixes", "customConditions", "rootDirs", "typeRoots", "types", "tsBuildInfoFile"] }
+pub fn string_options() -> Vec<str> { ["ignoreDeprecations", "baseUrl", "outFile", "newLine", "mapRoot", "sourceRoot", "module", "moduleResolution", "jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "reactNamespace", "target", "declarationDir", "rootDir", "lib", "moduleDetection", "moduleSuffixes", "customConditions", "rootDirs", "typeRoots", "types", "tsBuildInfoFile"] }
 
 /// String options that a configuration file writes as an array.
 pub fn list_options() -> Vec<str> { ["moduleSuffixes", "customConditions", "rootDirs", "typeRoots", "types"] }
@@ -329,6 +354,11 @@ priv fn inherit(path: str, base: str, mut stack: Vec<str>, mut result: Project)
     // References belong only to the project that declares them.
     if stack.is_empty() {
         for reference in layer.references { result.references.push(rooted(dir, reference)) }
+    } else if !result.inherited_issues.any({ item => item.origin.path == path }) {
+        let issues = option_issues(source)
+        if !issues.is_empty() {
+            result.inherited_issues.push(InheritedIssues { origin: Origin { path: path.clone(), source: source.clone() }, issues: move issues })
+        }
     }
     stack.push(path.clone())
     for spec in layer.parents {
@@ -384,7 +414,7 @@ priv fn inherit(path: str, base: str, mut stack: Vec<str>, mut result: Project)
                 result.values.insert(key.clone(), std.text.join(dirs, ","))
                 continue
             }
-            result.values.insert(key.clone(), if key == "--rootDir" || key == "--declarationDir" { option_path(dir, base, value) } else { value.clone() })
+            result.values.insert(key.clone(), if key == "--rootDir" || key == "--declarationDir" || key == "--baseUrl" || key == "--outFile" { option_path(dir, base, value) } else { value.clone() })
         }
     }
 }
@@ -496,6 +526,8 @@ priv fn known_option(name: str) -> bool {
     names.contains(name)
 }
 
+pub struct InheritedIssues { pub origin: Origin, pub issues: Vec<OptionIssue> }
+
 pub struct OptionIssue { pub start: u64, pub code: u64, pub message: str }
 
 fn json_string(text: str) -> str {
@@ -544,11 +576,9 @@ pub fn option_issues(source: str) -> Vec<OptionIssue> {
                     issues.push(OptionIssue { start: item.start, code: 6046, message: tsbl.libindex.option_message() })
                 }
             }
-        } else if name == "target" && value.starts_with("\"") {
-            let target = json_string(value).lower()
-            let year = if target.len() == 6 && target.starts_with("es") { std.num.parse_u64(target[2..]) ?? 0 } else { 0 }
-            if target != "esnext" && target != "es6" && target != "es5" && (year < 2015 || year > 2026) {
-                issues.push(OptionIssue { start: at.start, code: 6046, message: "Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext'." })
+        } else if value.starts_with("\"") {
+            if choice_error(name, json_string(value)) is .Some(message) {
+                issues.push(OptionIssue { start: at.start, code: 6046, message })
             }
         }
     }

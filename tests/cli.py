@@ -890,7 +890,11 @@ with tempfile.TemporaryDirectory() as work:
         assert re.findall(r'error TS(\d+):', result.stderr) == ['2322'], result.stderr
         assert not src.with_suffix('.d.ts').exists()
     result = run('--emitDeclarationOnly', '--declaration', '--isolatedDeclarations', src.name, bad.name, expected=1)
-    assert re.findall(r'error TS(\d+):', result.stderr) == ['9007', '2322'], result.stderr
+    # The CLI sorts across both phases by source file, even when emit is withheld.
+    assert result.stderr.splitlines() == [
+        "other.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "surface.ts(1,17): error TS9007: Function must have an explicit return type annotation with --isolatedDeclarations.",
+    ], result.stderr
     bad.write_text("// @ts-expect-error\nexport const n: number = 'bad';")
     result = run(*flags, bad.name, expected=2)
     assert re.findall(r'error TS(\d+):', result.stderr) == ['9007'], result.stderr

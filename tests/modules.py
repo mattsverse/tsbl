@@ -2146,9 +2146,29 @@ case('an explicit external root gets an inclusion diagnostic as well as a layout
 }, ['-p', '.'], ['TS6059', './tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['outside.js'])
 
 
-case('conflicting options do not hide other errors', {
-    'main.ts': 'import "./missing.js";\nexport const x: string = 1;\n',
-}, ['--module', 'esnext', '--moduleResolution', 'nodenext'], ['TS5110', 'main.ts(1,8): TS2882', 'main.ts(2,14): TS2322'])
+conflict = {'main.ts': 'import "./missing.js";\nexport const x: string = 1;\n'}
+inconsistent = ['--module', 'esnext', '--moduleResolution', 'nodenext']
+case('the CLI stops before semantic diagnostics on conflicting options', conflict, inconsistent, ['TS5110'])
+case('the compiler harness requests all diagnostics on conflicting options', conflict, ['--noWrite', *inconsistent],
+     ['TS5110', 'main.ts(1,8): TS2882', 'main.ts(2,14): TS2322'], status=1)
+case('syntax errors in any input take priority over options and semantics', {
+    **conflict, 'a.ts': 'let a=;\n', 'z.ts': 'let z=;\n',
+}, ['--target', 'es5'], ['a.ts(1,7): TS1109', 'z.ts(1,7): TS1109'], roots=('z.ts', 'main.ts', 'a.ts'),
+     prints=['a.ts(1,7): error TS1109: Expression expected.\nz.ts(1,7): error TS1109: Expression expected.'])
+case('invalid module arguments stop the command before checking', conflict,
+     ['--module', 'none', '--moduleResolution', 'invalid'], ['TS6046', 'TS6046'], status=1,
+     prints=["Argument for '--module' option", "Argument for '--moduleResolution' option"])
+case('all removed choices retain their settings and point to the right tokens', {
+    **conflict,
+    'tsconfig.json': '{"compilerOptions":{"module":"system","target":"es5","alwaysStrict":false,"moduleResolution":"node","baseUrl":"."},"files":["main.ts"]}'
+}, ['-p', 'tsconfig.json'], ['tsconfig.json(1,30): TS5108', 'tsconfig.json(1,48): TS5108', 'tsconfig.json(1,69): TS5108',
+                            'tsconfig.json(1,94): TS5095', 'tsconfig.json(1,94): TS5108', 'tsconfig.json(1,101): TS5102'],
+     roots=(), prints=["Option 'module=System'", "Option 'moduleResolution=node10'", '"paths": {"*": ["./*"]}'])
+case('a base config reports its own unknown option when extended twice', {
+    'base.json': '{"compilerOptions":{"importsNotUsedAsValues":"error"}}',
+    'tsconfig.json': '{"extends":["./base.json","./base.json"],"files":["main.ts"]}',
+    'main.ts': 'export {};',
+}, ['-p', 'tsconfig.json'], ['base.json(1,21): TS5023'], roots=())
 
 
 ANY_CASE = ['--useCaseSensitiveFileNames', 'false']
@@ -2226,9 +2246,25 @@ case('a lib reference in a package counts for the whole program', {
     'node_modules/@types/runtime/index.d.ts': '/// <reference lib="ES2017.SharedMemory" />',
 }, ['--lib', 'es2015', '--types', 'runtime'])
 
-case('noLib ignores lib references', {
-    'main.ts': '/// <reference lib="es2015" />\nlet m: Map<string, string>;',
-}, ['--noLib'], ['TS2318'] * 10 + ['main.ts(2,8): TS2583'])
+library_reference = {'main.ts': '/// <reference lib="es2015" />\nlet m: Map<string, string>;'}
+case('noLib ignores lib references in the compiler harness', library_reference,
+     ['--noLib', '--noWrite'], ['TS2318'] * 10 + ['main.ts(2,8): TS2583'], status=1)
+for extra in ([], ['--noCheck']):
+    case(f'the CLI reports absent globals before semantics {extra}', library_reference,
+         ['--noLib', *extra], ['TS2318'] * 10)
+case('config parsing errors preserve semantic diagnostics', {
+    'main.ts': 'const n: number = "x";',
+    'tsconfig.json': '{"compilerOptions":{"module":"none"},"files":["main.ts"]}'
+}, ['-p', 'tsconfig.json'], ['main.ts(1,7): TS2322', 'tsconfig.json(1,30): TS6046'], roots=())
+case('an invalid choice leaves the inherited choice in effect', {
+    'base.json': '{"compilerOptions":{"module":"amd","target":"es5","alwaysStrict":false}}',
+    'tsconfig.json': '{"extends":"./base.json","compilerOptions":{"module":"none","target":"bad","alwaysStrict":true},"files":["main.ts"]}',
+    'main.ts': 'const n: number = "x";',
+}, ['-p', 'tsconfig.json'], ['tsconfig.json(1,26): TS5095', 'tsconfig.json(1,54): TS5108', 'tsconfig.json(1,54): TS6046',
+                            'tsconfig.json(1,70): TS5108', 'tsconfig.json(1,70): TS6046'], roots=())
+case('a missing root stops the CLI before semantic diagnostics', {
+    'main.ts': 'const n: number = "x";'
+}, [], ['TS6053'], roots=('missing.ts', 'main.ts'))
 
 for skip in ('true', 'false'):
     case(f'skipDefaultLibCheck={skip} affects only the library replacement', {

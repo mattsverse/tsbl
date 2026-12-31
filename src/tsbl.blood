@@ -281,10 +281,7 @@ priv fn emit_options(output: Output, mode: str) -> tsbl.emit.Options {
 }
 /// The year of `--target`, 9999 for `esnext`, or 0 if it's unknown.
 priv fn script_target(values: Map<str, str>) -> u64 {
-    let name = (values.lookup("--target") ?? "es2026").lower()
-    if name == "esnext" { return 9999 }
-    if name == "es6" { return 2015 }
-    if name.len() == 6 && name.starts_with("es") { std.num.parse_u64(name[2..]) ?? 0 } else { 0 }
+    tsbl.config.target_year(values.lookup("--target") ?? "es2026")
 }
 
 priv fn resolution(output: Output, options: tsbl.checker.Options) -> tsbl.modules.Resolution {
@@ -655,6 +652,7 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
     log.cwd = std.path.resolve(".")?
     let args = std.os.args()
     let bools = tsbl.config.boolean_options()
+    let invalid_arguments = false
     let values: Map<str, str> = Map.new()
     let flags: Map<str, bool> = Map.new()
     let case_sensitive: Option<bool> = .None
@@ -745,6 +743,10 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
                 fault(mut log, 6044, "Compiler option '$arg' expects an argument.")
                 return 1
             }
+            if tsbl.config.choice_error(arg[2..arg.len()], args[i]) is .Some(message) {
+                fault(mut log, 6046, message)
+                invalid_arguments = true
+            }
             values.insert(arg.clone(), args[i].clone())
             i += 1
             continue
@@ -769,10 +771,11 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             std.sys.Stdio.write_out("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]\n")?
             return 0
         } else if arg.starts_with("-") {
-            log.note("Unknown option '$arg'")
-            return 1
+            fault(mut log, 5023, "Unknown compiler option '$arg'.")
+            invalid_arguments = true
         } else { files.push(arg.clone()) }
     }
+    if invalid_arguments { return 1 }
     if values.lookup("--lib") is .Some(libs) {
         let invalid = false
         for item in libs.split(",") {
@@ -820,6 +823,7 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
     let disk_sensitive = tsbl.modules.disk_case_sensitive(std.path.resolve(some_path)?)
     output.case_sensitive = case_sensitive ?? disk_sensitive
     output.emulate_case = output.case_sensitive != disk_sensitive
+    log.ordered = !output.no_write
     let invalid_options = false
     if !source_path.is_empty() && std.sys.Fs.exists(source_path)? {
         let source = tsbl.modules.read_source(source_path)?
@@ -848,6 +852,13 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
         output.config_dir = config_directory(config_path)
         output.base = output.config_dir.clone()
         let config = tsbl.config.load(config_path, output.base, output.case_sensitive)?
+        for parent in config.inherited_issues {
+            for issue in parent.issues {
+                let place = config_place(mut log, parent.origin.path, parent.origin.source, issue.start)
+                log.add(tsbl.report.Entry { place, code: issue.code, message: issue.message.clone() })
+                invalid_options = true
+            }
+        }
         if config.error is .Some(error) {
             fault(mut log, error.code, error.message)
             return 1
@@ -886,6 +897,9 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             }
         }
     }
+    // The test runner requests all diagnostic phases. The CLI reports
+    // options and globals after successful parsing, then semantics.
+    log.begin_options()
     output.infer_base = output.config_dir.is_empty() && !values.contains("--rootDir")
     for finding in tsbl.config.mapping_issues(output.syntax, output.aliases) {
         report(mut log, output, finding.start, finding.code, finding.message)
@@ -1004,19 +1018,18 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
     output.strict_nulls = nulls
     let target = script_target(values)
     let default_module = if target == 9999 { "esnext" } else if target >= 2022 { "es2022" }
-        else if target >= 2020 { "es2020" } else { "es2015" }
+        else if target >= 2020 { "es2020" } else if target == 5 { "commonjs" } else { "es2015" }
     let module_kind = values.lookup("--module") ?? default_module
     let resolution = values.lookup("--moduleResolution") ?? ""
     let modes: Vec<str> = ["node16", "node18", "node20", "nodenext"]
     let node_module = modes.contains(module_kind)
-    let mode = if !resolution.is_empty() { resolution.clone() } else if node_module { module_kind.clone() } else { "bundler" }
+    let mode = if !(resolution is "" | "classic" | "node" | "node10") { resolution.clone() }
+        else if node_module { module_kind.clone() } else { "bundler" }
     output.commonjs = module_kind == "commonjs"
     output.node_module = node_module
-    for option in ["allowSyntheticDefaultImports", "esModuleInterop"] {
-        if flags.lookup("--$option") == .Some(false) {
-            value_error(mut log, output, option, 5108, "Option '$option=false' has been removed. Please remove it from your configuration.")
-            status = diagnostic_status
-        }
+    for issue in tsbl.config.removed_options(output.syntax, output.config_dir, values, flags, log.cwd) {
+        report(mut log, output, issue.start, issue.code, issue.message)
+        status = diagnostic_status
     }
     output.json = flags.lookup("--resolveJsonModule") ?? (mode == "bundler" || mode == "preserve" || module_kind == "nodenext" || module_kind == "node20")
     let node_resolution = modes.contains(mode)
@@ -1041,10 +1054,6 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
     if !node_module && node_resolution {
         let required = if mode == "nodenext" { "NodeNext" } else { "Node16" }
         value_error(mut log, output, "module", 5110, "Option 'module' must be set to '$required' when option 'moduleResolution' is set to '$required'.")
-        status = diagnostic_status
-    }
-    if flags.contains("--downlevelIteration") {
-        option_error(mut log, output, "downlevelIteration", "", 5102, "Option 'downlevelIteration' has been removed. Please remove it from your configuration.")
         status = diagnostic_status
     }
     for option in ["jsxFactory", "jsxFragmentFactory"] {
@@ -1074,16 +1083,6 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             option_error(mut log, output, option, "", 5089, "Option '$option' cannot be specified when option 'jsx' is '$jsx_mode'.")
             status = diagnostic_status
         }
-    }
-    if (values.lookup("--target") ?? "").lower() == "es5" {
-        value_error(mut log, output, "target", 5108, "Option 'target=ES5' has been removed. Please remove it from your configuration.")
-        log.compiled = true
-        return diagnostic_status
-    }
-    if invalid_options && target == 0 { target = 9999 }
-    if target != 9999 && (target < 2015 || target > 2026) {
-        fault(mut log, 6046, "Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext'.")
-        return 1
     }
     let top_level = node_module || module_kind == "es2022" || module_kind == "esnext" || module_kind == "preserve" || module_kind == "system"
     let no_lib = flags.lookup("--noLib") ?? false
@@ -1250,6 +1249,12 @@ priv fn library_error(mut log: tsbl.report.Log, error: (str, u64, u64, u64, str)
     log.add(tsbl.report.Entry { place: .Listed { path: error.0.clone(), line: error.1, column: error.2 }, code: error.3, message: error.4.clone() })
 }
 
+priv struct ParsedFile {
+    syntax: Vec<tsbl.checker.Diagnostic>
+    grammar: Vec<tsbl.checker.Diagnostic>
+    foreign: Vec<tsbl.checker.Diagnostic>
+}
+
 /// How a program went. `Withheld` stands for errors that kept declarations from being written.
 @derive(Copy)
 priv enum Outcome { Clean, Errors, Withheld }
@@ -1260,8 +1265,8 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
     let loaded = tsbl.mappers.load_mapped(paths, resolved, mapper_setting(output)?)?
     let program = loaded.program
     let files = program.files
-    for notice in loaded.notices { notify(mut log, output.mapper_origin, notice) }
     if output.flags.lookup("--listFilesOnly") ?? false {
+        for notice in loaded.notices { notify(mut log, output.mapper_origin, notice) }
         let cwd = std.path.resolve(".")?
         for file in files {
             if file.extra() { continue }
@@ -1272,55 +1277,76 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
     // Metadata needs the checker even if nobody wants to know about errors.
     let metadata = options.metadata && options.legacy_decorators && !output.no_emit && files.any({ file => file.text.contains("@") })
     let isolated_emit = options.isolated_declarations && output.declaration && !output.no_emit
-    let checked = if metadata || !output.no_check && options.check_order != .Isolated { tsbl.checker.check_files(files, options) } else {
-        tsbl.checker.Checked { diagnostics: if output.no_check && !isolated_emit { [] } else { tsbl.checker.check_program(files, options) }, references: Map.new() }
+    // Syntax diagnostics take precedence over options for the entire
+    // program, even when the bad syntax is in a later file.
+    let parsed_files: Vec<ParsedFile> = []
+    let syntax_errors = false
+    for file in files {
+        let (syntax, grammar) = tsbl.syntax.file_diagnostics(file.text, file.path)
+        let foreign: Vec<tsbl.checker.Diagnostic> = if file.mapped is .Some(m) { mapped_syntax(file, m, output, resolved)? } else { [] }
+        if !syntax.is_empty() || !foreign.is_empty() { syntax_errors = true }
+        parsed_files.push(ParsedFile { syntax: move syntax, grammar: move grammar, foreign: move foreign })
     }
-    let diagnostics: Vec<tsbl.checker.Diagnostic> = if output.no_check { checked.diagnostics.filter { d => isolated_issue(d.code) } } else { checked.diagnostics }
+    let syntax_only = !output.no_write && syntax_errors
     output.cwd = std.path.resolve(".")?
     if !output.no_emit { output.base = source_base(files, output) }
     output.blocked = output_conflicts(mut log, files, output)?
     let misplaced = layout_errors(mut log, files, output)
     let conflict = !output.blocked.is_empty()
+    let option_errors = log.has_options()
+    if syntax_only { log.discard_options() }
+    // A mapper can disable itself because of syntax failures. Its
+    // locationless notice belongs with those failures.
+    for notice in loaded.notices { notify(mut log, output.mapper_origin, notice) }
+    let globals: Vec<tsbl.checker.Diagnostic> = if !output.no_write && !syntax_only &&
+        (options.no_lib || output.values.contains("--lib") || resolved.library.is_some()) {
+        tsbl.checker.check_globals(files, options)
+    } else { [] }
+    let semantics = !output.no_check && !option_errors && !syntax_only && globals.is_empty()
+    let checked = if metadata || semantics && options.check_order != .Isolated { tsbl.checker.check_files(files, options) } else {
+        tsbl.checker.Checked { diagnostics: if !semantics && !isolated_emit { [] } else { tsbl.checker.check_program(files, options) }, references: Map.new() }
+    }
+    let diagnostics: Vec<tsbl.checker.Diagnostic> = if !globals.is_empty() || syntax_only || option_errors { move globals }
+        else if output.no_check { checked.diagnostics.filter { d => isolated_issue(d.code) } } else { checked.diagnostics }
     let i: u64 = 0
-    let errors = conflict || misplaced || !loaded.notices.is_empty()
+    let errors = option_errors || conflict || misplaced || !loaded.notices.is_empty()
     // Without emit, declaration diagnostics are a separate phase after
     // semantic checking succeeds. The test harness requests both phases.
     let defer_isolated = options.isolated_declarations && !output.no_write && !output.no_check &&
         (output.no_emit || output.no_emit_on_error)
     let declaration_errors = false
     let reports: Vec<Vec<tsbl.checker.Diagnostic>> = []
-    for file in files {
-        let (syntax, grammar) = tsbl.syntax.file_diagnostics(file.text, file.path)
-        // The compiler harness requests both syntactic and semantic
-        // diagnostics. The command-line compiler stops at syntax errors.
-        // A content mapper finds syntax errors in its own language.
-        let foreign: Vec<tsbl.checker.Diagnostic> = if file.mapped is .Some(m) { mapped_syntax(file, m, output, resolved)? } else { [] }
-        let checking = !output.no_check && (syntax.is_empty() && foreign.is_empty() || output.no_write)
+    for j in 0..files.len() {
+        let file = files[j]
+        let syntax = std.mem.take(mut parsed_files[j].syntax)
+        let grammar = parsed_files[j].grammar
+        let foreign = parsed_files[j].foreign
         // TypeScript-only syntax in JavaScript is diagnosed even when
         // parsing succeeded. Only parse errors suppress grammar checks.
         let parsed = syntax.all({ issue => issue.code >= 8000 && issue.code < 8100 })
         let local: Vec<tsbl.checker.Diagnostic> = []
         while i < diagnostics.len() && diagnostics[i].start <= file.offset + file.text.len() {
-            if checking && (parsed || !diagnostics[i].grammar) || output.no_check && isolated_emit {
+            if semantics && (parsed || !diagnostics[i].grammar) || output.no_check && isolated_emit {
                 let d = diagnostics[i]
                 local.push(tsbl.checker.Diagnostic { start: d.start - file.offset, length: d.length, extent: d.extent, suggestion: d.suggestion, code: d.code, message: d.message.clone() })
             }
             i += 1
         }
-        if checking && !syntax.is_empty() && !local.is_empty() { tsbl.syntax.recover_semantics(file.text, file.path, mut local) }
+        if semantics && !syntax.is_empty() && !local.is_empty() { tsbl.syntax.recover_semantics(file.text, file.path, mut local) }
         // The loader knows how each import resolved, so its diagnostics replace the checker's.
         local.retain({ d => !tsbl.modules.owns(d.code) })
         for issue in file.issues {
             if issue.global {
+                if syntax_only { continue }
                 fault(mut log, issue.code, issue.message)
                 errors = true
                 continue
             }
-            if !checking { continue }
+            if !semantics { continue }
             if (issue.code == 2307 || issue.code == 2882) && checked.deferred_modules.contains(file.offset + issue.start) { continue }
             local.push(tsbl.checker.Diagnostic { start: issue.start, extent: issue.length, code: issue.code, message: issue.message.clone() })
         }
-        let messages = if checking {
+        let messages = if semantics {
             for issue in grammar { local.push(issue.clone()) }
             if syntax.is_empty() && !file.path.ends_with(".json") { for e in tsbl.syntax.check_file_regexes(file.text, file.path, script_target(output.values)) { local.push(e.clone()) } }
             local.sort_by { a, b =>
@@ -1352,7 +1378,7 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
     while i < diagnostics.len() {
         let d = diagnostics[i]
         if d.library_site is .Some(site) { library_errors.push(("lib.${site.0}.d.ts", site.1, site.2, d.code, d.message.clone())) }
-        else { fault(mut log, d.code, d.message) }
+        else { log.add(tsbl.report.Entry { place: .Global, code: d.code, message: d.message.clone() }) }
         errors = true
         i += 1
     }
@@ -1389,7 +1415,8 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
     }
     if errors && output.no_emit_on_error { write = false }
     let print_js = write && !output.declaration_only
-    let mode = if output.commonjs { "commonjs" } else if output.node_module { "node" }
+    let module_kind = output.values.lookup("--module") ?? ""
+    let mode = if output.commonjs || (module_kind is "amd" | "system" | "umd") { "commonjs" } else if output.node_module { "node" }
         // `--module` follows the target if it's not set, which makes it one of the ES modules.
         else if output.values.lookup("--module") == .Some("preserve") { "preserve" } else { "es" }
     let emitted: Vec<tsbl.emit.Mapped> = if print_js {
