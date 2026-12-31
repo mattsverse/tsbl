@@ -842,6 +842,11 @@ pub fn Checker.generic_related(mut c: Checker, s: u64, a: Ty, b: Ty) -> bool {
     let value = c.t(b.xs[2])
     let keyed = value.kind == .Indexed && value.xs[1] == b.xs[1] && b.xs[1] == b.xs[3]
     if keyed && value.xs[0] == s { return true }
+    if keyed && c.is_k(value.xs[0], .Object) && !c.ty[value.xs[0]].xs.is_empty() &&
+        c.ty[value.xs[0]].xs.all({ part => c.is_k(part, .Mapped) && c.preserves_keys(c.ty[part]) }) &&
+        c.ok(s, value.xs[0]) { return true }
+    if b.xs[1] != b.xs[3] && c.preserves_keys(b) && (a.kind is .Reference | .Object) &&
+        c.fits_filtered_properties(s, b) is .Some(related) { return related }
     if has(b.sym, OPT) && b.xs[1] == b.xs[3] && (a.kind is .Reference | .Object) && !keyed && !c.mentions(b.xs[2], b.xs[1], 0) {
         if c.optional_members_fit(s, b) is .Some(related) { return related }
     }
@@ -868,6 +873,25 @@ pub fn Checker.generic_related(mut c: Checker, s: u64, a: Ty, b: Ty) -> bool {
     // parameter. The keys that were given relate to a generic source instead.
     let index = if b.xs.len() > 4 && c.deferred(s) && !c.mentions(b.xs[2], b.xs[1], 0) { c.mapped_keys(b) } else { b.xs[1] }
     b.xs[1] == b.xs[3] && have != ANY && c.ok(c.index_type(s, index, 0), b.xs[2])
+}
+
+/// A conditional name that keeps or drops each P cannot introduce
+/// other names. For a finite source the template can be checked at
+/// each input key, even though its inclusion is not yet known.
+priv fn Checker.fits_filtered_properties(mut c: Checker, source: u64, mapping: Ty) -> Option<bool> {
+    if mapping.xs.len() != 4 || !(c.ty[mapping.xs[0]].kind is .Object | .Reference) { return .None }
+    let keys = c.parts(c.mapped_keys(mapping))
+    if !keys.all({ p => c.is_k(p, .StringLiteral) }) { return .None }
+    let mapped = c.mk(mapping.clone())
+    let found = false
+    let missing = false
+    for key in keys {
+        let .Some(property) = c.prop(source, c.ty[key].name.clone()) else { missing = true; continue }
+        found = true
+        if has(property.fl, OPT) || !c.ok(property.ty, c.mapped_value(mapped, key)) { return .Some(false) }
+    }
+    if !found && has(mapping.sym, OPT) && c.literal_mapped_keys(mapped).is_empty() { return .Some(true) }
+    .Some(!missing)
 }
 
 /// Only properties common to the source and an optional mapping are
@@ -1651,6 +1675,7 @@ pub fn Checker.partial_mapped_access(mut c: Checker, object: u64, index: u64, ac
     let dotted = access.kind == .PropertyAccess
     let at = if dotted { access.c } else { access.t }
     let shape = c.t(object)
+    if shape.xs.len() == 4 { return c.mapped_copy_access(shape, index, access, writing) }
     if shape.xs.len() < 5 || shape.xs[1] != shape.xs[3] { return .None }
     // A type parameter can select a strict subset of its constraint,
     // including never. No literal member is guaranteed by the bound.
@@ -1913,7 +1938,12 @@ pub fn Checker.write_slots(mut c: Checker, target: u64) -> Vec<u64> {
 pub fn Checker.known_remapped_keys(mut c: Checker, target: u64) -> Option<u64> {
     let shape = c.t(target)
     let source = shape.xs[0]
-    if shape.xs.len() != 4 || shape.xs[1] == shape.xs[3] || !c.is_k(source, .Object) || c.ty[source].xs.is_empty() { return .None }
+    if shape.xs.len() != 4 || shape.xs[1] == shape.xs[3] || !c.is_k(source, .Object) { return .None }
+    if c.ty[source].xs.is_empty() {
+        let known = c.literal_mapped_keys(target)
+        if known.is_empty() { return .None }
+        return .Some(c.union(known))
+    }
     let names: Vec<u64> = []
     for part in c.ty[source].xs.clone() {
         if c.deferred(part) { continue }
@@ -1933,8 +1963,21 @@ pub fn Checker.known_remapped_keys(mut c: Checker, target: u64) -> Option<u64> {
 /// literal. A bound on a key parameter does not guarantee any given key.
 pub fn Checker.literal_mapped_keys(mut c: Checker, target: u64) -> Vec<u64> {
     let shape = c.t(target)
-    let keys = c.mapped_keys(shape)
     let names: Vec<u64> = []
+    // A copy of an intersection keeps the known keys of each part.
+    // Looking only at the combined key constraint loses the literal
+    // names selected by an individual conditional remapping.
+    if shape.xs[1] == shape.xs[3] && c.filtered_copy(target) {
+        for part in c.ty[shape.xs[0]].xs.clone() {
+            if c.is_k(part, .Mapped) {
+                for key in c.literal_mapped_keys(part) { names.push(key) }
+            } else {
+                for key in c.parts(c.key_type(part)) { if !c.generic(key) { names.push(key) } }
+            }
+        }
+        return names
+    }
+    let keys = c.mapped_keys(shape)
     for key in c.parts(keys) {
         let inputs: Vec<u64> = if c.deferred(key) { c.required_keys(key) } else { [key] }
         for item in inputs {
@@ -1943,7 +1986,7 @@ pub fn Checker.literal_mapped_keys(mut c: Checker, target: u64) -> Vec<u64> {
             substitutions.insert(shape.xs[1], item)
             let mapped = c.subst(shape.xs[3], substitutions, false)
             for name in c.parts(mapped) {
-                if !c.generic(name) { names.push(name) }
+                if name != NEVER && !c.generic(name) { names.push(name) }
             }
         }
     }
@@ -2032,4 +2075,63 @@ pub fn Checker.filtered_read(mut c: Checker, t: u64, display: bool) -> u64 {
         fields.push(field)
     }
     c.union(fields)
+}
+
+
+/// A visible property on the source of a homomorphic copy, with the
+/// modifiers that the mapping preserves or changes.
+pub fn Checker.mapped_copy_field(mut c: Checker, shape: Ty, index: u64) -> Option<Prop> {
+    if shape.xs.len() != 4 || shape.xs[1] != shape.xs[3] || !c.is_k(index, .StringLiteral) ||
+        !c.is_k(shape.xs[2], .Indexed) || c.ty[shape.xs[2]].xs[1] != shape.xs[1] { return .None }
+    let owner = c.ty[shape.xs[2]].xs[0]
+    if !c.is_k(owner, .Object) || c.ty[owner].xs.is_empty() { return .None }
+    let .Some(field) = c.prop(owner, c.ty[index].name.clone()) else { return .None }
+    if field.index_key != 0 || field.fallback { return .None }
+    field.fl = (field.fl | shape.sym) & (OPT | RO)
+    if has(shape.sym, 4) && has(field.fl, RO) { field.fl -= RO }
+    if has(shape.sym, 8) && has(field.fl, OPT) { field.fl -= OPT }
+    .Some(move field)
+}
+
+/// A generic mapped part may refine a known property of an intersection.
+/// A read keeps its indexed access until instantiation. A write has to
+/// fit every potential slot, including the ones we cannot enumerate yet.
+priv fn Checker.mapped_copy_access(mut c: Checker, shape: Ty, index: u64, access: Node, writing: bool) -> Option<u64> {
+    let .Some(field) = c.mapped_copy_field(shape, index) else { return .None }
+    if writing && has(field.fl, RO) {
+        let at = if access.kind == .PropertyAccess { access.c } else { c.n[access.b].t }
+        c.err(at, 2540, "Cannot assign to '${field.name}' because it is a read-only property.")
+        return .Some(ANY)
+    }
+    let owner = c.ty[shape.xs[2]].xs[0]
+    let sources = c.ty[owner].xs.clone().filter { part => c.could_supply(part, index) }
+    if sources.is_empty() { return .None }
+    let item = if writing {
+        let values: Vec<u64> = [field.ty]
+        for part in sources { values.push(c.mapped_value(part, index)) }
+        c.write_intersection(values)
+    } else { c.mk(Ty { kind: .Indexed, xs: [owner, index] }) }
+    .Some(if has(field.fl, OPT) && (!writing || !c.options.exact_optional) { c.union([item, UNDEF]) } else { item })
+}
+
+/// A fresh literal can name only the properties that survive a key
+/// filter independently of the remaining type arguments.
+pub fn Checker.filtered_copy(c: Checker, target: u64) -> bool {
+    let shape = c.ty[target]
+    if shape.xs.len() != 4 { return false }
+    if shape.xs[1] != shape.xs[3] { return c.preserves_keys(shape) }
+    let owner = shape.xs[0]
+    c.is_k(owner, .Object) && c.ty[owner].xs.any({ part =>
+        c.is_k(part, .Mapped) && c.ty[part].xs[1] != c.ty[part].xs[3] && c.preserves_keys(c.ty[part])
+    })
+}
+
+/// Whether a deferred mapping may contribute to this named property.
+priv fn Checker.could_supply(mut c: Checker, part: u64, key: u64) -> bool {
+    if !c.is_k(part, .Mapped) { return false }
+    let mapping = c.t(part)
+    let names = if c.preserves_keys(mapping) { c.mapped_keys(mapping) } else { c.apparent_remap(part) }
+    if names == 0 { return true }
+    let limit = c.key_constraint(names)
+    limit == 0 || c.ok(key, limit)
 }
