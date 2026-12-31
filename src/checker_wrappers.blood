@@ -1,0 +1,148 @@
+namespace tsbl.checker
+
+// Primitives have the members of the global interfaces of their wrapper
+// objects: those that the library declares and those that a program adds.
+
+/// The global interface with the members of a primitive or its wrapper object.
+/// Empty for other types, including unions and enums, whose values can differ.
+pub fn Checker.wrapper_name(mut c: Checker, t: u64) -> str {
+    let kind = c.ty[t].kind
+    if kind is .Library | .Reference {
+        let name = c.ty[t].name.clone()
+        if unboxed(name) == 0 || kind == .Reference && (c.ty[t].omitted != 0 || !c.library_interface(c.ty[t].sym)) { return "" }
+        return name
+    }
+    if kind == .Union { return "" }
+    let base = c.widen(t)
+    if base == STR || (kind is .TemplateLiteral | .StringMapping) { "String" } else if base == NUM { "Number" } else if base == BOOL { "Boolean" }
+        else if base == BIG { "BigInt" } else if base == SYMB { "Symbol" } else { "" }
+}
+
+/// The wrapper object of an interface, with the members that a program adds.
+pub fn Checker.wrapper_type(mut c: Checker, owner: str) -> u64 {
+    if c.sc[0].types.lookup(owner) is .Some(sym) && c.library_interface(sym) {
+        return c.mk(Ty { kind: .Reference, sym, name: owner.clone() })
+    }
+    c.mk(Ty { kind: .Library, name: owner.clone() })
+}
+
+/// The library files that declare a wrapper interface, with its members.
+priv fn wrapper_tables(owner: str) -> Vec<(str, str)> {
+    if owner == "Boolean" { return [("es5", "valueOf")] }
+    if owner == "BigInt" { return [("es2020.bigint", "toString toLocaleString valueOf [Symbol.toStringTag]")] }
+    let tables: Vec<(str, str)> = if owner == "Symbol" { [("es5", "toString valueOf")] } else { [] }
+    tables.append_move(tsbl.libindex.interface_requirements(owner))
+    tables
+}
+
+/// Members of the interface behind a primitive, in declaration order.
+pub fn Checker.boxed_names(c: Checker, owner: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for (file, listed) in wrapper_tables(owner) {
+        if !c.library.files.contains(file) { continue }
+        for name in listed.split(" ") { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    names
+}
+
+/// A library member of a wrapper object. Every object has `toString`, and
+/// methods without a precise signature here accept any arguments.
+pub fn Checker.boxed_field(mut c: Checker, owner: str, key: str) -> Option<Prop> {
+    let listed = wrapper_tables(owner).any({ table => c.library.files.contains(table.0) && one_of(key, table.1) })
+    if key != "toString" && !listed { return .None }
+    let base = unboxed(owner)
+    let value = match key {
+        "length" => NUM,
+        "description" => c.union([STR, UNDEF]),
+        "[Symbol.toStringTag]" => STR,
+        _ => 0,
+    }
+    if value != 0 { return .Some(Prop { name: key.clone(), ty: value, fl: RO }) }
+    let ty = match key {
+        "valueOf" => c.mk(Ty { kind: .Function, ret: base }),
+        "[Symbol.iterator]" => c.iterator_method("StringIterator", "values", NUM, STR),
+        "[Symbol.toPrimitive]" => c.mk(Ty { kind: .Function, ps: [Prop { name: "hint", ty: STR }], ret: base }),
+        _ => c.primitive_method(owner, key),
+    }
+    if ty == 0 && owner == "String" { ty = c.lib_method(STR, key) }
+    if ty == 0 { ty = c.mk(Ty { kind: .Function, ps: [Prop { name: "args", ty: ANY, fl: REST }], ret: STR }) }
+    .Some(Prop { name: key.clone(), ty })
+}
+
+/// All members of a wrapper object, for the types that extend or intersect it.
+pub fn Checker.wrapper_members(mut c: Checker, owner: str) -> Vec<Prop> {
+    let fields = c.members_of(c.wrapper_type(owner))
+    for key in c.boxed_names(owner) {
+        if fields.any({ known => known.name == key }) { continue }
+        let .Some(field) = c.boxed_field(owner, key) else { continue }
+        if !has(field.fl, RO) { field.fl = METHOD }
+        fields.push(move field)
+    }
+    if owner == "String" && !fields.any({ known => known.index_key == NUM }) {
+        fields.push(Prop { name: "[]", ty: STR, index_key: NUM, index_name: "index", fl: RO })
+    }
+    fields
+}
+
+/// A member that an intersection has from one of its primitives.
+pub fn Checker.branded_field(mut c: Checker, source: Ty, key: str) -> Option<Prop> {
+    if source.kind != .Object { return .None }
+    for part in source.xs {
+        if !c.primitive_operand(part) && !c.is_k(part, .StringMapping) { continue }
+        let owner = c.wrapper_name(part)
+        if owner.is_empty() { continue }
+        let wrapper = c.wrapper_type(owner)
+        if c.is_k(wrapper, .Reference) && c.prop(wrapper, key) is .Some(field) && field.index_key == 0 { return .Some(field) }
+        if c.platform_field(wrapper, key) is .Some(field) { return .Some(field) }
+    }
+    .None
+}
+
+/// The names that a source can have in common with a type of only optional
+/// properties. An object without properties, or with unknown ones, has none.
+pub fn Checker.offered_names(mut c: Checker, source: u64) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    if c.ty[source].kind is .Enum | .EnumLiteral {
+        // The values of an enum share the members that all of them have,
+        // listed by the first and completed from the prototype of others.
+        let values: Vec<u64> = []
+        if c.is_k(source, .Enum) { c.enum_receivers(source, mut values) } else { values.push(source) }
+        for i in 0..values.len() {
+            let own = c.offered_names(c.enum_primitive(values[i], values[i])) ?? []
+            if i == 0 { names = move own } else { names.retain { name => own.contains(name) || one_of(name, OBJ_MEMBERS) } }
+        }
+        return .Some(names)
+    }
+    let shape = source
+    let owner = c.wrapper_name(source)
+    if !owner.is_empty() { shape = c.wrapper_type(owner) }
+    match c.ty[shape].kind {
+        .Array | .Tuple => {
+            let readonly = c.ty[shape].readonly
+            names = c.array_keys(readonly)
+            if c.is_k(shape, .Tuple) { for i in 0..c.ty[shape].xs.len() { names.push("$i") } }
+            if c.sc[0].types.lookup(if readonly { "ReadonlyArray" } else { "Array" }) is .Some(sym) && c.library_interface(sym) {
+                let element = c.element_type(shape) ?? ANY
+                shape = c.mk(Ty { kind: .Reference, sym, name: c.syms[sym].name.clone(), xs: [element] })
+            }
+        }
+        .Function | .Overloads => names.push("()"),
+        .Constructor => { names.push("new"); names.push("prototype") }
+        .Object => {
+            for part in c.ty[shape].xs.clone() {
+                if c.primitive_operand(part) || c.is_k(part, .StringMapping) { names.append_move(c.offered_names(part) ?? []) }
+            }
+        }
+        .Reference => { if c.library_interface(c.ty[shape].sym) { names = c.boxed_names(c.ty[shape].name) } }
+        .Library => {
+            if owner.is_empty() && c.ty[shape].name != "Function" { return .None }
+            names = c.boxed_names(owner)
+        }
+        _ => return .None,
+    }
+    for field in c.members_of(shape) {
+        if field.fallback { return .None }
+        if field.name != "[]" { names.push(field.name.clone()) }
+    }
+    if names.is_empty() { .None } else { .Some(names) }
+}
