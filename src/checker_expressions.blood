@@ -362,6 +362,10 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
         return if value == ANY { value } else { c.refined_property(n, value) }
     }
     if c.is_k(t, .Mapped) && c.partial_mapped_access(t, c.mk(Ty { kind: .StringLiteral, name: n.s.clone() }), n, writing) is .Some(value) { return value }
+    if (c.ty[t].kind is .Mapped | .Object) && c.unmapped_name(t, c.lit(.StringLiteral, n.s)) {
+        c.err(n.c, 2339, "Property '${n.s}' does not exist on type '${c.show(t)}'.")
+        return ANY
+    }
     if t == ANY { return ANY }
     if t == NEVER {
         let slot = c.last_narrow.lookup(c.key(n.a)) ?? 0
@@ -1990,6 +1994,30 @@ pub fn Checker.string_index_name(mut c: Checker, receiver: u64) -> str {
     std.text.join(c.ty[receiver].xs.clone().map({ part => if c.primitive_base(part) == STR { "String" } else { c.show(part) } }), " & ")
 }
 
+/// Reads each of the names in `index` from every constituent of `receiver`.
+/// The first name that one of them does not have makes the access an error.
+priv fn Checker.union_fields(mut c: Checker, n: Node, receiver: u64, index: u64) -> u64 {
+    let parts = c.parts(receiver)
+    if !parts.all({ part => c.ty[part].kind is .Object | .Reference }) { return ANY }
+    let values: Vec<u64> = []
+    for key in c.parts(index) {
+        let name = c.ty[key].name.clone()
+        for part in parts {
+            let field = c.index_member(part, name)
+            if field.is_none() && one_of(name, OBJ_MEMBERS) { values.push(c.object_method(name)); continue }
+            let .Some(p) = field else {
+                if c.ty[part].js_literal || c.members_of(part).any({ q => q.name == "?" }) { return ANY }
+                if c.options.implicit_any { c.report_missing(n, receiver, c.show(index), "Property '$name' does not exist on type") }
+                return ANY
+            }
+            if p.name == "?" { return ANY }
+            values.push(c.receiver_member(part, p))
+            if has(p.fl, OPT) || p.index_key != 0 && c.options.unchecked_index { values.push(UNDEF) }
+        }
+    }
+    c.union(values)
+}
+
 /// An element is readable on a union only when every constituent
 /// provides a property or an applicable index signature. A missing key
 /// belongs to the entire receiver in the diagnostic.
@@ -2032,6 +2060,9 @@ priv fn Checker.union_element(mut c: Checker, n: Node, receiver: u64, index: u64
         }
         return ANY
     }
+    if !writing && c.is_k(index, .Union) && c.ty[index].xs.all({ k => c.ty[k].kind is .StringLiteral | .NumberLiteral }) {
+        return c.union_fields(n, receiver, index)
+    }
     let literal = c.ty[index].kind is .StringLiteral | .NumberLiteral
     if !literal && index != STR && index != NUM && index != ANY { return ANY }
     let name = c.ty[index].name.clone()
@@ -2058,7 +2089,7 @@ priv fn Checker.union_element(mut c: Checker, n: Node, receiver: u64, index: u64
                     values.push(if writing && c.options.exact_optional { c.ty[part].xs[slot] } else { c.tuple_item(part, slot) })
                     continue
                 }
-                values.push(if kind == .Array { c.array_item(part) } else if kind == .Tuple { c.union(c.ty[part].xs.clone()) } else { STR })
+                values.push(if kind == .Array { c.array_item(part) } else if kind == .Tuple { c.element_type(part) ?? ANY } else { STR })
                 unchecked = true
             } else if literal && name == "length" { values.push(NUM) }
             else if literal && one_of(name, if text { STR_MEMBERS } else { ARR_MEMBERS }) { values.push(c.lib_method(if text { STR } else { part }, name)) }
@@ -2202,6 +2233,10 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
     }
     if c.generic_element(source, i, n.t, writing) is .Some(access) { return access }
     if c.is_k(o, .Mapped) && c.partial_mapped_access(o, i, n, writing) is .Some(value) { return value }
+    if (c.ty[o].kind is .Mapped | .Object) && c.unmapped_name(o, i) {
+        if c.options.implicit_any { c.missing_element(n, i, o, true) }
+        return ANY
+    }
     let parameter = c.is_k(o, .TypeParameter)
     if c.is_conditional(o) { o = c.conditional_constraint(o) }
     o = c.parameter_view(o)
@@ -2406,6 +2441,8 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
         let value = c.receiver_member(o, field)
         return if has(field.fl, OPT) { c.union([value, UNDEF]) } else { value }
     }
+    // `object` has the members of an empty object type.
+    if o == OBJECT { o = c.mk(Ty { kind: .Object }); y = c.t(o) }
     if !(y.kind is .Object | .Reference | .Constructor | .EnumObject) && !(parameter && (o == UNKNOWN || y.kind == .Library)) { return ANY }
     if key.kind == .TypeParameter {
         let bound = c.constraint_of(i)
@@ -3291,7 +3328,12 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
         }) {
             let positions: Vec<u64> = []
             let tuples = c.ty[shape].xs.clone()
-            for i in 0..n.xs.len() { positions.push(c.meet(tuples.map { t => c.ty[t].xs[i] })) }
+            for i in 0..n.xs.len() {
+                // An `any` in one of them does not hide what the others ask for.
+                let items = tuples.map { t => c.ty[t].xs[i] }
+                let known = items.filter { item => item != ANY }
+                positions.push(if known.is_empty() { ANY } else { c.meet(known) })
+            }
             shape = c.mk(Ty { kind: .Tuple, xs: move positions })
         }
         // Empty tuple interfaces have no positional property to supply context.
@@ -3611,6 +3653,14 @@ priv fn Checker.expression(mut c: Checker, x: u64, expected: u64, constant: bool
                         h = c.promise_method(context, q.s)
                     } else if c.prop(context, q.s) is .Some(p) {
                         h = c.receiver_member(context, p)
+                        if h == ANY && c.is_k(context, .Object) && c.ty[context].xs.len() > 1 {
+                            // An `any` in one constituent does not hide what the others ask for.
+                            let known: Vec<u64> = []
+                            for part in c.ty[context].xs.clone() {
+                                if c.prop(part, q.s) is .Some(own) && own.ty != ANY && own.index_key == 0 { known.push(own.ty) }
+                            }
+                            if !known.is_empty() { h = c.meet(known) }
+                        }
                         if c.n[q.a].kind == .Function && c.is_k(context, .Object) && c.ty[context].xs.len() > 1 && c.is_k(h, .Union) {
                             let hint = c.callback_property(context, q.s, h)
                             too_complex = hint.is_none()

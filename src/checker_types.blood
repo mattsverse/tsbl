@@ -296,6 +296,7 @@ pub fn Checker.union(mut c: Checker, xs: Vec<u64>) -> u64 {
             q.retain { t => !c.is_k(t, .StringLiteral) || !c.covered_text(index, t) }
         }
     }
+    c.join_selected(mut q)
     if q.is_empty() { return NEVER }
     if q.len() == 1 { return q[0] }
     // Adding nothing to a named union keeps its name.
@@ -316,6 +317,34 @@ pub fn Checker.union(mut c: Checker, xs: Vec<u64>) -> u64 {
     }
     let origin = c.union_origin(xs, q)
     c.mk(Ty { kind: .Union, xs: move q, alias: origin })
+}
+
+/// The type parameter and the unit type that `t` intersects, if it is `K & "a"`.
+priv fn Checker.selected_unit(c: Checker, t: u64) -> Option<(u64, u64)> {
+    if !c.is_k(t, .Object) || c.ty[t].xs.len() != 2 || !c.ty[t].ps.is_empty() { return .None }
+    let a = c.ty[t].xs[0]
+    let b = c.ty[t].xs[1]
+    if c.is_k(a, .TypeParameter) && c.scalar(b) { return .Some((a, b)) }
+    if c.is_k(b, .TypeParameter) && c.scalar(a) { return .Some((b, a)) }
+    .None
+}
+
+/// `K & "a" | K & "b"` is `K` where those literals are all that `K` can be.
+priv fn Checker.join_selected(mut c: Checker, mut members: Vec<u64>) {
+    let parameters: Vec<u64> = []
+    for t in members {
+        if c.selected_unit(t) is .Some((parameter, _)) && !parameters.contains(parameter) { parameters.push(parameter) }
+    }
+    for parameter in parameters {
+        let units: Vec<u64> = []
+        for t in members {
+            if c.selected_unit(t) is .Some((owner, unit)) && owner == parameter { units.push(unit) }
+        }
+        let bound = c.base_constraint(parameter)
+        if bound == 0 || !c.parts(bound).all({ part => units.contains(part) }) { continue }
+        members.retain { t => !(c.selected_unit(t) is .Some((owner, _)) && owner == parameter) }
+        if !members.contains(parameter) { members.push(parameter) }
+    }
 }
 
 /// How to write a union that was made from a named one, as in `Name | undefined`.
@@ -420,6 +449,19 @@ pub fn Checker.show_signature(c: Checker, mut path: Vec<u64>, y: Ty, member: boo
         let positional = i < required && has(x.fl, PARAM_DEFAULT)
         let q = if !positional && has(x.fl, OPT) && !has(x.fl, JS_PARAM) { "?" } else { "" }
         let d = if has(x.fl, REST) { "..." } else { "" }
+        // A rest parameter of a tuple type is written as the positions it stands for.
+        if d != "" && i+1 == y.ps.len() && c.is_k(x.ty, .Tuple) && c.ty[x.ty].alias == 0 && c.ty[x.ty].ps.is_empty() && c.ty[x.ty].tuple_rest != 0 &&
+            !c.ty[x.ty].xs.any({ item => c.ty[item].spread_element }) {
+            let tuple = c.ty[x.ty]
+            for j in 0..tuple.xs.len() {
+                let mark = if j >= tuple.xs.len()-tuple.tuple_optional { "?" } else { "" }
+                p.push("${x.name}_$j$mark: ${c.show_path(mut path, tuple.xs[j])}")
+            }
+            let element = c.show_path(mut path, tuple.tuple_rest)
+            let grouped = (c.ty[tuple.tuple_rest].kind is .Union | .Function) && c.ty[tuple.tuple_rest].alias == 0
+            p.push("...${x.name}: ${if grouped { "($element)" } else { element }}[]")
+            continue
+        }
         let shown = c.show_path(mut path, x.ty)
         if positional || has(x.fl, OPT) && !has(x.fl, PARAM_DEFAULT | INFERRED_PATTERN) { shown = c.show_optional(x.ty, shown) }
         if y.literal_syntax != 0 {
@@ -1966,6 +2008,14 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
         for i in 0..parts.len() {
             let part = parts[i]
             let item = resolved[i]
+            if part.rest && (item == ANY || item == NEVER) && c.spreads_argument(part.node) {
+                // Any list can stand for `any`, and no list for `never`.
+                if item == NEVER { return NEVER }
+                item = c.arr(ANY)
+            } else if part.rest && c.is_k(item, .Array) && !c.ty[item].element_limit {
+                // Only the elements count, not the name of an alias.
+                item = c.arr(c.ty[item].xs[0])
+            }
             if part.rest && c.is_k(item, .Tuple) {
                 if c.excessive_tuple(size, c.ty[item].xs.len(), n.t, false) { return ANY }
                 size += c.ty[item].xs.len()
@@ -1993,7 +2043,8 @@ priv fn Checker.resolve_type(mut c: Checker, x: u64, mut reduced: bool) -> u64 {
                 let rest = c.resolve(n.a)
                 // An `infer` stands for any elements until it is matched, but the
                 // ones that are written before it still have to fit.
-                if rest == ANY && (c.n[n.a].s == "any" || c.n[n.a].kind == .InferType) { rest = c.arr(ANY) }
+                if rest == ANY && (c.spreads_argument(n.a) || c.n[n.a].kind == .InferType) { rest = c.arr(ANY) }
+                if rest == NEVER && c.spreads_argument(n.a) { return NEVER }
                 if c.is_k(rest, .Tuple) {
                     if c.excessive_tuple(r.len(), c.ty[rest].xs.len(), n.t, false) { return ANY }
                     let labels = c.tuple_labels.lookup(n.t) ?? []
@@ -2787,6 +2838,9 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
                 c.is_k(previous.0[i], .TemplateLiteral) && (args[i] == STR || args[i] == ANY)) {
                 reduced = args[i]
             }
+            // A recursion over the members of an object also passes their
+            // keys. Those have no parts, so the next argument decides.
+            if reduced == 0 && c.plain_keys(previous.0[i]) && c.plain_keys(args[i]) { continue }
             break
         }
     }
@@ -3121,7 +3175,8 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     // Instantiating a variadic tuple expands the supplied argument into
     // individual slots. The resulting tuple no longer carries the alias.
     let tail = c.n[d.a].a
-    let variadic = rhs == .TupleType && tail != 0 && c.n[tail].kind == .TypeName && d.ys.any({ p => c.n[p].s == c.n[tail].s })
+    let variadic = rhs == .TupleType && tail != 0 && c.n[tail].kind == .TypeName && d.ys.any({ p => c.n[p].s == c.n[tail].s }) ||
+        rhs == .OtherType && c.spreads_type(d.a)
     // A non-nullish constraint preserves the name of the resulting
     // union. A mask that selects a subset of literals produces a fresh
     // union, as does a mapped object distributed over the input union.
@@ -4055,6 +4110,12 @@ pub fn Checker.named_keys(mut c: Checker, owner: u64) -> u64 {
 
 pub fn Checker.key_type(mut c: Checker, t: u64) -> u64 {
     if t == ANY || t == NEVER { return c.union([STR, NUM, SYMB]) }
+    if c.is_k(t, .Indexed) && c.ty[t].sym != 0 {
+        // The keys of `T[K]` do not depend on where it is written.
+        let access = c.t(t)
+        access.sym = 0
+        return c.mk(Ty { kind: .Keys, xs: [c.mk(move access)] })
+    }
     if (c.ty[t].kind is .TypeParameter | .Indexed) || c.is_k(t, .SignatureUtility) && one_of(c.ty[t].name, "Extract Exclude") { return c.mk(Ty { kind: .Keys, xs: [t] }) }
     if c.ty[t].kind is .ConditionalAlias | .Conditional { return c.mk(Ty { kind: .Keys, xs: [t] }) }
     if c.is_k(t, .Mapped) { return c.remapped_keys(t) }
@@ -4133,6 +4194,10 @@ pub fn Checker.listed_keys(mut c: Checker, t: u64) -> Option<Vec<u64>> {
     } else if c.plain_error(t) {
         for name in ["name", "message", "stack"] { keys.push(c.lit(.StringLiteral, name)) }
         if c.library.files.contains("es2022.error") { keys.push(c.lit(.StringLiteral, "cause")) }
+    } else if c.is_k(t, .EnumObject) {
+        // The reverse mapping from values to names is not a key.
+        let shape = c.enum_shape(t)
+        for p in c.ty[shape].ps.clone() { if p.name != "[]" { keys.push(c.member_key_type(p)) } }
     } else if (c.ty[t].kind is .Object | .Reference | .Constructor | .Function | .Overloads) ||
         c.is_platform(t) || c.is_k(t, .Library) && c.ty[t].name == "Function" {
         if c.is_k(t, .Constructor) { keys.push(c.lit(.StringLiteral, "prototype")) }
@@ -4182,8 +4247,14 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
         return c.mk(Ty { kind: .Indexed, xs: [object_type, index], sym: token })
     }
     let results: Vec<u64> = []
-    for t in c.parts(object_type) {
-        if t == ANY || c.is_k(t, .TypeParameter) { return ANY }
+    if c.is_k(object_type, .Union) && c.parts(object_type).any({ part => c.deferred(part) }) {
+        // `(S | T)[K]` reads the property of whichever constituent a call supplies.
+        for part in c.parts(object_type) { results.push(c.index_type(part, index, token)) }
+        return c.union(results)
+    }
+    for part in c.parts(object_type) {
+        if part == ANY || c.is_k(part, .TypeParameter) { return ANY }
+        let t = if c.is_k(part, .EnumObject) { c.enum_shape(part) } else { part }
         let keys = c.valued_keys(index)
         if keys.len() > 1 { c.order_union(mut keys, false) }
         for written in keys {
@@ -4240,6 +4311,16 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
                 results.push(value)
             } else if c.branded_index(t, k) is .Some(value) {
                 results.push(value)
+            } else if key.kind is .TemplateLiteral | .StringMapping {
+                // Every signature that covers the whole pattern describes the value.
+                let values: Vec<u64> = []
+                for field in c.members_of(t) {
+                    if field.name == "[]" && (field.index_key == k || c.ok(k, field.index_key)) { values.push(field.ty) }
+                }
+                if values.is_empty() { return ANY }
+                let listed = values.filter { value => !c.empty_shape(value) }
+                if !listed.is_empty() { values = move listed }
+                results.push(if values.len() == 1 { values[0] } else { c.meet(values) })
             } else if key.kind is .StringLiteral | .NumberLiteral | .UniqueSymbol {
                 let name = if key.kind == .UniqueSymbol { c.symbol_property(k) } else { key.name.clone() }
                 let before = c.limited
@@ -4274,7 +4355,7 @@ pub fn Checker.index_type(mut c: Checker, object_type: u64, index: u64, token: u
                     let owner = if c.string_index(t, k) { c.string_index_name(t) }
                         else if t == NUM || c.is_k(t, .NumberLiteral) { "Number" }
                         else if c.is_k(t, .EnumLiteral) { if c.is_k(c.enum_value(t), .StringLiteral) { "String" } else { "Number" } }
-                        else { c.show(t) }
+                        else { c.show(part) }
                     c.err(token, 2339, "Property '${key.name}' does not exist on type '$owner'.")
                     results.push(ANY)
                 }
@@ -4326,6 +4407,11 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
         // A conditional can produce undefined only after its checked
         // access has been instantiated with the caller's key.
         if c.is_conditional(t) || (c.ty[t].kind is .Indexed | .SignatureUtility) || c.is_k(t, .TypeParameter) && c.nullable_parameter(t) { return c.mk(Ty { kind: .SignatureUtility, name: name.clone(), xs: [t] }) }
+        if c.is_k(t, .Union) && c.parts(t).any({ part => c.ty[part].kind is .Indexed | .SignatureUtility }) {
+            let present: Vec<u64> = []
+            for part in c.parts(t) { present.push(c.utility(name, [part])) }
+            return c.union(present)
+        }
         return c.without(t, [NULL, UNDEF])
     }
     if name == "NoInfer" { return if c.no_infer_target(t) { c.mk(Ty { kind: .SignatureUtility, name: name.clone(), xs: [t] }) } else { t } }
@@ -4466,7 +4552,9 @@ pub fn Checker.utility(mut c: Checker, name: str, args: Vec<u64>) -> u64 {
             p.name == "new" && has(p.fl, METHOD) && !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY)) { continue }
         let q = p.clone()
         q.ty = c.bound_method(t, p, q.ty)
-        if name == "Partial" { q.fl = q.fl | OPT; if !c.options.exact_optional || q.index_key != 0 { q.ty = c.union([q.ty, UNDEF]) } }
+        // An index signature cannot be optional, but can give undefined.
+        if name == "Partial" && q.index_key != 0 { q.ty = c.union([q.ty, UNDEF]) }
+        else if name == "Partial" { q.fl = q.fl | OPT; if !c.options.exact_optional { q.ty = c.union([q.ty, UNDEF]) } }
         if name == "Required" && has(q.fl, OPT) { q.fl -= OPT; if !c.options.exact_optional { q.ty = c.without(q.ty, [UNDEF]) } }
         if name == "Readonly" { q.fl = q.fl | RO }
         if args.len() == 2 && (name == "Pick" || name == "Omit") {
@@ -4584,6 +4672,8 @@ pub fn Checker.match_pattern(mut c: Checker, x: u64, value: u64) -> bool {
             c.matching_input = !c.matching_input
             if !matched { return false }
         }
+        let predicate = c.node(n.a)
+        if predicate.kind == .TypePredicate { return predicate.a == 0 || f.guard == 0 || c.match_pattern(predicate.a, f.guard) }
         return c.match_pattern(n.a, if f.kind == .Function { f.ret } else { UNKNOWN })
     }
     // An iterable pattern projects the yielded value. Its first type
@@ -4905,8 +4995,8 @@ priv fn Checker.keeps_literal(mut c: Checker, value: u64, t: u64) -> bool {
     }
     if kind == .Indexed {
         if c.const_parameter(c.ty[t].xs[0]) { return true }
-        let bound = c.index_constraint(t)
-        return bound != 0 && c.parts(bound).any({ part => (c.widen(value) != value && c.widen(value) == part) || (c.is_k(part, .TypeParameter) && c.constraint_of(part) == c.widen(value)) })
+        let bound = c.projected_bound(t)
+        return bound != 0 && c.parts(bound).any({ part => (c.ty[part].kind is .StringLiteral | .NumberLiteral) && c.keeps_literal(value, part) || (c.widen(value) != value && c.widen(value) == part) || (c.is_k(part, .TypeParameter) && c.constraint_of(part) == c.widen(value)) })
     }
     if kind == .Object && !c.ty[t].xs.is_empty() { return c.ty[t].xs.clone().any({ part => c.keeps_literal(value, part) }) }
     if kind is .Conditional | .ConditionalAlias {
@@ -5313,6 +5403,10 @@ priv fn Checker.shorter_strings(c: Checker, outer: u64, inner: u64) -> bool {
     let .Some(rest) = c.longest_string(inner) else { return false }
     rest < whole
 }
+/// Whether a type lists only property keys, none of which contains a type.
+priv fn Checker.plain_keys(c: Checker, t: u64) -> bool {
+    t != NEVER && c.parts(t).all({ part => part == STR || part == NUM || part == SYMB || (c.ty[part].kind is .StringLiteral | .NumberLiteral | .UniqueSymbol) })
+}
 /// The length of the longest string in a type made only of string literals.
 priv fn Checker.longest_string(c: Checker, t: u64) -> Option<u64> {
     let longest: u64 = 0
@@ -5462,13 +5556,34 @@ pub fn Checker.expanded_tuple(mut c: Checker, elements: Vec<Prop>, readonly: boo
     Ty { kind: .Tuple, xs: move row, ps: move fields, readonly, tuple_optional: optional, tuple_rest: tail }
 }
 
+/// Whether an element of a tuple spreads an array of any length.
+priv fn Checker.array_spread(c: Checker, item: u64) -> bool { c.ty[item].spread_element && c.is_k(c.ty[item].xs[0], .Array) }
+
+/// Whether the type at `x` is a tuple that spreads another type. Its elements
+/// make a new tuple, so that it does not keep the name of an alias.
+priv fn Checker.spreads_type(c: Checker, x: u64) -> bool {
+    let .Some(parts) = c.tuple_elements.lookup(c.n[x].t) else { return false }
+    c.at(c.n[x].t) == "[" && parts.any({ part => part.rest && c.n[part.node].kind != .ArrayType })
+}
+
+/// Whether a spread type is written as `any` or stands for a type argument.
+/// Elsewhere `any` can also mean that the type is not known yet.
+priv fn Checker.spreads_argument(c: Checker, x: u64) -> bool {
+    let n = c.n[x]
+    if c.any_keyword(x) { return true }
+    if n.kind != .TypeName || !n.xs.is_empty() { return false }
+    let id = c.find_type(n.s)
+    id != 0 && (c.syms[id].kind is .TypeParameter | .Infer)
+}
+
 /// Array spreads absorb the intervening positions. Keep the fixed suffix
 /// separate, or use the compact trailing-rest representation at the end.
+/// A parameter that is spread outside them stays until its elements are known.
 pub fn Checker.concrete_tuple(mut c: Checker, row: Vec<u64>, readonly: bool, tail: u64) -> u64 {
     let first = row.len()
     let last = row.len()
     for i in 0..row.len() {
-        if !c.ty[row[i]].spread_element { continue }
+        if !c.array_spread(row[i]) { continue }
         if first == row.len() { first = i }
         last = i
     }
@@ -5478,10 +5593,12 @@ pub fn Checker.concrete_tuple(mut c: Checker, row: Vec<u64>, readonly: bool, tai
     if tail != 0 { last = row.len()-1; choices.push(tail) }
     for i in first..=last {
         let item = row[i]
-        choices.push(if c.ty[item].spread_element { c.ty[c.ty[item].xs[0]].xs[0] } else { item })
+        choices.push(if !c.ty[item].spread_element { item }
+            else if c.array_spread(item) { c.ty[c.ty[item].xs[0]].xs[0] }
+            else { c.index_type(c.ty[item].xs[0], NUM, 0) })
     }
     let element = c.union(choices)
-    if last+1 == row.len() {
+    if last+1 == row.len() && !items.any({ item => c.ty[item].spread_element }) {
         if items.is_empty() { return c.mk(Ty { kind: .Array, xs: [element], readonly }) }
         return c.mk(Ty { kind: .Tuple, xs: move items, readonly, tuple_rest: element })
     }

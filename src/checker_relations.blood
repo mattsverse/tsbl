@@ -390,6 +390,10 @@ pub fn Checker.ok(mut c: Checker, s: u64, t: u64) -> bool {
         defer { c.depth -= 1 }
         return b.xs.all({ part => c.fits_part(s, part) })
     }
+    // The elements of combined tuples do not say which position each belongs to.
+    if a.kind == .Tuple && b.kind == .Object && b.ps.is_empty() && b.xs.len() > 1 && b.xs.all({ part => c.ty[part].kind is .Array | .Tuple }) {
+        return b.xs.all({ part => c.fits_part(s, part) })
+    }
     // An array or tuple with extra members takes its elements from the same
     // part of the source, not from the methods that both of them share.
     if a.kind == .Object && !a.xs.is_empty() && b.kind == .Object && b.xs.any({ part => c.ty[part].kind is .Array | .Tuple }) &&
@@ -955,7 +959,9 @@ pub fn Checker.without_parameters(mut c: Checker, signature: u64) -> u64 {
     if shape.xs.is_empty() { return signature }
     let open: Map<u64, u64> = Map.new()
     for x in shape.xs { open.insert(c.type_key(x), ANY) }
+    let nested = std.mem.replace(mut c.erasing, true)
     let erased = c.t(c.subst(signature, open, false))
+    c.erasing = nested
     erased.xs = []
     c.mk(move erased)
 }
@@ -1047,7 +1053,7 @@ priv fn Checker.demands_all(c: Checker, part: u64, mixed: bool) -> bool {
     if c.is_k(part, .TypeParameter) { return !mixed || c.is_marker(part) }
     if !c.is_k(part, .Mapped) { return false }
     let owner = c.ty[part].xs[0]
-    c.is_k(owner, .TypeParameter) || c.is_k(owner, .Object) && c.ty[owner].xs.any({ x => c.is_k(x, .TypeParameter) })
+    c.is_k(owner, .TypeParameter) || c.is_conditional(owner) || c.is_k(owner, .Object) && c.ty[owner].xs.any({ x => c.is_k(x, .TypeParameter) })
 }
 
 /// A string index in one intersection constituent cannot supply the
@@ -2495,7 +2501,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         }
     }
     if c.ty[s].kind is .Array | .Tuple {
-        if c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.is_k(part, .Array) }) {
+        if c.is_k(t, .Object) && c.ty[t].xs.any({ part => c.ty[part].kind is .Array | .Tuple }) {
             for part in c.ty[t].xs.clone() {
                 if !c.ok(s, part) { return c.nested_detail(s, part, pad) }
             }
@@ -3615,6 +3621,12 @@ priv fn Checker.from_spread(c: Checker, source: u64, name: str) -> bool {
     has(field.fl, SPREAD_PROPERTY)
 }
 
+/// Whether an object literal spreads a generic value. Its type is then an
+/// intersection, whose other properties are not known to be unwanted.
+priv fn Checker.generic_spread(c: Checker, literal: u64) -> bool {
+    c.is_k(literal, .Object) && c.ty[literal].xs.any({ part => c.deferred(part) })
+}
+
 priv fn Checker.excess_candidate(c: Checker, target: u64) -> bool {
     if c.is_k(target, .TypeParameter) { return false }
     if !c.is_k(target, .Object) { return true }
@@ -3900,14 +3912,14 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                     return
                 }
             }
-            if excess != 0 {
+            if excess != 0 && !c.generic_spread(s) {
                 let display = if alternatives.len() == c.parts(context).len() { context } else { c.union(alternatives) }
                 c.excess_property(c.node(excess), display)
                 return
             }
         }
     }
-    if n.kind == .ObjectLiteral && c.is_k(t, .Mapped) && !c.ok(s, t) {
+    if n.kind == .ObjectLiteral && c.is_k(t, .Mapped) && !c.generic_spread(s) && !c.ok(s, t) {
         let names = c.literal_mapped_keys(t)
         for id in n.xs {
             let item = c.node(id)
@@ -4022,7 +4034,7 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                         bad = true
                         continue
                     }
-                    if extra == 0 && !c.object_interface(t) && !c.from_spread(s, q.s) { extra = p }
+                    if extra == 0 && !c.object_interface(t) && !c.from_spread(s, q.s) && !c.generic_spread(s) { extra = p }
                 }
             }
         }
@@ -4365,6 +4377,33 @@ priv fn Checker.identity_factors(c: Checker, t: u64) -> Vec<u64> {
 /// or an accessor without a setter.
 priv fn read_only(p: Prop) -> bool { has(p.fl, RO) || has(p.fl, GET) && p.write_ty == 0 }
 
+/// The values that an index signature can give.
+priv fn Checker.index_value(mut c: Checker, p: Prop) -> u64 { if has(p.fl, OPT) { c.union([p.ty, UNDEF]) } else { p.ty } }
+
+/// The positions that a parameter list accepts. A rest parameter whose type is
+/// a tuple declares one for each element.
+priv fn Checker.signature_slots(mut c: Checker, params: Vec<Prop>) -> Vec<Prop> {
+    if params.is_empty() { return [] }
+    let last = params[params.len()-1].clone()
+    if !has(last.fl, REST) || !c.is_k(last.ty, .Tuple) || c.ty[last.ty].xs.any({ x => c.ty[x].spread_element }) { return params.clone() }
+    let tuple = c.t(last.ty)
+    let slots = params.slice(0, params.len()-1)
+    for i in 0..tuple.xs.len() {
+        slots.push(Prop { name: "${last.name}_$i", ty: tuple.xs[i], fl: if i >= tuple.xs.len()-tuple.tuple_optional { OPT } else { 0 } })
+    }
+    if tuple.tuple_rest != 0 { slots.push(Prop { name: last.name.clone(), ty: c.arr(tuple.tuple_rest), fl: REST }) }
+    slots
+}
+
+/// Whether one type is an enum and the other a union of all its members. An
+/// intersection distributes over both alike, although they are not identical.
+priv fn Checker.same_members(mut c: Checker, left: u64, right: u64) -> bool {
+    if c.is_k(left, .Enum) == c.is_k(right, .Enum) || !(c.ty[left].kind is .Enum | .Union) || !(c.ty[right].kind is .Enum | .Union) { return false }
+    let first = c.units(left)
+    let second = c.units(right)
+    first.len() == second.len() && first.all({ unit => second.contains(unit) })
+}
+
 pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Relation>) -> bool {
     if left == right { return true }
     if c.recursive_alias(left) && c.recursive_alias(right) && c.ty[left].sym == c.ty[right].sym {
@@ -4391,7 +4430,7 @@ pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Re
         if first.len() != second.len() { return false }
         for item in first {
             let match_index = for i in 0..second.len() {
-                if c.same_type(item, second[i], mut path) { break i }
+                if c.same_type(item, second[i], mut path) || c.same_members(item, second[i]) { break i }
             } else { return false }
             let last = second.pop() ?? item
             if match_index < second.len() { second[match_index] = last }
@@ -4406,6 +4445,11 @@ pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Re
         for p in first {
             for q in second {
                 if p.name != q.name || p.index_key != q.index_key { continue }
+                if p.index_key != 0 && ((p.fl ^ q.fl) & OPT) != 0 {
+                    // An optional mapping over an index adds undefined to its values.
+                    if read_only(p) != read_only(q) || !c.same_type(c.index_value(p), c.index_value(q), mut path) { return false }
+                    break
+                }
                 if (p.fl & mask) != (q.fl & mask) || read_only(p) != read_only(q) || has(p.fl, PRIV | PROT) && p.owner != q.owner { return false }
                 if !c.same_type(p.ty, q.ty, mut path) { return false }
                 break
@@ -4430,7 +4474,7 @@ pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Re
         if a.statics != b.statics && (a.statics == 0 || b.statics == 0 || !c.same_type(a.statics, b.statics, mut path)) { return false }
     }
     if a.kind == .Function {
-        if a.xs.len() != b.xs.len() || a.ps.len() != b.ps.len() { return false }
+        if a.xs.len() != b.xs.len() { return false }
         if !a.xs.is_empty() && a.xs != b.xs {
             // Compare both signatures in the same parameter scope. Bounds
             // can mention a later parameter, so bind the whole list first.
@@ -4446,13 +4490,17 @@ pub fn Checker.same_type(mut c: Checker, left: u64, right: u64, mut path: Vec<Re
         if a.guarded != b.guarded || !c.same_type(a.guard, b.guard, mut path) { return false }
         if !c.same_type(a.this_ty, b.this_ty, mut path) { return false }
         if !c.same_type(a.ret, b.ret, mut path) { return false }
-        for i in 0..a.ps.len() {
-            if (a.ps[i].fl & (OPT | REST)) != (b.ps[i].fl & (OPT | REST)) || !c.same_type(a.ps[i].ty, b.ps[i].ty, mut path) { return false }
+        let first = c.signature_slots(a.ps)
+        let second = c.signature_slots(b.ps)
+        if first.len() != second.len() { return false }
+        for i in 0..first.len() {
+            if (first[i].fl & (OPT | REST)) != (second[i].fl & (OPT | REST)) || !c.same_type(first[i].ty, second[i].ty, mut path) { return false }
         }
         return true
     }
     if (a.kind is .Array | .Tuple) && a.readonly != b.readonly { return false }
-    if a.kind == .Tuple && (a.tuple_optional != b.tuple_optional || a.tuple_rest != b.tuple_rest) { return false }
+    if a.kind == .Tuple && (a.tuple_optional != b.tuple_optional || (a.tuple_rest == 0) != (b.tuple_rest == 0) ||
+        a.tuple_rest != 0 && !c.same_type(a.tuple_rest, b.tuple_rest, mut path)) { return false }
     if a.kind == .Mapped {
         // The key parameters of two mapped types differ only in their names.
         if a.sym != b.sym || a.xs.len() != b.xs.len() { return false }
