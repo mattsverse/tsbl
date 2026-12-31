@@ -621,7 +621,8 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
             }
         }
         defer {
-            let fact: ReferenceFact = if s == "function" { .Callable(eq) } else if predicate != 0 { .Guard(predicate) } else { .Keep }
+            let fact: ReferenceFact = if s == "function" { .Callable(eq) } else if s == "object" { .Structural(eq) } else if predicate != 0 { .Guard(predicate) }
+                else if s == "undefined" && !eq { .Exclude(UNDEF) } else { .Keep }
             c.remember_condition(k, original, mark, fact)
         }
         if (s != "undefined") == eq { c.defined_on_path(l.a) }
@@ -720,7 +721,14 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
                 if kept.len() == members.len() { r.push(p) } else { for member in kept { r.push(member) } }
                 continue
             }
-            if c.is_k(w, .TypeParameter) || c.is_k(w, .Indexed) && s == "function" { r.push(ANY) }
+            if c.is_k(w, .TypeParameter) {
+                r.push(c.tagged_parameter(p, s, eq, true))
+                continue
+            }
+            if c.is_k(w, .Indexed) && s == "function" {
+                r.push(c.function_branch(p, eq, true))
+                continue
+            }
             if w == VOID && s == "undefined" {
                 if eq { r.push(UNDEF) }
                 continue
@@ -856,7 +864,7 @@ pub fn Checker.narrow(mut c: Checker, x: u64, yes: bool) {
             c.set_nar(k, c.without(c.union(parts), drop))
         } else if !eq { c.set_nar(k, c.without(cur, drop)) } else {
             let r: Vec<u64> = []
-            for p in c.parts(cur) { if drop.contains(p) || p == ANY || p == UNKNOWN { r.push(p) } }
+            for p in c.parts(cur) { if c.included(p, drop) || p == ANY || p == UNKNOWN { r.push(p) } }
             c.set_nar(k, if cur == UNKNOWN { rt } else { c.union(r) })
         }
         return
@@ -1071,15 +1079,53 @@ pub enum ReferenceFact {
     Property(u64),
     Guard(u64),
     Callable(bool),
+    Structural(bool),
+}
+
+/// The branch of a typeof test on a parameter whose constraint does not
+/// settle the result. A union constraint keeps the constituents with a
+/// matching tag. Any other constraint leaves the parameter in place, and so
+/// does a generic context, where `concrete` is not set.
+priv fn Checker.tagged_parameter(mut c: Checker, part: u64, label: str, eq: bool, concrete: bool) -> u64 {
+    let bound = c.base_constraint(part)
+    if bound is 0 | ANY | UNKNOWN {
+        if !eq { return part }
+        if label == "undefined" { return c.meet([part, UNDEF]) }
+        if label != "object" { return part }
+        let object = c.meet([part, OBJECT])
+        return if c.options.strict_nulls { c.union([c.meet([part, NULL]), object]) } else { object }
+    }
+    let kept: Vec<u64> = []
+    for item in c.parts(bound) {
+        // An empty shape or a generic constituent can have any tag.
+        if c.empty_shape(item) || c.deferred(item) {
+            if eq && label == "object" { return c.meet([part, OBJECT]) }
+            kept.push(item)
+        } else {
+            // An enum can mix strings with numbers.
+            let members: Vec<u64> = if c.is_k(item, .Enum) { c.units(item) } else { [item] }
+            let matching = members.filter { member => (c.runtime_tag(member) == label) == eq }
+            if matching.len() == members.len() { kept.push(item) } else { for member in matching { kept.push(member) } }
+        }
+    }
+    if kept.is_empty() { return NEVER }
+    if !c.is_k(bound, .Union) { return part }
+    let remaining = c.union(kept)
+    if concrete { return remaining }
+    if !eq || label != "object" || remaining == bound { return part }
+    let object = c.meet([part, OBJECT])
+    if kept.contains(NULL) { c.union([c.meet([part, NULL]), object]) } else { object }
 }
 
 /// A typeof test filters a parameter's union constraint for concrete
 /// reads. In a generic context the same test keeps the parameter itself,
 /// intersected with Function if only some instantiations are callable.
 priv fn Checker.function_branch(mut c: Checker, part: u64, eq: bool, concrete: bool) -> u64 {
-    let parameter = c.is_k(part, .TypeParameter)
-    let bound = if parameter { c.base_constraint(part) } else { part }
-    if (bound is 0 | ANY | UNKNOWN) || c.empty_shape(bound) {
+    let indexed = c.is_k(part, .Indexed)
+    let parameter = indexed || c.is_k(part, .TypeParameter)
+    let bound = if indexed { c.index_constraint(part) } else if parameter { c.base_constraint(part) } else { part }
+    // A constraint without constituents says nothing about the tag either.
+    if (bound is 0 | ANY | UNKNOWN) || c.empty_shape(bound) || parameter && c.parts(bound).any({ p => c.deferred(p) }) {
         if !eq { return part }
         let callable = c.mk(Ty { kind: .Library, name: "Function" })
         return if parameter { c.meet([part, callable]) } else { callable }
@@ -1096,6 +1142,10 @@ priv fn Checker.function_branch(mut c: Checker, part: u64, eq: bool, concrete: b
 priv fn Checker.generic_fact(mut c: Checker, part: u64, fact: ReferenceFact) -> u64 {
     if fact is .Callable(eq) { return c.function_branch(part, eq, false) }
     let parameter = c.is_k(part, .TypeParameter)
+    if fact is .Structural(eq) {
+        if parameter { return c.tagged_parameter(part, "object", eq, false) }
+        return if (c.runtime_tag(part) == "object") == eq { part } else { NEVER }
+    }
     if !parameter && !c.is_conditional(part) {
         if fact is .Exclude(value) && part == value { return NEVER }
         if fact is .Present && (part == NULL || part == UNDEF) { return NEVER }
@@ -1134,10 +1184,14 @@ pub fn Checker.remember_condition(mut c: Checker, key: str, original: u64, mark:
     if previous != 0 && c.nar[previous-1].inference_source != 0 && !c.nar[previous-1].invalidated {
         source = c.nar[previous-1].inference_source
     }
-    if fact is .Callable(_) && c.parts(source).any({ v => c.is_k(v, .TypeParameter) }) {
+    if (fact is .Callable(_) | .Structural(_)) && c.parts(source).any({ v => c.is_k(v, .TypeParameter) }) {
         let projected: Vec<u64> = []
         for part in c.parts(source) { projected.push(c.generic_fact(part, fact)) }
-        c.nar[slot-1].query_type = c.union(projected)
+        let query = c.union(projected)
+        // A narrowed type that is still generic already records this test,
+        // and later tests refine it rather than the original parameter.
+        if fact is .Structural(_) && query == c.nar[slot-1].ty { return }
+        c.nar[slot-1].query_type = query
         c.nar[slot-1].inference_source = source
     } else if c.is_k(source, .TypeParameter) {
         c.nar[slot-1].query_type = c.generic_fact(source, fact)
@@ -1439,6 +1493,8 @@ priv fn Checker.always_throws(c: Checker, x: u64) -> bool {
 
 /// The runtime tag of an instance that has only one.
 priv fn Checker.runtime_tag(mut c: Checker, part: u64) -> str {
+    // A computed member without a known value is a number.
+    if c.is_k(part, .EnumLiteral) { return if c.is_k(c.enum_value(part), .StringLiteral) { "string" } else { "number" } }
     let w = c.primitive_base(part)
     if (c.ty[w].kind is .Reference | .Object) &&
         (!c.call_signatures(w, "()").is_empty() || !c.call_signatures(w, "new").is_empty() || c.extends_function(w, 0)) { return "function" }
@@ -1503,11 +1559,11 @@ priv fn Checker.constrained_typeof(mut c: Checker, param: u64, label: str) -> Op
         let base = c.primitive_base(part)
         let primitive = base == STR || base == NUM || base == BOOL || base == BIG || base == SYMB || base == NULL || base == UNDEF
         if !primitive {
-            // An argument for an object constraint can still be a primitive
-            // that has the same members, or a function with more of them.
+            // The tag of a constrained parameter comes from its bound.
+            // A primitive can implement the same members without supplying
+            // its tag to a generic reference.
             if !(c.ty[base].kind is .Reference | .Object) || c.empty_shape(base) || c.runtime_tag(base) != "object" { return .None }
             if !one_of(label, "string number boolean bigint symbol undefined") { return .None }
-            for t in [STR, NUM, BOOL, BIG, SYMB] { if c.ty[t].name == label && c.ok(t, base) { return .None } }
             continue
         }
         if c.typeof_name(base) == label { matching += 1 }
