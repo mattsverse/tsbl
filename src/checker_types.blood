@@ -3157,6 +3157,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         c.circular_instantiation(id, args, n.t)
         return ANY
     }
+    if c.endless_branch(n.t, id, args) { return ANY }
     let conditional = c.n[d.a].kind == .ConditionalType && args.any({ arg => c.deferred(arg) })
     if conditional && s.open == 0 {
         // Only a filter that keeps or drops every member reduces to the
@@ -3349,7 +3350,10 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         key.depth = ANY_DEPTH
         if !c.application_path.insert(key.clone()) {
             c.depend_on(s.open, id)
-            if member { return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id }) }
+            if member || c.alias_layers.lookup(id) is .Some(start) && c.lazy_layers > start.0 &&
+                args.len() == d.ys.len() && !args.any({ arg => arg == ANY || c.generic(arg) || c.deferred(arg) }) {
+                return c.mk(Ty { kind: .Recursive, name: n.s.clone(), xs: move args, sym: id })
+            }
             return ANY
         }
     }
@@ -3360,6 +3364,7 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
     let layers = c.alias_layers.lookup(id)
     c.alias_layers.insert(id, (c.lazy_layers, c.mapped_layers, args.clone()))
     let tail_before = c.tail_overflows
+    let unreported = c.unreported_tails.len()
     let ended = c.endless_expansion.is_none()
     let collapsed = false
     let r = if c.n[d.a].kind == .ConditionalType && !args.is_empty() {
@@ -3371,7 +3376,10 @@ priv fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified:
         collapsed = true
         c.resolve_alias_body(s.scope, d.ys, values, d.a, mut collapsed)
     } else { c.resolve_alias_body(s.scope, d.ys, args, d.a, mut collapsed) }
-    if tail_before != c.tail_overflows && c.quiet == 0 { c.instantiation_limit(n.t) }
+    if tail_before != c.tail_overflows {
+        c.unreported_tails.push(Application { symbol: id, args: args.clone(), depth: ANY_DEPTH })
+        if c.quiet == 0 { c.report_tails(unreported, n.t) }
+    }
     c.report_endless(n.t)
     if ended && c.n[d.a].kind == .ConditionalType { c.report_expansion(n.t) }
     // A conditional type gives the type of its branch, under that type's own name.
@@ -3670,7 +3678,7 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, a
     for _ in 0..1000 {
         let value = args[slot]
         if value == NEVER { return NEVER }
-        if value == BOOL || c.deferred(value) || c.is_k(value, .Union) { return c.tail_steps(id, scope, d, args) }
+        if value == BOOL || c.deferred(value) || c.is_k(value, .Union) || c.unsized_tuple(value) { return c.tail_steps(id, scope, d, args) }
         if value != ANY && c.ok(value, stop) { return c.with_args(scope, d.ys, args, condition.c) }
         if !seen.insert(value) { break }
         if args.any({ arg => c.ty[arg].name.len() >= 100000 || c.ty[arg].xs.len() >= 10000 }) { break }
@@ -3681,11 +3689,14 @@ priv fn Checker.tail_conditional(mut c: Checker, id: u64, scope: u64, d: Node, a
     }
     // When the test reaches any, both branches contribute. The failed
     // union is shared by identical instantiations across file scopes.
-    // A direct tail-call limit instead belongs to the individual use.
+    // A direct tail-call limit instead belongs to the uses, see `report_tails`.
     if args[slot] == ANY && (c.quiet == 0 || c.querying_types) {
         if !c.failed_conditionals.insert(Application { symbol: id, args: initial.clone(), depth: ANY_DEPTH }) { return ANY }
     } else { c.provisional += 1 }
-    c.instantiation_limit(tok)
+    if c.querying_types { return c.instantiation_limit(tok) }
+    // The use that needs this result reports it.
+    c.tail_overflows += 1
+    ANY
 }
 
 /// Evaluates the body of a conditional alias. A branch that applies the alias
@@ -3725,6 +3736,20 @@ priv fn Checker.tail_steps(mut c: Checker, id: u64, scope: u64, d: Node, initial
     c.provisional += 1
     c.tail_overflows += 1
     ANY
+}
+
+/// Reports the tail calls found since `start` that do not end. The uses in a file
+/// share the failed results of the same applications. An alias that names one
+/// takes no part in that: TypeScript evaluates it again under the new name.
+priv fn Checker.report_tails(mut c: Checker, start: u64, tok: u64) {
+    let latest = c.unreported_tails[c.unreported_tails.len()-1].clone()
+    let known = false
+    if tok != c.named_body {
+        known = c.exhausted_tails.lookup(latest) == .Some(c.file_start)
+        for i in start..c.unreported_tails.len() { c.exhausted_tails.insert(c.unreported_tails[i].clone(), c.file_start) }
+    }
+    c.unreported_tails.clear()
+    if !known { let _ = c.instantiation_limit(tok) }
 }
 
 pub fn Checker.instantiation_limit(mut c: Checker, tok: u64) -> u64 {

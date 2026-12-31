@@ -1,0 +1,311 @@
+namespace tsbl.checker
+
+// A branch of a conditional alias, such as `Next<"b">` in
+// `T extends "a" ? Next<"b"> : T`, is a type of its own. TypeScript resolves it
+// once, where it is written: the type parameters and `infer` names around it stand
+// for themselves, whatever the alias is applied to. Resolving it instantiates the
+// other alias, whose condition may then select a branch that is not resolved yet
+// either. If that leads back to the first branch, each round nests further
+// instantiations, until 100 of them are active. TypeScript then names the aliases
+// that it met at least three times.
+//
+// A branch whose own condition has to wait for a type parameter does not nest. It
+// becomes the next step of a tail call, which has a limit of its own.
+
+/// What resolving a branch where it is written led to. The first request for a
+/// branch that never ends reports it. All others only get `any`.
+@derive(Copy, Eq)
+priv enum BranchState { Settled, Endless, Reported }
+
+/// An application of a generic alias in a branch of another alias.
+@derive(Copy)
+priv struct BranchReference { node: u64, target: u64 }
+
+/// An alias that is being instantiated for the reference at a token.
+@derive(Copy)
+priv struct BranchFrame { token: u64, symbol: u64 }
+
+priv struct BranchSearch {
+    frames: Vec<BranchFrame> = []
+    /// The aliases that repeat, once a cycle is found.
+    names: Vec<str> = []
+    /// Whether the cycle that is found gets reported.
+    reporting: bool = false
+    steps: u64 = 0
+}
+
+/// The most applications that a search follows. A tail call takes one for each step.
+const BRANCH_STEPS: u64 = 2000
+
+/// The nested instantiations at which TypeScript gives up.
+const NESTED_INSTANTIATIONS: u64 = 100
+
+/// Whether the application of the alias `id` at `token` selects branches that never
+/// end, so that its type is `any`. Reports them if nothing did so before.
+pub fn Checker.endless_branch(mut c: Checker, token: u64, id: u64, args: Vec<u64>) -> bool {
+    // A quiet lookup outside of a call has nowhere to report a cycle.
+    if c.tracing_branches || c.syms[id].open != 0 || c.quiet != 0 && c.call_token == 0 { return c.failed_branch(token) }
+    if !c.reaches_cycle(id) { return c.failed_branch(token) }
+    if c.branch_states.lookup(token) is .Some(.Reported) { return true }
+    let known = c.failed_branch(token)
+    let relation = c.suspend_relation()
+    let outer = c.begin()
+    c.tracing_branches = true
+    let search = BranchSearch { frames: [BranchFrame { token, symbol: id }], reporting: true }
+    let failed = c.follow_branches(id, args, mut search)
+    c.tracing_branches = false
+    c.forget_resolution(outer)
+    c.resume_relation(move relation)
+    if known { c.branch_states.insert(token, .Reported) }
+    if !search.names.is_empty() {
+        if c.quiet == 0 { c.infinite_instantiation(token, search.names) }
+        else if c.endless_expansion.is_none() {
+            c.endless_expansion = .Some(search.names)
+            c.endless_token = c.call_token
+        }
+    }
+    failed || known
+}
+
+/// Whether resolving the branch at `token` where it is written never ends.
+pub fn Checker.failed_branch(c: Checker, token: u64) -> bool {
+    c.branch_states.lookup(token) is .Some(.Endless | .Reported)
+}
+
+/// Whether the alias `id` leads to a branch that never ends for some arguments.
+/// Resolves each branch on the way that can lead back to itself.
+priv fn Checker.reaches_cycle(mut c: Checker, id: u64) -> bool {
+    if c.branch_cycles.lookup(id) is .Some(known) { return known }
+    let reached = c.branch_targets(id)
+    let found = false
+    let relation = c.suspend_relation()
+    let outer = c.begin()
+    c.tracing_branches = true
+    for owner in reached {
+        for reference in c.branch_references(owner) {
+            if !c.branch_targets(reference.target).contains(owner) { continue }
+            let search = BranchSearch {}
+            if c.follow_reference(owner, reference, mut search) { found = true }
+        }
+    }
+    c.tracing_branches = false
+    c.forget_resolution(outer)
+    c.resume_relation(move relation)
+    c.branch_cycles.insert(id, found)
+    found
+}
+
+/// The alias `id` and all those that its branches lead to.
+priv fn Checker.branch_targets(mut c: Checker, id: u64) -> Vec<u64> {
+    let reached: Vec<u64> = [id]
+    let at: u64 = 0
+    while at < reached.len() {
+        for reference in c.branch_references(reached[at]) {
+            if !reached.contains(reference.target) { reached.push(reference.target) }
+        }
+        at += 1
+    }
+    reached
+}
+
+/// The applications of generic aliases that the alias `id` can stand for.
+priv fn Checker.branch_references(mut c: Checker, id: u64) -> Vec<BranchReference> {
+    if c.alias_references.lookup(id) is .Some(known) { return known }
+    let found: Vec<BranchReference> = []
+    let old = std.mem.replace(mut c.cur, c.syms[id].scope)
+    let pending: Vec<u64> = [c.n[c.syms[id].node].a]
+    while !pending.is_empty() {
+        let x = pending.pop() ?? 0
+        let n = c.node(x)
+        match n.kind {
+            .ConditionalType => { pending.push(n.xs[0]); pending.push(n.c) }
+            .UnionType | .IntersectionType | .Template => { for part in n.xs { pending.push(part) } }
+            .IndexedAccessType => { pending.push(n.a); pending.push(n.b) }
+            .KeyOf => { pending.push(n.a) }
+            .TypeName => {
+                let target = c.generic_alias(n)
+                if target == 0 { continue }
+                found.push(BranchReference { node: x, target })
+                for arg in n.xs { pending.push(arg) }
+            }
+            // The members of objects, lists and functions wait until they are read.
+            _ => {}
+        }
+    }
+    c.cur = old
+    c.alias_references.insert(id, found.clone())
+    found
+}
+
+/// The generic alias that `n` applies, or 0. Its type parameters can all have defaults.
+priv fn Checker.generic_alias(c: Checker, n: Node) -> u64 {
+    if n.kind != .TypeName { return 0 }
+    let id = c.find_type(n.s)
+    if id == 0 || c.syms[id].kind != .TypeAlias || c.n[c.syms[id].node].ys.is_empty() { 0 } else { id }
+}
+
+/// Resolves a branch of the alias `owner` where it is written. Tells whether that never ends.
+priv fn Checker.follow_reference(mut c: Checker, owner: u64, reference: BranchReference, mut search: BranchSearch) -> bool {
+    let n = c.node(reference.node)
+    for i in 0..search.frames.len() {
+        if search.frames[i].token != n.t { continue }
+        search.names = c.circular_names(search.frames, i)
+        return true
+    }
+    match c.branch_states.lookup(n.t) {
+        .Some(.Settled) => { return false }
+        .Some(.Reported) => { return true }
+        .Some(.Endless) => { if !search.reporting { return true } }
+        .None => {}
+    }
+    let .Some(args) = c.written_arguments(owner, reference) else { return false }
+    search.frames.push(BranchFrame { token: n.t, symbol: reference.target })
+    let failed = c.follow_branches(reference.target, args, mut search)
+    search.frames.truncate(search.frames.len() - 1)
+    c.branch_states.insert(n.t, if !failed { .Settled } else if search.reporting { .Reported } else { .Endless })
+    failed
+}
+
+/// The arguments of a branch of the alias `owner` in terms of the names around it.
+priv fn Checker.written_arguments(mut c: Checker, owner: u64, reference: BranchReference) -> Option<Vec<u64>> {
+    let decl = c.node(c.syms[owner].node)
+    let old = std.mem.replace(mut c.cur, c.syms[owner].scope)
+    let mark = c.enter_types(0)
+    let names: Vec<u64> = []
+    for y in decl.ys { names.push(c.type_key(y)) }
+    c.bind_tparams(decl.ys, names)
+    let at = decl.a
+    let token = c.n[reference.node].t
+    while c.n[at].kind == .ConditionalType {
+        let n = c.node(at)
+        if token < c.n[n.c].t || token >= c.n[n.c].e { at = n.xs[0]; continue }
+        c.add_scope(0)
+        c.declare_infers(n, c.infer_nodes(n))
+        at = n.c
+    }
+    let args = c.reference_arguments(reference.target, c.node(reference.node))
+    c.leave_types(mark)
+    c.cur = old
+    args
+}
+
+/// Follows the branches that applying the alias `id` selects. Tells whether one never ends.
+priv fn Checker.follow_branches(mut c: Checker, id: u64, args: Vec<u64>, mut search: BranchSearch) -> bool {
+    let pending: Vec<(u64, Vec<u64>)> = [(id, args.clone())]
+    while !pending.is_empty() {
+        let (symbol, inputs) = pending.pop() ?? break
+        search.steps += 1
+        if search.steps > BRANCH_STEPS || search.frames.len() >= NESTED_INSTANTIATIONS { return false }
+        let decl = c.node(c.syms[symbol].node)
+        let old = std.mem.replace(mut c.cur, c.syms[symbol].scope)
+        let mark = c.enter_types(0)
+        c.bind_tparams(decl.ys, inputs)
+        let next: Vec<(u64, Vec<u64>)> = []
+        let failed = c.follow_part(symbol, decl.a, mut next, mut search)
+        c.leave_types(mark)
+        c.cur = old
+        if failed { return true }
+        while !next.is_empty() {
+            let step = next.pop() ?? break
+            // A step that repeats itself is up to the limit of the tail call.
+            if step.0 != symbol || step.1 != inputs { pending.push(step) }
+        }
+    }
+    false
+}
+
+/// Follows the part `x` of the alias `owner` and collects the applications it ends in.
+priv fn Checker.follow_part(mut c: Checker, owner: u64, x: u64, mut next: Vec<(u64, Vec<u64>)>, mut search: BranchSearch) -> bool {
+    let n = c.node(x)
+    match n.kind {
+        .ConditionalType => c.follow_condition(owner, n, mut next, mut search)
+        .UnionType | .IntersectionType => {
+            for part in n.xs { if c.follow_part(owner, part, mut next, mut search) { return true } }
+            false
+        }
+        .Template => n.xs.any({ part => c.follow_operand(owner, part, mut search) })
+        .IndexedAccessType => c.follow_operand(owner, n.a, mut search) || c.follow_operand(owner, n.b, mut search)
+        .KeyOf => c.follow_operand(owner, n.a, mut search)
+        .TypeName => {
+            let target = c.generic_alias(n)
+            if target == 0 { return false }
+            if n.xs.any({ arg => c.follow_operand(owner, arg, mut search) }) { return true }
+            if c.follow_reference(owner, BranchReference { node: x, target }, mut search) { return true }
+            // Without a name to replace, this is what the branch stands for.
+            if !c.names_any(n, c.type_names(owner)) { return false }
+            if c.reference_arguments(target, n) is .Some(args) { next.push((target, args)) }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Follows the type `x`, which has to be resolved before the one that is written around it.
+priv fn Checker.follow_operand(mut c: Checker, owner: u64, x: u64, mut search: BranchSearch) -> bool {
+    let next: Vec<(u64, Vec<u64>)> = []
+    c.n[x].kind != .ConditionalType && c.follow_part(owner, x, mut next, mut search)
+}
+
+/// The type parameters and `infer` names of the alias `id`.
+priv fn Checker.type_names(c: Checker, id: u64) -> Vec<str> {
+    let decl = c.n[c.syms[id].node]
+    let names: Vec<str> = []
+    for y in decl.ys { names.push(c.n[y].s.clone()) }
+    for i in decl.t..decl.e { if c.at(i) == "infer" { names.push(c.at(i+1).clone()) } }
+    names
+}
+
+/// Follows the branches that `conditional_type` selects.
+priv fn Checker.follow_condition(mut c: Checker, owner: u64, n: Node, mut next: Vec<(u64, Vec<u64>)>, mut search: BranchSearch) -> bool {
+    let checked = c.resolve(n.a)
+    let against = c.resolve_condition(n.b)
+    let input = c.node(n.a)
+    let id = if input.kind == .TypeName && input.xs.is_empty() { c.find_type(input.s) } else { 0 }
+    let distribute = id != 0 && (c.syms[id].kind is .TypeParameter | .Infer)
+    if distribute && checked == NEVER || c.unsized_read(n.a) || c.unsized_read(n.b) { return false }
+    let infers = !c.infer_nodes(n).is_empty()
+    let parts: Vec<u64> = if distribute { c.distributive_parts(checked) } else { [checked] }
+    let repeated = distribute && parts.len() > 1 && c.spells(c.n[n.b], input.s)
+    for part in parts {
+        let mark = c.enter_types(0)
+        if distribute { c.declare_type(input.s, .TypeParameter, n.a, part) }
+        if repeated { against = c.resolve_condition(n.b) }
+        let failed = false
+        if !c.undecided(n, part, against) {
+            let either = part == ANY && against != ANY && against != UNKNOWN
+            let outer = c.add_scope(0)
+            let holds = c.condition_holds(part, against) && (!infers || c.infer_branch(n, part, against))
+            if holds { failed = c.follow_part(owner, n.c, mut next, mut search) }
+            if !failed && (either || !holds) {
+                c.cur = outer
+                failed = c.follow_part(owner, n.xs[0], mut next, mut search)
+            }
+        }
+        c.leave_types(mark)
+        if failed { return true }
+    }
+    false
+}
+
+/// Whether `x` reads from a tuple whose length depends on a type parameter, such as
+/// `[...T, 0]["length"]`. That stays unresolved, although it is known to be a number.
+priv fn Checker.unsized_read(mut c: Checker, x: u64) -> bool {
+    let n = c.node(x)
+    n.kind == .IndexedAccessType && (c.unsized_read(n.a) || c.unsized_tuple(c.resolve(n.a)))
+}
+
+/// The names of the aliases that occur three times once the frames from `start`
+/// on have repeated until TypeScript gives up, in the order in which they do.
+priv fn Checker.circular_names(c: Checker, frames: Vec<BranchFrame>, start: u64) -> Vec<str> {
+    let counts: Map<u64, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..NESTED_INSTANTIATIONS {
+        let at = if i < frames.len() { i } else { start + (i - start) % (frames.len() - start) }
+        let symbol = frames[at].symbol
+        let count = (counts.lookup(symbol) ?? 0) + 1
+        counts.insert(symbol, count)
+        let name = c.syms[symbol].name.clone()
+        if count == 3 && !names.contains(name) { names.push(name) }
+    }
+    names
+}
