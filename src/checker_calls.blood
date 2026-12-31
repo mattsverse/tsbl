@@ -939,14 +939,21 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         // A map over keyof T infers T from the complete rest tuple.
         // Use the mapped constraint for context, then check against the
         // instantiated pattern, which can transform each supplied slot.
-        if c.is_k(rest_type, .Mapped) && c.ty[rest_type].xs[1] == c.ty[rest_type].xs[3] {
+        if c.position_mapping(rest_type) {
             let owner = c.ty[rest_type].xs[0]
-            if c.is_k(owner, .TypeParameter) && inference.slot(owner).is_some() && c.is_k(c.base_constraint(owner), .Array) {
+            if inference.slot(owner).is_some() {
                 capture = owner
                 capture_pattern = rest_type
-                let bounds: Map<u64, u64> = Map.new()
-                bounds.insert(owner, c.base_constraint(owner))
-                rest_type = c.subst(rest_type, bounds, true)
+                let limit = c.base_constraint(owner)
+                if c.is_k(limit, .Array) {
+                    let bounds: Map<u64, u64> = Map.new()
+                    bounds.insert(owner, limit)
+                    rest_type = c.subst(rest_type, bounds, true)
+                }
+            } else if m.contains(owner) && c.repeated_tuple_map(rest_type, m).is_none() {
+                // A finite explicit tuple determines the positions now. An
+                // expanding one has no shape to check and is reported below.
+                rest_type = c.subst(rest_type, m, true)
             }
         }
         if c.is_k(rest_type, .TypeParameter) {
@@ -1084,6 +1091,11 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
             // What the preceding arguments determined decides a conditional rest.
             if c.is_conditional(q) && !c.fixed[q] { q = c.subst(q, c.closed_bindings(ys, m), true) }
             if c.is_k(q, .Array) { pt = c.ty[q].xs[0] }
+            // Each position of a mapped rest has the template for its key.
+            if capture_pattern != capture && q == capture_pattern && !args[i].variable {
+                let slot = i + 1 - ps.len()
+                pt = c.position_context(c.mk(Ty { kind: .Indexed, xs: [q, c.lit(.StringLiteral, "$slot")] }))
+            }
             if c.is_k(q, .Tuple) {
                 let slot = i + 1 - ps.len()
                 if spread_tuple { pt = c.spread_context(q, slot, got-1-i) ?? ANY }
@@ -1274,7 +1286,7 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 // literal discriminants before it can type nested callbacks.
                 let recursive = c.is_k(pt, .ConditionalAlias) && c.ty[pt].xs.len() == 1 &&
                     ahead.slot(c.ty[pt].xs[0]).is_some() && c.maps_positions(pt) && c.top_level(pt, c.ty[pt].xs[0], 0)
-                let known = c.partial_literal(a, pt, m, recursive)
+                let known = c.partial_literal(a, pt, m, recursive, c.const_place(inner) != 0)
                 if recursive { projection = known }
                 c.quiet -= 1
                 ahead.from_literal = true
@@ -1604,8 +1616,13 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         m = c.solution(inference, result, m0)
     }
     if capture != 0 {
-        let readonly = c.const_parameter(capture) && !c.has_mutable_array(c.base_constraint(capture))
-        let supplied = if collected.is_empty() && tail != 0 { c.arr(tail) }
+        let limit = if capture_pattern == capture { c.base_constraint(capture) } else { c.mapped_apparent(capture_pattern) }
+        let readonly = c.const_parameter(capture) && !c.has_mutable_array(limit)
+        // Spreading one array into a mapped rest preserves the array itself.
+        let whole = capture_pattern != capture && got == ps.len() && args[got-1].variable &&
+            (c.ty[args[got-1].source].kind is .Array | .TypeParameter)
+        let supplied = if whole { args[got-1].source }
+            else if collected.is_empty() && tail != 0 { c.arr(tail) }
             else if collected.any({ x => c.ty[x].spread_element }) { c.concrete_tuple(collected, readonly, tail) }
             else { c.mk(Ty { kind: .Tuple, xs: move collected, tuple_rest: tail, readonly }) }
         c.collect(mut inference, supplied, capture_pattern, DIRECT)
@@ -1842,16 +1859,9 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         if !c.ok(supplied, expected) { c.mismatch(token, supplied, expected, true) }
     }
     if original is .Some(previous) { m = previous }
-    // Mapping a variadic slot applies the same mapper to the spread.
-    // For an inline mapper over T, substituting [...T, U] therefore
-    // returns to the same instantiation without consuming a slot.
     if !denied && !n.ys.is_empty() && !m.is_empty() {
         for p in ps {
-            let shape = c.ty[p.ty]
-            if shape.kind != .Mapped || shape.remapped || shape.alias != 0 || shape.xs.len() != 4 || shape.xs[1] != shape.xs[3] { continue }
-            let source = shape.xs[0]
-            let .Some(tuple) = m.lookup(source) else { continue }
-            if !c.is_k(tuple, .Tuple) || !c.ty[tuple].xs.any({ item => c.ty[item].spread_element && c.ty[item].xs[0] == source }) { continue }
+            let .Some(tuple) = c.repeated_tuple_map(p.ty, m) else { continue }
             if (c.quiet == 0 || c.querying_types) && c.failed_tuple_maps.insert((p.ty, tuple)) { c.instantiation_limit(n.t) }
             break
         }
@@ -1859,6 +1869,20 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
     if step == .Last { c.overload_diagnostics(before_arguments) }
     let regular = !inference.slots.is_empty() && c.infers_regular(inference, result, m)
     Arguments { types: move m, regular, adopted: move adopted, denied: denied || c.out.len() > before_arguments || c.denied > denied_before }
+}
+
+/// Mapping a variadic slot applies the mapper to the spread too. For an
+/// inline map over T, substituting [...T, U] reaches the same instantiation
+/// without consuming a slot.
+priv fn Checker.repeated_tuple_map(c: Checker, pattern: u64, m: Map<u64, u64>) -> Option<u64> {
+    let shape = c.ty[pattern]
+    if shape.kind != .Mapped || shape.remapped || shape.alias != 0 || shape.xs.len() != 4 || shape.xs[1] != shape.xs[3] { return .None }
+    let source = shape.xs[0]
+    let .Some(tuple) = m.lookup(source) else { return .None }
+    if c.is_k(tuple, .Tuple) && c.ty[tuple].xs.any({ item => c.ty[item].spread_element && c.ty[item].xs[0] == source }) {
+        return .Some(tuple)
+    }
+    .None
 }
 
 /// Whether the type parameters that a call returns took no fresh literal, so
@@ -2096,7 +2120,7 @@ priv fn Checker.look_ahead(mut c: Checker, known: Inferences, args: Vec<Argument
     let own = if i < args.len() { c.unparenthesized(args[i].node) } else { 0 }
     if i < args.len() && args[i].ty == 0 && i < ps.len() && !has(ps[i].fl, REST) && (c.n[own].kind is .ObjectLiteral | .ArrayLiteral) && c.has_callback(own) {
         c.quiet += 1
-        let present = c.partial_literal(own, ps[i].ty, c.solution(ahead, result, Map.new()), false)
+        let present = c.partial_literal(own, ps[i].ty, c.solution(ahead, result, Map.new()), false, c.const_place(own) != 0)
         c.quiet -= 1
         ahead.from_literal = true
         ahead.literal_node = own
@@ -2375,10 +2399,12 @@ priv fn Checker.callback_result_context(mut c: Checker, x: u64, hint: u64) -> u6
 
 /// The type of an object or array literal without the callbacks that wait for
 /// their context. `slot` is its place in the parameter, still uninstantiated.
-priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u64>, recursive: bool) -> u64 {
+/// A literal for a const type parameter is `constant`, and stays exact.
+priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u64>, recursive: bool, constant: bool) -> u64 {
     let n = c.node(x)
-    if n.kind == .Parenthesized { return c.partial_literal(n.a, slot, m, recursive) }
+    if n.kind == .Parenthesized { return c.partial_literal(n.a, slot, m, recursive, constant) }
     if !c.has_callback(x) {
+        if constant && n.kind != .Function { return c.peek_const(x) }
         if recursive { return c.peek(x, 0) }
         let hint = if slot == 0 { 0 } else { c.subst(slot, m, false) }
         if n.kind == .Function { return c.ex(x, hint) }
@@ -2393,19 +2419,19 @@ priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u
             else if c.is_k(slot, .Tuple) && !c.mapped_sources(slot).is_empty() { slot } else { 0 }
         for i in 0..n.xs.len() {
             let place = if positions != 0 { c.position_context(c.spread_context(positions, i, n.xs.len()-1-i) ?? ANY) } else { c.open_slot(slot, "$i") }
-            items.push(c.partial_literal(n.xs[i], place, m, recursive))
+            items.push(c.partial_literal(n.xs[i], place, m, recursive, constant))
         }
         let shape = if c.is_k(slot, .TypeParameter) { c.constraint_of(slot) } else { slot }
         // Preserve the index while each mapped constituent infers its own tuple.
-        let tuple = recursive || c.parts(shape).any({ part => c.ty[part].kind is .Tuple | .Mapped ||
+        let tuple = recursive || constant || c.parts(shape).any({ part => c.ty[part].kind is .Tuple | .Mapped ||
             c.is_k(part, .Object) && c.ty[part].xs.any({ item => c.is_k(item, .Mapped) }) })
-        return if tuple { c.mk(Ty { kind: .Tuple, xs: move items }) } else { c.arr(c.reduced_union(items)) }
+        return if tuple { c.mk(Ty { kind: .Tuple, xs: move items, readonly: constant && !c.mutable_context(x, 0) }) } else { c.arr(c.reduced_union(items)) }
     }
     let fields: Vec<Prop> = []
     for id in n.xs {
         let q = c.node(id)
         if q.kind == .Spread {
-            let source = if c.has_callback(q.a) { c.partial_literal(q.a, slot, m, recursive) } else { c.peek(q.a, 0) }
+            let source = if c.has_callback(q.a) { c.partial_literal(q.a, slot, m, recursive, constant) } else { c.peek(q.a, 0) }
             c.copy_properties(source, q.t, mut fields)
             continue
         }
@@ -2416,13 +2442,23 @@ priv fn Checker.partial_literal(mut c: Checker, x: u64, slot: u64, m: Map<u64, u
         }
         if q.s == "[]" { continue }
         let place = c.open_slot(slot, q.s)
-        let ty = c.partial_literal(q.a, place, m, recursive)
+        let ty = c.partial_literal(q.a, place, m, recursive, constant)
         // A generic function waits for the parameter types of its context,
         // which the other members of the literal can still supply.
         if place != 0 { ty = c.waiting_members(ty, place, 1) }
-        fields.push(Prop { name: q.s.clone(), ty })
+        fields.push(Prop { name: q.s.clone(), ty, fl: if constant { RO } else { 0 } })
     }
     c.mk(Ty { kind: .Object, ps: move fields })
+}
+
+/// The exact type of an expression without callbacks in a const context.
+priv fn Checker.peek_const(mut c: Checker, x: u64) -> u64 {
+    let denied = c.denied
+    c.quiet += 1
+    let ty = c.const_argument(x, 0)
+    c.quiet -= 1
+    c.denied = denied
+    ty
 }
 
 /// Collects the type parameters that the callbacks of a literal read through
