@@ -450,6 +450,24 @@ console.log(name === Service.name, key, types[0] === Clock, types.slice(1).map((
         assert shown.stdout=='true design:paramtypes true Object,Array\n', shown
     run('-p','tsconfig.json','--emitDecoratorMetadata','false')
     assert '__metadata' not in (root/'out/service.js').read_text() and '__decorate' in (root/'out/service.js').read_text()
+with tempfile.TemporaryDirectory() as work:
+    root = Path(work)
+    (root/'clock.ts').write_text('export class Clock { readonly at: number = 1 }')
+    (root/'service.ts').write_text("""import { Clock } from "./clock";
+declare const injectable: ClassDecorator;
+@injectable export class Service { constructor(public clock: Clock) {} }
+""")
+    # Declaration-only emit retains this import for the public type.
+    run('--noCheck', '--emitDeclarationOnly', '--declaration', '--target', 'esnext',
+        '--experimentalDecorators', '--emitDecoratorMetadata', '--isolatedDeclarations',
+        '--outDir', 'types', 'service.ts')
+    assert {path.name for path in (root/'types').iterdir()} == {'clock.d.ts', 'service.d.ts'}
+    assert (root/'types/service.d.ts').read_text() == """import { Clock } from "./clock";
+export declare class Service {
+    clock: Clock;
+    constructor(clock: Clock);
+}
+"""
 print('Decorator metadata checks passed')
 
 with tempfile.TemporaryDirectory() as work:
