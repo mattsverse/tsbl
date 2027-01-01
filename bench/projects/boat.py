@@ -93,14 +93,16 @@ head -2 /proc/meminfo
 printf 'Stack limit in KiB '
 ulimit -s
 blood load --stage-only . --json
-blood check --json
 """
     if mode == "check":
-        return prepare + "bash scripts/check.sh\n"
+        return prepare + "blood check --json\nbash scripts/check.sh\n"
     args = shlex.join(projects or suite(mode))
-    # Keep the release build and installation outside every measured sample.
-    prepare += """blood build --release -o .cache/tsbl
+    # Build directly from the staged sources. On prepared forks Blood 0.0.28
+    # can report "source is corrupt" when a separate check runs in between.
+    # Both steps must succeed before installing dependencies or taking samples.
+    prepare += """blood build --json --release -o .cache/tsbl
 sha256sum .cache/tsbl
+blood check --json
 """
     if mode in ("consumers", "exports"):
         return prepare + f"""cd bench/projects

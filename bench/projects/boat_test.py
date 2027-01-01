@@ -106,6 +106,15 @@ class SandboxTest(unittest.TestCase):
                                 "uname -a", "/proc/cpuinfo", "nproc", "/proc/meminfo", "ulimit -s"):
                     self.assertIn(command, prelude)
 
+    def test_build_uses_the_staged_sources_before_checking(self):
+        for mode in ("consumers", "exports", "compare", "declarations", "bench"):
+            with self.subTest(mode=mode):
+                script = boat.job(mode, [], 10, "a" * 64)
+                self.assertIn("blood load --stage-only . --json\n"
+                              "blood build --json --release -o .cache/tsbl\n"
+                              "sha256sum .cache/tsbl\nblood check --json\n", script)
+                self.assertLess(script.index("blood check --json"), script.index("cd bench/projects"))
+
     @unittest.skipUnless(shutil.which("sha256sum"), "requires the Boat image's checksum command")
     def test_rejects_a_damaged_archive_before_starting_the_compiler(self):
         source = self.output / "source.tar.gz"
