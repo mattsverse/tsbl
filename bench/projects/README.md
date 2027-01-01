@@ -121,6 +121,12 @@ Each compiler has to exit cleanly and produce exactly one nonempty declaration f
 
 ### Declaration output from the schema repositories
 
+On Boat, TSBL `6f4ef28` and TypeScript 7.1.2 emitted [2,551 identical
+declaration files](declarations.json) across ArkType (1,089), Valibot
+(1,124) and Zod (338). The two output trees had the same paths in each
+project. The Linux binary built with Blood 0.0.28 had SHA-256
+`b809f5e2dd77e1dcc6d0f2b857a503dd4dd837b20f4c985e79cdc4236fc0fccf`.
+
 Run this check on the three pinned source trees after setup. It also accepts
 individual project names, such as `zod` or `arktype`.
 
