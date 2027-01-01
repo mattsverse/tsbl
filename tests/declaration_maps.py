@@ -315,6 +315,18 @@ export type Combo =
 & {a:1}
 & {b:2}
 ''',
+    'reusedLiterals.ts': '''interface First<T> { value: T }
+interface Second<T> { also: T }
+type KeysOf<T> = { readonly [K in keyof T]: string } & {}
+type Nested<T> = { [K in keyof T]: KeysOf<T[K]> } & {}
+declare function make<T>(t: T): First<Nested<T>> & Second<Nested<T>>
+export const both = make({ user: { id: "key" } })
+export const changed = make({ user: { id: 1 } })
+export const callback = make({ user: { id: () => "key" } })
+export const fixed = make({ user: { id: "key" } } as const)
+const image = { schema: { values: { id: { type: "number" } } } }
+export const pair = { a: image.schema, b: image.schema }
+''',
     'annotated.ts': r'''/** doc */
 export const a: string = "x", b = 1, c = { q: 1, w(x: number) { return x }, r: (y: string) => y };
 export function f<T extends string = "a">(this: Date, x: T, y = 2, z?: Array<T>, ...rest: string[]): x is T { return true }
