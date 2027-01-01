@@ -6,12 +6,12 @@ This suite checks one project per checkout with its dependencies installed. [Mic
 
 ## Diagnostic parity
 
-TSBL `48f2a14` matched TypeScript 7.1.2 on [all 13 pinned projects](diagnostics.json). Both compilers loaded the same 21,294 first-party files and reported the same 463 diagnostics, including continuation lines and repeated messages. The ten timed projects account for 18,739 files and 433 diagnostics. Zod, Valibot and ArkType add 2,555 files, including all 575 type-test files, and 30 diagnostics. Each comparison covers the selected project configuration.
+TSBL `6f4ef28` matched TypeScript 7.1.2 on [all 13 pinned projects](diagnostics.json). Both compilers loaded the same 21,294 first-party files and reported the same 463 diagnostics, including continuation lines and repeated messages. The ten timed projects account for 18,739 files and 433 diagnostics. Zod, Valibot and ArkType add 2,555 files, including all 575 type-test files, and 30 diagnostics. Each comparison covers the selected project configuration.
 
-The Linux release binary built with Blood 0.0.28 had SHA-256 `c0b14a4aa413aef827918410e78b4355da199976e5f186f253a37ce3c528427a`. This run used a fork of a [prepared sandbox](#run-a-revision-on-a-disposable-boat-sandbox) with the ten timed repositories installed. The runner verified their revisions, installed the three additional packages and ran the comparison on the fork.
+The Linux release binary built with Blood 0.0.28 had SHA-256 `b809f5e2dd77e1dcc6d0f2b857a503dd4dd837b20f4c985e79cdc4236fc0fccf`. This run used a fork of a [prepared sandbox](#run-a-revision-on-a-disposable-boat-sandbox) with the ten timed repositories installed. The runner verified their revisions, installed the three additional packages and ran the comparison on the fork.
 
 ```bash
-python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 48f2a14 --timeout 1650 compare \
+python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 6f4ef28 --timeout 1650 compare \
   t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode \
   zod valibot arktype
 ```
