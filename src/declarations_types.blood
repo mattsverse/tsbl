@@ -1632,11 +1632,35 @@ fn Checker.mentions_params(mut c: Checker, i: u64, root: u64) -> bool {
     false
 }
 
+/// An infer in a type argument inherits the corresponding parameter's
+/// bound. Earlier arguments can supply values used by that bound.
+fn Checker.inferred_bound(mut c: Checker, nd: u64) -> u64 {
+    let owner = c.nodes[nd].parent
+    if c.kind(owner) != .TypeReference { return UNKNOWN }
+    let args = c.nodes[owner].type_params.clone()
+    let .Some(index) = args.find_index({ arg => arg == nd }) else { return UNKNOWN }
+    let name = c.resolve(c.nodes[owner].name, TYPE)
+    if name == 0 { return UNKNOWN }
+    let sym = c.resolve_alias(name)
+    let ps = c.own_param_nodes(sym)
+    if index >= ps.len() { return UNKNOWN }
+    let annotation = c.nodes[ps[index]].first
+    if annotation == 0 { return UNKNOWN }
+    let key = "inferBound$nd"
+    if c.is_open(key) { return UNKNOWN }
+    let _ = c.resolving.insert(key.clone())
+    let values = c.types_of_nodes(args, 0)
+    let bound = c.type_of_node(annotation, c.args_map(sym, values, 0))
+    let _ = c.resolving.remove(key)
+    if bound == c.param_type(nd) { UNKNOWN } else { bound }
+}
+
 fn Checker.constraint(mut c: Checker, t: u64) -> u64 {
     match c.type_kind(t) {
         .Param => {
             let nd = c.types[t].node
             if c.kind(nd) == .TypeParameter && c.kind(c.nodes[nd].parent) == .MappedType { return c.type_of_node(c.nodes[nd].first, 0) }
+            if c.kind(nd) == .InferType && c.nodes[nd].first == 0 { return c.inferred_bound(nd) }
             if c.nodes[nd].first == 0 { return UNKNOWN }
             let x = c.type_of_node(c.nodes[nd].first, 0)
             // What a generic owner of the signature was given counts in the bounds that name it.
@@ -2114,7 +2138,19 @@ fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> ConditionalStep
             let xs = got.lookup(p) ?? []
             let t = if xs.is_empty() { let k = c.constraint(p); if k == UNKNOWN { UNKNOWN } else { k } } else if got.contains(p + CO) { c.union(got.lookup(p + CO) ?? []) } else { c.intersection(xs) }
             let bound = c.constraint(p)
-            if bound != UNKNOWN && !xs.is_empty() { let b = c.instantiate(bound, m); if !c.assignable(t, b) { return .Branch(c.nodes[nd].type_node, m) } }
+            if bound != UNKNOWN && !xs.is_empty() {
+                let b = c.instantiate(bound, m)
+                let candidate = c.instantiate(t, m)
+                if !c.assignable(candidate, b) {
+                    // A field inferred from a generic object may still be a
+                    // parameter of the caller. Wait for its actual argument.
+                    if c.generic(candidate) || c.generic(b) {
+                        let env = c.relevant(nd, 0, m)
+                        return .Resolved(c.intern_type(Type { kind: .Conditional, node: nd, type_map: env }))
+                    }
+                    return .Branch(c.nodes[nd].type_node, m)
+                }
+            }
             pairs.push(TypeArgument { param: p, value: t })
         }
         let extra = c.new_map(pairs)
@@ -2396,7 +2432,12 @@ fn Checker.template_type(mut c: Checker, parts: Vec<str>, xs: Vec<u64>) -> u64 {
     i = 0
     while i < xs.len() {
         let next = if i + 1 < parts.len() { parts[i + 1].clone() } else { "" }
-        let text: Option<str> = match c.type_kind(xs[i]) { .StringLiteral | .NumberLiteral | .BigIntLiteral => .Some(c.types[xs[i]].text.clone()), .True => .Some("true"), .False => .Some("false"), .Null => .Some("null"), .Undefined => .Some("undefined"), .EnumLiteral => .Some(c.name_of_key(xs[i])), _ => .None }
+        let text: Option<str> = match c.type_kind(xs[i]) {
+            .BigIntLiteral => {
+                let digits = c.types[xs[i]].text.clone()
+                .Some(digits[0..digits.len()-1].clone())
+            }
+            .StringLiteral | .NumberLiteral => .Some(c.types[xs[i]].text.clone()), .True => .Some("true"), .False => .Some("false"), .Null => .Some("null"), .Undefined => .Some("undefined"), .EnumLiteral => .Some(c.name_of_key(xs[i])), _ => .None }
         if text is .Some(s) {
             let last = texts.len() - 1
             let joined = "${texts[last]}$s$next"
@@ -3585,7 +3626,7 @@ fn Checker.fits_template(mut c: Checker, s: u64, t: u64) -> bool {
         let want = c.types[t].members[i]
         i += 1
         if want == STRING || want == ANY || x == want { continue }
-        if c.type_kind(x) == .StringLiteral && (want == NUMBER && numeric_text(c.types[x].text) || want == BIGINT && is_numeric(c.types[x].text) && !c.types[x].text.contains(".") || want == BOOLEAN && among(c.types[x].text, " true false ")) { continue }
+        if c.type_kind(x) == .StringLiteral && (want == NUMBER && numeric_text(c.types[x].text) || want == BIGINT && tsbl.numeric.bigint_digits(c.types[x].text) || want == BOOLEAN && among(c.types[x].text, " true false ")) { continue }
         if !c.assignable(x, want) { return false }
     }
     true
@@ -4229,6 +4270,12 @@ fn Checker.read_as(mut c: Checker, x: u64, p: u64) -> u64 {
         if shown != text { return if parts.contains(NUMBER) { NUMBER } else { x } }
         let number = c.number_literal(text, false)
         if parts.any({ k => k == NUMBER || k == number }) { return number }
+    }
+    if parts.any({ k => c.base_of(k) == BIGINT }) && tsbl.numeric.bigint_digits(text) {
+        let digits = "${text}n"
+        if tsbl.numeric.bigint_name(digits) != digits { return if parts.contains(BIGINT) { BIGINT } else { x } }
+        let number = c.intern_type(Type { kind: .BigIntLiteral, text: digits })
+        if parts.contains(BIGINT) || parts.contains(number) { return number }
     }
     if text == "true" && parts.contains(TRUE) { return TRUE }
     if text == "false" && parts.contains(FALSE) { return FALSE }
