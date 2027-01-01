@@ -1515,6 +1515,12 @@ fn Checker.type_of_symbol(mut c: Checker, sym: u64, args: Vec<u64>, m: u64) -> u
     }
 }
 
+fn alias_key(sym: u64, args: Vec<u64>) -> str {
+    let key = "$sym"
+    for a in args { key.push(",$a") }
+    key
+}
+
 fn Checker.alias_type(mut c: Checker, sym: u64, nd: u64, args: Vec<u64>) -> u64 {
     let body = c.nodes[nd].type_node
     if c.kind(body) == .KeywordType && c.text_of(body) == "intrinsic" {
@@ -1522,8 +1528,7 @@ fn Checker.alias_type(mut c: Checker, sym: u64, nd: u64, args: Vec<u64>) -> u64 
         if args.is_empty() { return if c.strict_nulls && name == "BuiltinIteratorReturn" { UNDEFINED } else { ANY } }
         return if name == "NoInfer" { args[0] } else { c.string_map(name, args[0]) }
     }
-    let key = "$sym"
-    for a in args { key.push(",$a") }
+    let key = alias_key(sym, args)
     if c.memo.aliases.lookup(key) is .Some(t) { return t }
     // Keep an edge to the alias instead of collapsing a recursive
     // container element to any before the printer can see the cycle.
@@ -1937,37 +1942,104 @@ fn Checker.index_named(mut c: Checker, nd: u64, m: u64, r: u64) -> bool {
     c.generic(o) || c.generic(key)
 }
 
-fn Checker.conditional_type(mut c: Checker, nd: u64, m: u64) -> u64 {
+/// A bare parameter bound to a union, boolean, or never needs to
+/// distribute before evaluating the condition.
+fn Checker.distributing(mut c: Checker, nd: u64, m: u64) -> u64 {
     let x = c.nodes[nd].first
-    // A bare type parameter distributes over unions.
-    if c.kind(x) == .TypeReference && c.nodes[x].type_params.is_empty() {
-        let sym = c.resolve(c.nodes[x].name, TYPE)
-        if sym != 0 && c.kind(c.symbols[sym].declarations[0]) is .TypeParameter | .InferType {
-            let p = c.param_type(c.symbols[sym].declarations[0])
-            let actual = c.mapped_to(m, p)
-            if actual == NEVER { return NEVER }
-            if actual != 0 && (c.type_kind(actual) == .Union || actual == BOOLEAN) {
-                let out: Vec<u64> = []
-                for u in c.constituents(actual) {
-                    let pairs: Vec<TypeArgument> = []
-                    for q in c.type_maps[m] { pairs.push(if q.param == p { TypeArgument { param: p, value: u } } else { q }) }
-                    let mm = c.new_map(pairs)
-                    let one = c.conditional_one(nd, mm)
-                    out.push(one)
-                }
-                return c.remade(actual, out)
-            }
-        }
-    }
-    c.conditional_one(nd, m)
+    if c.kind(x) != .TypeReference || !c.nodes[x].type_params.is_empty() { return 0 }
+    let sym = c.resolve(c.nodes[x].name, TYPE)
+    if sym == 0 || !(c.kind(c.symbols[sym].declarations[0]) is .TypeParameter | .InferType) { return 0 }
+    let p = c.param_type(c.symbols[sym].declarations[0])
+    let actual = c.mapped_to(m, p)
+    if actual is NEVER | BOOLEAN || actual != 0 && c.type_kind(actual) == .Union { p } else { 0 }
 }
 
+fn Checker.conditional_type(mut c: Checker, nd: u64, m: u64) -> u64 {
+    let p = c.distributing(nd, m)
+    if p == 0 { return c.conditional_one(nd, m) }
+    let actual = c.mapped_to(m, p)
+    if actual == NEVER { return NEVER }
+    let out: Vec<u64> = []
+    for u in c.constituents(actual) {
+        let pairs: Vec<TypeArgument> = []
+        for q in c.type_maps[m] { pairs.push(if q.param == p { TypeArgument { param: p, value: u } } else { q }) }
+        let mm = c.new_map(pairs)
+        let one = c.conditional_one(nd, mm)
+        out.push(one)
+    }
+    c.remade(actual, out)
+}
+
+@derive(Copy)
+enum ConditionalStep {
+    Resolved(u64),
+    Branch(u64, u64),
+}
+
+struct ConditionalAlias {
+    key: str
+    symbol: u64
+    args: Vec<u64>
+    before: u64
+}
+
+/// Choosing another conditional as the entire result needs no extra
+/// call frame. Keep the active alias keys until their result is known so
+/// references inside the chain still see cycles and completed instances.
 fn Checker.conditional_one(mut c: Checker, nd: u64, m: u64) -> u64 {
     c.recursion += 1
     if c.recursion > 60 || !c.spend() { c.recursion -= 1; return ANY }
-    let r = c.conditional_inner(nd, m)
+    let chain: Vec<ConditionalAlias> = []
+    let r = c.conditional_chain(nd, m, mut chain)
+    let count = chain.len()
+    while count > 0 {
+        count -= 1
+        let last = chain[count]
+        let _ = c.resolving.remove(last.key)
+        if c.type_kind(r) == .Conditional { r = c.with_alias(r, last.symbol, last.args) }
+        if c.postponements == last.before && c.steps < MAX_INFERENCE_STEPS { c.memo.aliases.insert(last.key.clone(), r) }
+    }
     c.recursion -= 1
     r
+}
+
+fn Checker.conditional_chain(mut c: Checker, start: u64, initial: u64, mut chain: Vec<ConditionalAlias>) -> u64 {
+    let nd = start
+    let m = initial
+    loop {
+        match c.conditional_inner(nd, m) {
+            .Resolved(t) => return t,
+            .Branch(i, bindings) => {
+                if c.kind(i) == .ConditionalType && c.distributing(i, bindings) == 0 {
+                    nd = i
+                    m = bindings
+                } else {
+                    if c.kind(i) != .TypeReference || c.file.js { return c.type_of_node(i, bindings) }
+                    let name = c.resolve(c.nodes[i].name, TYPE)
+                    if name == 0 { return c.type_of_node(i, bindings) }
+                    let sym = c.resolve_alias(name)
+                    let d = c.symbols[sym].declarations[0]
+                    let body = c.nodes[d].type_node
+                    if c.kind(d) != .Alias || c.kind(body) != .ConditionalType || c.is_local(sym) ||
+                        c.resolving.contains("arrayBranch$body") || !c.accepts_count(sym, c.nodes[i].type_params.len()) {
+                        return c.type_of_node(i, bindings)
+                    }
+                    let given = c.types_of_nodes(c.nodes[i].type_params.clone(), bindings)
+                    let args = c.fill_args(sym, given)
+                    let key = alias_key(sym, args)
+                    if c.memo.aliases.lookup(key) is .Some(t) { return t }
+                    let next = c.args_map(sym, args, 0)
+                    if c.distributing(body, next) != 0 { return c.type_of_symbol(sym, given, bindings) }
+                    if c.is_open(key) || chain.len() + 1 >= 1000 { return ANY }
+                    let _ = c.resolving.insert(key.clone())
+                    chain.push(ConditionalAlias { key, symbol: sym, args, before: c.postponements })
+                    nd = body
+                    m = next
+                }
+            }
+        }
+        if !c.spend() { return ANY }
+    }
 }
 
 fn Checker.infer_nodes(c: Checker, i: u64, mut out: Vec<u64>) {
@@ -2012,7 +2084,7 @@ fn Checker.global_pattern(mut c: Checker, pattern: u64) -> u64 {
     c.intern_type(Type { kind: .Literal, properties: move properties })
 }
 
-fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> u64 {
+fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> ConditionalStep {
     let check = c.type_of_node(c.nodes[nd].first, m)
     // `[T] extends [U]` waits for T like `T extends U` does.
     let a = c.nodes[nd].first
@@ -2021,7 +2093,7 @@ fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> u64 {
     if c.generic(check) || paired && c.type_kind(check) == .Tuple && c.any_generic(c.types[check].members.clone()) {
         // Only the parameters it mentions matter.
         let mm = c.relevant(nd, 0, m)
-        return c.intern_type(Type { kind: .Conditional, node: nd, type_map: mm })
+        return .Resolved(c.intern_type(Type { kind: .Conditional, node: nd, type_map: mm }))
     }
     let ext = c.type_of_node(c.nodes[nd].second, m)
     if c.type_kind(check) == .Opaque && c.types[check].text == "typeof globalThis" && c.kind(b) == .ObjectType {
@@ -2042,7 +2114,7 @@ fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> u64 {
             let xs = got.lookup(p) ?? []
             let t = if xs.is_empty() { let k = c.constraint(p); if k == UNKNOWN { UNKNOWN } else { k } } else if got.contains(p + CO) { c.union(got.lookup(p + CO) ?? []) } else { c.intersection(xs) }
             let bound = c.constraint(p)
-            if bound != UNKNOWN && !xs.is_empty() { let b = c.instantiate(bound, m); if !c.assignable(t, b) { return c.type_of_node(c.nodes[nd].type_node, m) } }
+            if bound != UNKNOWN && !xs.is_empty() { let b = c.instantiate(bound, m); if !c.assignable(t, b) { return .Branch(c.nodes[nd].type_node, m) } }
             pairs.push(TypeArgument { param: p, value: t })
         }
         let extra = c.new_map(pairs)
@@ -2055,11 +2127,11 @@ fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> u64 {
     if check == ANY && ext != ANY && ext != UNKNOWN {
         let a = c.type_of_node(c.nodes[nd].third, mm)
         let b = c.type_of_node(c.nodes[nd].type_node, m)
-        return c.union_of_two(a, b)
+        return .Resolved(c.union_of_two(a, b))
     }
     if (c.generic(ext) || paired && c.type_kind(ext) == .Tuple && c.any_generic(c.types[ext].members.clone())) && c.has_param(ext) {
         let mm = c.relevant(nd, 0, m)
-        return c.intern_type(Type { kind: .Conditional, node: nd, type_map: mm })
+        return .Resolved(c.intern_type(Type { kind: .Conditional, node: nd, type_map: mm }))
     }
     // The answer doesn't depend on how strictly a call that asks for the type compares its arguments.
     let had = (c.exact, c.strict)
@@ -2068,7 +2140,7 @@ fn Checker.conditional_inner(mut c: Checker, nd: u64, m: u64) -> u64 {
     let yes = c.assignable(check, ext)
     c.exact = had.0
     c.strict = had.1
-    if yes { c.type_of_node(c.nodes[nd].third, mm) } else { c.type_of_node(c.nodes[nd].type_node, m) }
+    if yes { .Branch(c.nodes[nd].third, mm) } else { .Branch(c.nodes[nd].type_node, m) }
 }
 
 fn Checker.mapped_keys(mut c: Checker, nd: u64, m: u64) -> u64 { c.type_of_node(c.nodes[c.nodes[nd].first].first, m) }
