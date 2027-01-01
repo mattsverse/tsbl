@@ -1257,6 +1257,55 @@ with tempfile.TemporaryDirectory() as work:
     print('Isolated declaration output checks passed')
 
 with tempfile.TemporaryDirectory() as work:
+    # --noCheck still checks the surface of an isolated declaration.
+    # An error in one file should not suppress independent outputs.
+    root = Path(work)
+    (root/'typed.ts').write_text("""declare function source(): number;
+export const annotated: number = source()
+export const inferred = source()
+export class A { value: number = source(); other = source() }
+""")
+    (root/'ordinary.ts').write_text("""export const n: number = "hello"
+export function read(x: number): number { return x.missing }
+export const data = {n: 1} as const
+""")
+    (root/'overloaded.ts').write_text("""export function echo(value: number): number
+export function echo(value: string): string
+export function echo(value: string | number) { return value }
+""")
+    flags = ('--ignoreConfig', '--strict', '--target', 'esnext', '--noCheck', '--declaration',
+             '--isolatedDeclarations', '--emitDeclarationOnly', '--outDir', 'types')
+    errors = run(*flags, 'typed.ts', 'ordinary.ts', 'overloaded.ts', expected=1).stderr
+    assert re.findall(r'(.+?\.ts\(\d+,\d+\)): error TS(\d+)', errors) == [
+        ('typed.ts(3,14)', '9010'), ('typed.ts(4,44)', '9012'),
+    ], errors
+    outputs = {path.name: path.read_text() for path in (root/'types').iterdir()}
+    assert outputs == {
+        'ordinary.d.ts': """export declare const n: number;
+export declare function read(x: number): number;
+export declare const data: {
+    readonly n: 1;
+};
+""",
+        'overloaded.d.ts': """export declare function echo(value: number): number;
+export declare function echo(value: string): string;
+""",
+    }, outputs
+    # Inferred predicates, enum initializers, parameter defaults and
+    # computed property names still need semantic information.
+    for source, code in [
+        ("export function isString(x: unknown) { return typeof x === \"string\" }", '9007'),
+        ("const outside = 1\nexport enum Token { x = outside }", '9020'),
+        ("export function read(x = get()): number { return x }\ndeclare function get(): number;", '9011'),
+        ("export const name = \"tag\"\nexport class Box { [name] = 1 }", '9038'),
+    ]:
+        (root/'check.ts').write_text(source)
+        errors = run(*flags, 'check.ts', expected=1).stderr
+        assert re.findall(r'error TS(\d+)', errors) == [code], errors
+        assert not (root/'types/check.d.ts').exists()
+    print('Isolated declaration checks without body diagnostics passed')
+
+with tempfile.TemporaryDirectory() as work:
     root = Path(work)
     for name in ('a.ts', 'b.ts', 'b.tsx'):
         (root/name).write_text('export const value = 1;\n')
