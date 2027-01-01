@@ -456,7 +456,10 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
                 }
             }
             if has(n.fl, GET) && !xs.any({ y => has(c.n[y].fl, REST) && has(c.n[y].fl, STATIC) == stat && c.resolved_member_name(c.node(y)) == name }) { n.fl = n.fl | RO }
-        } else if n.a != 0 { ty = c.resolve(n.a) } else if n.b != 0 {
+        } else if n.a != 0 {
+            ty = c.resolve(n.a)
+            if c.circular_members.contains(x) { ty = ANY }
+        } else if n.b != 0 {
             let b = c.n[n.b].kind
             if has(n.fl, RO) && ((b is .NumberLiteral | .StringLiteral | .True | .False) || b == .Template && c.n[n.b].xs.is_empty()) { ty = c.peek(n.b, 0) }
             else if b == .NumberLiteral { ty = NUM } else if b == .StringLiteral || b == .Template { ty = STR } else if b == .True || b == .False { ty = BOOL }
@@ -823,6 +826,9 @@ pub fn Checker.base_members(mut c: Checker, base: u64) -> Vec<Prop> {
     if c.ty[base].kind is .Library | .Array | .Tuple { c.inherited_members(base) } else { c.members_of(base) }
 }
 
+/// Library types whose members are all in the list of `builtin_keys`.
+const LISTED_TYPES: str = "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet WeakRef FinalizationRegistry ArrayBuffer SharedArrayBuffer"
+
 pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
     if c.ty[base].kind is .Library | .Reference {
         let owner = c.wrapper_name(base)
@@ -843,7 +849,7 @@ pub fn Checker.inherited_members(mut c: Checker, base: u64) -> Vec<Prop> {
         }
         return fields
     }
-    if c.is_k(base, .Library) && one_of(c.ty[base].name, "Date Map ReadonlyMap WeakMap Set ReadonlySet WeakSet WeakRef FinalizationRegistry ArrayBuffer SharedArrayBuffer") {
+    if c.is_k(base, .Library) && one_of(c.ty[base].name, LISTED_TYPES) {
         let fields: Vec<Prop> = []
         for key in c.builtin_keys(base, true) {
             let fixed = one_of(key, "size byteLength maxByteLength resizable growable detached [Symbol.toStringTag]")
@@ -2417,8 +2423,8 @@ pub fn Checker.function_property(mut c: Checker, t: u64, key: str) -> Option<Pro
     let invoke = (c.ty[t].kind is .Reference | .Object) && one_of(key, "apply call bind")
     if !invoke && !builtin && (global == 0 || c.syms[global].kind != .Interface) { return .None }
     let kind = c.ty[t].kind
-    if !(kind is .Constructor | .Function | .Overloads) && !c.function_interface(t) &&
-        !c.members_of(t).any({ p => signature_field(p) && (c.ty[p.ty].kind is .Function | .Overloads) }) { return .None }
+    if !(kind is .Constructor | .Function | .Overloads) && !c.function_interface(t) && !(c.declares_signature(t) ??
+        c.members_of(t).any({ p => signature_field(p) && (c.ty[p.ty].kind is .Function | .Overloads) })) { return .None }
     if invoke {
         let method = Prop { name: key.clone(), ty: ANY, fl: METHOD }
         if !c.options.bind_call_apply { return .Some(method) }
@@ -2441,6 +2447,21 @@ pub fn Checker.function_property(mut c: Checker, t: u64, key: str) -> Option<Pro
     if key == "arguments" { return .Some(Prop { name: key.clone(), ty: ANY }) }
     if key == "caller" { return .Some(Prop { name: key.clone(), ty: c.mk(Ty { kind: .Library, name: "Function" }) }) }
     .Some(Prop { name: key.clone(), ty: if key == "name" { STR } else { NUM }, fl: RO })
+}
+
+/// Whether the declaration of `t` writes a call or construct signature, if its
+/// syntax tells. The types of its members do not matter for that.
+priv fn Checker.declares_signature(c: Checker, t: u64) -> Option<bool> {
+    if !c.is_k(t, .Reference) || c.ty[t].omitted != 0 || !c.ty[t].ps.is_empty() { return .None }
+    let id = c.ty[t].sym
+    if c.syms[id].decls.len() != 1 || c.library_interface(id) { return .None }
+    let n = c.n[c.syms[id].decls[0]]
+    let body = if n.kind == .TypeAlias { c.object_body(n.a) } else { 0 }
+    if body == 0 && (n.kind != .Interface || !c.n[n.b].xs.is_empty()) { return .None }
+    for x in if body == 0 { n.xs } else { c.n[body].xs } {
+        if one_of(c.n[x].s, "() new") { return if one_of(c.at(c.n[x].t), "( <") { .Some(true) } else { .None } }
+    }
+    .Some(false)
 }
 
 priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> {
@@ -2470,9 +2491,18 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         }
     }
     let class = c.n[decl].kind == .Class
-    if !class && c.n[decl].kind != .Interface || c.ty[t].captures != 0 { return c.prop(t, key) }
+    let alias = c.n[decl].kind == .TypeAlias
+    if !class && !alias && c.n[decl].kind != .Interface || c.ty[t].captures != 0 { return c.prop(t, key) }
+    let selected: Vec<u64> = []
+    if alias {
+        if c.object_body(c.n[decl].a) == 0 || signature_name(key) || key == "?" { return c.prop(t, key) }
+        selected = c.alias_fields(id, decl, key)
+        if selected.is_empty() { return c.platform_field(t, key) }
+    }
     let field: u64 = 0
     let indexed = false
+    // Accessors and overloads of an interface share one name.
+    let grouped = !class && c.syms[id].decls.len() == 1 && !signature_name(key) && c.web_augmentation(c.ty[t].name) != id
     for x in c.n[decl].xs {
         let n = c.n[x]
         if has(n.fl, STATIC) || n.kind == .StaticBlock { continue }
@@ -2482,16 +2512,23 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         }
         if n.kind == .IndexSignature || n.c != 0 { indexed = true }
         if n.s != key { continue }
-        if field != 0 || !(n.kind is .Property | .Method) || n.c != 0 || has(n.fl, REST | GET) { return c.prop(t, key) }
-        field = x
+        if grouped && (n.kind is .Property | .Method) { selected.push(x) }
+        else if field != 0 || !(n.kind is .Property | .Method) || n.c != 0 || has(n.fl, REST | GET) { return c.prop(t, key) }
+        if field == 0 { field = x }
     }
     // A computed name can add an overload or an accessor to the same member.
     if field != 0 && indexed && c.shares_late_name(id, decl, key) { return c.prop(t, key) }
+    if grouped && field == 0 && indexed {
+        selected = c.n[decl].xs.clone().filter { x => !has(c.n[x].fl, STATIC) && c.declared_name(id, decl, x) == key }
+        if !selected.is_empty() { field = selected[0] }
+    }
     // A method can add an overload to one that the library declares.
     if field != 0 && c.n[field].kind == .Method && c.web_augmentation(c.ty[t].name) == id && c.platform_field(t, key).is_some() { return c.prop(t, key) }
-    let bases = c.n[c.n[decl].b].xs.clone()
+    let bases: Vec<u64> = if alias { [] } else { c.n[c.n[decl].b].xs.clone() }
     if !class && !bases.is_empty() && c.circular_root(id) && field == 0 { return .None }
-    if field == 0 {
+    if field == 0 && !alias {
+        // A computed name that is known to be another one does not matter.
+        if indexed && !class { indexed = c.may_declare(id, decl, key) }
         // A signature can have overloads in more than one base.
         if indexed || !class && bases.len() > 1 && (signature_name(key) || key == "?") { return c.prop(t, key) }
         if (class && c.n[decl].a == 0) || (!class && bases.is_empty()) { return c.platform_field(t, key) }
@@ -2531,9 +2568,20 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         c.reuse(known.reach)
         return known.prop
     }
+    let read = c.field_read(t, key, if alias { selected[0] } else { field })
+    if c.repeated_read(read) is .Some(first) {
+        if c.read_later(read, first) { return .Some(Prop { name: key.clone(), ty: c.mk(Ty { kind: .Indexed, xs: [t, read.key] }) }) }
+        for i in first..c.field_reads.len() {
+            let x = c.field_reads[i].declaration
+            if c.circular_members.insert(x) { c.circular_reports.push(x) }
+        }
+        c.provisional += 1
+        return .Some(Prop { name: key.clone(), ty: ANY })
+    }
     let outer = c.begin()
     c.resolving_members.insert(t, c.open)
     c.entered.push(MEMBERS + t)
+    c.field_reads.push(read)
     let old = c.cur
     c.cur = c.augmentation_scopes.lookup(decl) ?? c.syms[id].scope
     let mark = c.enter_types(0)
@@ -2545,9 +2593,10 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         c.field_path.push(slot.clone())
     }
     let aside = c.aliases_aside(t)
-    let r = c.declared_member(t, key, decl, field)
+    let r = if alias { c.alias_field(t, key, decl, selected) } else { c.declared_member(t, key, decl, field, selected) }
     if aside is .Some(state) { c.restore_aliases(move state) }
     if tracked { c.field_path.truncate(c.field_path.len() - 1) }
+    c.field_reads.truncate(c.field_reads.len() - 1)
     c.depth -= 1
     c.quiet -= 1
     c.leave_types(mark)
@@ -2561,6 +2610,119 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         c.fields.insert(move slot, move results)
     }
     r
+}
+
+priv fn Checker.field_read(mut c: Checker, owner: u64, key: str, declaration: u64) -> FieldRead {
+    FieldRead { owner, key: c.lit(.StringLiteral, key), declaration, shapes: c.default_boundary + c.mapped_layers, branches: c.branch_layers }
+}
+
+/// The position in `field_reads` of a read that `read` repeats for a larger
+/// application of the same declaration, as in `type A<T> = { x: A<[T]>["x"] }`.
+/// Every further step would repeat it again. A condition between the two can
+/// end the recursion for the arguments at hand.
+priv fn Checker.repeated_read(c: Checker, read: FieldRead) -> Option<u64> {
+    let reads = c.field_reads.len()
+    for i in 0..reads {
+        let outer = c.field_reads[reads - 1 - i]
+        if outer.key == read.key && outer.branches == read.branches && c.ty[outer.owner].sym == c.ty[read.owner].sym &&
+            c.encloses_arguments(read.owner, outer.owner) { return .Some(reads - 1 - i) }
+    }
+    .None
+}
+
+/// Whether an object type or a signature lies between `read` and the one at
+/// `first`. TypeScript resolves what those hold once it is needed.
+priv fn Checker.read_later(c: Checker, read: FieldRead, first: u64) -> bool {
+    if c.field_reads[first].shapes != read.shapes { return true }
+    for i in first..c.field_reads.len() {
+        let member = c.n[c.field_reads[i].declaration]
+        if member.kind == .Method && !has(member.fl, GET | REST) { return true }
+    }
+    false
+}
+
+/// The access `object[index]` itself if it repeats one that is in progress and
+/// that only needs the type later. Reading the member gives the next step.
+pub fn Checker.later_access(mut c: Checker, object: u64, index: u64) -> Option<u64> {
+    if c.field_reads.is_empty() || !c.is_k(object, .Reference) { return .None }
+    let later = false
+    for key in c.parts(index) {
+        if !(c.ty[key].kind is .StringLiteral | .NumberLiteral) { return .None }
+        let read = c.field_read(object, c.ty[key].name.clone(), 0)
+        if c.repeated_read(read) is .Some(first) && c.read_later(read, first) { later = true }
+    }
+    if later { .Some(c.mk(Ty { kind: .Indexed, xs: [object, index] })) } else { .None }
+}
+
+/// Whether each type argument of `outer` is that of `inner` or is built from
+/// it, and at least one is larger.
+priv fn Checker.encloses_arguments(c: Checker, outer: u64, inner: u64) -> bool {
+    let larger = c.ty[outer].xs
+    let smaller = c.ty[inner].xs
+    if larger.len() != smaller.len() || larger == smaller { return false }
+    for i in 0..larger.len() {
+        if larger[i] != smaller[i] && !c.contains_part(larger[i], smaller[i]) { return false }
+    }
+    true
+}
+
+/// Reports the members that were found to need their own type.
+pub fn Checker.report_circular_members(mut c: Checker) {
+    if c.quiet > 0 || c.circular_reports.is_empty() { return }
+    for x in std.mem.take(mut c.circular_reports) {
+        let member = c.node(x)
+        if member.kind != .Property && !has(member.fl, GET) { continue }
+        c.err(member.t, 2502, "'${member.s}' is referenced directly or indirectly in its own type annotation.")
+    }
+}
+
+/// The members of the object type that the alias `id` writes out which decide
+/// what `key` selects: those of that name, or else every index signature and
+/// every computed name that is not known.
+priv fn Checker.alias_fields(mut c: Checker, id: u64, decl: u64, key: str) -> Vec<u64> {
+    let named: Vec<u64> = []
+    let open: Vec<u64> = []
+    for x in c.n[c.object_body(c.n[decl].a)].xs.clone() {
+        let name = c.declared_name(id, decl, x)
+        if name == key { named.push(x) } else if name == INDEX_NAME { open.push(x) }
+    }
+    if named.is_empty() { open } else { named }
+}
+
+/// Whether the interface `decl` has an index signature, or a computed name
+/// that is `key` or not known.
+priv fn Checker.may_declare(mut c: Checker, id: u64, decl: u64, key: str) -> bool {
+    c.n[decl].xs.clone().any { x =>
+        let name = c.declared_name(id, decl, x)
+        name == key || name == INDEX_NAME
+    }
+}
+
+/// The name of the member `x` of `decl`, which is `INDEX_NAME` if it has none.
+priv fn Checker.declared_name(mut c: Checker, id: u64, decl: u64, x: u64) -> str {
+    let member = c.node(x)
+    if member.kind == .IndexSignature { return INDEX_NAME }
+    if member.s != INDEX_NAME { return member.s }
+    let scope = std.mem.replace(mut c.cur, c.augmentation_scopes.lookup(decl) ?? c.syms[id].scope)
+    c.quiet += 1
+    let name = c.resolved_member_name(member)
+    c.quiet -= 1
+    c.cur = scope
+    name
+}
+
+/// The member `key` of `t`, an application of the alias `decl`, given the
+/// members that `alias_fields` selects.
+priv fn Checker.alias_field(mut c: Checker, t: u64, key: str, decl: u64, selected: Vec<u64>) -> Option<Prop> {
+    let id = c.ty[t].sym
+    let level = c.syms[id].open
+    c.bind_tparams(c.n[decl].ys.clone(), c.ty[t].xs.clone())
+    c.syms[id].open = c.open
+    let fields = c.member_types(selected, 0, false)
+    c.syms[id].open = level
+    let found = find_prop(fields, key)
+    if found is .Some(p) && p.index_key != 0 && p.index_key != STR && p.index_key != NUM { return c.matching_index(fields, c.lit(.StringLiteral, key), false) }
+    found
 }
 
 /// `Owner['a']` or `Owner['a']['b']` while the members of `Owner` are being
@@ -2671,7 +2833,7 @@ pub fn Checker.unfinished_property(mut c: Checker, t: u64, name: str, methods: b
         c.bind_tparams(c.n[decl].ys.clone(), x.xs)
         c.sc[c.cur].member_owner = t
         .Some(c.parameter_property(c.node(field), x.sym))
-    } else { c.declared_member(t, name, decl, field) }
+    } else { c.declared_member(t, name, decl, field, []) }
     c.depth -= 1
     c.quiet -= 1
     c.leave_types(mark)
@@ -2752,14 +2914,14 @@ pub fn Checker.restore_aliases(mut c: Checker, move aside: AliasesAside) {
 
 /// Resolves the member `field` of the declaration `decl` of `t`, or the
 /// inherited member `key` if `field` is 0.
-priv fn Checker.declared_member(mut c: Checker, t: u64, key: str, decl: u64, field: u64) -> Option<Prop> {
+priv fn Checker.declared_member(mut c: Checker, t: u64, key: str, decl: u64, field: u64, grouped: Vec<u64>) -> Option<Prop> {
     let class = c.n[decl].kind == .Class
     c.bind_tparams(c.n[decl].ys.clone(), c.ty[t].xs.clone())
     c.sc[c.cur].member_owner = t
     if field != 0 {
         // Use the ordinary member builder to preserve accessor, visibility
         // and polymorphic this semantics without forcing sibling properties.
-        let fields = c.member_types([field], c.ty[t].sym, false)
+        let fields = c.member_types(if grouped.is_empty() { [field] } else { grouped.clone() }, c.ty[t].sym, false)
         // A constructor declares all of its parameter properties.
         if c.n[field].kind == .Method && c.n[field].s == "constructor" { fields.retain { p => p.name == key } }
         return if fields.is_empty() { .None } else { .Some(c.with_library_overloads(t, fields[0])) }
@@ -2787,11 +2949,12 @@ priv fn Checker.declared_member(mut c: Checker, t: u64, key: str, decl: u64, fie
     }
     let base = if class { c.inherited_base(c.node(decl), false) } else { c.interface_base(c.n[c.n[decl].b].xs[0]) }
     if base == ANY { return .Some(unknown_member()) }
-    if c.is_k(base, .Array) || c.is_k(base, .Library) && (one_of(c.ty[base].name, "Promise PromiseLike Generator AsyncGenerator RegExp") || one_of(c.ty[base].name, ERROR_TYPES)) { return find_prop(c.inherited_members(base), key) }
+    if c.is_k(base, .Array) || c.is_k(base, .Library) && (one_of(c.ty[base].name, "Promise PromiseLike Generator AsyncGenerator RegExp") || one_of(c.ty[base].name, LISTED_TYPES) || one_of(c.ty[base].name, ERROR_TYPES)) { return find_prop(c.inherited_members(base), key) }
     if c.is_k(base, .Library) && buffer_view(c.ty[base].name) {
         for p in c.view_properties(base) { if p.name == key { return .Some(p.clone()) } }
         return .None
     }
+    if c.iterator_interface(base) { return c.iterator_field(base, key) }
     if c.projected_base(base, decl, []) is .Some(fields) { return find_prop(fields, key) }
     let .Some(prop) = c.index_member(base, key) else { return .None }
     .Some(c.inherited_visibility(prop, base, c.ty[t].sym))
