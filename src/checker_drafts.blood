@@ -1,0 +1,159 @@
+namespace tsbl.checker
+
+// A function in an initializer can read the variable that the initializer
+// gives its type to:
+//
+//     const $ = scope({ id: () => $.type("string"), ids: () => $.type("id[]") })
+//
+// TypeScript infers what such a function returns when something asks for it,
+// which is usually after the variable has a type. This checker infers it along
+// with the literal. Quiet passes over the initializer find the type instead.
+// The first one knows nothing of the variable, and each further pass reads the
+// type that the one before it found. A chain of functions that need each other
+// settles one link at a time.
+
+//
+// Functions can declare variables of this kind too. A pass over the outermost
+// initializer makes one pass over each of those within it, so that all of them
+// settle together. Repeating the inner passes as well would multiply them at
+// every level.
+
+/// How the passes over the initializer of a variable ended.
+@derive(Copy, Eq)
+pub enum DraftState {
+    /// The last two passes agree.
+    Stable
+    /// Every pass nested the type once more.
+    Nesting
+    /// A pass over an outer initializer is still running.
+    Open
+}
+
+/// The type that the functions in the initializer of the variable `id` see,
+/// which is any at first. A type that keeps `Nesting` is the one without any.
+@derive(Copy)
+pub struct InitializerDraft { id: u64, ty: u64, state: DraftState }
+
+/// Infers the variable of `decl` from `expr` for the functions within `expr`
+/// that read it. They see the draft until `close_draft`.
+pub fn Checker.draft_initializer(mut c: Checker, decl: u64, expr: u64, hint: u64) -> Option<InitializerDraft> {
+    let id = c.initializing_variable
+    if id == 0 || c.syms[id].node != decl || c.syms[id].ty != 0 || c.n[decl].a != 0 { return .None }
+    // Functions and object literals have symbolic types of their own.
+    if c.n[c.unparenthesized(expr)].kind is .Function | .Class | .ObjectLiteral { return .None }
+    let readers = c.capturing_functions(expr, c.n[decl].s)
+    if readers == 0 { return .None }
+    if c.drafting {
+        let known = c.nested_drafts.lookup(decl) ?? ANY
+        c.initializer_drafts.insert(id, known)
+        return .Some(InitializerDraft { id, ty: known, state: .Open })
+    }
+    let outer = std.mem.replace(mut c.nested_drafts, Map.new())
+    let draft = c.settle_draft(id, expr, hint, readers)
+    c.nested_drafts = move outer
+    draft
+}
+
+/// Repeats passes over `expr` until the types of the variable `id` and of those
+/// declared within `expr` stay the same.
+priv fn Checker.settle_draft(mut c: Checker, id: u64, expr: u64, hint: u64, readers: u64) -> Option<InitializerDraft> {
+    let unfinished = c.unfinished_reads
+    // A variable declared within `expr` can have functions that read this one.
+    // They must not start over with `expr` to find its type.
+    c.initializer_drafts.insert(id, ANY)
+    let first = c.draft_pass(id, expr, hint)
+    if first == ANY || c.unfinished_reads == unfinished { c.initializer_drafts.remove(id); return .None }
+    c.initializer_drafts.insert(id, first)
+    let draft = first
+    let stable = false
+    // Each pass settles at least one variable or function, unless a type nests.
+    for _ in 0..=readers + c.nested_drafts.len() {
+        let before = c.nested_drafts.clone()
+        let next = c.draft_pass(id, expr, hint)
+        stable = c.same_draft(next, draft)
+        if stable && c.same_nested(before) { break }
+        if !stable { c.initializer_drafts.insert(id, next); draft = next }
+    }
+    if stable { return .Some(InitializerDraft { id, ty: draft, state: .Stable }) }
+    c.initializer_drafts.insert(id, first)
+    .Some(InitializerDraft { id, ty: first, state: .Nesting })
+}
+
+/// Ends the draft of the variable of `decl` and returns its type, given the
+/// type `result` that `expr` has with the draft.
+pub fn Checker.close_draft(mut c: Checker, draft: InitializerDraft, decl: u64, expr: u64, result: u64) -> u64 {
+    c.initializer_drafts.remove(draft.id)
+    if draft.state == .Nesting { return draft.ty }
+    if draft.state == .Open && result != ANY { c.nested_drafts.insert(decl, c.drafted_type(draft.id, expr, result)) }
+    result
+}
+
+/// Whether a pass has found the type of a variable that is being initialized.
+pub fn Checker.has_draft(c: Checker) -> bool { c.initializer_drafts.entries().any({ draft => draft.1 != ANY }) }
+
+/// Whether the last pass found the types of `before` for the nested variables.
+priv fn Checker.same_nested(mut c: Checker, before: Map<u64, u64>) -> bool {
+    if before.len() != c.nested_drafts.len() { return false }
+    for (decl, ty) in before.entries() {
+        let .Some(next) = c.nested_drafts.lookup(decl) else { return false }
+        if !c.same_draft(next, ty) { return false }
+    }
+    true
+}
+
+/// Whether another pass found the same type. An alias in it can still name what
+/// the pass before read, so the same type can have another handle.
+priv fn Checker.same_draft(mut c: Checker, next: u64, draft: u64) -> bool {
+    if next == draft { return true }
+    let a = c.t(next)
+    let b = c.t(draft)
+    if a.kind == .Reference && b.kind == .Reference && a.sym == b.sym && !a.xs.is_empty() && a.xs.len() == b.xs.len() {
+        // The members of an instance follow from its arguments.
+        for i in 0..a.xs.len() { if !c.same_draft(a.xs[i], b.xs[i]) { return false } }
+        return true
+    }
+    c.quiet += 1
+    let same = c.identical(next, draft)
+    c.quiet -= 1
+    same
+}
+
+/// One inference of `expr` that leaves no trace in the flow around it.
+priv fn Checker.draft_pass(mut c: Checker, id: u64, expr: u64, hint: u64) -> u64 {
+    let mark = c.nar.len()
+    let unassigned = c.unassigned.clone()
+    c.drafting = true
+    let ty = c.peek(expr, hint)
+    c.drafting = false
+    c.unassigned = move unassigned
+    c.restore_narrow(mark)
+    c.drafted_type(id, expr, ty)
+}
+
+/// The type that the variable `id` gets from `expr`, which has the type `ty`.
+priv fn Checker.drafted_type(mut c: Checker, id: u64, expr: u64, ty: u64) -> u64 {
+    if c.syms[id].kind == .Const { ty } else { c.widened_initializer(expr, ty) }
+}
+
+/// How many functions in `expr` read the variable `name`, including those
+/// around other functions that do.
+priv fn Checker.capturing_functions(c: Checker, expr: u64, name: str) -> u64 {
+    let root = c.n[expr]
+    let mentioned = for i in root.t..root.e { if c.at(i) == name { break true } } else { false }
+    if !mentioned { return 0 }
+    let readers: Set<u64> = Set.new()
+    let pending: Vec<(u64, Vec<u64>)> = [(expr, [])]
+    while !pending.is_empty() {
+        let (x, around) = pending.pop() ?? (0, [])
+        if x == 0 { continue }
+        let n = c.n[x]
+        if (n.kind is .Identifier | .TypeQuery) && n.s == name { for id in around { readers.insert(id) } }
+        if n.kind == .Function {
+            // A parameter of this name hides the variable.
+            if n.xs.any({ p => c.pattern_binds(c.n[p].c, name) }) { continue }
+            around.push(x)
+        }
+        for child in c.children(x) { pending.push((child, around.clone())) }
+    }
+    readers.len()
+}
