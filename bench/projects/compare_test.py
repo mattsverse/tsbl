@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from compare import (
     check_exports, check_markers, check_program, declaration, diagnostics,
-    difference, invoke, project_files, type_tests,
+    difference, export_modes, invoke, project_files, type_tests,
 )
 from pins import CORRECTNESS, TIMED
 
@@ -120,6 +120,21 @@ class CompareTest(unittest.TestCase):
 
 
 class DeclarationCheckTest(unittest.TestCase):
+    def test_strict_and_exact_optional_declarations_must_both_match(self):
+        args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=10)
+        flags = ["--strict", "--skipLibCheck", "a.ts"]
+        for strict in (True, False):
+            for exact in (True, False):
+                values = [b"a", b"a" if strict else b"b", b"c", b"c" if exact else b"d"]
+                with self.subTest(strict=strict, exact=exact), patch("compare.declaration", side_effect=values) as run:
+                    result = export_modes(Path("."), flags, args)
+                    self.assertEqual(result["passed"], strict and exact)
+                    self.assertEqual(result["strict"]["passed"], strict)
+                    self.assertEqual(result["exact_optional"]["passed"], exact)
+                    configs = [call.args[2] for call in run.call_args_list]
+                    enabled = ["--exactOptionalPropertyTypes", *flags]
+                    self.assertEqual(configs, [flags, flags, enabled, enabled])
+
     def test_equal_counts_and_prefixes_do_not_hide_byte_changes(self):
         args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=10)
         expected = b"export declare const x: 1;\nexport declare const y: 2;\n"

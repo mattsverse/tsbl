@@ -21,3 +21,20 @@ export const Roles = scope({
   admin: ["user", "&", { role: "'admin'" }],
 });
 export const Aliases = scope({ name: "string", handle: "name" });
+
+export const Account = type({
+  name: "0 < string <= 32",
+  email: Email,
+  age: "number.integer >= 0",
+  "role?": "'admin' | 'member'",
+  tags: "string[] <= 3",
+  plan: "'free' | 'pro' = 'free'",
+});
+export const Accounts = Account.array();
+export const Admin = Account.and({ role: "'admin'" });
+export const Settings = type({
+  "label?": "string",
+  hidden: "boolean",
+  "hint?": "string | undefined",
+  retries: "number",
+});

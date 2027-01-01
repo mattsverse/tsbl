@@ -145,6 +145,12 @@ def check_exports(root, config, args):
     return result
 
 
+def export_modes(root, config, args):
+    strict = check_exports(root, config, args)
+    exact = check_exports(root, ["--exactOptionalPropertyTypes", *config], args)
+    return {"passed": strict["passed"] and exact["passed"], "strict": strict, "exact_optional": exact}
+
+
 def consumer(slug, args):
     root = BASE / "consumers"
     requested = json.loads((root / "package.json").read_text())["dependencies"][slug]
@@ -156,7 +162,7 @@ def consumer(slug, args):
     source = root / f"{slug}.ts"
     config = ["--ignoreConfig", "--strict", "--target", "esnext", "--module", "nodenext",
               "--skipLibCheck", source.name]
-    row = check_exports(root, config, args) if args.exports else check_program(root, config, args, source=source)
+    row = export_modes(root, config, args) if args.exports else check_program(root, config, args, source=source)
     return {"package": slug, "version": installed, **row}
 
 
@@ -234,10 +240,14 @@ def main():
         else:
             status = "PASS" if row["passed"] else "FAIL"
             if args.exports:
-                detail = f"{row['actual_bytes']}/{row['reference_bytes']} declaration bytes"
-                if not row["passed"]:
-                    detail += f", first difference on line {row['first_difference']['line']}"
-                print(f"{status} {slug}  {detail}", flush=True)
+                details = []
+                for mode in ("strict", "exact_optional"):
+                    result = row[mode]
+                    text = f"{mode} {result['actual_bytes']}/{result['reference_bytes']} declaration bytes"
+                    if not result["passed"]:
+                        text += f", first difference on line {result['first_difference']['line']}"
+                    details.append(text)
+                print(f"{status} {slug}  " + ", ".join(details), flush=True)
             else:
                 coverage = ""
                 if "type_test_files" in row:

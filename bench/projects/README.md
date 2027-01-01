@@ -110,14 +110,14 @@ python3 bench/projects/compare.py --consumers --output .cache/consumers.json
 
 ### Declaration output from published packages
 
-The `exports` command checks [valid examples](consumers/exports) that export inferred schemas. They exercise object selection and omission, optional and required fields, tuple inference, transformations, chained validation, numeric bounds and branded dates. This suite is separate from the negative examples above. It uses the same pinned packages and strict NodeNext options. Run it on Boat or with an existing build and the installation from the previous section.
+The `exports` command checks [valid examples](consumers/exports) that export inferred schemas. They exercise object selection and omission, optional and required fields, tuple inference, transformations, chained validation, numeric bounds, branded dates, and intersections that make an optional field required. This suite is separate from the negative examples above. It runs each package with strict NodeNext options twice, first with the default optional property rules and then with `--exactOptionalPropertyTypes`. Run it on Boat or with an existing build and the installation from the previous section.
 
 ```bash
 python3 bench/projects/boat.py exports
 python3 bench/projects/compare.py --exports --output .cache/exports.json
 ```
 
-Each compiler has to exit cleanly and produce exactly one nonempty declaration file in a fresh directory. A project passes when both files match byte for byte. The JSON includes SHA-256 digests and the position and text of the first difference. Passing the diagnostic suite alone does not establish declaration compatibility.
+Each compiler has to exit cleanly and produce exactly one nonempty declaration file in a fresh directory. A project passes when the files match byte for byte in both modes. The JSON records SHA-256 digests and the position and text of any first difference separately under `strict` and `exact_optional`. Passing the diagnostic suite alone does not establish declaration compatibility.
 
 ## Reproduce
 
