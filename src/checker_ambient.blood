@@ -9,12 +9,13 @@ priv struct AmbientAssignment {
 
 /// Ambient modules with the same specifier share a declaration space.
 /// Bind every module before resolving imports so file order is immaterial.
-pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
+pub fn Checker.bind_ambient_modules(mut c: Checker, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
     let old = c.cur
     let imports: Vec<u64> = []
     let scopes: Vec<u64> = []
     let assignments: Vec<AmbientAssignment> = []
     c.quiet += 1
+    c.find_file_clauses(files, units)
     for i in 0..units.len() {
         let unit = units[i]
         if unit.scope == 0 {
@@ -31,18 +32,20 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, units: Vec<Unit>) {
         c.cur = unit.scope
         c.bind_ambient_blocks(unit.statements, mut imports, mut scopes, mut assignments)
     }
-    let namespaces = c.link_ambient_stars(units)
+    for i in 0..imports.len() { c.ambient_links.imports.push((imports[i], scopes[i])) }
+    c.ambient_links.assignments = move assignments
+    c.collect_ambient_exports(units)
     // Reading a namespace value can instantiate every exported signature.
     // Bind imported types in all modules first, including across cycles.
-    c.link_ambient_types(imports, scopes, assignments)
+    let _ = c.settle_ambient()
     c.link_inline_ambient(units)
     // All imported types are now visible, even when the namespace
     // re-export precedes the declaration of the referenced module.
-    for item in namespaces { c.ambient_namespace(item.clone()) }
+    c.link_ambient_namespaces()
     for i in 0..imports.len() {
         let n = c.node(imports[i])
         c.cur = scopes[i]
-        if c.ambient_scopes.lookup(unquote(c.at(n.a))) is .Some(scope) { c.link_ambient(n, scope) }
+        if c.ambient_source(n.a) is .Some(scope) { c.link_ambient(n, scope) }
     }
     c.quiet -= 1
     c.cur = old
@@ -63,7 +66,7 @@ priv fn Checker.unsettled_import(c: Checker, n: Node) -> bool {
 
 /// Lets `name` in `scope` stand for the declared type `id`, and gives whether
 /// that is new. A type that the scope already declares or imports stays.
-priv fn Checker.publish_type(mut c: Checker, scope: u64, name: str, id: u64) -> bool {
+pub fn Checker.publish_type(mut c: Checker, scope: u64, name: str, id: u64) -> bool {
     if c.awaits_link(id) { return false }
     if c.sc[scope].types.lookup(name) is .Some(known) && !c.awaits_link(known) { return false }
     c.sc[scope].types.insert(name.clone(), id)
@@ -87,41 +90,59 @@ pub fn Checker.publish_ambient_types(mut c: Checker, n: Node, scope: u64, into: 
         }
         // A value merged with a namespace may have no type of its own.
         // Its qualified types still have to be visible before bodies run.
-        if c.sc[from].vals.lookup(key) is .Some(source) && c.sc[into].vals.lookup(item.s) is .Some(local) &&
+        let source = c.published_value(from, key)
+        if source != 0 && c.sc[into].vals.lookup(item.s) is .Some(local) &&
             c.syms[local].kind == .Import && !c.namespace_scopes.contains(local) && c.namespace_scopes.lookup(source) is .Some(shared) {
             c.namespace_scopes.insert(local, shared)
             c.namespace_paths.insert(local, c.namespace_paths.lookup(source) ?? c.syms[source].name.clone())
             changed = true
         }
-        let .Some(id) = c.sc[from].types.lookup(key) else { continue }
-        if c.publish_type(into, item.s, id) { changed = true }
+        let id = c.published_type(from, key)
+        if id != 0 && c.publish_type(into, item.s, id) { changed = true }
     }
     changed
 }
 
 /// A module can assign an import to its exports, and the module that it
 /// imports can lead back to it. Repeat until no name gains a type, so that
-/// the order of the declarations does not matter.
-priv fn Checker.link_ambient_types(mut c: Checker, imports: Vec<u64>, scopes: Vec<u64>, assignments: Vec<AmbientAssignment>) {
+/// the order of the declarations does not matter. Returns whether any did.
+priv fn Checker.link_ambient_types(mut c: Checker) -> bool {
+    let any = false
     loop {
         let changed = false
-        for i in 0..imports.len() {
-            let n = c.node(imports[i])
-            let .Some(scope) = c.ambient_scopes.lookup(unquote(c.at(n.a))) else { continue }
-            if c.publish_ambient_types(n, scope, scopes[i]) { changed = true }
+        for (x, into) in c.ambient_links.imports.clone() {
+            let n = c.node(x)
+            let .Some(scope) = c.clause_scope(n.a) else { continue }
+            if c.publish_ambient_types(n, scope, into) { changed = true }
         }
-        for item in assignments {
+        for item in c.ambient_links.assignments.clone() {
             let .Some(id) = c.sc[item.scope].types.lookup(item.name) else { continue }
             if c.publish_type(item.scope, "default", id) { changed = true }
             if item.equals && c.publish_type(item.scope, "export=", id) { changed = true }
         }
-        if !changed { break }
+        for item in c.ambient_links.renames.clone() {
+            let .Some(id) = c.sc[item.scope].types.lookup(item.local) else { continue }
+            if c.publish_type(item.scope, item.name, id) { changed = true }
+        }
+        if !changed { return any }
+        any = true
     }
+}
+
+/// Propagates exports and imported types, which can each supply the other.
+/// Returns whether any name is new.
+pub fn Checker.settle_ambient(mut c: Checker) -> bool {
+    let changed = c.pass_on_exports()
+    while c.link_ambient_types() {
+        changed = true
+        if !c.pass_on_exports() { break }
+    }
+    changed
 }
 
 /// An inline import can name a declared module without a file-system
 /// target. Link its symbol before an imported signature reads the type.
-priv fn Checker.link_inline_ambient(mut c: Checker, units: Vec<Unit>) {
+pub fn Checker.link_inline_ambient(mut c: Checker, units: Vec<Unit>) {
     if c.ambient_scopes.is_empty() { return }
     for unit in units {
         for x in unit.import_types {
@@ -143,13 +164,8 @@ priv fn Checker.link_inline_ambient(mut c: Checker, units: Vec<Unit>) {
     }
 }
 
-/// Star re-exports carry symbols, so later namespace merges remain visible.
-/// Propagate to a fixed point to handle cycles and reversed file order.
-priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) -> Vec<AmbientNamespace> {
-    let namespaces: Vec<AmbientNamespace> = []
-    let edges: Vec<(u64,u64,bool)> = []
-    let named: Vec<(u64,u64,u64)> = []
-    let reserved: Set<(u64,str)> = Set.new()
+/// Publishes local exports, and notes which modules supply the other ones.
+priv fn Checker.collect_ambient_exports(mut c: Checker, units: Vec<Unit>) {
     for unit in units {
         for x in unit.statements {
             if c.n[x].kind != .AmbientModule { continue }
@@ -166,6 +182,9 @@ priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) -> Vec<Ambi
                         let local = unquote(c.at(name.a))
                         let ty = c.find_type(local)
                         let val = c.find_val(local)
+                        if name.s != local && c.sc[target].types.lookup(local) is .Some(bound) && c.awaits_link(bound) {
+                            c.ambient_links.renames.push(AmbientRename { scope: target, name: name.s.clone(), local: local.clone() })
+                        }
                         // Keep the published spelling separate from the private import.
                         if val != 0 && c.syms[val].scope == target && c.syms[val].kind == .Import && !has(name.fl, TYPE_EXPORT) && c.at(item.t+1) != "type" {
                             c.ambient_exports.insert((val, name.s.clone()))
@@ -179,17 +198,22 @@ priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) -> Vec<Ambi
                 }
                 if item.kind != .ReExport { continue }
                 let display = unquote(c.at(item.a))
-                let .Some(source) = c.ambient_scopes.lookup(display) else { continue }
+                let .Some(source) = c.clause_scope(item.a) else { continue }
                 if c.at(item.b) != "*" {
                     // A specific export wins even if its own target is
                     // resolved on a later pass through the graph.
-                    for x in item.xs { reserved.insert((target, c.n[x].s.clone())) }
-                    named.push((source, target, d))
+                    for x in item.xs { c.ambient_links.reserved.insert((target, c.n[x].s.clone())) }
+                    if c.ambient_links.targets.lookup(item.a) is .Some(file) && c.options.node_version != 0 && unit.esm && !units[file].esm && !units[file].export_assignment {
+                        for x in item.xs { if unquote(c.at(c.n[x].a)) == "default" { c.ambient_links.wrapped.insert(x) } }
+                    }
+                    c.ambient_links.named.push((source, target, d))
                     continue
                 }
                 let only_types = c.at(item.t+1) == "type"
                 if item.c == 0 {
-                    if source != target { edges.push((source, target, only_types)) }
+                    // `export =` has no names for a star to pass on.
+                    let assigned = if c.ambient_links.targets.lookup(item.a) is .Some(file) { units[file].export_assignment && !units[file].commonjs } else { false }
+                    if source != target && !assigned { c.ambient_links.stars.push((source, target, only_types)) }
                     continue
                 }
                 // A namespace export is one binding in the exporting
@@ -198,10 +222,19 @@ priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) -> Vec<Ambi
                 c.syms.push(Sym { name: item.s.clone(), kind: .Export, ty: ANY, node: d, scope: target, pos: item.c, decls: [d] })
                 c.sc[target].types.insert(item.s.clone(), local)
                 if !only_types { c.sc[target].vals.insert(item.s.clone(), local) }
-                namespaces.push(AmbientNamespace { local, scope: source, display })
+                c.ambient_links.namespaces.push(AmbientNamespace { local, scope: source, display })
             }
         }
     }
+}
+
+/// Star re-exports carry symbols, so later namespace merges remain visible.
+/// Propagate to a fixed point to handle cycles and reversed file order.
+/// Returns whether a module gained a name.
+priv fn Checker.pass_on_exports(mut c: Checker) -> bool {
+    let named = c.ambient_links.named.clone()
+    let stars = c.ambient_links.stars.clone()
+    let any = false
     loop {
         let changed = false
         // An explicitly forwarded name can itself have come through
@@ -210,76 +243,84 @@ priv fn Checker.link_ambient_stars(mut c: Checker, units: Vec<Unit>) -> Vec<Ambi
         for (source, target, decl) in named {
             let item = c.node(decl)
             for x in item.xs {
+                if c.ambient_links.wrapped.contains(x) { continue }
                 let b = c.node(x)
                 let key = unquote(c.at(b.a))
-                if !c.sc[target].types.contains(b.s) && c.sc[source].types.lookup(key) is .Some(id) &&
-                    !c.hidden_ambient_name(id, key) && !c.awaits_link(id) {
-                    c.sc[target].types.insert(b.s.clone(), id)
+                let typ = c.published_type(source, key)
+                if typ != 0 && c.published_type(target, b.s) == 0 && !c.hidden_ambient_name(typ, key) && !c.awaits_link(typ) {
+                    c.export_type(target, b.s, typ)
                     changed = true
                 }
-                if c.sc[target].vals.contains(b.s) || c.query_exports.contains((target, b.s.clone())) { continue }
-                let original = c.sc[source].vals.lookup(key)
-                let id = original ?? c.query_exports.lookup((source, key.clone())) ?? 0
+                if c.published_value(target, b.s) != 0 || c.query_exports.contains((target, b.s.clone())) { continue }
+                let original = c.published_value(source, key)
+                let id = if original != 0 { original } else { c.query_exports.lookup((source, key.clone())) ?? 0 }
                 if id == 0 { continue }
                 if c.hidden_ambient_name(id, key) || c.syms[id].kind == .Import && !c.ambient_exports.contains((id, key.clone())) { continue }
-                if original.is_none() || c.at(item.t+1) == "type" || has(b.fl, TYPE_EXPORT) {
-                    c.type_only_exports.insert((target, b.s.clone()))
-                    c.query_exports.insert((target, b.s.clone()), id)
-                    changed = true
-                    continue
-                }
-                c.sc[target].vals.insert(b.s.clone(), id)
+                let erased = original == 0 || c.at(item.t+1) == "type" || has(b.fl, TYPE_EXPORT)
+                c.export_value(target, b.s, id, erased)
+                changed = true
+                if erased { continue }
                 c.ambient_aliases.insert((target, b.s.clone()))
                 if c.syms[id].kind == .Import { c.ambient_exports.insert((id, b.s.clone())) }
-                changed = true
             }
         }
-        for (source, target, only_types) in edges {
-            for name in c.sc[source].types.keys() {
-                if one_of(name, "default export=") || reserved.contains((target, name.clone())) || c.sc[target].types.contains(name) { continue }
-                let id = c.sc[source].types.lookup(name) ?? 0
-                if id == 0 || c.hidden_ambient_name(id, name) || c.syms[id].kind == .Import { continue }
-                c.sc[target].types.insert(name.clone(), id)
-                changed = true
-            }
-            // Erased bindings still participate in typeof queries.
-            // A plain star preserves an earlier type-only re-export.
-            for (owner, key) in c.query_exports.keys() {
-                if owner != source || one_of(key, "default export=") || reserved.contains((target, key.clone())) || c.sc[target].vals.contains(key) ||
-                    c.query_exports.contains((target, key.clone())) { continue }
-                let .Some(id) = c.query_exports.lookup((source, key.clone())) else { continue }
-                c.type_only_exports.insert((target, key.clone()))
-                c.query_exports.insert((target, key.clone()), id)
-                changed = true
-            }
-            for name in c.sc[source].vals.keys() {
-                if one_of(name, "default export=") || reserved.contains((target, name.clone())) || c.sc[target].vals.contains(name) { continue }
-                let id = c.sc[source].vals.lookup(name) ?? 0
-                if id == 0 || c.hidden_ambient_name(id, name) || c.syms[id].kind == .Import && !c.ambient_exports.contains((id, name.clone())) { continue }
-                if only_types {
-                    if c.query_exports.contains((target, name.clone())) { continue }
-                    c.type_only_exports.insert((target, name.clone()))
-                    c.query_exports.insert((target, name.clone()), id)
-                    changed = true
-                    continue
-                }
-                c.sc[target].vals.insert(name.clone(), id)
-                if c.ambient_aliases.contains((source, name.clone())) { c.ambient_aliases.insert((target, name.clone())) }
-                changed = true
-            }
+        for (source, target, only_types) in stars {
+            if c.pass_on_star(source, target, only_types) { changed = true }
         }
-        if !changed { break }
+        if !changed { return any }
+        any = true
     }
-    // Build the public surface only after transitive exports settle.
-    // Taking an earlier snapshot would lose cyclic namespace edges.
-    for i in 0..namespaces.len() {
-        let local = namespaces[i].local
-        let scope = c.ambient_surface(namespaces[i].scope)
-        namespaces[i].scope = scope
-        c.namespace_scopes.insert(local, scope)
-        c.namespace_paths.insert(local, "\"${namespaces[i].display}\"")
+}
+
+priv fn Checker.pass_on_star(mut c: Checker, source: u64, target: u64, only_types: bool) -> bool {
+    let changed = false
+    let types = c.sc[source].types.keys()
+    let values = c.sc[source].vals.keys()
+    if c.ambient_links.shadowed.lookup(source) is .Some(other) {
+        types.append_cloned(c.sc[other].types.keys())
+        values.append_cloned(c.sc[other].vals.keys())
     }
-    namespaces
+    for name in types {
+        if one_of(name, "default export=") || c.ambient_links.reserved.contains((target, name.clone())) || c.published_type(target, name) != 0 { continue }
+        let id = c.published_type(source, name)
+        if id == 0 || c.hidden_ambient_name(id, name) || c.awaits_link(id) { continue }
+        c.export_type(target, name, id)
+        changed = true
+    }
+    // Erased bindings still participate in typeof queries.
+    // A plain star preserves an earlier type-only re-export.
+    for (owner, key) in c.query_exports.keys() {
+        if owner != source || one_of(key, "default export=") || c.ambient_links.reserved.contains((target, key.clone())) || c.published_value(target, key) != 0 ||
+            c.query_exports.contains((target, key.clone())) { continue }
+        let .Some(id) = c.query_exports.lookup((source, key.clone())) else { continue }
+        c.export_value(target, key, id, true)
+        changed = true
+    }
+    for name in values {
+        if one_of(name, "default export=") || c.ambient_links.reserved.contains((target, name.clone())) || c.published_value(target, name) != 0 { continue }
+        let id = c.published_value(source, name)
+        if id == 0 || c.hidden_ambient_name(id, name) || c.syms[id].kind == .Import && !c.ambient_exports.contains((id, name.clone())) { continue }
+        if only_types && c.query_exports.contains((target, name.clone())) { continue }
+        c.export_value(target, name, id, only_types)
+        changed = true
+        if !only_types && c.ambient_aliases.contains((source, name.clone())) { c.ambient_aliases.insert((target, name.clone())) }
+    }
+    changed
+}
+
+/// Build the public surface of each `export * as` only after transitive exports
+/// settle. Taking an earlier snapshot would lose cyclic namespace edges.
+pub fn Checker.link_ambient_namespaces(mut c: Checker) {
+    let surfaces: Vec<AmbientNamespace> = []
+    for item in c.ambient_links.namespaces.clone() {
+        let scope = c.ambient_surface(item.scope)
+        c.namespace_scopes.insert(item.local, scope)
+        c.namespace_paths.insert(item.local, "\"${item.display}\"")
+        // The linker lists the members of a file once it has been visited.
+        if c.ambient_links.targets.contains(c.n[c.syms[item.local].node].a) { continue }
+        surfaces.push(AmbientNamespace { local: item.local, scope, display: item.display.clone() })
+    }
+    for item in surfaces { c.ambient_namespace(item.clone()) }
 }
 
 // An explicit empty attribute type and an omitted one share a symbol.
@@ -403,7 +444,7 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
         for d in members {
             let member = c.node(d)
             if member.kind == .Import && member.a != 0 {
-                if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) {
+                if c.ambient_source(member.a) is .Some(scope) {
                     c.link_ambient(member, scope)
                     if c.unsettled_import(member) { c.unsettled_imports.push((d, c.cur)) }
                 }
@@ -468,14 +509,14 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
         for d in c.n[block.a].xs.clone() {
             if c.n[d].kind != .Import || c.n[d].a == 0 { continue }
             let member = c.node(d)
-            if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) { c.link_ambient(member, scope) }
+            if c.ambient_source(member.a) is .Some(scope) { c.link_ambient(member, scope) }
         }
     }
     // A module can import a type from a namespace that is filled after it.
     for item in std.mem.take(mut c.unsettled_imports) {
         let member = c.node(item.0)
         c.cur = item.1
-        if c.ambient_scopes.lookup(unquote(c.at(member.a))) is .Some(scope) { c.link_ambient(member, scope) }
+        if c.ambient_source(member.a) is .Some(scope) { c.link_ambient(member, scope) }
         if c.unsettled_import(member) { c.unsettled_imports.push(item) }
     }
     c.reread_namespaces()
@@ -519,16 +560,19 @@ pub fn Checker.bind_ambient_exports(mut c: Checker, files: Vec<tsbl.modules.File
             let bindings: Vec<u64> = if n.c != 0 { [x] } else { n.xs.clone() }
             for b in bindings {
                 let name = c.n[b].s.clone()
-                if units[i].exports.contains(name) && !units[i].stars.contains(name) { continue }
+                let local = if n.c != 0 { "@ambient:${n.c}" } else { "@ambient:$b" }
+                // A package can supply the name after an earlier pass.
+                let deferred = units[i].exports.lookup(name) == .Some(local.clone())
+                if units[i].exports.contains(name) && !units[i].stars.contains(name) && !deferred { continue }
                 let remote = unquote(c.at(c.n[b].a))
                 if n.c == 0 && surface != 0 && (c.sc[surface].types.contains(remote) || c.sc[surface].vals.contains(remote)) {
                     units[i].exports.insert(name.clone(), remote)
                     units[i].origins.insert(name.clone(), surface)
-                } else {
+                } else if deferred { continue }
+                else {
                     // A shorthand declaration has no enumerable surface.
                     // Failed explicit aliases are also visible to importers:
                     // the error belongs at the re-export, not every use.
-                    let local = if n.c != 0 { "@ambient:${n.c}" } else { "@ambient:$b" }
                     c.declare(local, .Export, ANY, b, c.n[b].t)
                     units[i].exports.insert(name.clone(), local)
                     units[i].origins.remove(name)
@@ -620,7 +664,8 @@ pub fn Checker.link_ambient(mut c: Checker, n: Node, scope: u64) {
 // Keep the declaration scope intact for local references. An alias can
 // expose a private symbol under a different name, including "default".
 pub fn Checker.ambient_surface(mut c: Checker, scope: u64) -> u64 {
-    if c.ambient_private.is_empty() { return scope }
+    let shadowed = c.ambient_links.shadowed.lookup(scope)
+    if c.ambient_private.is_empty() && shadowed.is_none() { return scope }
     let surface = scope
     for key in c.sc[scope].vals.keys() {
         let id = c.sc[scope].vals.lookup(key) ?? 0
@@ -634,6 +679,7 @@ pub fn Checker.ambient_surface(mut c: Checker, scope: u64) -> u64 {
         if surface == scope { surface = c.sc.len(); c.pinned += 1; c.sc.push(c.sc[scope].clone()) }
         c.sc[surface].types.remove(key)
     }
+    if shadowed.is_some() && surface == scope { surface = c.sc.len(); c.pinned += 1; c.sc.push(c.sc[scope].clone()) }
     if surface != scope {
         // The filtered scope represents the same exports, including
         // erased values that can still be reached through typeof.
@@ -644,8 +690,13 @@ pub fn Checker.ambient_surface(mut c: Checker, scope: u64) -> u64 {
             if owner == scope && c.query_exports.lookup((owner, key.clone())) is .Some(id) {
                 c.type_only_exports.insert((surface, key.clone()))
                 c.query_exports.insert((surface, key.clone()), id)
+                if c.holds_import(scope, key, c.sc[scope].vals.lookup(key) ?? 0) { c.sc[surface].vals.remove(key) }
             }
         }
+    }
+    if shadowed is .Some(other) {
+        for (key, id) in c.sc[other].types.clone().entries() { c.sc[surface].types.insert(key.clone(), id) }
+        for (key, id) in c.sc[other].vals.clone().entries() { c.sc[surface].vals.insert(key.clone(), id) }
     }
     surface
 }
@@ -786,6 +837,8 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
         if local == 0 { continue }
         if c.sc[scope].vals.lookup(name) is .Some(id) {
             if c.erased_namespace(id) { c.syms[local].origin = id }
+            // An exported import can itself lack a value.
+            if c.syms[id].kind == .Import { c.n[binding].fl = c.n[binding].fl | (c.n[c.syms[id].node].fl & (TYPE_IMPORT | TYPE_EXPORT | PURE_TYPE)) }
             c.link_alias(local, id, if b.a == 0 { n.t } else { b.t })
             if c.namespace_scopes.lookup(id) is .Some(shared) {
                 c.namespace_scopes.insert(local, shared)
@@ -1160,7 +1213,7 @@ pub fn Checker.ambient_query(mut c: Checker, scope: u64, display: str) -> u64 {
     let props: Vec<Prop> = []
     for decl in c.ambient_reexports.lookup(scope) ?? [] {
         let n = c.node(decl)
-        let .Some(from) = c.ambient_scopes.lookup(unquote(c.at(n.a))) else { continue }
+        let .Some(from) = c.clause_scope(n.a) else { continue }
         let assigned = c.sc[from].vals.lookup("export=") ?? 0
         let owner = if assigned != 0 { c.sym_type(assigned) } else { 0 }
         if owner != 0 && c.resolving_members.contains(owner) { return c.mk(Ty { kind: .Object }) }

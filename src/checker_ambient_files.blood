@@ -1,0 +1,286 @@
+namespace tsbl.checker
+
+/// How ambient modules depend on other modules. Their exports can come from files, whose own exports can
+/// lead back to ambient modules, so the names are propagated again while either side gains any.
+priv struct AmbientLinks {
+    /// The import declarations, with the scope of the module that each one is in.
+    imports: Vec<(u64,u64)> = []
+    assignments: Vec<AmbientAssignment> = []
+    /// The names that a module exports for a declaration which it calls something else.
+    renames: Vec<AmbientRename> = []
+    /// Source, target and whether only types pass, for `export * from`.
+    stars: Vec<(u64,u64,bool)> = []
+    /// Source, target and declaration, for `export { a } from`.
+    named: Vec<(u64,u64,u64)> = []
+    /// The names that a star can't supply, because a clause does.
+    reserved: Set<(u64,str)> = Set.new()
+    namespaces: Vec<AmbientNamespace> = []
+    /// The files that specifiers in ambient modules resolve to, by token.
+    targets: Map<u64,u64> = Map.new()
+    /// The scope that holds the public names of such a file.
+    surfaces: Map<u64,u64> = Map.new()
+    /// The exports of an ambient module whose names its own imports use for something else.
+    shadowed: Map<u64,u64> = Map.new()
+    /// The bindings that re-export a whole CommonJS module as its default.
+    wrapped: Set<u64> = Set.new()
+}
+
+/// `export { local as name }` in the ambient module of `scope`.
+priv struct AmbientRename { scope: u64, name: str, local: str }
+
+/// A clause of an ambient module that refers to a file. `block` is the declaration of the module that it is in.
+@derive(Copy)
+priv struct FileClause { node: u64, block: u64, scope: u64, target: u64 }
+
+/// Finds the clauses in ambient modules that refer to files. A relative name can't be resolved there.
+pub fn Checker.find_file_clauses(mut c: Checker, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
+    for i in 0..units.len() {
+        if units[i].scope != 0 { continue }
+        for x in units[i].statements {
+            if c.n[x].kind != .AmbientModule { continue }
+            for member in c.n[c.n[x].a].xs {
+                let t = c.n[member].a
+                if !(c.n[member].kind is .Import | .ReExport) || t == 0 { continue }
+                let spec = unquote(c.at(t))
+                if relative_module_name(spec) { continue }
+                let .Some(target) = files[i].target(spec, c.tok[t].start - files[i].offset) else { continue }
+                if units[target].scope == 0 { continue }
+                c.ambient_links.targets.insert(t, target)
+                if !c.ambient_links.surfaces.contains(target) { c.ambient_links.surfaces.insert(target, c.new_export_scope()) }
+            }
+        }
+    }
+}
+
+/// The exports that a clause of an ambient module refers to with the specifier `t`.
+pub fn Checker.clause_scope(c: Checker, t: u64) -> Option<u64> {
+    if c.ambient_links.targets.lookup(t) is .Some(target) { c.ambient_links.surfaces.lookup(target) }
+    else { c.ambient_scopes.lookup(unquote(c.at(t))) }
+}
+
+/// The ambient module that a clause refers to, unless the specifier `t` resolves to a file.
+pub fn Checker.ambient_source(c: Checker, t: u64) -> Option<u64> {
+    if c.ambient_links.targets.contains(t) { .None } else { c.ambient_scopes.lookup(unquote(c.at(t))) }
+}
+
+/// Whether `id` only has the name `name` in the ambient module of `scope` because the module imports it.
+pub fn Checker.holds_import(c: Checker, scope: u64, name: str, id: u64) -> bool {
+    if id == 0 || c.syms[id].scope == scope && !c.awaits_link(id) { return false }
+    let .Some(clauses) = c.ambient_clauses.get_view(scope) else { return false }
+    clauses.imported.contains(name) && clauses.listed.lookup(name) != .Some(name.clone())
+}
+
+/// The type that the module of `scope` exports as `name`, or 0.
+pub fn Checker.published_type(c: Checker, scope: u64, name: str) -> u64 {
+    if c.ambient_links.shadowed.lookup(scope) is .Some(other) && c.sc[other].types.lookup(name) is .Some(id) { return id }
+    let id = c.sc[scope].types.lookup(name) ?? 0
+    if c.holds_import(scope, name, id) { 0 } else { id }
+}
+
+/// The value that the module of `scope` exports as `name`, or 0.
+pub fn Checker.published_value(c: Checker, scope: u64, name: str) -> u64 {
+    if c.ambient_links.shadowed.lookup(scope) is .Some(other) && c.sc[other].vals.lookup(name) is .Some(id) { return id }
+    let id = c.sc[scope].vals.lookup(name) ?? 0
+    if c.holds_import(scope, name, id) { 0 } else { id }
+}
+
+/// Where the module of `scope` keeps an export called `name`, given what has that name inside of it.
+priv fn Checker.export_slot(mut c: Checker, scope: u64, name: str, occupant: u64) -> u64 {
+    if !c.holds_import(scope, name, occupant) { return scope }
+    if c.ambient_links.shadowed.lookup(scope) is .Some(other) { return other }
+    let other = c.new_export_scope()
+    c.ambient_links.shadowed.insert(scope, other)
+    other
+}
+
+pub fn Checker.export_type(mut c: Checker, scope: u64, name: str, id: u64) {
+    let slot = c.export_slot(scope, name, c.sc[scope].types.lookup(name) ?? 0)
+    c.sc[slot].types.insert(name.clone(), id)
+}
+
+/// Exports the value `id`. An erased one is only visible to type queries.
+pub fn Checker.export_value(mut c: Checker, scope: u64, name: str, id: u64, erased: bool) {
+    let slot = c.export_slot(scope, name, c.sc[scope].vals.lookup(name) ?? 0)
+    if erased {
+        c.type_only_exports.insert((scope, name.clone()))
+        c.query_exports.insert((scope, name.clone()), id)
+    } else { c.sc[slot].vals.insert(name.clone(), id) }
+}
+
+/// Brings the public names of the file `target` up to date, and gives whether any is new.
+/// Some of them are only declared when the file is visited.
+priv fn Checker.fill_file_surface(mut c: Checker, target: u64, units: Vec<Unit>) -> bool {
+    let .Some(scope) = c.ambient_links.surfaces.lookup(target) else { return false }
+    let unit = units[target]
+    let changed = false
+    for name in unit.exports.keys_view() {
+        let owner = unit.origins.lookup(name) ?? unit.scope
+        let local = unit.exports.lookup(name) ?? ""
+        let typ = c.sc[owner].types.lookup(local) ?? 0
+        let value = c.sc[owner].vals.lookup(local) ?? 0
+        // A name from an ambient module that a later pass or the visit to this file resolves.
+        if local.starts_with("@ambient:") && value != 0 && c.syms[value].ty == ANY && !c.namespace_scopes.contains(value) { value = 0 }
+        let erased = unit.type_exports.contains(name) ||
+            value != 0 && c.syms[value].kind == .Import && has(c.n[c.syms[value].node].fl, TYPE_IMPORT | TYPE_EXPORT)
+        if c.add_file_export(scope, name, typ, value, erased) { changed = true }
+        if name != "default" || !unit.export_assignment || unit.commonjs { continue }
+        if c.add_file_export(scope, "export=", typ, value, erased) { changed = true }
+        // The members of an assigned namespace can be imported by name.
+        let .Some(members) = c.namespace_scopes.lookup(value) else { continue }
+        let names = c.sc[members].types.keys()
+        names.append_cloned(c.sc[members].vals.keys())
+        for key in names {
+            if unit.exports.contains(key) { continue }
+            if c.add_file_export(scope, key, c.sc[members].types.lookup(key) ?? 0, c.sc[members].vals.lookup(key) ?? 0, false) { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn Checker.add_file_export(mut c: Checker, scope: u64, name: str, typ: u64, value: u64, erased: bool) -> bool {
+    let changed = typ != 0 && c.publish_type(scope, name, typ)
+    if value == 0 { return changed }
+    // The file exports this import on purpose, unlike those that an ambient module keeps to itself.
+    if c.syms[value].kind == .Import { c.ambient_exports.insert((value, name.clone())) }
+    if c.sc[scope].vals.contains(name) || c.query_exports.contains((scope, name.clone())) { return changed }
+    c.export_value(scope, name, value, erased)
+    true
+}
+
+/// Lets imports of files stand for the declarations before the importing module is visited.
+priv fn Checker.relate_file_imports(mut c: Checker) {
+    for (x, scope) in c.ambient_links.imports.clone() {
+        let n = c.node(x)
+        if !c.ambient_links.targets.contains(n.a) { continue }
+        let .Some(source) = c.clause_scope(n.a) else { continue }
+        let assigned = c.sc[source].vals.contains("export=") || c.sc[source].types.contains("export=")
+        for binding in n.xs {
+            let b = c.node(binding)
+            let .Some(symbol) = c.sc[scope].vals.lookup(b.s) else { continue }
+            if c.syms[symbol].kind != .Import { continue }
+            let name = if b.a == 0 { "default" } else { unquote(c.at(b.a)) }
+            let whole = name == "*" || c.require_specifier(n.a)
+            if whole && !assigned {
+                if !c.namespace_scopes.contains(symbol) { c.namespace_scopes.insert(symbol, source) }
+                continue
+            }
+            let id = c.sc[source].vals.lookup(if whole { "export=" } else { name }) ?? 0
+            if id == 0 || id == symbol { continue }
+            c.import_sources.insert(symbol, id)
+            c.import_targets.insert(symbol, id)
+        }
+    }
+}
+
+/// Propagates what the files `targets` export through the ambient modules, and gives whether any name is new.
+priv fn Checker.pass_on_files(mut c: Checker, targets: Vec<u64>, units: Vec<Unit>) -> bool {
+    let changed = false
+    for target in targets { if c.fill_file_surface(target, units) { changed = true } }
+    if c.settle_ambient() { changed = true }
+    if !changed { return false }
+    c.relate_file_imports()
+    c.link_ambient_namespaces()
+    c.relink()
+    true
+}
+
+/// Links ambient modules to the files that they refer to, and those files to what comes back through them.
+pub fn Checker.link_ambient_files(mut c: Checker, files: Vec<tsbl.modules.File>, mut units: Vec<Unit>) {
+    if c.ambient_links.targets.is_empty() { return }
+    let targets = c.ambient_links.surfaces.keys()
+    c.quiet += 1
+    loop {
+        c.link_import_types(files, units, true)
+        if !c.pass_on_files(targets, units) { break }
+        c.link_exports(files, mut units)
+    }
+    c.link_inline_ambient(units)
+    c.quiet -= 1
+}
+
+/// The clauses in the ambient modules of the file `i` that refer to files.
+priv fn Checker.file_clauses(c: Checker, i: u64, units: Vec<Unit>) -> Vec<FileClause> {
+    let found: Vec<FileClause> = []
+    if c.ambient_links.targets.is_empty() || units[i].scope != 0 { return found }
+    for x in units[i].statements {
+        if c.n[x].kind != .AmbientModule { continue }
+        let scope = c.pattern_scopes.lookup(c.n[x].t) ?? c.ambient_scopes.lookup(c.n[x].s) ?? 0
+        if scope == 0 { continue }
+        for node in c.n[c.n[x].a].xs {
+            if !(c.n[node].kind is .Import | .ReExport) { continue }
+            if c.ambient_links.targets.lookup(c.n[node].a) is .Some(target) { found.push(FileClause { node, block: x, scope, target }) }
+        }
+    }
+    found
+}
+
+/// Whether the ambient modules of the file `i` refer to source files. Checking those
+/// needs the global declarations of the whole program.
+pub fn Checker.needs_sources(c: Checker, i: u64, units: Vec<Unit>) -> bool {
+    c.file_clauses(i, units).any({ clause => !tsbl.modules.declaration(units[clause.target].path) })
+}
+
+/// Visits the files that supply the ambient module `spec` of the file `i`. In a cycle, a file can import
+/// the module while `i` is still visiting others.
+pub fn Checker.visit_suppliers(mut c: Checker, i: u64, spec: str, files: Vec<tsbl.modules.File>, units: Vec<Unit>, mut seen: Set<u64>) {
+    let scope = c.ambient_scopes.lookup(spec) ?? 0
+    for clause in c.file_clauses(i, units) {
+        if clause.scope == scope && !seen.contains(clause.target) { c.visit_unit(clause.target, files, units, mut seen) }
+    }
+}
+
+/// Links the values of the clauses that refer to files, which have been visited, and reports what is wrong with them.
+pub fn Checker.link_file_clauses(mut c: Checker, i: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
+    let clauses = c.file_clauses(i, units)
+    if clauses.is_empty() { return }
+    let old = c.cur
+    let targets = clauses.map { clause => clause.target }
+    targets.sort()
+    targets.dedup()
+    let _ = c.pass_on_files(targets, units)
+    for clause in clauses {
+        let n = c.node(clause.node)
+        n.fl = n.fl | AMBIENT
+        c.cur = clause.scope
+        if n.kind == .Import {
+            n.xs.retain { binding => !c.declared_in_other_block(clause, c.n[binding].s) }
+            c.link_import(n, files[i], units, files)
+        } else { c.link_file_reexport(n, clause, files[i], units, files) }
+    }
+    c.cur = old
+    if c.settle_ambient() { c.link_ambient_namespaces() }
+    c.relink()
+}
+
+/// Whether another declaration of the same module declares `name`. The declarations share a scope here,
+/// but an import is local to its own, so the two don't conflict.
+priv fn Checker.declared_in_other_block(c: Checker, clause: FileClause, name: str) -> bool {
+    let block = c.n[clause.block]
+    [c.sc[clause.scope].vals.lookup(name) ?? 0, c.sc[clause.scope].types.lookup(name) ?? 0].any({ id =>
+        id != 0 && c.syms[id].scope == clause.scope && !c.awaits_link(id) && (c.syms[id].pos < block.t || c.syms[id].pos >= block.e)
+    })
+}
+
+/// A re-export binds nothing inside its module. What the linker types for it, a namespace or a property of an
+/// assigned value, has a scope of its own until it is exported.
+priv fn Checker.link_file_reexport(mut c: Checker, n: Node, clause: FileClause, file: tsbl.modules.File, units: Vec<Unit>, files: Vec<tsbl.modules.File>) {
+    c.push_scope(0)
+    if n.c != 0 {
+        for item in c.ambient_links.namespaces {
+            if c.syms[item.local].node == clause.node { c.sc[c.cur].vals.insert("@namespace:${n.c}", item.local) }
+        }
+    }
+    let open: Vec<(u64,u64)> = []
+    for binding in n.xs {
+        let name = c.n[binding].s.clone()
+        if c.published_type(clause.scope, name) != 0 || c.published_value(clause.scope, name) != 0 || c.query_exports.contains((clause.scope, name)) { continue }
+        for local in ["@member:$binding", "@default:$binding"] {
+            open.push((binding, c.declare(local, .Export, ANY, clause.node, c.n[binding].t)))
+        }
+    }
+    c.link_import(n, file, units, files)
+    for (binding, id) in open {
+        if c.syms[id].ty == ANY && !c.namespace_scopes.contains(id) { continue }
+        c.export_value(clause.scope, c.n[binding].s, id, c.at(n.t+1) == "type" || has(c.n[binding].fl, TYPE_EXPORT))
+    }
+}
