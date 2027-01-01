@@ -259,40 +259,120 @@ pub fn Checker.longest_signature(c: Checker, call: Node, signatures: Vec<u64>) -
     .Some(longest)
 }
 
+/// What is left of argument `x` without the functions that take their types
+/// from the context, or 0. A failed call infers nothing from those, nor a type
+/// parameter from a literal with one of them. `slot` is the parameter for `x`.
+priv fn Checker.settled_argument(mut c: Checker, x: u64, slot: u64) -> u64 {
+    if !c.takes_context_types(x) { return x }
+    let n = c.node(x)
+    if n.kind == .Parenthesized { return c.settled_argument(n.a, slot) }
+    if !(n.kind is .ObjectLiteral | .ArrayLiteral) || c.is_k(slot, .TypeParameter) { return 0 }
+    let items: Vec<u64> = []
+    for i in 0..n.xs.len() {
+        let item = n.xs[i]
+        let field = c.node(item)
+        let assigned = field.kind == .PropertyAssignment
+        let value = if assigned { field.a } else { item }
+        let settled = c.settled_argument(value, c.open_slot(slot, if assigned { field.s.clone() } else { "$i" }))
+        if settled == 0 {
+            // The elements of an array share one type.
+            if !assigned { return 0 }
+            continue
+        }
+        if settled == value { items.push(item); continue }
+        if assigned {
+            field.a = settled
+            settled = c.add(move field)
+        }
+        items.push(settled)
+    }
+    n.xs = move items
+    c.add(move n)
+}
+
+/// The type arguments of a call that signature `f` does not accept. The
+/// arguments that have a parameter count, whether or not they fit it.
+priv fn Checker.failed_type_arguments(mut c: Checker, call: Node, f: Ty, explicit: Map<u64, u64>, context: u64, receiver: u64) -> Map<u64, u64> {
+    let types = explicit.clone()
+    if f.xs.is_empty() { return types }
+    // Each level of nested calls repeats the inference of the levels below.
+    if c.overload_depth >= 3 {
+        for p in f.xs { if !types.contains(c.type_key(p)) { types.insert(c.type_key(p), ANY) } }
+        return types
+    }
+    if call.ys.is_empty() {
+        let given = call.clone()
+        let fitted = f.clone()
+        // The positions after a spread are not known here.
+        if !call.xs.any({ x => c.n[x].kind == .Spread }) {
+            given.xs = []
+            fitted.ps = []
+            for i in 0..f.ps.len() {
+                let rest = has(f.ps[i].fl, REST)
+                if i >= call.xs.len() { break }
+                let last = if rest { call.xs.len() } else { i + 1 }
+                let slot = f.ps[i].ty
+                if rest && c.is_k(slot, .Array) { slot = c.ty[slot].xs[0] }
+                let taken = false
+                for j in i..last {
+                    let x = c.settled_argument(call.xs[j], slot)
+                    if x == 0 { continue }
+                    given.xs.push(x)
+                    taken = true
+                }
+                if taken { fitted.ps.push(f.ps[i].clone()) }
+            }
+        }
+        types = c.trial_arguments(given, c.mk(move fitted), types, context, receiver).types
+    }
+    c.adopt_limits(f.xs, f.limits)
+    for p in f.xs { c.complete_argument(p, f.xs, mut types) }
+    types
+}
+
+/// The type arguments of a call that signature `f` does not accept, and `f`
+/// with them, without type parameters of its own.
+pub fn Checker.failed_signature(mut c: Checker, call: Node, f: Ty, explicit: Map<u64, u64>, context: u64, receiver: u64) -> (Map<u64, u64>, u64) {
+    let types = c.failed_type_arguments(call, f, explicit, context, receiver)
+    let failed = f.clone()
+    if !f.xs.is_empty() {
+        for i in 0..failed.ps.len() { failed.ps[i].ty = c.subst(failed.ps[i].ty, types, true) }
+        if failed.ret != 0 { failed.ret = c.subst(failed.ret, types, true) }
+        failed.xs = []
+    }
+    (types, c.mk(move failed))
+}
+
+/// The signatures that together stand for a call that none of `signatures`
+/// accepts, without type parameters of their own.
+priv fn Checker.failed_signatures(mut c: Checker, call: Node, signatures: Vec<u64>, receiver: u64, context: u64) -> Vec<u64> {
+    let .Some(longest) = c.longest_signature(call, signatures) else { return signatures.clone() }
+    let f = c.t(longest)
+    let types: Map<u64, u64> = Map.new()
+    for i in 0..std.num.min(call.ys.len(), f.xs.len()) { types.insert(c.type_key(f.xs[i]), c.resolve(call.ys[i])) }
+    [c.failed_signature(call, f, types, context, receiver).1]
+}
+
+/// What all `signatures` return.
+priv fn Checker.combined_result(mut c: Checker, signatures: Vec<u64>) -> u64 {
+    let result = c.ty[signatures[0]].ret
+    for id in signatures { result = c.both(result, c.ty[id].ret) }
+    result
+}
+
 /// The type of a call that no overload accepts. Without type parameters it
 /// satisfies every signature. Otherwise it is that of the first signature with
 /// room for the arguments, instantiated even when the argument check failed.
 pub fn Checker.overload_result(mut c: Checker, call: Node, signatures: Vec<u64>, receiver: u64 = 0, context: u64 = 0) -> u64 {
-    let .Some(longest) = c.longest_signature(call, signatures) else {
-        let result = c.ty[signatures[0]].ret
-        for id in signatures { result = c.both(result, c.ty[id].ret) }
-        return result
-    }
-    let candidate = c.t(longest)
-    if candidate.xs.is_empty() { return candidate.ret }
-    if c.overload_depth >= 3 { return ANY }
-    let bindings: Map<u64, u64> = Map.new()
-    for i in 0..std.num.min(call.ys.len(), candidate.xs.len()) {
-        bindings.insert(c.type_key(candidate.xs[i]), c.resolve(call.ys[i]))
-    }
-    // With too few or too many arguments, the ones that have a parameter count.
-    let open = candidate.ps.any({ p => has(p.fl, REST) }) || call.xs.any({ x => c.n[x].kind == .Spread })
-    let given = call.clone()
-    let tried = longest
-    if !open && call.xs.len() != candidate.ps.len() {
-        given.xs.truncate(candidate.ps.len())
-        let fitted = c.t(longest)
-        fitted.ps.truncate(call.xs.len())
-        tried = c.mk(move fitted)
-    }
-    let trial = c.trial_arguments(given, tried, bindings, context, receiver)
-    c.adopt_limits(candidate.xs, candidate.limits)
-    let types = trial.types
-    for p in candidate.xs {
-        let key = c.type_key(p)
-        if !types.contains(key) { types.insert(key, c.defaults.lookup(p) ?? c.bounds.lookup(p) ?? UNKNOWN) }
-    }
-    c.subst(candidate.ret, types, true)
+    c.combined_result(c.failed_signatures(call, signatures, receiver, context))
+}
+
+/// Checks the arguments of a call that no signature takes, in the context of
+/// the signature that stands for it, and gives the type of the call.
+pub fn Checker.reject_call(mut c: Checker, call: Node, signatures: Vec<u64>, receiver: u64 = 0, context: u64 = 0) -> u64 {
+    let failed = c.failed_signatures(call, signatures, receiver, context)
+    c.check_rejected_arguments(call, failed)
+    c.combined_result(failed)
 }
 
 /// The signatures of a class whose constructor has overloads, each with the
@@ -350,13 +430,8 @@ pub fn Checker.constructor_overloads(mut c: Checker, constructor: u64) -> Vec<u6
 /// Resolves `new` on a value with these construct signatures.
 pub fn Checker.construct_with(mut c: Checker, call: Node, signatures: Vec<u64>, context: u64) -> u64 {
     let selection = if signatures.len() == 1 { Selection { signature: signatures[0], step: .None } } else { c.select_overload(call, signatures, context) }
-    if selection.signature == ANY {
-        c.check_rejected_arguments(call, signatures)
-        return c.overload_result(call, signatures, 0, context)
-    }
-    if signatures.len() == 1 && c.overload_type_arity(call, signatures) {
-        c.check_rejected_arguments(call, signatures)
-        return ANY
+    if selection.signature == ANY || signatures.len() == 1 && c.overload_type_arity(call, signatures) {
+        return c.reject_call(call, signatures, 0, context)
     }
     let f = c.t(selection.signature)
     c.adopt_limits(f.xs, f.limits)
@@ -377,7 +452,7 @@ pub fn Checker.construct_with(mut c: Checker, call: Node, signatures: Vec<u64>, 
     c.overload_step = selection.step
     c.overload_candidate = selection.signature
     let outcome = c.call_args(call, f.ps, f.xs, bindings, f.ret, context)
-    if selection.step == .Last && outcome.denied { return c.overload_result(call, signatures) }
+    if selection.step == .Last && outcome.denied { return c.overload_result(call, signatures, 0, context) }
     if f.xs.is_empty() { f.ret } else { c.subst(f.ret, outcome.types, true) }
 }
 

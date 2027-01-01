@@ -871,13 +871,32 @@ priv fn Checker.combine_positions(mut c: Checker, original: u64, branches: Vec<u
     c.mk(Ty { kind: .Function, ps: params, ret: result, this_ty })
 }
 
-/// Rejected overloads provide no context for a callback beyond
-/// the last declared position. Report its own implicit-any errors.
-pub fn Checker.check_rejected_arguments(mut c: Checker, call: Node, signatures: Vec<u64>) {
-    for i in 0..call.xs.len() {
-        let extra = signatures.all({ f => c.ty[f].ps.len() <= i && !c.ty[f].ps.any({ p => has(p.fl, REST) }) })
-        c.ex(call.xs[i], if extra { 0 } else { ANY })
+/// Checks the arguments of a failed call. Each takes its context from the
+/// parameters in its place, and has none if there are not any. The operands of
+/// spreads can have been checked before.
+pub fn Checker.check_rejected_arguments(mut c: Checker, call: Node, signatures: Vec<u64>, spreads: bool = true) {
+    let at: u64 = 0
+    for x in call.xs {
+        if c.n[x].kind == .Spread {
+            let value = if spreads { c.ex(c.n[x].a, 0) } else { c.peek(c.n[x].a, 0) }
+            at += if c.is_k(value, .Tuple) && c.ty[value].tuple_rest == 0 { c.ty[value].xs.len() } else { 1 }
+            continue
+        }
+        c.ex(x, c.rejected_context(x, at, signatures))
+        at += 1
     }
+}
+
+/// The context of argument `x` in place `i` of a call that fails with `signatures`.
+priv fn Checker.rejected_context(mut c: Checker, x: u64, i: u64, signatures: Vec<u64>) -> u64 {
+    let wanted: Vec<u64> = []
+    for id in signatures {
+        let ty = c.parameter_context(c.t(id), i, false)
+        if ty != 0 { wanted.push(ty) }
+    }
+    if wanted.is_empty() { return 0 }
+    let context = c.reduced_union(wanted)
+    if (c.n[c.unparenthesized(x)].kind is .Function | .Conditional) && c.lacks_signature(context) { 0 } else { c.direct_hint(x, context) }
 }
 
 /// A surplus argument diagnostic spans all excess arguments. A
@@ -1128,8 +1147,11 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
                 c.err_over(c.n[a].t, c.n[a].e, 2556, "A spread argument must either have a tuple type or be passed to a rest parameter.")
                 // Invalid arity does not suppress iteration errors in the operand.
                 if !c.is_k(source, .Tuple) { c.iterated_type(source, c.n[inner].t) }
-                for other in n.xs { if c.n[other].kind != .Spread { c.ex(other, ANY) } }
-                return Arguments { types: m, denied: true }
+                if step == .Trial { return Arguments { types: m, denied: true } }
+                let signature = Ty { kind: .Function, ps: ps.clone(), xs: ys.clone(), ret: result, this_ty: receiver.expected, limits: limits.clone() }
+                let (types, failed) = c.failed_signature(n, signature, m0, context, receiver.actual)
+                c.check_rejected_arguments(n, [failed], false)
+                return Arguments { types, denied: true }
             }
             variable = true
             let ty = if part.ty != 0 { part.ty } else { c.iterated_type(source, c.n[inner].t) }
@@ -1151,10 +1173,14 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         else if got > maximum && c.n[args[maximum].node].kind == .Unknown && c.kind(at) == "template" {
             c.err_at(c.template_ends.lookup(at) ?? c.tok[at].end, 2554, "Expected $w arguments, but got $got.")
         } else { c.argument_count_error(n, at, got > maximum, "Expected $w arguments, but got $got.") }
+        // The caller only wants to know whether this candidate applies.
+        if step == .Trial { return Arguments { types: m, denied: true } }
+        let signature = Ty { kind: .Function, ps: ps.clone(), xs: ys.clone(), ret: result, this_ty: receiver.expected, limits: limits.clone() }
+        let (types, failed) = c.failed_signature(n, signature, m0, context, receiver.actual)
         for i in 0..args.len() {
-            if args[i].ty == 0 { c.ex(args[i].node, if i >= maximum { 0 } else { ANY }) }
+            if args[i].ty == 0 { c.ex(args[i].node, c.rejected_context(args[i].node, i, [failed])) }
         }
-        return Arguments { types: m, denied: true }
+        return Arguments { types, denied: true }
     }
     if capture != 0 && !variable && got >= ps.len()-1 && inference.slot(capture) is .Some(slot) {
         inference.slots[slot].implied_arity = .Some(got-(ps.len()-1))
@@ -1938,7 +1964,10 @@ pub fn Checker.call_args(mut c: Checker, n: Node, ps: Vec<Prop>, ys: Vec<u64>, m
         if c.options.check_order == .TypesFirst && c.quiet == 0 && step == .Chosen &&
             c.is_k(pt, .Function) && c.n[a].kind == .Function && c.takes_context_types(a) &&
             c.overload_hints.lookup(a) is .Some(first) && c.is_k(first, .Function) && c.ty[first].ps != c.ty[pt].ps {
+            // What is wrong in its body does not reject the callback.
+            let checked = c.out.len()
             c.ex(a, pt)
+            before_arguments += c.out.len() - checked
             c.adopt_limits(ys, limits)
         }
         // A boolean callback cannot select a type-predicate overload
@@ -3119,7 +3148,7 @@ priv fn Checker.infer_annotated(mut c: Checker, mut n: Inferences, x: u64, slot:
 
 /// A constraint can mention a later parameter. Resolve its dependencies
 /// before substituting the fallback, reserving the slot to break cycles.
-priv fn Checker.complete_argument(mut c: Checker, param: u64, params: Vec<u64>, mut bindings: Map<u64,u64>) {
+pub fn Checker.complete_argument(mut c: Checker, param: u64, params: Vec<u64>, mut bindings: Map<u64,u64>) {
     let key = c.type_key(param)
     if bindings.contains(key) { return }
     let fallback = c.defaults.lookup(param) ?? c.bounds.lookup(param) ?? (if c.js { ANY } else { UNKNOWN })
@@ -3841,8 +3870,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         // An arity error leaves no signature to check the arguments against.
         if selection.signature == ANY {
             c.note_resolution(n.c, t, c.longest_signature(n, overloads))
-            c.check_rejected_arguments(n, overloads)
-            return c.overload_result(n, overloads, receiver, context)
+            return c.reject_call(n, overloads, receiver, context)
         }
         c.note_resolution(n.c, t, .Some(selection.signature))
         overloaded_callee = t
@@ -3909,7 +3937,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         for i in 0..n.xs.len() {
             let expression = c.unparenthesized(n.xs[i])
             let excess = check && i == 0 && c.n[expression].kind == .Function && c.n[expression].xs.filter({ p => c.n[p].b == 0 && !has(c.n[p].fl, OPT | REST) && c.n[p].s != "this" }).len() > 3
-            let a = c.ex(n.xs[i], if excess { 0 } else if i == 0 { cb } else { ANY })
+            let a = c.ex(n.xs[i], if excess { 0 } else if i == 0 { cb } else { c.direct_hint(n.xs[i], ANY) })
             if i == 1 { this_arg = a }
             if i == 0 {
                 got = a
@@ -3977,8 +4005,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         if count > 0 && (count < min || count > max) {
             let range = if max == min { "$min" } else { "$min-$max" }
             c.err_over(c.n[n.ys[0]].t, c.n[n.ys[n.ys.len() - 1]].e, 2558, "Expected $range type arguments, but got $count.")
-            for a in n.xs { c.ex(a, ANY) }
-            return c.subst(y.ret, m, true)
+            return c.reject_call(n, [t], receiver, context)
         }
         for i in 0..count {
             let key = c.type_key(y.xs[i])
@@ -4010,7 +4037,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         let outcome = c.call_args(n, y.ps, y.xs, m, y.ret, context, Receiver { actual: receiver, expected: y.this_ty }, y.guard)
         if overloaded_callee != 0 && outcome.denied {
             c.note_resolution(n.c, overloaded_callee, c.longest_signature(n, overloads))
-            return c.overload_result(n, overloads, receiver)
+            return c.overload_result(n, overloads, receiver, context)
         }
         let q = outcome.types
         if c.is_k(y.ret, .TypeParameter) && q.lookup(y.ret) == .Some(ANY) {
