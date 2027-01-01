@@ -147,8 +147,19 @@ file. Run `compare` separately to check type errors and source coverage.
 
 ### Complete output from the schema repositories
 
+On Boat, TSBL `9fb3373` and TypeScript 7.1.2 emitted [10,205 identical
+files](emit.json). The comparison covered 2,551 JavaScript files, 2,551
+declarations, source maps for every file of both kinds and one JSON
+file. ArkType accounted for 4,357 files, Valibot for 4,496 and Zod for
+1,352. The release binary built with Blood 0.0.28 had SHA-256
+`b74d1c0e62cea71fd0ecce266cfa82e4e136e7beabe3e086cd2de45afe254452`.
+
+The same binary matched [18 diagnostics](consumers.json) from the
+published package examples and [all six declaration comparisons](exports.json)
+under strict checking with and without exact optional property types.
+
 ```bash
-python3 bench/projects/boat.py emit
+python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 9fb3373 --timeout 1650 emit
 python3 bench/projects/compare.py --project-emit --output .cache/project-emit.json
 ```
 
