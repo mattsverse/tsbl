@@ -1,0 +1,380 @@
+namespace tsbl.checker
+
+/// The member kinds that decide which declarations can share a name, along
+/// with GET, REST and METHOD. An `accessor` field has both accessor halves.
+priv const FIELD: u64 = 1
+priv const HALVES: u64 = GET | REST
+
+/// Declarations of one member name that the checker treats as one property.
+pub struct MemberSymbol {
+    kinds: u64 = 0
+    /// Names known from the syntax come before those that need a type.
+    members: Vec<u64> = []
+    /// A declaration that conflicts with the symbol of its name has a symbol
+    /// of its own, which is not a property of the type.
+    detached: bool = false
+}
+
+/// The symbols of a declaration space in which names repeat.
+priv struct MemberBinding {
+    symbols: Vec<MemberSymbol> = []
+    /// The position in `symbols` of each member.
+    owners: Map<u64, u64> = Map.new()
+    /// The name tokens of conflicting declarations and the names to report.
+    conflicts: Vec<(u64, str)> = []
+}
+
+priv fn member_kind(member: Node) -> u64 {
+    if member.kind != .Method { return if has(member.fl, AUTO_ACCESSOR) { HALVES } else { FIELD } }
+    if has(member.fl, GET) { GET } else if has(member.fl, REST) { REST } else { METHOD }
+}
+
+/// The kinds that cannot share a symbol with any of `kinds`.
+priv fn excluded_kinds(kinds: u64) -> u64 {
+    let excluded: u64 = 0
+    if has(kinds, METHOD) { excluded = excluded | FIELD | HALVES }
+    if has(kinds, FIELD | HALVES) { excluded = excluded | METHOD }
+    excluded | kinds & HALVES
+}
+
+/// The declaration space and name of a member. Dynamic names have none.
+pub fn Checker.member_key(mut c: Checker, member: Node) -> Option<str> {
+    let name = if member.s == INDEX_NAME { c.resolved_member_name(member) } else { member.s.clone() }
+    if name.is_empty() || name == INDEX_NAME { return .None }
+    let key = if has(member.fl, STATIC) { "static:$name" } else { "instance:$name" }
+    // A quoted property named "#x" is distinct from the private name #x, and
+    // one named "new" from a construct signature.
+    if name.starts_with("#") && !c.at(member.t).starts_with("#") { key.push(":quoted") }
+    else if member.kind == .Method && !has(c.n[member.a].fl, CLASS_METHOD) && member.c == 0 && (name == "()" || c.at(member.t) == "new") { key.push(":signature") }
+    .Some(key)
+}
+
+/// Whether a late name is a symbol rather than a string or number.
+priv fn Checker.symbol_named(mut c: Checker, member: Node) -> bool {
+    let name = c.resolved_member_name(member)
+    name.starts_with("[") || c.property_symbol(name) != 0
+}
+
+/// Binds members the way their declarations are merged into one type: first
+/// the names known from the syntax, then those that need a type, and then the
+/// second group into the first. Empty if every name is declared once.
+priv fn Checker.bind_members(mut c: Checker, members: Vec<u64>) -> MemberBinding {
+    let binding = MemberBinding {}
+    let keys: Map<u64, str> = Map.new()
+    let distinct: Set<str> = Set.new()
+    let repeated = false
+    for x in members {
+        let .Some(key) = c.member_key(c.node(x)) else { continue }
+        if !distinct.insert(key.clone()) { repeated = true }
+        keys.insert(x, key)
+    }
+    if !repeated { return binding }
+    let early: Map<str, u64> = Map.new()
+    let late: Map<str, u64> = Map.new()
+    for x in members {
+        if c.late_name(c.n[x]) { continue }
+        let key = keys.lookup(x) ?? continue
+        c.declare_member(mut binding, mut early, key, x, [])
+    }
+    for x in members {
+        if !c.late_name(c.n[x]) { continue }
+        let key = keys.lookup(x) ?? continue
+        let plain: Vec<u64> = if early.lookup(key) is .Some(at) { binding.symbols[at].members.clone() } else { [] }
+        c.declare_member(mut binding, mut late, key, x, plain)
+    }
+    for key in late.keys() {
+        let at = early.lookup(key) ?? continue
+        let from = late.lookup(key) ?? continue
+        let added = binding.symbols[from].members.clone()
+        if has(binding.symbols[at].kinds, excluded_kinds(binding.symbols[from].kinds)) {
+            let name = c.declared_spelling(c.n[added[0]])
+            for x in binding.symbols[at].members { binding.conflicts.push((c.n[x].t, name.clone())) }
+            for x in added { binding.conflicts.push((c.n[x].t, name.clone())) }
+            binding.symbols[from].detached = true
+            continue
+        }
+        binding.symbols[at].kinds = binding.symbols[at].kinds | binding.symbols[from].kinds
+        for x in added { binding.symbols[at].members.push(x); binding.owners.insert(x, at) }
+        binding.symbols[from] = MemberSymbol {}
+    }
+    binding
+}
+
+/// The members in `xs` that conflict with the symbol of their name.
+pub fn Checker.detached_members(mut c: Checker, xs: Vec<u64>) -> Set<u64> {
+    let detached: Set<u64> = Set.new()
+    for symbol in c.bind_members(c.declared_members(xs)).symbols {
+        if symbol.detached { for x in symbol.members { detached.insert(x) } }
+    }
+    detached
+}
+
+/// Adds `x` to the symbol of its name in `table`. `plain` has the declarations
+/// that are also at fault when a late name conflicts with another late name.
+priv fn Checker.declare_member(mut c: Checker, mut binding: MemberBinding, mut table: Map<str, u64>, key: str, x: u64, plain: Vec<u64>) {
+    let member = c.node(x)
+    let kind = member_kind(member)
+    let at = binding.symbols.len()
+    let detached = false
+    if table.lookup(key) is .Some(known) {
+        let kinds = binding.symbols[known].kinds
+        if has(kinds, excluded_kinds(kind)) {
+            let late = c.late_name(member)
+            let shared = if !late { "" } else if c.symbol_named(member) { c.declared_spelling(member) } else { key_text(c.resolved_member_name(member)) }
+            for group in [plain.clone(), binding.symbols[known].members.clone(), [x]] {
+                for y in group { binding.conflicts.push((c.n[y].t, if late { shared.clone() } else { c.declared_spelling(c.n[y]) })) }
+            }
+            // An accessor in a conflict counts as both halves from then on,
+            // so that a matching half that follows is at fault as well.
+            if has(kinds, HALVES) && kinds & HALVES != kind & HALVES { binding.symbols[known].kinds = kinds | HALVES }
+            detached = true
+        } else { at = known }
+    } else { table.insert(key.clone(), at) }
+    if at == binding.symbols.len() { binding.symbols.push(MemberSymbol { detached }) }
+    binding.symbols[at].kinds = binding.symbols[at].kinds | kind
+    binding.symbols[at].members.push(x)
+    binding.owners.insert(x, at)
+}
+
+/// Members in written order, with the properties that constructor parameters declare.
+priv fn Checker.declared_members(c: Checker, xs: Vec<u64>) -> Vec<u64> {
+    let members: Vec<u64> = []
+    for x in xs {
+        let m = c.n[x]
+        if !(m.kind is .Property | .Method) { continue }
+        if m.kind == .Method && m.s == "constructor" && has(c.n[m.a].fl, CLASS_METHOD) {
+            for p in c.n[m.a].xs { if has(c.n[p].fl, ACC) { members.push(p) } }
+        } else { members.push(x) }
+    }
+    members
+}
+
+/// Checks the members that share a name in one body, or in all bodies of the
+/// merged declaration `sym`.
+pub fn Checker.check_member_conflicts(mut c: Checker, xs: Vec<u64>, sym: u64, container: NodeKind) {
+    let bodies: Map<u64, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    if sym != 0 && c.syms[sym].decls.len() > 1 {
+        for d in c.syms[sym].decls.clone() {
+            if !(c.n[d].kind is .Interface | .Class) { continue }
+            let members = c.declared_members(c.n[d].xs)
+            for x in members { bodies.insert(x, d) }
+            groups.push(move members)
+        }
+    } else { groups.push(c.declared_members(xs)) }
+    let all: Vec<u64> = []
+    for group in groups { for x in group { all.push(x) } }
+    c.check_private_names(all)
+    let binding = c.bind_members(all)
+    if binding.symbols.is_empty() { return }
+    for (token, name) in binding.conflicts { c.err(token, 2300, "Duplicate identifier '$name'.") }
+    // The members of an object type are checked before their container, and
+    // those of a class after it. Both learn late names when they reach one.
+    if container == .ObjectType { c.check_shared_fields(all, binding, bodies, false) }
+    for group in groups {
+        let class_body = if bodies.is_empty() { container == .Class } else { !group.is_empty() && c.n[bodies.lookup(group[0]) ?? 0].kind == .Class }
+        c.check_repeated_fields(group, binding, !class_body)
+    }
+    if container != .ObjectType { c.check_shared_fields(all, binding, bodies, true) }
+    for symbol in binding.symbols {
+        // A late symbol that was merged into a plain one is left without members.
+        if symbol.members.len() < 2 { continue }
+        c.check_accessor_pair(symbol)
+        if has(symbol.kinds, METHOD) { c.check_optional_overloads(symbol) }
+    }
+    if container != .Class { return }
+    for symbol in binding.symbols {
+        // An accessor cannot pair with a conflicting half, even on its own.
+        if symbol.members.len() < 2 && !symbol.detached && !has(symbol.kinds, HALVES) { continue }
+        for x in symbol.members { c.member_symbols.insert(x, c.shared_symbols.len()) }
+        c.shared_symbols.push(symbol.clone())
+    }
+}
+
+/// Static and instance members cannot have the same private name.
+priv fn Checker.check_private_names(mut c: Checker, members: Vec<u64>) {
+    let names: Map<str, Vec<u64>> = Map.new()
+    for x in members {
+        let n = c.node(x)
+        if !n.s.starts_with("#") || !c.at(n.t).starts_with("#") { continue }
+        if n.s == "#constructor" { c.grammar_error(n.t, 18012, "'#constructor' is a reserved word.") }
+        let same = names.lookup(n.s) ?? []
+        same.push(x)
+        names.insert(n.s.clone(), move same)
+    }
+    for name in names.keys() {
+        let same = names.lookup(name) ?? []
+        if same.all({ x => has(c.n[x].fl, STATIC) == has(c.n[same[0]].fl, STATIC) }) { continue }
+        for x in same { c.err(c.n[x].t, 2804, "Duplicate identifier '$name'. Static and instance elements cannot share the same private name.") }
+    }
+}
+
+/// A field shares a symbol with other fields and accessors, but declares the
+/// property again. `known` tells whether late names are resolved at the start.
+priv fn Checker.check_repeated_fields(mut c: Checker, members: Vec<u64>, binding: MemberBinding, known: bool) {
+    let resolved = [known, known]
+    let first: Map<str, u64> = Map.new()
+    let reported: Set<str> = Set.new()
+    for x in members {
+        let n = c.node(x)
+        let kind = member_kind(n)
+        let side: u64 = if has(n.fl, STATIC) { 1 } else { 0 }
+        if c.late_name(n) { resolved[side] = true }
+        if kind == METHOD { continue }
+        let symbol = binding.symbols[binding.owners.lookup(x) ?? continue]
+        if c.bound_declarations(symbol, resolved[side]).len() < 2 { continue }
+        let key = c.member_key(n) ?? continue
+        let .Some(before) = first.lookup(key) else { first.insert(key, kind); continue }
+        if before != FIELD && kind != FIELD || !reported.insert(key.clone()) { continue }
+        for y in members {
+            let other = c.node(y)
+            if c.member_key(other) != .Some(key.clone()) { continue }
+            let owner = binding.symbols[binding.owners.lookup(y) ?? continue]
+            c.err(other.t, 2300, "Duplicate identifier '${c.declared_spelling(c.n[owner.members[0]])}'.")
+        }
+    }
+}
+
+/// The declarations of a symbol, without late ones before they are `resolved`.
+priv fn Checker.bound_declarations(c: Checker, symbol: MemberSymbol, resolved: bool) -> Vec<u64> {
+    if resolved { symbol.members.clone() } else { symbol.members.filter({ x => !c.late_name(c.n[x]) }) }
+}
+
+/// Compares every field with the declaration that determines its symbol.
+priv fn Checker.check_shared_fields(mut c: Checker, members: Vec<u64>, binding: MemberBinding, bodies: Map<u64, u64>, known: bool) {
+    let resolved = known
+    for x in members {
+        let n = c.node(x)
+        if c.late_name(n) { resolved = true }
+        if n.kind == .Method { continue }
+        let symbol = binding.symbols[binding.owners.lookup(x) ?? continue].clone()
+        symbol.members = c.bound_declarations(symbol, resolved)
+        if symbol.members.len() < 2 { continue }
+        if !resolved { symbol.kinds = symbol.members.fold(0) { kinds, y => kinds | member_kind(c.n[y]) } }
+        let first = symbol.members[0]
+        let deviates = if first == x {
+            symbol.members.any({ y => c.n[y].kind != .Method && !same_modifiers(c.n[y], n) })
+        } else { !same_modifiers(c.n[first], n) }
+        if deviates { c.err(n.t, 2687, "All declarations of '${c.declared_spelling(n)}' must have identical modifiers.") }
+        if first != x { c.check_field_redeclaration(x, symbol, bodies) }
+    }
+}
+
+priv fn same_modifiers(a: Node, b: Node) -> bool {
+    !has(a.fl ^ b.fl, OPT | PRIV | PROT | ASYNC | ABS | RO | STATIC)
+}
+
+/// A later field must repeat the type of its symbol.
+priv fn Checker.check_field_redeclaration(mut c: Checker, x: u64, symbol: MemberSymbol, bodies: Map<u64, u64>) {
+    let n = c.node(x)
+    let first = symbol.members[0]
+    let old = c.node(first)
+    let body = bodies.lookup(x) ?? 0
+    let origin = bodies.lookup(first) ?? 0
+    let original: u64 = 0
+    let current: u64 = 0
+    if body != origin {
+        // The body of a getter is only inferred outside of a quiet check.
+        let inferred = symbol.members.any({ y => has(c.n[y].fl, GET) && c.n[c.n[y].a].a == 0 })
+        if inferred { original = c.member_symbol_type(symbol) }
+        c.quiet += 1
+        if !inferred { original = if has(symbol.kinds, HALVES) || old.a == 0 { c.member_symbol_type(symbol) } else { c.optional_field(old, c.merged_annotation(origin, origin, body, old.a)) } }
+        current = if n.a == 0 { c.declared_field(n) } else { c.optional_field(n, c.merged_annotation(body, origin, origin, n.a)) }
+        c.quiet -= 1
+        // Readonly well-known symbols on the global constructor have
+        // the same identity across old and new library declarations.
+        if c.widen(original) == SYMB && c.widen(current) == SYMB && has(n.fl, RO) && c.n[body].s == "SymbolConstructor" { return }
+        if c.n[old.a].kind == .UniqueType && c.n[n.a].kind == .UniqueType { return }
+    } else {
+        original = c.member_symbol_type(symbol)
+        current = c.declared_field(n)
+    }
+    if c.identical(original, current) || c.unresolved_annotation(n.a) || original == ANY && c.unresolved_annotation(old.a) { return }
+    let before = if c.is_k(original, .UniqueSymbol) { "unique symbol" } else { c.show(original) }
+    let after = if c.is_k(current, .UniqueSymbol) { "unique symbol" } else { c.show(current) }
+    let name = c.declared_spelling(n)
+    if n.kind == .Parameter { c.err(n.t, 2403, "Subsequent variable declarations must have the same type.  Variable '$name' must be of type '$before', but here has type '$after'.") }
+    else { c.err(n.t, 2717, "Subsequent property declarations must have the same type.  Property '$name' must be of type '$before', but here has type '$after'.") }
+}
+
+/// Reading an optional field can yield undefined.
+priv fn Checker.optional_field(mut c: Checker, field: Node, ty: u64) -> u64 {
+    if c.options.strict_nulls && has(field.fl, OPT) { c.union([ty, UNDEF]) } else { ty }
+}
+
+/// The type of one field declaration on its own, from its annotation or
+/// its widened initializer.
+pub fn Checker.declared_field(mut c: Checker, field: Node) -> u64 {
+    let ty = ANY
+    if field.a != 0 { ty = c.resolve(field.a) }
+    else if field.b != 0 {
+        ty = c.peek(field.b, 0)
+        if !has(field.fl, RO) && c.widening(field.b) { ty = c.widen(ty) }
+    } else { return ANY }
+    c.optional_field(field, ty)
+}
+
+/// An accessor decides the type of a symbol, even if a field comes first.
+/// Otherwise the first field does.
+pub fn Checker.member_symbol_type(mut c: Checker, symbol: MemberSymbol) -> u64 {
+    if !has(symbol.kinds, HALVES) { return c.declared_field(c.node(symbol.members[0])) }
+    if symbol.members.find({ x => member_kind(c.n[x]) == GET }) is .Some(getter) { return c.getter_type(symbol.members, c.node(getter)) }
+    if symbol.members.find({ x => member_kind(c.n[x]) == REST }) is .Some(setter) {
+        for param in c.n[c.n[setter].a].xs.clone() {
+            if c.n[param].s != "this" { return if c.n[param].a == 0 { ANY } else { c.written_type(c.node(param)) } }
+        }
+        return ANY
+    }
+    let accessor = symbol.members.find({ x => member_kind(c.n[x]) == HALVES }) ?? return ANY
+    c.declared_field(c.node(accessor))
+}
+
+/// The symbol of a class member whose name has several declarations.
+pub fn Checker.shared_symbol(c: Checker, member: u64) -> Option<MemberSymbol> {
+    if c.member_symbols.lookup(member) is .Some(at) { .Some(c.shared_symbols[at].clone()) } else { .None }
+}
+
+priv fn Checker.check_accessor_pair(mut c: Checker, symbol: MemberSymbol) {
+    let .Some(getter) = symbol.members.find({ x => member_kind(c.n[x]) == GET }) else { return }
+    let .Some(setter) = symbol.members.find({ x => member_kind(c.n[x]) == REST }) else { return }
+    let read = c.node(getter)
+    let write = c.node(setter)
+    if has(read.fl ^ write.fl, ABS) {
+        for token in [read.t, write.t] { c.err(token, 2676, "Accessors must both be abstract or non-abstract.") }
+    }
+    if has(read.fl, PRIV) && !has(write.fl, PRIV) || has(read.fl, PROT) && !has(write.fl, PRIV | PROT) {
+        for token in [read.t, write.t] { c.err(token, 2808, "A get accessor must be at least as accessible as the setter") }
+    }
+}
+
+/// Classes can have an implementation, which decides instead.
+priv fn Checker.check_optional_overloads(mut c: Checker, symbol: MemberSymbol) {
+    let first = c.node(symbol.members[0])
+    for x in symbol.members {
+        let n = c.node(x)
+        if n.kind == .Method && !has(c.n[n.a].fl, CLASS_METHOD) && !one_of(n.s, "() new") && has(n.fl ^ first.fl, OPT) {
+            c.err(n.t, 2386, "Overload signatures must all be optional or required.")
+        }
+    }
+}
+
+priv fn neighbors(xs: Vec<u64>, left: u64, right: u64) -> bool {
+    for i in 1..xs.len() { if xs[i] == right { return xs[i-1] == left } }
+    false
+}
+
+/// The type of a method with several declarations, listed in `xs`. An
+/// implementation that directly follows another declaration of its name only
+/// implements it. Any other one adds its signature to the overloads.
+pub fn Checker.declared_overloads(mut c: Checker, xs: Vec<u64>, declarations: Vec<u64>) -> u64 {
+    let visible: Vec<u64> = []
+    for i in 0..declarations.len() {
+        let x = declarations[i]
+        if i > 0 && c.implemented(x) && neighbors(xs, declarations[i-1], x) { continue }
+        visible.push(x)
+    }
+    if visible.all({ x => !c.implemented(x) }) { return c.overload_type(visible, .None) }
+    let signatures = visible.map { x => c.fn_type(c.n[x].a) }
+    if signatures.len() == 1 { return signatures[0] }
+    c.mk(Ty { kind: .Overloads, xs: move signatures, overload_order: .Declared })
+}

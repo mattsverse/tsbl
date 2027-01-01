@@ -9,7 +9,7 @@ pub fn Checker.setter_annotation(mut c: Checker, members: Vec<u64>, read: Node) 
     if read.s == INDEX_NAME && !c.entity_key(read.c) { return 0 }
     for id in members {
         let write = c.node(id)
-        if has(write.fl, STATIC) != has(read.fl, STATIC) || c.member_label(write) != c.member_label(read) { continue }
+        if has(write.fl, STATIC) != has(read.fl, STATIC) || !c.same_member(write, read) { continue }
         // A method with the same name owns the symbol in an invalid group.
         if write.kind == .Method && !has(write.fl, GET | REST) { return 0 }
         if !has(write.fl, REST) { continue }
@@ -18,6 +18,15 @@ pub fn Checker.setter_annotation(mut c: Checker, members: Vec<u64>, read: Node) 
         }
     }
     0
+}
+
+/// Whether two members have the same name, whatever its spelling. Names that
+/// are only known at run time are the same if they are written alike.
+priv fn Checker.same_member(mut c: Checker, a: Node, b: Node) -> bool {
+    if c.member_label(a) == c.member_label(b) { return true }
+    if a.c == 0 && b.c == 0 { return false }
+    let key = c.member_key(a)
+    key.is_some() && key == c.member_key(b)
 }
 
 /// Whether a function expression spells out its whole signature, so that its
@@ -150,12 +159,17 @@ priv fn Checker.written_call(mut c: Checker, x: u64) -> Option<u64> {
 }
 
 /// What the setter of a property accepts.
-priv fn Checker.written_type(mut c: Checker, param: Node) -> u64 {
+pub fn Checker.written_type(mut c: Checker, param: Node) -> u64 {
     let ty = c.resolve(param.a)
     if has(param.fl, OPT) { c.union([ty, UNDEF]) } else { ty }
 }
 
-priv fn Checker.getter_type(mut c: Checker, members: Vec<u64>, member: Node) -> u64 {
+/// The type of a getter in `xs`, whose setter cannot be one of the `detached` members.
+priv fn Checker.bound_getter(mut c: Checker, xs: Vec<u64>, detached: Option<Set<u64>>, getter: Node) -> u64 {
+    if detached is .Some(others) { c.getter_type(xs.filter({ x => !others.contains(x) }), getter) } else { c.getter_type(xs, getter) }
+}
+
+pub fn Checker.getter_type(mut c: Checker, members: Vec<u64>, member: Node) -> u64 {
     let id = member.a
     let getter = c.node(id)
     if getter.a != 0 { return c.resolve(getter.a) }
@@ -212,7 +226,7 @@ pub fn Checker.accessor_hint(mut c: Checker, members: Vec<u64>, setter: Node, co
     let ty = context
     for m in members {
         let q = c.node(m)
-        if c.member_label(q) == c.member_label(setter) && has(q.fl, GET) && has(q.fl, STATIC) == has(setter.fl, STATIC) {
+        if has(q.fl, GET) && has(q.fl, STATIC) == has(setter.fl, STATIC) && c.same_member(q, setter) {
             ty = c.getter_type(members, q)
             break
         }
@@ -249,6 +263,11 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
     let grouped: Set<str> = Set.new()
     let indexes: Map<u64, u64> = Map.new()
     let ordered = c.binding_order(xs)
+    // Members that are not part of the type, because they conflict with others
+    // of their name. The order of plain members tells, except for late names and
+    // `accessor` fields. Only looked up once a name repeats.
+    let unordered = xs.any { x => c.late_name(c.n[x]) || has(c.n[x].fl, AUTO_ACCESSOR) }
+    let detached: Option<Set<u64>> = .None
     // Where the declaration of each result is in `ordered`.
     let places: Vec<u64> = []
     for place in 0..ordered.len() {
@@ -306,15 +325,20 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         if name == INDEX_NAME && n.c != 0 && !c.entity_key(n.c) { continue }
         let private_name = name.starts_with("#") && c.at(n.t).starts_with("#")
         if r.any({ p => p.name == name && has(p.fl, PRIVATE_NAME) == private_name }) {
+            if unordered && detached.is_none() { detached = .Some(c.detached_members(xs)) }
+            if detached is .Some(others) { if others.contains(x) { continue } }
             if has(n.fl, REST | GET) {
                 for i in 0..r.len() {
                     if r[i].name != name || has(r[i].fl, PRIVATE_NAME) != private_name { continue }
                     // A method, or an earlier declaration of this half, already owns the name.
                     let accessor = has(r[i].fl, GET) || r[i].setter_access != 0
                     if !accessor && has(r[i].fl, METHOD | CLASS_METHOD) { continue }
+                    // The type of an accessor replaces that of an optional field.
+                    r[i].implicit_undefined = false
+                    r[i].fl = r[i].fl & ~OPT
                     if if has(n.fl, GET) { has(r[i].fl, GET) } else { r[i].setter_access != 0 } { continue }
                     if has(n.fl, GET) {
-                        r[i].ty = c.getter_type(xs, n)
+                        r[i].ty = c.bound_getter(xs, detached, n)
                         r[i].fl = (r[i].fl & ~(PROT | PRIV)) | GET | (n.fl & (PROT | PRIV))
                     }
                     else if !c.n[n.a].xs.is_empty() {
@@ -331,22 +355,37 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
             // Computed names that are not known yet share one name. The type
             // of each member still counts as a reference.
             if name == INDEX_NAME && n.kind == .Property && n.a != 0 { let _ = c.resolve(n.a) }
+            // A field with an `accessor` modifier is an accessor, which decides the type.
+            if has(n.fl, AUTO_ACCESSOR) {
+                let ty = c.declared_field(n)
+                for i in 0..r.len() {
+                    if r[i].name == name && has(r[i].fl, PRIVATE_NAME) == private_name { r[i].ty = ty; r[i].implicit_undefined = false; r[i].fl = r[i].fl & ~OPT }
+                }
+                continue
+            }
             // The first declaration decides what a name means. Only a method adds to it.
-            if name != INDEX_NAME && (n.kind != .Method || r.any({ p =>
-                p.name == name && (!has(p.fl, METHOD | CLASS_METHOD) || has(p.fl, GET) || p.setter_access != 0)
-            })) { continue }
+            if name != INDEX_NAME {
+                if n.kind != .Method { continue }
+                let accessor = r.any({ p => p.name == name && (has(p.fl, GET) || p.setter_access != 0) })
+                if accessor && detached.is_none() { detached = .Some(c.detached_members(xs)) }
+                if accessor || r.any({ p => p.name == name && !has(p.fl, METHOD | CLASS_METHOD) }) { continue }
+            }
             let overloads: Vec<u64> = []
             if n.kind == .Method && !has(n.fl, GET | REST) {
                 // A single scan includes every signature, including later ones.
                 if !grouped.insert(name.clone()) { continue }
                 for d in ordered {
-                    if c.n[d].kind == .Method && !has(c.n[d].fl, GET | REST) && has(c.n[d].fl, STATIC) == stat && c.resolved_member_name(c.node(d)) == name { overloads.push(d) }
+                    if c.n[d].kind == .Method && !has(c.n[d].fl, GET | REST) && has(c.n[d].fl, STATIC) == stat && c.resolved_member_name(c.node(d)) == name {
+                        if detached is .Some(others) { if others.contains(d) { continue } }
+                        overloads.push(d)
+                    }
                 }
             }
-            if !overloads.is_empty() && overloads.all({ d => c.n[c.n[d].a].b != 0 }) { continue }
-            let ty = c.overload_type(overloads, .None)
+            let ty = c.declared_overloads(xs, overloads)
             for i in 0..r.len() {
                 if r[i].name != name { continue }
+                // One optional overload makes the method optional.
+                if overloads.any({ d => has(c.n[d].fl, OPT) }) { r[i].fl = r[i].fl | OPT }
                 // Grouping replaces the first signature, but its optional
                 // write type still includes undefined in non-exact mode.
                 r[i].ty = if has(r[i].fl, OPT) && !c.options.exact_optional { c.union([ty, UNDEF]) } else { ty }
@@ -356,7 +395,8 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         let ty = ANY
         if n.kind == .Method {
             let f = c.node(n.a)
-            ty = if has(n.fl, GET) { c.getter_type(xs, n) }
+            if unordered && has(n.fl, GET) && f.a == 0 && detached.is_none() { detached = .Some(c.detached_members(xs)) }
+            ty = if has(n.fl, GET) { c.bound_getter(xs, detached, n) }
                 else if has(n.fl, REST) {
                     if f.xs.is_empty() { ANY }
                     else if f.b == 0 && (c.n[c.n[f.xs[0]].c].kind is .ObjectBinding | .ArrayBinding) {
@@ -475,7 +515,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
 
 /// Whether only the type of an expression gives the name of a member, as in
 /// `[key]` or `[keys.id]`. A literal in brackets is known from the syntax.
-priv fn Checker.late_name(c: Checker, member: Node) -> bool {
+pub fn Checker.late_name(c: Checker, member: Node) -> bool {
     (member.kind is .Property | .Method) && member.c != 0 && c.entity_key(member.c)
 }
 
@@ -2122,6 +2162,28 @@ pub fn Checker.includes_same_signature(mut c: Checker, signatures: Vec<u64>, inc
     false
 }
 
+priv fn accessor_property(p: Prop) -> bool { has(p.fl, GET) || p.setter_access != 0 }
+
+/// Adds an accessor from a later declaration to a property. An accessor decides
+/// the type of a field, and two halves make one property. A method has no halves.
+priv fn join_accessor(mut known: Prop, incoming: Prop) -> bool {
+    let paired = accessor_property(known)
+    if !paired && has(known.fl, METHOD | CLASS_METHOD) { return false }
+    if has(incoming.fl, GET) && !has(known.fl, GET) {
+        known.ty = incoming.ty
+        known.fl = known.fl | GET
+        if incoming.setter_access == 0 && known.setter_access != 0 { known.fl = known.fl & ~RO }
+    } else if !has(incoming.fl, GET) && !paired { known.ty = incoming.ty }
+    if incoming.setter_access != 0 && known.setter_access == 0 {
+        known.setter_access = incoming.setter_access
+        known.write_ty = incoming.write_ty
+        if paired { known.fl = known.fl & ~RO }
+    }
+    known.fl = known.fl & ~OPT
+    known.implicit_undefined = false
+    true
+}
+
 @derive(Copy, Eq)
 pub enum MemberSource { Declared, Inherited, Intersection }
 
@@ -2154,6 +2216,7 @@ pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Pr
             return
         }
         if inherited { return }
+        if reopened && incoming.owner != 0 && accessor_property(incoming) && join_accessor(mut members[i], incoming) { return }
         if reopened && (c.late_property(members[i]) || c.late_property(incoming)) {
             if !c.late_property(members[i]) || c.late_property(incoming) { return }
             // The plain name binds first, even from a later declaration.
@@ -2162,17 +2225,6 @@ pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Pr
         break
     }
     members.push(incoming.clone())
-}
-
-/// Properties and methods occupy the same declaration space. Overloads can
-/// share a name, as can the getter and setter of a single accessor.
-@derive(Copy)
-priv struct MemberGroup {
-    first: u64
-    property: u64 = 0
-    getter: u64 = 0
-    setter: u64 = 0
-    body: u64 = 0
 }
 
 pub fn Checker.check_member_names(mut c: Checker, xs: Vec<u64>, sym: u64, container: NodeKind) {
@@ -2198,49 +2250,12 @@ pub fn Checker.check_member_names(mut c: Checker, xs: Vec<u64>, sym: u64, contai
             }
         }
     }
-    let names: Map<str, MemberGroup> = Map.new()
-    if sym != 0 && c.syms[sym].decls.len() > 1 {
-        let declarations = c.syms[sym].decls.clone()
-        for late in [false, true] {
-            for d in declarations {
-                if !(c.n[d].kind is .Interface | .Class) { continue }
-                c.add_members(c.n[d].xs.filter({ x => c.late_name(c.n[x]) == late }), d, .Interface, mut names)
-            }
-        }
-    } else { c.add_members(c.binding_order(xs), 0, container, mut names) }
-}
-
-priv fn Checker.add_members(mut c: Checker, xs: Vec<u64>, body: u64, container: NodeKind, mut names: Map<str, MemberGroup>) {
-    for x in xs {
-        let m = c.node(x)
-        if !(m.kind is .Property | .Method) { continue }
-        if m.kind == .Method && m.s == "constructor" && has(c.n[m.a].fl, CLASS_METHOD) {
-            for p in c.n[m.a].xs.clone() {
-                if has(c.n[p].fl, ACC) { c.add_member_name(p, body, container, mut names) }
-            }
-        } else { c.add_member_name(x, body, container, mut names) }
-    }
-}
-
-/// A conflicting field still has its own annotation or widened initializer.
-/// Compare it with the original field or accessor, even after a binding error.
-priv fn Checker.duplicate_field_type(mut c: Checker, field: Node) -> u64 {
-    if field.kind == .Method {
-        if has(field.fl, GET) { return c.getter_type([], field) }
-        for param in c.n[field.a].xs.clone() {
-            if c.n[param].s != "this" { return c.written_type(c.node(param)) }
-        }
-        return ANY
-    }
-    if field.a != 0 { return c.resolve(field.a) }
-    if field.b == 0 { return ANY }
-    let ty = c.peek(field.b, 0)
-    if has(field.fl, RO) || !c.widening(field.b) { ty } else { c.widen(ty) }
+    c.check_member_conflicts(xs, sym, container)
 }
 
 /// The type that `annotation` has in one of two merged declarations. Each one
 /// resolves names in its own scope, with the type parameters of the first.
-priv fn Checker.merged_annotation(mut c: Checker, body: u64, first: u64, other: u64, annotation: u64) -> u64 {
+pub fn Checker.merged_annotation(mut c: Checker, body: u64, first: u64, other: u64, annotation: u64) -> u64 {
     if !c.augmentation_scopes.contains(body) && !c.augmentation_scopes.contains(other) { return c.resolve(annotation) }
     let args: Vec<u64> = []
     for y in c.n[first].ys.clone() { args.push(c.type_key(y)) }
@@ -2249,137 +2264,8 @@ priv fn Checker.merged_annotation(mut c: Checker, body: u64, first: u64, other: 
 
 /// Property conflicts refer to the name as written, including quotes
 /// and brackets, even when the lookup used a string or symbol identity.
-priv fn Checker.declared_spelling(c: Checker, member: Node) -> str {
+pub fn Checker.declared_spelling(c: Checker, member: Node) -> str {
     if c.at(member.t) == "[" { c.computed_label(member.t) } else { c.at(member.t) }
-}
-
-priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, container: NodeKind, mut names: Map<str, MemberGroup>) {
-    let n = c.node(x)
-    if n.s == INDEX_NAME { n.s = c.resolved_member_name(n) }
-    if n.s == INDEX_NAME || n.s.is_empty() { return }
-    let late = c.late_name(n)
-    let key = if has(n.fl, STATIC) { "static:${n.s}" } else { "instance:${n.s}" }
-    // A quoted property named "#x" is distinct from the private name #x.
-    if n.s.starts_with("#") && !c.at(n.t).starts_with("#") { key.push(":quoted") }
-    else if n.s.starts_with("#") {
-        if n.s == "#constructor" { c.grammar_error(n.t, 18012, "'#constructor' is a reserved word.") }
-        let opposite = if has(n.fl, STATIC) { "instance:${n.s}" } else { "static:${n.s}" }
-        if names.lookup(opposite) is .Some(other) {
-            let message = "Duplicate identifier '${n.s}'. Static and instance elements cannot share the same private name."
-            c.err(c.n[other.first].t, 2804, message)
-            c.err(n.t, 2804, message)
-        }
-    }
-    let group = names.lookup(key) ?? MemberGroup { first: x, body }
-    let prior = group.first
-    if prior != x {
-        let old = c.node(prior)
-        if body != group.body && has(n.fl | old.fl, GET | REST) { return }
-        if n.kind == .Method && old.kind == .Method {
-            if has(n.fl, GET | REST) && has(old.fl, GET | REST) && has(n.fl, GET) != has(old.fl, GET) && has(n.fl, ABS) != has(old.fl, ABS) {
-                for token in [old.t, n.t] { c.err(token, 2676, "Accessors must both be abstract or non-abstract.") }
-            }
-            if has(n.fl, GET | REST) && has(old.fl, GET | REST) && has(n.fl, GET) != has(old.fl, GET) {
-                let read = if has(n.fl, GET) { n.fl } else { old.fl }
-                let write = if has(n.fl, GET) { old.fl } else { n.fl }
-                if has(read, PRIV) && !has(write, PRIV) || has(read, PROT) && !has(write, PRIV | PROT) {
-                    for token in [old.t, n.t] { c.err(token, 2808, "A get accessor must be at least as accessible as the setter") }
-                }
-            }
-            if has(n.fl, GET) && has(old.fl, GET | REST) { prior = group.getter }
-            else if has(n.fl, REST) && has(old.fl, GET | REST) { prior = group.setter }
-            else if !has(n.fl | old.fl, GET | REST) {
-                // Classes can have an implementation, which decides instead.
-                if !has(c.n[n.a].fl, CLASS_METHOD) && !one_of(n.s, "() new") && has(n.fl, OPT) != has(old.fl, OPT) {
-                    c.err(n.t, 2386, "Overload signatures must all be optional or required.")
-                }
-                return
-            }
-        }
-        if (n.kind is .Property | .Parameter) && (old.kind is .Property | .Parameter) {
-            let mask = OPT | PRIV | PROT | ASYNC | ABS | RO | STATIC
-            if (n.fl & mask) != (old.fl & mask) {
-                // A type literal compares an earlier plain declaration before the
-                // computed name is known.
-                let seen: Vec<Node> = if container == .ObjectType && late && !c.late_name(old) && n.t > old.t { [n.clone()] } else { [old.clone(), n.clone()] }
-                for member in seen {
-                    c.err(member.t, 2687, "All declarations of '${c.declared_spelling(member)}' must have identical modifiers.")
-                }
-            }
-        }
-        if body != group.body && n.kind == .Property && old.kind == .Property {
-            // The first declaration fixes the property type for all merged bodies.
-            if old.a != 0 && n.a != 0 {
-                c.quiet += 1
-                let original = c.merged_annotation(group.body, group.body, body, old.a)
-                let current = c.merged_annotation(body, group.body, group.body, n.a)
-                c.quiet -= 1
-                if c.options.strict_nulls && has(old.fl, OPT) != has(n.fl, OPT) {
-                    if has(old.fl, OPT) { original = c.union([original, UNDEF]) } else { current = c.union([current, UNDEF]) }
-                }
-                // Readonly well-known symbols on the global constructor have
-                // the same identity across old and new library declarations.
-                let symbol_pair = c.widen(original) == SYMB && c.widen(current) == SYMB
-                if symbol_pair && has(n.fl, RO) && c.n[body].s == "SymbolConstructor" { return }
-                if !c.identical(original, current) && !(c.n[old.a].kind == .UniqueType && c.n[n.a].kind == .UniqueType) {
-                    let before = if c.is_k(original, .UniqueSymbol) { "unique symbol" } else { c.show(original) }
-                    let after = if c.is_k(current, .UniqueSymbol) { "unique symbol" } else { c.show(current) }
-                    let name = c.declared_spelling(n)
-                    c.err(n.t, 2717, "Subsequent property declarations must have the same type.  Property '$name' must be of type '$before', but here has type '$after'.")
-                }
-            }
-            return
-        }
-        // A conflicting declaration collides with every accessor already
-        // bound to this symbol. A later compatible half can still merge.
-        if group.property != 0 && has(n.fl, GET | REST) { prior = group.property }
-        let bound = c.node(prior)
-        // A property shares its symbol with another property or an accessor.
-        // Methods and two halves of the same kind conflict outright.
-        let shared = (n.kind != .Method || bound.kind != .Method) && (n.kind != .Method || has(n.fl, GET | REST)) &&
-            (bound.kind != .Method || has(bound.fl, GET | REST))
-        // A class compares a property with the members written before it by
-        // their syntax, which does not tell that a later computed name is the same.
-        let unseen = container == .Class && shared && late && !c.late_name(bound) && n.t > bound.t
-        if prior != 0 && !unseen {
-            // Report the original spelling of the declaration that bound the
-            // symbol. Merging a computed name into a symbol that cannot hold
-            // it reports the computed name instead. Two such names that
-            // cannot share a symbol have only the name of the property.
-            let first = if !shared && late && !c.late_name(bound) { n } else { bound }
-            let name = c.declared_spelling(first)
-            if !shared && late && c.late_name(bound) && c.property_symbol(n.s) == 0 && !n.s.starts_with("[") { name = key_text(n.s) }
-            if group.getter != 0 && group.setter != 0 {
-                // Both halves of a bound accessor collide as one symbol.
-                if !late && has(n.fl, GET | REST) && has(bound.fl, GET | REST) {
-                    if bound.c != 0 { name = c.member_label(bound) }
-                    else if n.c != 0 { name = c.member_label(n) }
-                }
-                c.err(c.n[group.getter].t, 2300, "Duplicate identifier '$name'.")
-                c.err(c.n[group.setter].t, 2300, "Duplicate identifier '$name'.")
-            }
-            c.err(c.n[prior].t, 2300, "Duplicate identifier '$name'.")
-            c.err(n.t, 2300, "Duplicate identifier '$name'.")
-        }
-        if n.kind == .Property && (old.kind is .Property | .Parameter || old.kind == .Method && has(old.fl, GET | REST)) {
-            let original = if group.setter != 0 && group.getter != 0 && c.n[c.n[group.getter].a].a == 0 { c.duplicate_field_type(c.node(group.setter)) } else { c.duplicate_field_type(old) }
-            let current = c.duplicate_field_type(n)
-            if c.options.strict_nulls {
-                if has(old.fl, OPT) { original = c.union([original, UNDEF]) }
-                if has(n.fl, OPT) { current = c.union([current, UNDEF]) }
-            }
-            if !c.identical(original, current) {
-                let name = c.declared_spelling(n)
-                let before = c.show(original)
-                let after = c.show(current)
-                c.err(n.t, 2717, "Subsequent property declarations must have the same type.  Property '$name' must be of type '$before', but here has type '$after'.")
-            }
-        }
-    }
-    if n.kind == .Property || n.kind == .Method && !has(n.fl, GET | REST) { group.property = x }
-    if has(n.fl, GET) { group.getter = x }
-    if has(n.fl, REST) { group.setter = x }
-    names.insert(move key, group)
 }
 
 /// Array unscopables maps the keys of the array interface to optional
