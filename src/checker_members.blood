@@ -248,7 +248,12 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
     let r: Vec<Prop> = []
     let grouped: Set<str> = Set.new()
     let indexes: Map<u64, u64> = Map.new()
-    for x in xs {
+    let ordered = c.binding_order(xs)
+    // Where the declaration of each result is in `ordered`.
+    let places: Vec<u64> = []
+    for place in 0..ordered.len() {
+        let x = ordered[place]
+        while places.len() < r.len() { places.push(place - 1) }
         let n = c.node(x)
         if n.kind == .StaticBlock { continue }
         if n.kind == .Method && n.s == "constructor" && !stat && has(c.n[n.a].fl, CLASS_METHOD) {
@@ -304,6 +309,10 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
             if has(n.fl, REST | GET) {
                 for i in 0..r.len() {
                     if r[i].name != name || has(r[i].fl, PRIVATE_NAME) != private_name { continue }
+                    // A method, or an earlier declaration of this half, already owns the name.
+                    let accessor = has(r[i].fl, GET) || r[i].setter_access != 0
+                    if !accessor && has(r[i].fl, METHOD | CLASS_METHOD) { continue }
+                    if if has(n.fl, GET) { has(r[i].fl, GET) } else { r[i].setter_access != 0 } { continue }
                     if has(n.fl, GET) {
                         r[i].ty = c.getter_type(xs, n)
                         r[i].fl = (r[i].fl & ~(PROT | PRIV)) | GET | (n.fl & (PROT | PRIV))
@@ -311,7 +320,10 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
                     else if !c.n[n.a].xs.is_empty() {
                         let param = c.node(c.n[n.a].xs[0])
                         r[i].setter_access = REST | (n.fl & (PRIV | PROT))
-                        if param.a != 0 { r[i].write_ty = c.written_type(param) }
+                        if param.a != 0 {
+                            r[i].write_ty = c.written_type(param)
+                            if !accessor { r[i].ty = r[i].write_ty }
+                        }
                     }
                 }
                 continue
@@ -319,12 +331,16 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
             // Computed names that are not known yet share one name. The type
             // of each member still counts as a reference.
             if name == INDEX_NAME && n.kind == .Property && n.a != 0 { let _ = c.resolve(n.a) }
+            // The first declaration decides what a name means. Only a method adds to it.
+            if name != INDEX_NAME && (n.kind != .Method || r.any({ p =>
+                p.name == name && (!has(p.fl, METHOD | CLASS_METHOD) || has(p.fl, GET) || p.setter_access != 0)
+            })) { continue }
             let overloads: Vec<u64> = []
             if n.kind == .Method && !has(n.fl, GET | REST) {
                 // A single scan includes every signature, including later ones.
                 if !grouped.insert(name.clone()) { continue }
-                for d in xs {
-                    if c.n[d].kind == .Method && has(c.n[d].fl, STATIC) == stat && c.resolved_member_name(c.node(d)) == name { overloads.push(d) }
+                for d in ordered {
+                    if c.n[d].kind == .Method && !has(c.n[d].fl, GET | REST) && has(c.n[d].fl, STATIC) == stat && c.resolved_member_name(c.node(d)) == name { overloads.push(d) }
                 }
             }
             if !overloads.is_empty() && overloads.all({ d => c.n[c.n[d].a].b != 0 }) { continue }
@@ -449,9 +465,79 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         }
         r.push(move field)
     }
+    if ordered != xs {
+        while places.len() < r.len() { places.push(ordered.len() - 1) }
+        r = c.written_order(xs, ordered, places, r)
+    }
     c.check_indexes(xs, r, stat, indexes)
     r
 }
+
+/// Whether only the type of an expression gives the name of a member, as in
+/// `[key]` or `[keys.id]`. A literal in brackets is known from the syntax.
+priv fn Checker.late_name(c: Checker, member: Node) -> bool {
+    (member.kind is .Property | .Method) && member.c != 0 && c.entity_key(member.c)
+}
+
+/// Whether an instance member of `decl` has a computed name that means `key`.
+priv fn Checker.shares_late_name(mut c: Checker, id: u64, decl: u64, key: str) -> bool {
+    let scope = std.mem.replace(mut c.cur, c.augmentation_scopes.lookup(decl) ?? c.syms[id].scope)
+    c.quiet += 1
+    let shared = for x in c.n[decl].xs.clone() {
+        let member = c.node(x)
+        if !has(member.fl, STATIC) && c.late_name(member) && c.resolved_member_name(member) == key { break true }
+    } else { false }
+    c.quiet -= 1
+    c.cur = scope
+    shared
+}
+
+/// Whether the declaration of `p` has a name that only a type gives.
+priv fn Checker.late_property(c: Checker, p: Prop) -> bool {
+    p.key_spelling != 0 && c.at(p.key_spelling) == "[" && one_of(c.kind(p.key_spelling+1), "identifier keyword")
+}
+
+/// Names that need a type are bound after all others, so a plain declaration
+/// of the same name comes first wherever it is written.
+priv fn Checker.binding_order(c: Checker, xs: Vec<u64>) -> Vec<u64> {
+    let late = xs.filter { x => c.late_name(c.n[x]) }
+    if late.is_empty() { return xs.clone() }
+    let order = xs.filter { x => !c.late_name(c.n[x]) }
+    order.append_move(late)
+    order
+}
+
+/// Puts members that were bound in the order of `bound` back in that of `xs`.
+/// `places` has the position in `bound` of the declaration of each member.
+priv fn Checker.written_order(c: Checker, xs: Vec<u64>, bound: Vec<u64>, places: Vec<u64>, props: Vec<Prop>) -> Vec<Prop> {
+    let written: Vec<Prop> = []
+    for x in xs {
+        for i in 0..props.len() { if bound[places[i]] == x { written.push(props[i].clone()) } }
+    }
+    written
+}
+
+/// The properties of `t` in the order in which relations read them. A class or
+/// an interface lists the names that need a type after its other own members.
+/// Object type literals and mapped types keep the written order.
+pub fn Checker.related_members(mut c: Checker, t: u64) -> Vec<Prop> {
+    let fields = c.members_of(t)
+    if !c.is_k(t, .Reference) || c.ty[t].omitted != 0 || !fields.any({ p => p.owner != 0 && c.late_property(p) }) { return fields }
+    let result: Vec<Prop> = []
+    let start: u64 = 0
+    while start < fields.len() {
+        let end = start + 1
+        while end < fields.len() && fields[end].owner == fields[start].owner { end += 1 }
+        for late in [false, true] {
+            for i in start..end {
+                if (fields[start].owner != 0 && c.late_property(fields[i])) == late { result.push(fields[i].clone()) }
+            }
+        }
+        start = end
+    }
+    result
+}
+
 /// `known` has the types of the index signatures in `xs` that the caller has resolved.
 /// Resolving them again here would repeat it once more for each level of nesting.
 priv fn Checker.check_indexes(mut c: Checker, xs: Vec<u64>, props: Vec<Prop>, stat: bool, known: Map<u64, u64>) {
@@ -2052,16 +2138,27 @@ pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Pr
         let existing = members[i].ty
         // A method that several declarations of one type name has all of their overloads.
         let reopened = !inherited && incoming.name != INDEX_NAME && members[i].owner == incoming.owner
+        // A callable property is still a field. Reopening its interface
+        // checks the new annotation against the first, without creating
+        // another requirement or an overload for uses of the interface.
+        if reopened && incoming.owner != 0 && c.syms[incoming.owner].kind == .Interface &&
+            c.syms[incoming.owner].decls.len() > 1 && !one_of(incoming.name, "() new") &&
+            !has(members[i].fl | incoming.fl, METHOD | GET) && incoming.setter_access == 0 && members[i].setter_access == 0 &&
+            !c.late_property(members[i]) && !c.late_property(incoming) { return }
         if (one_of(incoming.name, "() new") || reopened) && (c.ty[existing].kind is .Function | .Overloads) &&
             (c.ty[incoming.ty].kind is .Function | .Overloads) {
             // A library signature can be materialized after an augmentation.
             // Its declaration still precedes every user-defined signature.
-            members[i].ty = if reopened && c.ty[incoming.ty].library_overload {
-                c.joined_method(incoming.ty, existing, origin)
-            } else { c.joined_method(existing, incoming.ty, origin) }
+            let first = reopened && (c.ty[incoming.ty].library_overload || c.late_property(members[i]) && !c.late_property(incoming))
+            members[i].ty = if first { c.joined_method(incoming.ty, existing, origin) } else { c.joined_method(existing, incoming.ty, origin) }
             return
         }
         if inherited { return }
+        if reopened && (c.late_property(members[i]) || c.late_property(incoming)) {
+            if !c.late_property(members[i]) || c.late_property(incoming) { return }
+            // The plain name binds first, even from a later declaration.
+            members.retain { p => p.name != incoming.name || p.index_key != incoming.index_key }
+        }
         break
     }
     members.push(incoming.clone())
@@ -2078,7 +2175,7 @@ priv struct MemberGroup {
     body: u64 = 0
 }
 
-pub fn Checker.check_member_names(mut c: Checker, xs: Vec<u64>, sym: u64) {
+pub fn Checker.check_member_names(mut c: Checker, xs: Vec<u64>, sym: u64, container: NodeKind) {
     if c.quiet > 0 { return }
     if c.options.implicit_any {
         for x in xs {
@@ -2104,22 +2201,24 @@ pub fn Checker.check_member_names(mut c: Checker, xs: Vec<u64>, sym: u64) {
     let names: Map<str, MemberGroup> = Map.new()
     if sym != 0 && c.syms[sym].decls.len() > 1 {
         let declarations = c.syms[sym].decls.clone()
-        for d in declarations {
-            if !(c.n[d].kind is .Interface | .Class) { continue }
-            c.add_members(c.n[d].xs.clone(), d, mut names)
+        for late in [false, true] {
+            for d in declarations {
+                if !(c.n[d].kind is .Interface | .Class) { continue }
+                c.add_members(c.n[d].xs.filter({ x => c.late_name(c.n[x]) == late }), d, .Interface, mut names)
+            }
         }
-    } else { c.add_members(xs, 0, mut names) }
+    } else { c.add_members(c.binding_order(xs), 0, container, mut names) }
 }
 
-priv fn Checker.add_members(mut c: Checker, xs: Vec<u64>, body: u64, mut names: Map<str, MemberGroup>) {
+priv fn Checker.add_members(mut c: Checker, xs: Vec<u64>, body: u64, container: NodeKind, mut names: Map<str, MemberGroup>) {
     for x in xs {
         let m = c.node(x)
         if !(m.kind is .Property | .Method) { continue }
         if m.kind == .Method && m.s == "constructor" && has(c.n[m.a].fl, CLASS_METHOD) {
             for p in c.n[m.a].xs.clone() {
-                if has(c.n[p].fl, ACC) { c.add_member_name(p, body, mut names) }
+                if has(c.n[p].fl, ACC) { c.add_member_name(p, body, container, mut names) }
             }
-        } else { c.add_member_name(x, body, mut names) }
+        } else { c.add_member_name(x, body, container, mut names) }
     }
 }
 
@@ -2148,10 +2247,17 @@ priv fn Checker.merged_annotation(mut c: Checker, body: u64, first: u64, other: 
     c.with_args(c.augmentation_scopes.lookup(body) ?? c.cur, c.n[body].ys.clone(), args, annotation)
 }
 
-priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, mut names: Map<str, MemberGroup>) {
+/// Property conflicts refer to the name as written, including quotes
+/// and brackets, even when the lookup used a string or symbol identity.
+priv fn Checker.declared_spelling(c: Checker, member: Node) -> str {
+    if c.at(member.t) == "[" { c.computed_label(member.t) } else { c.at(member.t) }
+}
+
+priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, container: NodeKind, mut names: Map<str, MemberGroup>) {
     let n = c.node(x)
-    if n.s == INDEX_NAME { n.s = c.bound_name(n) }
+    if n.s == INDEX_NAME { n.s = c.resolved_member_name(n) }
     if n.s == INDEX_NAME || n.s.is_empty() { return }
+    let late = c.late_name(n)
     let key = if has(n.fl, STATIC) { "static:${n.s}" } else { "instance:${n.s}" }
     // A quoted property named "#x" is distinct from the private name #x.
     if n.s.starts_with("#") && !c.at(n.t).starts_with("#") { key.push(":quoted") }
@@ -2193,8 +2299,12 @@ priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, mut names: Ma
         if (n.kind is .Property | .Parameter) && (old.kind is .Property | .Parameter) {
             let mask = OPT | PRIV | PROT | ASYNC | ABS | RO | STATIC
             if (n.fl & mask) != (old.fl & mask) {
-                c.err(old.t, 2687, "All declarations of '${key_text(n.s)}' must have identical modifiers.")
-                c.err(n.t, 2687, "All declarations of '${key_text(n.s)}' must have identical modifiers.")
+                // A type literal compares an earlier plain declaration before the
+                // computed name is known.
+                let seen: Vec<Node> = if container == .ObjectType && late && !c.late_name(old) && n.t > old.t { [n.clone()] } else { [old.clone(), n.clone()] }
+                for member in seen {
+                    c.err(member.t, 2687, "All declarations of '${c.declared_spelling(member)}' must have identical modifiers.")
+                }
             }
         }
         if body != group.body && n.kind == .Property && old.kind == .Property {
@@ -2204,6 +2314,9 @@ priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, mut names: Ma
                 let original = c.merged_annotation(group.body, group.body, body, old.a)
                 let current = c.merged_annotation(body, group.body, group.body, n.a)
                 c.quiet -= 1
+                if c.options.strict_nulls && has(old.fl, OPT) != has(n.fl, OPT) {
+                    if has(old.fl, OPT) { original = c.union([original, UNDEF]) } else { current = c.union([current, UNDEF]) }
+                }
                 // Readonly well-known symbols on the global constructor have
                 // the same identity across old and new library declarations.
                 let symbol_pair = c.widen(original) == SYMB && c.widen(current) == SYMB
@@ -2211,7 +2324,8 @@ priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, mut names: Ma
                 if !c.identical(original, current) && !(c.n[old.a].kind == .UniqueType && c.n[n.a].kind == .UniqueType) {
                     let before = if c.is_k(original, .UniqueSymbol) { "unique symbol" } else { c.show(original) }
                     let after = if c.is_k(current, .UniqueSymbol) { "unique symbol" } else { c.show(current) }
-                    c.err(n.t, 2717, "Subsequent property declarations must have the same type.  Property '${key_text(n.s)}' must be of type '$before', but here has type '$after'.")
+                    let name = c.declared_spelling(n)
+                    c.err(n.t, 2717, "Subsequent property declarations must have the same type.  Property '$name' must be of type '$before', but here has type '$after'.")
                 }
             }
             return
@@ -2219,16 +2333,25 @@ priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, mut names: Ma
         // A conflicting declaration collides with every accessor already
         // bound to this symbol. A later compatible half can still merge.
         if group.property != 0 && has(n.fl, GET | REST) { prior = group.property }
-        if prior != 0 {
-            // Computed identifiers bind after literal names. Report the
-            // original spelling of the declaration that bound the symbol.
-            let bound = c.node(prior)
-            let first = if bound.c != 0 && c.n[bound.c].kind is .Identifier | .PropertyAccess &&
-                (n.c == 0 || c.n[n.c].kind is .StringLiteral | .NumberLiteral) { n } else { bound }
-            let name = if first.c != 0 { c.member_label(first) } else { c.at(first.t) }
+        let bound = c.node(prior)
+        // A property shares its symbol with another property or an accessor.
+        // Methods and two halves of the same kind conflict outright.
+        let shared = (n.kind != .Method || bound.kind != .Method) && (n.kind != .Method || has(n.fl, GET | REST)) &&
+            (bound.kind != .Method || has(bound.fl, GET | REST))
+        // A class compares a property with the members written before it by
+        // their syntax, which does not tell that a later computed name is the same.
+        let unseen = container == .Class && shared && late && !c.late_name(bound) && n.t > bound.t
+        if prior != 0 && !unseen {
+            // Report the original spelling of the declaration that bound the
+            // symbol. Merging a computed name into a symbol that cannot hold
+            // it reports the computed name instead. Two such names that
+            // cannot share a symbol have only the name of the property.
+            let first = if !shared && late && !c.late_name(bound) { n } else { bound }
+            let name = c.declared_spelling(first)
+            if !shared && late && c.late_name(bound) && c.property_symbol(n.s) == 0 && !n.s.starts_with("[") { name = key_text(n.s) }
             if group.getter != 0 && group.setter != 0 {
                 // Both halves of a bound accessor collide as one symbol.
-                if has(n.fl, GET | REST) && has(bound.fl, GET | REST) {
+                if !late && has(n.fl, GET | REST) && has(bound.fl, GET | REST) {
                     if bound.c != 0 { name = c.member_label(bound) }
                     else if n.c != 0 { name = c.member_label(n) }
                 }
@@ -2238,15 +2361,15 @@ priv fn Checker.add_member_name(mut c: Checker, x: u64, body: u64, mut names: Ma
             c.err(c.n[prior].t, 2300, "Duplicate identifier '$name'.")
             c.err(n.t, 2300, "Duplicate identifier '$name'.")
         }
-        if n.kind == .Property && (old.kind == .Property || old.kind == .Method && has(old.fl, GET | REST)) {
+        if n.kind == .Property && (old.kind is .Property | .Parameter || old.kind == .Method && has(old.fl, GET | REST)) {
             let original = if group.setter != 0 && group.getter != 0 && c.n[c.n[group.getter].a].a == 0 { c.duplicate_field_type(c.node(group.setter)) } else { c.duplicate_field_type(old) }
             let current = c.duplicate_field_type(n)
-            if c.options.strict_nulls && !c.options.exact_optional {
+            if c.options.strict_nulls {
                 if has(old.fl, OPT) { original = c.union([original, UNDEF]) }
                 if has(n.fl, OPT) { current = c.union([current, UNDEF]) }
             }
             if !c.identical(original, current) {
-                let name = c.member_label(n)
+                let name = c.declared_spelling(n)
                 let before = c.show(original)
                 let after = c.show(current)
                 c.err(n.t, 2717, "Subsequent property declarations must have the same type.  Property '$name' must be of type '$before', but here has type '$after'.")
@@ -2406,6 +2529,8 @@ priv fn Checker.lookup_member(mut c: Checker, t: u64, key: str) -> Option<Prop> 
         if field != 0 || !(n.kind is .Property | .Method) || n.c != 0 || has(n.fl, REST | GET) { return c.prop(t, key) }
         field = x
     }
+    // A computed name can add an overload or an accessor to the same member.
+    if field != 0 && indexed && c.shares_late_name(id, decl, key) { return c.prop(t, key) }
     // A method can add an overload to one that the library declares.
     if field != 0 && c.n[field].kind == .Method && c.web_augmentation(c.ty[t].name) == id && c.platform_field(t, key).is_some() { return c.prop(t, key) }
     let bases = c.n[c.n[decl].b].xs.clone()
@@ -3010,8 +3135,11 @@ pub fn Checker.declared_key(c: Checker, p: Prop) -> str {
     }
     if c.is_k(p.literal_key, .UniqueSymbol) && p.name.starts_with("[Symbol.") { return "[${p.name[8..p.name.len()]}" }
     if p.owner != 0 {
+        // A plain declaration binds the name before a computed one.
+        let plain = c.syms[p.owner].decls.any { d => c.n[d].xs.any { x => c.n[x].c == 0 && c.n[x].s == p.name } }
         for x in c.n[c.syms[p.owner].node].xs {
             let member = c.n[x]
+            if plain && c.late_name(member) { continue }
             if !(member.kind is .Property | .Method) || c.bound_name(member) != p.name { continue }
             if c.at(member.t) == "[" { return c.member_label(member) }
             if one_of(c.kind(member.t), "number string") { return c.at(member.t).clone() }
