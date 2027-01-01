@@ -2371,7 +2371,7 @@ priv fn Checker.resolve_operands(mut c: Checker, x: u64, mut reduced: bool) -> u
                 if c.excessive_tuple(size, c.ty[item].xs.len(), n.t, false) { return ANY }
                 size += c.ty[item].xs.len()
             } else { size += 1 }
-            if part.rest && !(c.ty[item].kind is .Tuple | .Array | .TypeParameter | .Union) { return ANY }
+            if part.rest && !(c.ty[item].kind is .Tuple | .Array | .Union) && !c.spreads_later(item) { return ANY }
             let name: str = if labels.len() == parts.len() { labels[i].clone() } else { "" }
             elements.push(Prop { name, ty: item, fl: if part.rest { REST } else if part.optional { OPT } else { 0 } })
         }
@@ -2404,7 +2404,7 @@ priv fn Checker.resolve_operands(mut c: Checker, x: u64, mut reduced: bool) -> u
                 // when the input is readonly or has a named alias.
                 if r.is_empty() { return c.arr(c.ty[rest].xs[0]) }
                 tail = c.ty[rest].xs[0]
-            } else if c.is_k(rest, .TypeParameter) || c.position_mapping(rest) {
+            } else if c.spreads_later(rest) {
                 r.push(c.tuple_spread(rest))
                 if optional != 0 { optional += 1 }
             }
@@ -3216,7 +3216,7 @@ pub fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified: 
     // A step into a tuple, such as a syntax tree, or into the rest of a text
     // ends with it. A tuple held by a member of an object is not such a step.
     let consumed = unpacked || nested && reduced != 0 && c.fixed[reduced] &&
-        (c.is_k(reduced, .StringLiteral) || previous.0.any({ t => c.nests(t, reduced) || c.part_of(t, reduced) }))
+        ((c.ty[reduced].kind is .StringLiteral | .TemplateLiteral) || previous.0.any({ t => c.nests(t, reduced) || c.part_of(t, reduced) }))
     let shrinking = nested && c.is_k(reduced, .Object) && c.fixed[reduced] && !c.ty[reduced].ps.is_empty()
     if state || subtree || consumed || shrinking && previous.1 <= 3 {
         bounded = if consumed { !c.has_room(TUPLE_LEVELS) }
@@ -6440,12 +6440,19 @@ priv fn Checker.shorter_strings(c: Checker, outer: u64, inner: u64) -> bool {
 priv fn Checker.plain_keys(c: Checker, t: u64) -> bool {
     t != NEVER && c.parts(t).all({ part => part == STR || part == NUM || part == SYMB || (c.ty[part].kind is .StringLiteral | .NumberLiteral | .UniqueSymbol) })
 }
-/// The length of the longest string in a type made only of string literals.
+/// The length of the longest string in a type made only of string literals and
+/// templates. An interpolation counts as one character, as a step that infers
+/// the first character of a template takes the whole interpolation.
 priv fn Checker.longest_string(c: Checker, t: u64) -> Option<u64> {
     let longest: u64 = 0
     for part in c.parts(t) {
-        if !c.is_k(part, .StringLiteral) { return .None }
-        longest = std.num.max(longest, c.ty[part].name.len())
+        let size = c.ty[part].name.len()
+        if c.is_k(part, .TemplateLiteral) {
+            let pieces = c.ty[part].xs
+            size = pieces.len() / 2
+            for i in 0..pieces.len() / 2 + 1 { size += c.ty[pieces[2*i]].name.len() }
+        } else if !c.is_k(part, .StringLiteral) { return .None }
+        longest = std.num.max(longest, size)
     }
     if t == NEVER { .None } else { .Some(longest) }
 }
@@ -6585,6 +6592,11 @@ priv fn Checker.check_tuple_elements(mut c: Checker, token: u64) -> Map<u64, u64
 /// alternatives of a union separate for the surrounding tuple product.
 pub fn Checker.spread_sequence(mut c: Checker, source: u64) -> u64 {
     if c.sequence_intersection(source) { return c.arr(c.index_again(source, NUM, 0)) }
+    // Reading a mapped type through its own key gives the template, which can be a list.
+    if c.is_k(source, .Indexed) && !c.ty[source].spread_element {
+        let value = c.simplified_access(source)
+        if value != source && !c.is_k(value, .Indexed) { return c.spread_sequence(value) }
+    }
     if c.is_k(source, .Union) && c.ty[source].xs.any({ part => c.sequence_intersection(part) }) {
         let options: Vec<u64> = []
         for part in c.parts(source) { options.push(c.spread_sequence(part)) }
@@ -6599,6 +6611,12 @@ pub fn Checker.tuple_spread(mut c: Checker, source: u64) -> u64 {
     c.mk(Ty { kind: .Indexed, xs: [source, NUM], spread_element: true })
 }
 
+/// Whether the elements that a spread of `t` adds are only known once its type
+/// parameters are, as for `T`, `T["items"]` or a mapping over the positions of `T`.
+pub fn Checker.spreads_later(c: Checker, t: u64) -> bool {
+    c.is_k(t, .TypeParameter) || c.position_mapping(t) || c.is_k(t, .Indexed) && !c.ty[t].spread_element
+}
+
 /// A union in a spread position describes alternatives for the whole
 /// tuple. Each spread chooses independently, even when two use the same type.
 pub fn Checker.tuple_product(mut c: Checker, elements: Vec<Prop>, readonly: bool, tail: u64, token: u64) -> u64 {
@@ -6607,7 +6625,7 @@ pub fn Checker.tuple_product(mut c: Checker, elements: Vec<Prop>, readonly: bool
     for i in 0..elements.len() {
         let field = elements[i]
         if !has(field.fl, REST) || !c.is_k(field.ty, .Union) { continue }
-        if !c.ty[field.ty].xs.all({ t => c.ty[t].kind is .Array | .Tuple | .TypeParameter }) { return ANY }
+        if !c.ty[field.ty].xs.all({ t => (c.ty[t].kind is .Array | .Tuple) || c.spreads_later(t) }) { return ANY }
         positions.push(i)
         choices.push(field.ty)
     }
@@ -6716,7 +6734,7 @@ pub fn Checker.expanded_tuple(mut c: Checker, elements: Vec<Prop>, readonly: boo
                 fields[i].ty = source
             }
         } else { open = true }
-        row.push(if (c.ty[source].kind is .TypeParameter | .Array) || c.position_mapping(source) { c.tuple_spread(source) } else { c.index_again(source, NUM, 0) })
+        row.push(if c.is_k(source, .Array) || c.spreads_later(source) { c.tuple_spread(source) } else { c.index_again(source, NUM, 0) })
     }
     // A single array before required elements is already in its final form.
     let settled = tail == 0 && required > 0 && required == row.len() && !has(fields[required-1].fl, REST) &&
