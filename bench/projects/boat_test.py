@@ -53,13 +53,45 @@ class SandboxTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             return boat.run(self.args, self.output)
 
-    def assert_stopped(self):
+    def assert_deleted(self):
         self.assertIn("--no-env", self.commands[0])
         self.assertIn("--no-snapshots", self.commands[0])
-        self.assertEqual([cmd for cmd in self.commands if cmd[0] == "stop"], [("stop", "box", "--json")])
-        self.assertEqual(self.commands[-1][0], "stop")
+        cleanup = [cmd for cmd in self.commands if cmd[0] in ("stop", "delete")]
+        self.assertEqual(cleanup, [("delete", "box", "--yes", "--json")])
+        self.assertEqual(self.commands[-1], cleanup[0])
 
-    def test_saves_evidence_then_stops(self):
+    def test_failed_delete_falls_back_to_discard_on_stop(self):
+        transfer = self.transfer
+
+        def fail_delete(*args, **kwargs):
+            transfer(*args, **kwargs)
+            if args[0] == "delete":
+                raise subprocess.CalledProcessError(1, args)
+
+        self.transfer = fail_delete
+        self.assertEqual(self.invoke(), 0)
+        self.assertIn("--no-snapshots", self.commands[0])
+        self.assertEqual(self.commands[-2:], [("delete", "box", "--yes", "--json"), ("stop", "box", "--json")])
+
+    def test_output_pipe_closed_after_allocation(self):
+        with patch("builtins.print", side_effect=BrokenPipeError), self.assertRaises(BrokenPipeError):
+            self.invoke()
+        self.assert_deleted()
+
+    def test_failed_download_deletes_sandbox(self):
+        transfer = self.transfer
+
+        def fail_download(*args, **kwargs):
+            if args[:2] == ("scp", "box:/home/user/result.json"):
+                raise subprocess.CalledProcessError(1, args)
+            transfer(*args, **kwargs)
+
+        self.transfer = fail_download
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.invoke()
+        self.assert_deleted()
+
+    def test_saves_evidence_then_deletes(self):
         self.assertEqual(self.invoke(), 0)
         self.assertEqual((self.output / "run.log").read_text(), "running\n")
         self.assertEqual((self.output / "revision.txt").read_text(), "abc\n")
@@ -68,14 +100,14 @@ class SandboxTest(unittest.TestCase):
         self.assertIn(f"'{digest}  source.tar.gz' | sha256sum -c -", script)
         self.assertLess(script.index("sha256sum -c -"), script.index("tar -C compiler"))
         self.assertIn("vitest", json.loads((self.output / "result.json").read_text()))
-        self.assert_stopped()
+        self.assert_deleted()
 
     def test_failed_comparison_preserves_exit_code_and_results(self):
         self.events = '{"exitCode":1}\n'
         self.executor.wait.return_value = 1
         self.assertEqual(self.invoke(), 1)
         self.assertTrue((self.output / "result.json").exists())
-        self.assert_stopped()
+        self.assert_deleted()
 
     def test_prepared_checkouts_are_used_only_in_a_disposable_fork(self):
         self.args.prepared_sandbox = "saved"
@@ -87,9 +119,9 @@ class SandboxTest(unittest.TestCase):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
         self.assertIn('ln -s "$HOME/project/bench/projects/inputs" inputs', script)
         self.assertIn("python3 setup.py --reuse vitest", script)
-        self.assert_stopped()
+        self.assert_deleted()
 
-    def test_never_stop_the_source_if_a_fork_returns_the_source_id(self):
+    def test_never_delete_the_source_if_a_fork_returns_the_source_id(self):
         self.args.prepared_sandbox = "box"
         with self.assertRaisesRegex(RuntimeError, "new sandbox ID"):
             self.invoke()
@@ -140,13 +172,13 @@ class SandboxTest(unittest.TestCase):
         self.transfer = fail
         with self.assertRaises(subprocess.CalledProcessError):
             self.invoke()
-        self.assert_stopped()
+        self.assert_deleted()
 
     def test_interruption_after_allocation(self):
         self.provision = '{"id":"box"}\nnot-json\n'
         with self.assertRaises(json.JSONDecodeError):
             self.invoke()
-        self.assert_stopped()
+        self.assert_deleted()
 
     def test_interrupted_remote_execution(self):
         self.executor.poll.return_value = None
@@ -154,13 +186,13 @@ class SandboxTest(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.invoke()
         self.executor.terminate.assert_called_once()
-        self.assert_stopped()
+        self.assert_deleted()
 
     def test_no_exit_frame_is_a_failure(self):
         self.events = '{"data":"running"}\n'
         with self.assertRaises(RuntimeError):
             self.invoke()
-        self.assert_stopped()
+        self.assert_deleted()
 
     def test_rejects_an_unknown_slug_before_allocation(self):
         with patch("sys.argv", ["boat.py", "--snapshot", "private", "bench", "unknown"]), \

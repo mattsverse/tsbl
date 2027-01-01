@@ -54,10 +54,16 @@ def sandbox(snapshot, ttl, output, *, prepared=None):
                 raise RuntimeError("Could not restore the Boat sandbox")
         yield machine
     finally:
-        # Only the instance we just created is disposable. Never stop its source.
+        # Delete before printing anything. A closed output pipe must not keep
+        # a paid instance alive. Only the newly allocated ID is disposable.
         if machine:
-            print(f"Stopping {machine}", flush=True)
-            boat("stop", machine, "--json", capture=True)
+            try:
+                boat("delete", machine, "--yes", "--json", capture=True)
+            except subprocess.CalledProcessError:
+                # With --no-snapshots, stopping also discards the machine.
+                boat("stop", machine, "--json", capture=True)
+            with contextlib.suppress(BrokenPipeError):
+                print(f"Deleted {machine}", flush=True)
 
 
 def suite(mode):

@@ -73,7 +73,7 @@ The runner archives committed files only. Each machine records the Blood and Nod
 
 `compare` checks complete diagnostic text and first-party files for the ten timed projects and three additional correctness projects. `bench` measures only the original ten to preserve comparability. Both accept individual project names. The `check` command runs the release suite. The default per-process project timeout is 1,200 seconds.
 
-Each invocation creates one machine with `--no-env --no-snapshots`. It saves the revision, sandbox ID, commands, log and available project results under `.cache/boat-*/`, then stops the machine even on failure or interruption. Stopping erases this machine. The source snapshot stays available. A five-hour TTL limits abandoned runs if the client loses connectivity. Set `--ttl` in seconds for longer runs.
+Each invocation creates one machine with `--no-env --no-snapshots`. It saves the revision, sandbox ID, commands, log and available project results under `.cache/boat-*/`, then immediately deletes the disposable machine, including on failure or interruption. If deletion fails, the runner requests a stop, which also discards a machine created with `--no-snapshots`. The source snapshot or prepared sandbox stays available. A five-hour TTL limits abandoned runs if the client loses connectivity. Set `--ttl` in seconds for longer runs.
 
 ### Reuse installed dependencies
 
