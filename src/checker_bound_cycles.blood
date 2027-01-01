@@ -1,0 +1,206 @@
+namespace tsbl.checker
+
+// A type parameter needs the base of its constraint before anything can be known
+// about a value of that type. The base of a union, an intersection, a template or
+// an indexed access depends on the bases of its parts. That of a deferred
+// conditional type depends on the constraint of the type that it distributes over,
+// or else on both of its branches. If this leads back to the type parameter, its
+// constraint is circular. Object members, list elements and signatures wait until
+// something reads them, so they can refer to any type parameter.
+
+/// The bases that are being established, and what is known about the others.
+priv struct BoundSearch {
+    /// The types whose bases depend on each other, from the outside in.
+    open: Vec<u64> = []
+    settled: Set<u64> = Set.new()
+    circular: Set<u64> = Set.new()
+    /// The resolved constraints of the type parameters in the list.
+    limits: Map<u64, u64> = Map.new()
+}
+
+/// The nested bases at which TypeScript gives up.
+const NESTED_BOUNDS: u64 = 50
+
+/// Finds the type parameters in the list `params` whose constraints lead back to
+/// themselves. The parser already did so for those that name each other directly.
+pub fn Checker.find_bound_cycles(mut c: Checker, params: Vec<u64>) {
+    if params.is_empty() || !c.may_be_circular(params) || !c.bounds_followed.insert(params[0]) { return }
+    let relation = c.suspend_relation()
+    let outer = c.begin()
+    let scope = c.enter_types(0)
+    for y in params { c.declare_type(c.n[y].s, .TypeParameter, y, c.type_key(y)) }
+    let search = BoundSearch {}
+    let previous: Vec<Option<u64>> = []
+    for y in params { previous.push(c.bounds.lookup(y)) }
+    // A constraint can read from that of a type parameter declared after its own.
+    for _ in 0..2 {
+        for y in params {
+            let n = c.node(y)
+            if n.a == 0 || has(n.fl, CIRCULAR_BOUND) { continue }
+            let bound = c.resolve(n.a)
+            // A filter that keeps every constituent stands for its input.
+            if bound == c.type_key(y) && c.names_filter(c.node(n.a)) { continue }
+            search.limits.insert(y, bound)
+            c.set_bound(y, if bound == ANY && c.explicit_any_type(n.a) { UNKNOWN } else { bound })
+        }
+    }
+    for y in params { if search.limits.contains(y) { let _ = c.follow_bound(c.type_key(y), mut search) } }
+    c.leave_types(scope)
+    // An alias that is still being resolved can hide a cycle until the next search.
+    if c.lowest < outer.level { c.bounds_followed.remove(params[0]) }
+    c.forget_resolution(outer)
+    c.resume_relation(move relation)
+    // The declaration itself still has to establish these constraints, and to
+    // report what is wrong in them while they are not known.
+    c.rebound += 1
+    for i in 0..params.len() {
+        let y = params[i]
+        if search.circular.contains(c.type_key(y)) { c.n[y].fl = c.n[y].fl | CIRCULAR_BOUND }
+        if !has(c.n[y].fl, CIRCULAR_BOUND) && previous[i] is .Some(bound) { c.bounds.insert(y, bound) }
+        else { let _ = c.bounds.remove(y) }
+    }
+}
+
+/// Finds them for the declaration `decl` of `symbol`, which may not have been checked yet.
+pub fn Checker.find_declared_cycles(mut c: Checker, symbol: Sym, decl: Node) {
+    let old = std.mem.replace(mut c.cur, symbol.scope)
+    c.find_bound_cycles(decl.ys)
+    c.cur = old
+}
+
+/// Whether the constraints in the list `params` mention its names in a cycle.
+/// Most lists do not, and need no search.
+priv fn Checker.may_be_circular(c: Checker, params: Vec<u64>) -> bool {
+    let waiting = params.filter { y => c.n[y].a != 0 && c.n[c.n[y].a].kind != .KeyOf }
+    // Without a cycle, some constraint always names none of those that are left.
+    loop {
+        let left: Vec<u64> = []
+        for y in waiting {
+            let bound = c.node(c.n[y].a)
+            if waiting.any({ other => c.spells(bound, c.n[other].s) }) { left.push(y) }
+        }
+        if left.len() == waiting.len() { return !left.is_empty() }
+        waiting = move left
+    }
+}
+
+/// Establishes the base of `t`. Tells whether that is possible.
+priv fn Checker.follow_bound(mut c: Checker, t: u64, mut search: BoundSearch) -> bool {
+    if t == 0 || c.fixed[t] { return true }
+    // A member of a distributed type parameter has the constraint of the whole.
+    let whole = c.whole_parameter(t)
+    for i in 0..search.open.len() {
+        if search.open[i] != whole { continue }
+        for j in i..search.open.len() { search.circular.insert(search.open[j]) }
+        return false
+    }
+    if search.circular.contains(whole) { return false }
+    if search.settled.contains(whole) || search.open.len() >= NESTED_BOUNDS { return true }
+    search.open.push(whole)
+    c.follow_parts(whole, mut search)
+    search.open.truncate(search.open.len() - 1)
+    search.settled.insert(whole)
+    !search.circular.contains(whole)
+}
+
+/// Establishes the bases that the one of `t` depends on.
+priv fn Checker.follow_parts(mut c: Checker, t: u64, mut search: BoundSearch) {
+    let x = c.t(t)
+    match x.kind {
+        .TypeParameter => {
+            if x.sym == 0 { return }
+            if has(c.n[x.sym].fl, CIRCULAR_BOUND) { search.circular.insert(t); return }
+            let _ = c.follow_bound(search.limits.lookup(x.sym) ?? c.bounds.lookup(x.sym) ?? 0, mut search)
+        }
+        .Union | .Object | .TemplateLiteral | .StringMapping => { for part in x.xs { let _ = c.follow_bound(part, mut search) } }
+        .Tuple => {
+            for part in x.xs { if c.ty[part].spread_element { let _ = c.follow_bound(c.ty[part].xs[0], mut search) } }
+        }
+        .Indexed => { c.follow_access(t, x, mut search) }
+        .Conditional | .ConditionalAlias => { c.follow_branches_bound(t, mut search) }
+        .SignatureUtility => { c.follow_utility(x, mut search) }
+        _ => {}
+    }
+}
+
+priv fn Checker.follow_access(mut c: Checker, t: u64, x: Ty, mut search: BoundSearch) {
+    if c.is_k(x.xs[0], .Mapped) {
+        // The access stands for the template, rather than depending on its base.
+        let value = c.mapped_value(x.xs[0], x.xs[1])
+        if value != t { c.follow_parts(value, mut search) }
+        return
+    }
+    let object = c.follow_bound(x.xs[0], mut search)
+    let key = c.follow_bound(x.xs[1], mut search)
+    if !object || !key { return }
+    let owner = c.apparent(x.xs[0])
+    // The keys of a generic mapped type are not known well enough to read from it.
+    if owner == 0 || c.is_k(owner, .Mapped) { return }
+    let index = if c.deferred(x.xs[1]) { c.apparent(x.xs[1]) } else { x.xs[1] }
+    if index == 0 || c.deferred(index) { return }
+    let _ = c.follow_bound(c.index_type(owner, index, c.tok.len()), mut search)
+}
+
+/// Whether `n` applies an alias of a condition on one of its type parameters.
+priv fn Checker.names_filter(c: Checker, n: Node) -> bool {
+    if n.kind != .TypeName || n.xs.is_empty() { return false }
+    let id = c.find_type(n.s)
+    if id == 0 { return one_of(n.s, "Exclude Extract") }
+    if c.syms[id].kind != .TypeAlias { return false }
+    let alias = c.n[c.syms[id].node]
+    let body = c.n[alias.a]
+    body.kind == .ConditionalType && c.n[body.a].kind == .TypeName && alias.ys.any({ y => c.n[y].s == c.n[body.a].s })
+}
+
+priv fn Checker.follow_branches_bound(mut c: Checker, t: u64, mut search: BoundSearch) {
+    let form = c.conditional_form(t)
+    if form == 0 { return }
+    if !c.is_k(form, .Conditional) { c.follow_parts(form, mut search); return }
+    let x = c.t(form)
+    let checked = c.whole_parameter(x.xs[0])
+    let yes = c.whole_parameter(x.xs[2])
+    let no = c.whole_parameter(x.xs[3])
+    // An applied filter that keeps every constituent stands for its input.
+    if c.is_k(t, .ConditionalAlias) && (yes == checked && no == NEVER && x.xs[1] == UNKNOWN || yes == NEVER && no == checked && x.xs[1] == NEVER) {
+        c.follow_parts(checked, mut search)
+        return
+    }
+    if yes == checked && no == NEVER || yes == NEVER && no == checked { c.follow_filter(checked, x.xs[1], mut search) }
+    if x.distributes && c.follow_bound(checked, mut search) {
+        let limit = c.distributed_constraint(x, t)
+        if limit != 0 && limit != t && limit != form { let _ = c.follow_bound(limit, mut search); return }
+    }
+    // The first branch also has the type that its condition asks for.
+    if yes == checked && c.deferred(checked) { let _ = c.follow_bound(x.xs[1], mut search) }
+    let _ = c.follow_bound(yes, mut search)
+    let _ = c.follow_bound(no, mut search)
+}
+
+/// Whether a filter keeps a primitive depends on the constraint of the type
+/// parameter that it is compared with, as only that can rule out an overlap.
+priv fn Checker.follow_filter(mut c: Checker, checked: u64, against: u64, mut search: BoundSearch) {
+    if !(c.ty[against].kind is .TypeParameter | .Indexed) { return }
+    if c.parts(checked).any({ part => c.primitive_operand(part) }) { let _ = c.follow_bound(against, mut search) }
+}
+
+/// The library declares these as conditional types that distribute over their
+/// first argument, or as intersections with it.
+priv fn Checker.follow_utility(mut c: Checker, x: Ty, mut search: BoundSearch) {
+    let input = x.xs[0]
+    if x.name == "Extract" {
+        if x.xs[1] == UNKNOWN { c.follow_parts(input, mut search); return }
+        let _ = c.follow_bound(x.xs[1], mut search)
+    }
+    if !c.follow_bound(input, mut search) || x.name != "Exclude" { return }
+    c.follow_filter(input, x.xs[1], mut search)
+    let limit = if c.is_k(input, .Keys) { c.union([STR, NUM, SYMB]) } else { c.apparent(input) }
+    if limit != 0 && limit != input { c.follow_filter(limit, x.xs[1], mut search) }
+}
+
+/// Reports the circular constraint of the type parameter `y` where it is written,
+/// including any parentheses around it.
+pub fn Checker.report_circular_bound(mut c: Checker, y: u64) {
+    let n = c.node(y)
+    let token = if c.at(n.t + 1) == "extends" { n.t + 2 } else { c.n[n.a].t }
+    c.err(token, 2313, "Type parameter '${n.s}' has a circular constraint.")
+}
