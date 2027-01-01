@@ -234,7 +234,7 @@ fn Checker.instantiate(mut c: Checker, t: u64, m: u64) -> u64 {
     let structural = c.type_kind(t) is .Tuple | .Literal | .Ref | .Union | .Intersection | .Declared | .Function
     if !root && structural && c.applied.lookup(key) is .Some(done) { return done }
     c.recursion += 1
-    if c.recursion > 60 || !c.spend() { c.recursion -= 1; return ANY }
+    if !c.can_resolve(60) { c.recursion -= 1; return ANY }
     c.applying = true
     let before = c.steps
     let loops = c.loops
@@ -1157,13 +1157,17 @@ fn Checker.this_type(mut c: Checker, sym: u64) -> u64 { c.intern_type(Type { kin
 
 fn Checker.type_of_node(mut c: Checker, i: u64, m: u64) -> u64 {
     if i == 0 { return ANY }
-    if m == 0 { if c.memo.declarations.lookup(i) is .Some(t) { return t } }
+    if m == 0 { if c.cached_declaration(i) is .Some(t) { return t } }
     c.recursion += 1
-    if c.recursion > 90 || !c.spend() { c.recursion -= 1; return ANY }
+    if !c.can_resolve(90) { c.recursion -= 1; return ANY }
     let before = c.postponements
+    let capped = c.provisional.hits
     let t = c.type_node_inner(i, m)
     c.recursion -= 1
-    if m == 0 && c.postponements == before { c.memo.declarations.insert(i, t) }
+    if m == 0 && c.postponements == before {
+        if c.provisional.hits != capped { let _ = c.provisional.declarations.insert(i) }
+        c.memo.declarations.insert(i, t)
+    }
     t
 }
 
@@ -1616,7 +1620,7 @@ fn Checker.alias_type(mut c: Checker, sym: u64, nd: u64, args: Vec<u64>) -> u64 
         return if name == "NoInfer" { args[0] } else { c.string_map(name, args[0]) }
     }
     let key = alias_key(sym, args)
-    if c.memo.aliases.lookup(key) is .Some(t) { return t }
+    if c.cached_alias(key) is .Some(t) { return t }
     // Keep an edge to the alias instead of collapsing a recursive
     // container element to any before the printer can see the cycle.
     if c.kind(body) == .ConditionalType && c.resolving.contains("arrayBranch$body") || c.resolving.contains(key) && c.is_local(sym) &&
@@ -1631,6 +1635,7 @@ fn Checker.alias_type(mut c: Checker, sym: u64, nd: u64, args: Vec<u64>) -> u64 
     let _ = c.resolving.insert(key.clone())
     let m = c.args_map(sym, args, 0)
     let before = c.postponements
+    let capped = c.provisional.hits
     let bare = body
     while c.kind(bare) == .ParenthesizedType { bare = c.nodes[bare].first }
     let sole = c.sole_part(bare)
@@ -1640,7 +1645,7 @@ fn Checker.alias_type(mut c: Checker, sym: u64, nd: u64, args: Vec<u64>) -> u64 
     let unnamed = !args.is_empty() && (c.kind(bare) == .TemplateType || c.kind(bare) == .TypeOperator && c.nodes[bare].operator == "keyof")
     let t = if unnamed || c.type_kind(inner) == .Union && c.kind(bare) == .TypeOperator && c.nodes[bare].operator == "keyof" { inner } else if sole != 0 || c.kind(bare) == .IntersectionType && !(c.type_kind(inner) is .Intersection | .Union) { inner } else if c.kind(body) == .TemplateType && c.type_kind(inner) == .Union || c.is_variadic(body) || c.names_param(body) || c.kind(body) == .MappedType && (c.is_array(inner) || c.type_kind(inner) == .Tuple) { inner } else if c.kind(bare) == .ConditionalType && c.type_kind(inner) != .Conditional || c.kind(bare) == .IndexedAccess && !c.index_named(bare, m, inner) || c.kind(bare) == .UnionType && c.type_kind(inner) != .Union || c.keeps_alias(sym, body, m) { inner } else { c.with_alias(inner, sym, args) }
     let _ = c.resolving.remove(key)
-    if c.postponements == before { c.memo.aliases.insert(move key, t) }
+    if c.postponements == before { c.remember_alias(move key, t, capped) }
     t
 }
 
@@ -2138,6 +2143,7 @@ struct ConditionalAlias {
     symbol: u64
     args: Vec<u64>
     before: u64
+    capped: u64
 }
 
 /// Choosing another conditional as the entire result needs no extra
@@ -2145,7 +2151,7 @@ struct ConditionalAlias {
 /// references inside the chain still see cycles and completed instances.
 fn Checker.conditional_one(mut c: Checker, nd: u64, m: u64) -> u64 {
     c.recursion += 1
-    if c.recursion > 60 || !c.spend() { c.recursion -= 1; return ANY }
+    if !c.can_resolve(60) { c.recursion -= 1; return ANY }
     let chain: Vec<ConditionalAlias> = []
     let r = c.conditional_chain(nd, m, mut chain)
     let count = chain.len()
@@ -2154,7 +2160,7 @@ fn Checker.conditional_one(mut c: Checker, nd: u64, m: u64) -> u64 {
         let last = chain[count]
         let _ = c.resolving.remove(last.key)
         if c.type_kind(r) == .Conditional { r = c.with_alias(r, last.symbol, last.args) }
-        if c.postponements == last.before && c.steps < MAX_INFERENCE_STEPS { c.memo.aliases.insert(last.key.clone(), r) }
+        if c.postponements == last.before && c.steps < MAX_INFERENCE_STEPS { c.remember_alias(last.key.clone(), r, last.capped) }
     }
     c.recursion -= 1
     r
@@ -2187,12 +2193,12 @@ fn Checker.conditional_chain(mut c: Checker, start: u64, initial: u64, mut chain
                     let given = c.types_of_nodes(c.nodes[i].type_params.clone(), bindings)
                     let args = c.fill_args(sym, given)
                     let key = alias_key(sym, args)
-                    if c.memo.aliases.lookup(key) is .Some(t) { return t }
+                    if c.cached_alias(key) is .Some(t) { return t }
                     let next = c.args_map(sym, args, 0)
                     if c.distributing(body, next) != 0 { return c.type_of_symbol(sym, given, bindings) }
                     if c.is_open(key) || chain.len() + 1 >= 1000 { return ANY }
                     let _ = c.resolving.insert(key.clone())
-                    chain.push(ConditionalAlias { key, symbol: sym, args, before: c.postponements })
+                    chain.push(ConditionalAlias { key, symbol: sym, args, before: c.postponements, capped: c.provisional.hits })
                     nd = body
                     m = next
                 }
@@ -2781,17 +2787,25 @@ fn Checker.empty_literal(mut c: Checker) -> u64 { c.empty_object() }
 fn Checker.props(mut c: Checker, t0: u64) -> Vec<Property> {
     let t = c.plain(t0)
     if c.is_postponed(t) { let made = c.made_now(t); return if c.is_postponed(made) { [] } else { c.props(made) } }
-    if c.memo.properties.lookup(t) is .Some(ps) { return ps }
+    if c.memo.properties.lookup(t) is .Some(ps) {
+        if c.provisional.properties.contains(t) { c.provisional.hits += 1 }
+        return ps
+    }
     // A module that leads back to itself has no members yet.
     let key = "props$t"
     if c.type_kind(t) == .Value && !c.resolving.insert(key.clone()) { return [] }
     let nameless = c.nameless
+    let before = c.postponements
+    let capped = c.provisional.hits
     c.recursion += 1
-    let r: Vec<Property> = if c.recursion > 70 || !c.spend() { [] } else { c.props_inner(t) }
+    let r: Vec<Property> = if !c.can_resolve(70) { [] } else { c.props_inner(t) }
     c.recursion -= 1
     let _ = c.resolving.remove(key)
     // Once the name of the missing member is known, there are more.
-    if c.nameless == nameless { c.memo.properties.insert(t, r.clone()) }
+    if c.nameless == nameless && c.postponements == before {
+        if c.provisional.hits != capped { let _ = c.provisional.properties.insert(t) }
+        c.memo.properties.insert(t, r.clone())
+    }
     r
 }
 
@@ -2915,7 +2929,7 @@ fn Checker.members_of(mut c: Checker, t: u64, original: u64) -> Vec<Property> {
     let self_ = original
     let out: Vec<Property> = []
     c.recursion += 1
-    if c.recursion > 70 || !c.spend() { c.recursion -= 1; return out }
+    if !c.can_resolve(70) { c.recursion -= 1; return out }
     let sym = c.types[t].symbol
     if c.types[t].type_map != 0 {
         let receiver = c.mapped_to(c.types[t].type_map, c.this_type(sym))
