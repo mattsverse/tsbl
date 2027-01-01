@@ -139,6 +139,20 @@ and every byte must match. The JSON lists missing, extra and changed files
 and gives the first differing line, byte offset and hashes for each changed
 file. Run `compare` separately to check type errors and source coverage.
 
+### Complete output from the schema repositories
+
+```bash
+python3 bench/projects/boat.py emit
+python3 bench/projects/compare.py --project-emit --output .cache/project-emit.json
+```
+
+This runs the same byte comparison with JavaScript, declarations and
+both kinds of source map enabled. It also checks emitted JSON. Each
+compiler must produce all four required kinds of output. For Valibot,
+both commands enable `--rewriteRelativeImportExtensions` so that
+`allowImportingTsExtensions` works with JavaScript output. These runs
+use `--noCheck` and measure emit compatibility separately from type checking.
+
 ## Reproduce
 
 The recorded run used a fork of the same prepared sandbox as the diagnostic comparison. The fork stopped after the runner downloaded the raw results.

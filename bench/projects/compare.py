@@ -1,4 +1,4 @@
-"""Compare diagnostics, first-party inputs and declaration output."""
+"""Compare diagnostics, first-party inputs and compiler output."""
 
 import argparse
 from collections import Counter
@@ -149,48 +149,80 @@ def compare_bytes(reference, actual):
     return result
 
 
-def declaration_tree(binary, root, config, source_root, timeout, *, incremental):
+def output_kind(name):
+    base = name.removesuffix(".map")
+    if base.endswith((".d.ts", ".d.cts", ".d.mts")):
+        return "declarations" if name == base else "declaration_maps"
+    if base.endswith((".js", ".cjs", ".mjs", ".jsx")):
+        return "javascript" if name == base else "javascript_maps"
+    if name.endswith(".json"):
+        return "json"
+    return None
+
+
+def emit_tree(binary, root, config, source_root, timeout, *, incremental, full=False, rewrite=False):
     """Emit the whole project into a fresh directory, separate from build state."""
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out"
         flags = [*config, "--pretty", "false", "--noCheck", "--noEmit", "false", "--declaration",
-                 "--emitDeclarationOnly", "--rootDir", source_root, "--outDir", out]
+                 "--rootDir", source_root, "--outDir", out]
+        if full:
+            flags += ["--emitDeclarationOnly", "false", "--sourceMap", "--declarationMap"]
+            if rewrite:
+                flags.append("--rewriteRelativeImportExtensions")
+        else:
+            flags.append("--emitDeclarationOnly")
         if incremental:
             flags += ["--tsBuildInfoFile", Path(tmp) / "project.tsbuildinfo"]
         proc = invoke([binary, *flags], root, timeout)
         if proc.stdout.strip():
             raise ValueError(f"{binary} reported unexpected output: {proc.stdout[:240]}")
+        if out.is_symlink():
+            raise ValueError(f"{binary} replaced the output directory with a symlink")
         files = {}
         for path in out.rglob("*"):
-            if path.is_symlink() or not (path.is_dir() or path.name.endswith((".d.ts", ".d.cts", ".d.mts"))):
+            if path.is_dir() and not path.is_symlink():
+                continue
+            kind = output_kind(path.name)
+            if path.is_symlink() or not path.is_file() or not kind or (not full and kind != "declarations"):
                 raise ValueError(f"{binary} emitted unexpected file {path.relative_to(out)}")
-            if path.is_file():
-                files[path.relative_to(out).as_posix()] = path.read_bytes()
-        if not files or not any(data.strip() for data in files.values()):
-            raise ValueError(f"{binary} produced no declarations")
+            files[path.relative_to(out).as_posix()] = path.read_bytes()
+        required = ("javascript", "javascript_maps", "declarations", "declaration_maps") if full else ("declarations",)
+        populated = {output_kind(name) for name, data in files.items() if data.strip()}
+        for kind in required:
+            if kind not in populated:
+                raise ValueError(f"{binary} produced no {kind}")
         return files
 
 
-def check_declarations(root, config, args, item, *, incremental):
+def check_outputs(root, config, args, item, *, incremental, full=False, rewrite=False):
     """Compare every relative path, then every byte including line endings."""
     source_root = item["declaration_root"]
-    reference = declaration_tree(args.tsc, root, config, source_root, args.timeout, incremental=incremental)
-    actual = declaration_tree(args.tsbl, root, config, source_root, args.timeout, incremental=incremental)
+    options = dict(incremental=incremental, full=full, rewrite=rewrite)
+    reference = emit_tree(args.tsc, root, config, source_root, args.timeout, **options)
+    actual = emit_tree(args.tsbl, root, config, source_root, args.timeout, **options)
     shared = reference.keys() & actual.keys()
     changed = {
         path: compare_bytes(reference[path], actual[path])
         for path in sorted(shared) if reference[path] != actual[path]
     }
-    return {
+    result = {
         "passed": reference == actual,
         "root_dir": source_root,
         "expected": len(reference),
         "reported": len(actual),
-        "matching_declarations": len(shared) - len(changed),
         "missing_files": sorted(reference.keys() - actual.keys()),
         "extra_files": sorted(actual.keys() - reference.keys()),
         "changed_files": changed,
     }
+    if full:
+        result["rewrite_extensions_added"] = rewrite
+        result["matching_files"] = len(shared) - len(changed)
+        result["expected_by_kind"] = Counter(map(output_kind, reference))
+        result["matching_by_kind"] = Counter(map(output_kind, shared - changed.keys()))
+    else:
+        result["matching_declarations"] = len(shared) - len(changed)
+    return result
 
 
 def export_modes(root, config, args):
@@ -227,8 +259,10 @@ def compare(item, args):
     shown = invoke([args.tsc, *config, "--showConfig"], root, args.timeout)
     options = json.loads(shown.stdout)["compilerOptions"]
     incremental = options.get("incremental", options.get("composite", False))
-    if args.project_declarations:
-        return check_declarations(root, config, args, item, incremental=incremental)
+    if args.project_declarations or args.project_emit:
+        # TypeScript requires rewriting relative TS imports when emitting JS.
+        rewrite = args.project_emit and options.get("allowImportingTsExtensions", False) and not options.get("rewriteRelativeImportExtensions")
+        return check_outputs(root, config, args, item, incremental=incremental, full=args.project_emit, rewrite=rewrite)
     return check_program(root, config, args, incremental=incremental, pattern=item.get("type_tests"))
 
 
@@ -265,6 +299,7 @@ def main():
     mode.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
     mode.add_argument("--exports", action="store_true", help="compare declarations emitted by valid package consumers")
     mode.add_argument("--project-declarations", action="store_true", help="compare declarations for pinned schema projects")
+    mode.add_argument("--project-emit", action="store_true", help="compare JS, declarations, maps and JSON for pinned schema projects")
     parser.add_argument("--tsc", type=Path, default=CACHE / "reference/node_modules/.bin/tsc")
     parser.add_argument("--tsbl", type=Path, default=CACHE / "tsbl")
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per process")
@@ -275,7 +310,7 @@ def main():
     args.tsbl = args.tsbl.absolute()
     args.inputs = args.inputs or [BASE / "inputs"]
     packages = args.consumers or args.exports
-    available = CORRECTNESS if packages or args.project_declarations else PROJECTS
+    available = CORRECTNESS if packages or args.project_declarations or args.project_emit else PROJECTS
     if set(args.projects) - available.keys():
         parser.error("available projects: " + ", ".join(available))
     if args.timeout <= 0:
@@ -290,9 +325,10 @@ def main():
             print(f"FAIL {slug}  {exc}", flush=True)
         else:
             status = "PASS" if row["passed"] else "FAIL"
-            if args.project_declarations:
+            if args.project_declarations or args.project_emit:
+                kind = "files" if args.project_emit else "declarations"
                 print(
-                    f"{status} {slug}  {row['matching_declarations']}/{row['expected']} declarations identical, "
+                    f"{status} {slug}  {row['matching_' + kind]}/{row['expected']} {kind} identical, "
                     f"{len(row['changed_files'])} changed, {len(row['missing_files'])} missing, "
                     f"{len(row['extra_files'])} extra", flush=True,
                 )

@@ -61,7 +61,7 @@ def sandbox(snapshot, ttl, output, *, prepared=None):
 
 
 def suite(mode):
-    if mode in ("consumers", "exports", "declarations"):
+    if mode in ("consumers", "exports", "declarations", "emit"):
         return CORRECTNESS
     return {"bench": TIMED, "compare": PROJECTS}[mode]
 
@@ -118,7 +118,12 @@ cd bench/projects
     if prepared:
         prepare += 'ln -s "$HOME/project/bench/projects/inputs" inputs\n'
     prepare += f"python3 setup.py {'--reuse ' if prepared else ''}{args}\npython3 configure.py {args}\n"
-    script = {"compare": "compare.py", "declarations": "compare.py --project-declarations", "bench": "run.py"}[mode]
+    script = {
+        "compare": "compare.py",
+        "declarations": "compare.py --project-declarations",
+        "emit": "compare.py --project-emit",
+        "bench": "run.py",
+    }[mode]
     return prepare + f'python3 -u {script} --timeout {timeout} --output "$HOME/result.json" {args}\n'
 
 
@@ -179,13 +184,13 @@ def main():
     parser.add_argument("--ref", default="HEAD", help="committed source to test (default HEAD)")
     parser.add_argument("--ttl", type=int, default=18000, help="sandbox lifetime limit in seconds")
     parser.add_argument("--timeout", type=int, default=1200, help="per project process, in seconds")
-    parser.add_argument("mode", choices=["check", "compare", "bench", "consumers", "exports", "declarations"])
+    parser.add_argument("mode", choices=["check", "compare", "bench", "consumers", "exports", "declarations", "emit"])
     parser.add_argument("projects", nargs="*", help="project slugs, default all projects in the selected suite")
     args = parser.parse_args()
     if not args.snapshot and not args.prepared_sandbox:
         parser.error("set TSBL_BOAT_SNAPSHOT, pass --snapshot, or pass --prepared-sandbox")
-    if args.prepared_sandbox and args.mode not in ("bench", "compare", "declarations"):
-        parser.error("--prepared-sandbox is for the bench, compare and declarations suites")
+    if args.prepared_sandbox and args.mode not in ("bench", "compare", "declarations", "emit"):
+        parser.error("--prepared-sandbox is for the bench, compare, declarations and emit suites")
     if args.ttl <= 0 or args.timeout <= 0:
         parser.error("time limits must be positive")
     if args.mode == "check" and args.projects:

@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from compare import (
-    check_declarations, check_exports, check_markers, check_program, declaration, declaration_tree, diagnostics,
-    difference, export_modes, invoke, project_files, type_tests,
+    check_exports, check_markers, check_outputs, check_program, declaration, diagnostics,
+    difference, emit_tree, export_modes, invoke, project_files, type_tests,
 )
 from pins import CORRECTNESS, TIMED
 
@@ -126,9 +126,9 @@ class ProjectDeclarationTest(unittest.TestCase):
         before = {"a/x.d.ts": b"a\nb\n", "b/x.d.ts": b"b", "c/y.d.cts": b"c", "z.d.mts": b"z"}
         after = {"a/x.d.ts": b"a\nc\n", "b/x.d.ts": b"b", "x/y.d.cts": b"c", "z.d.mts": b"z\n"}
         for output in (before, after):
-            with self.subTest(output=output), patch("compare.declaration_tree", side_effect=[before, output]):
-                result = check_declarations(Path("."), ["-p", "tsconfig.json"], args,
-                                            {"declaration_root": "."}, incremental=False)
+            with self.subTest(output=output), patch("compare.emit_tree", side_effect=[before, output]):
+                result = check_outputs(Path("."), ["-p", "tsconfig.json"], args,
+                                       {"declaration_root": "."}, incremental=False)
                 self.assertEqual(result["passed"], output == before)
                 self.assertEqual(result["matching_declarations"], 4 if output == before else 1)
                 if output != before:
@@ -163,11 +163,42 @@ class ProjectDeclarationTest(unittest.TestCase):
                 run.side_effect = emit
                 args = ("tsbl", Path("."), ["-p", "tsconfig.json"], "library/src", 10)
                 if "a/x.d.ts" in files:
-                    self.assertEqual(declaration_tree(*args, incremental=True), files)
+                    self.assertEqual(emit_tree(*args, incremental=True), files)
                 else:
                     with self.assertRaises(ValueError):
-                        declaration_tree(*args, incremental=True)
+                        emit_tree(*args, incremental=True)
                 self.assertFalse(folders[-1].parent.exists())
+
+    @patch("compare.invoke")
+    def test_full_emit_compares_every_kind_of_file_including_map_and_json_bytes(self, run):
+        files = {"mod.mjs": b"x", "mod.mjs.map": b"{}", "mod.d.mts": b"x",
+                 "mod.d.mts.map": b"{}", "sub/data.json": b"{}\n"}
+
+        def emit(command, root, timeout):
+            self.assertEqual(command[command.index("--emitDeclarationOnly") + 1], "false")
+            for flag in ("--sourceMap", "--declarationMap", "--declaration", "--rewriteRelativeImportExtensions"):
+                self.assertIn(flag, command)
+            output = command[command.index("--outDir") + 1]
+            self.assertFalse(output.exists())
+            for name, data in files.items():
+                if command[0] == "tsbl" and name.endswith((".map", ".json")):
+                    data += b" "
+                (output / name).parent.mkdir(parents=True, exist_ok=True)
+                (output / name).write_bytes(data)
+            return SimpleNamespace(stdout="")
+
+        run.side_effect = emit
+        args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=10)
+        row = check_outputs(Path("."), ["-p", "."], args, {"declaration_root": "."},
+                            incremental=False, full=True, rewrite=True)
+        self.assertFalse(row["passed"])
+        self.assertEqual(row["matching_files"], 2)
+        self.assertEqual(row["matching_by_kind"], {"javascript": 1, "declarations": 1})
+        self.assertEqual(row["expected_by_kind"]["declaration_maps"], 1)
+        self.assertEqual(set(row["changed_files"]), {"mod.mjs.map", "mod.d.mts.map", "sub/data.json"})
+        del files["mod.d.mts.map"]
+        with self.assertRaisesRegex(ValueError, "no declaration_maps"):
+            emit_tree("tsc", Path("."), [], ".", 10, incremental=False, full=True, rewrite=True)
 
 
 class DeclarationCheckTest(unittest.TestCase):

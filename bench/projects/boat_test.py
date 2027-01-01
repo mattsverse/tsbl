@@ -96,7 +96,7 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual([cmd[0] for cmd in self.commands], ["fork"])
 
     def test_records_the_host_before_builds_and_measurements(self):
-        for mode in ("check", "consumers", "exports", "compare", "declarations", "bench"):
+        for mode in ("check", "consumers", "exports", "compare", "declarations", "emit", "bench"):
             with self.subTest(mode=mode):
                 script = boat.job(mode, [], 10, "a" * 64)
                 subprocess.run(["bash", "-n"], input=script, text=True, check=True)
@@ -107,7 +107,7 @@ class SandboxTest(unittest.TestCase):
                     self.assertIn(command, prelude)
 
     def test_build_uses_the_staged_sources_before_checking(self):
-        for mode in ("consumers", "exports", "compare", "declarations", "bench"):
+        for mode in ("consumers", "exports", "compare", "declarations", "emit", "bench"):
             with self.subTest(mode=mode):
                 script = boat.job(mode, [], 10, "a" * 64)
                 self.assertIn("blood load --stage-only . --json\n"
@@ -187,11 +187,11 @@ class SandboxTest(unittest.TestCase):
                 boat.main()
             create.assert_not_called()
 
-    def test_project_declarations_use_pinned_sources_and_exclude_timing_projects(self):
+    def test_project_emission_uses_pinned_sources_and_excludes_timing_projects(self):
         for prepared in (False, True):
-            with self.subTest(prepared=prepared):
-                script = boat.job("declarations", [], 90, "a" * 64, prepared=prepared)
-                self.assertIn("compare.py --project-declarations --timeout 90", script)
+            for mode in ("declarations", "emit"):
+                script = boat.job(mode, [], 90, "a" * 64, prepared=prepared)
+                self.assertIn(f"compare.py --project-{mode} --timeout 90", script)
                 self.assertIn("configure.py", script)
                 self.assertEqual("setup.py --reuse" in script, prepared)
                 self.assertNotIn("npm ci --prefix consumers", script)
