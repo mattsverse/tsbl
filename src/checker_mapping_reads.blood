@@ -1,0 +1,113 @@
+namespace tsbl.checker
+
+// TypeScript knows the keys of a mapped type before it resolves any of the
+// values. An alias that is still being applied can therefore supply its keys,
+// with references in place of the values, to whatever its own values need.
+
+/// A reference to the application of the alias `id` to `args`.
+pub fn Checker.mapping_owner(mut c: Checker, id: u64, args: Vec<u64>) -> u64 {
+    c.mk(Ty { kind: .Recursive, name: c.syms[id].name.clone(), xs: args.clone(), sym: id })
+}
+
+/// Notes that the application of `id` to `args` is unfinished. Returns what
+/// to remove from `open_applications` after it, or 0.
+pub fn Checker.enter_application(mut c: Checker, id: u64, args: Vec<u64>) -> u64 {
+    if args.is_empty() || args.any({ arg => arg == ANY || c.generic(arg) }) { return 0 }
+    let owner = c.mapping_owner(id, args)
+    if c.open_applications.contains(owner) { return 0 }
+    c.open_applications.insert(owner, c.lazy_layers + c.mapped_layers)
+    owner
+}
+
+/// A reference to the application of `id` to `args`, if that is unfinished and
+/// a property or an element lies between it and the current position.
+pub fn Checker.outer_application(mut c: Checker, id: u64, args: Vec<u64>) -> Option<u64> {
+    if c.open_applications.len() == 0 { return .None }
+    let owner = c.mapping_owner(id, args)
+    let .Some(start) = c.open_applications.lookup(owner) else { return .None }
+    if c.lazy_layers + c.mapped_layers > start { .Some(owner) } else { .None }
+}
+
+/// Whether `t` refers to an unfinished application that maps properties.
+pub fn Checker.open_mapping(mut c: Checker, t: u64) -> bool {
+    if c.open_applications.len() == 0 || !c.recursive_alias(t) || c.ty[t].member != 0 || c.ty[t].xs.is_empty() { return false }
+    let id = c.ty[t].sym
+    let args = c.ty[t].xs.clone()
+    let owner = c.mapping_owner(id, args)
+    c.open_applications.contains(owner) && c.maps_properties(id)
+}
+
+/// Whether the type of the alias `id` is a mapped type that it writes itself.
+pub fn Checker.maps_properties(mut c: Checker, id: u64) -> bool {
+    if c.mapping_aliases.lookup(id) is .Some(known) { return known }
+    let result = !c.written_mappings(c.n[c.syms[id].node].a).is_empty()
+    c.mapping_aliases.insert(id, result)
+    result
+}
+
+/// Whether the mapped type `n` is the one that the current evaluation reads
+/// a part of, rather than one that its conditions test. The alias being read
+/// can also pass on to another one as the last step of a branch.
+pub fn Checker.reads_mapping(c: Checker, n: Node) -> bool {
+    [c.ty[c.mapping_read.owner].sym, c.tail_call.symbol].any({ id =>
+        c.written_mappings(c.n[c.syms[id].node].a).any({ x => c.n[x].t == n.t })
+    })
+}
+
+/// The mapped types that `body` can result in, without following other aliases.
+priv fn Checker.written_mappings(c: Checker, body: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let branches: Vec<u64> = [body]
+    while !branches.is_empty() {
+        let x = branches.pop() ?? 0
+        let n = c.n[x]
+        if n.kind == .MappedType { found.push(x) }
+        else if n.kind == .ConditionalType { branches.push(n.c); branches.push(n.xs[0]) }
+        // `{ [K in keyof T]: T[K] } & unknown` is the mapped type itself.
+        else if n.kind == .IntersectionType {
+            let others = n.xs.filter { part => !(c.n[part].kind == .TypeName && c.n[part].s == "unknown") }
+            if others.len() == 1 { branches.push(others[0]) }
+        }
+    }
+    found
+}
+
+/// Resolves the value of the property `member` of the application that `t`
+/// refers to, or all of its keys but none of its values for `KEYS_ONLY`.
+pub fn Checker.read_mapping(mut c: Checker, t: u64, member: u64) -> u64 {
+    let id = c.ty[t].sym
+    let args = c.ty[t].xs.clone()
+    let owner = c.mapping_owner(id, args)
+    let key = Application { symbol: id, args: args.clone(), member, depth: ANY_DEPTH }
+    for depth in [ANY_DEPTH, c.depth] {
+        key.depth = depth
+        let found = (c.applications.lookup(key) ?? []).find({ known => c.reaches(known.reach) })
+        if found is .Some(known) {
+            c.reuse(known.reach)
+            if known.ty == ANY && member == KEYS_ONLY { c.unfinished_aliases += 1 }
+            return known.ty
+        }
+    }
+    if c.open_reads.lookup((owner, member)) is .Some(level) {
+        c.depend_on(level, id)
+        c.unfinished_aliases += 1
+        return ANY
+    }
+    c.open_reads.insert((owner, member), c.open + 1)
+    // This read does not depend on how far the application around it got.
+    let open = c.syms[id].open
+    let inputs = c.alias_inputs.remove(id)
+    c.syms[id].open = 0
+    c.quiet += 1
+    c.entered.push(id)
+    let declaration = c.node(c.syms[id].node)
+    let site = Node { kind: .TypeName, s: c.syms[id].name.clone(), t: declaration.t }
+    key.depth = ANY_DEPTH
+    let result = c.evaluate_alias(site, id, PendingAlias { declaration, args: move args, previous: ([], 0), key, tracked: false })
+    c.quiet -= 1
+    c.syms[id].open = open
+    if inputs is .Some(saved) { c.alias_inputs.insert(id, saved) }
+    c.open_reads.remove((owner, member))
+    if result == ANY && member == KEYS_ONLY { c.unfinished_aliases += 1 }
+    result
+}
