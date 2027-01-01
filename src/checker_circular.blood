@@ -6,6 +6,10 @@ namespace tsbl.checker
 // of unfinished ones: finding a type on the stack makes it and everything above
 // it circular. It follows only the dependencies that are certain. Anything
 // unknown ends a path without an error.
+//
+// What a circular function returns is `any`, but by then the checker has read
+// the type that its body gives it. The program is then checked once more with
+// these functions known, so that everything that depends on them agrees.
 
 /// What the checker learned about names, members and calls that syntax alone
 /// does not tell. The keys are tokens, except for `callbacks`.
@@ -26,8 +30,6 @@ priv struct Dependencies {
     resolutions: Map<u64, CallResolution> = Map.new()
     /// The declarations of each function with several, by the token of its first name.
     functions: Map<u64, Vec<u64>> = Map.new()
-    /// Overload errors that change if the implementation, which is the key, returns `any`.
-    overload_errors: Map<u64, OverloadError> = Map.new()
     /// Reporting an incompatible satisfies target prints the enclosing signature.
     printed_returns: Map<u64, u64> = Map.new()
     /// Functions whose context compares the type they return.
@@ -69,11 +71,6 @@ pub fn MissingElement.message(e: MissingElement, object: str, detail: str) -> st
 /// and the call has the types that all of them return.
 @derive(Copy)
 priv struct CallResolution { count: u64, chosen: Option<u64> }
-
-/// The tokens of the overload in an error, and of the one that would be there
-/// instead if the implementation returned `any`, or 0.
-@derive(Copy)
-priv struct OverloadError { reported: u64, otherwise: u64 }
 
 @derive(Copy, Eq, Hash)
 priv struct LoopEntry { around: u64, declaration: u64 }
@@ -168,10 +165,6 @@ pub fn Checker.note_resolution(mut c: Checker, token: u64, ty: u64, signature: O
         if chosen.is_none() { c.dependencies.resolutions.remove(token); return }
     }
     c.dependencies.resolutions.insert(token, CallResolution { count: signatures.len(), chosen })
-}
-
-pub fn Checker.note_overload_error(mut c: Checker, implementation: u64, reported: u64, otherwise: u64) {
-    c.dependencies.overload_errors.insert(implementation, OverloadError { reported, otherwise })
 }
 
 pub fn Checker.note_member(mut c: Checker, token: u64, field: Prop, statics: bool) {
@@ -289,7 +282,9 @@ pub fn Checker.report_cycles(mut c: Checker, files: Vec<CycleRoots>) {
     }
     c.plain = plain
     c.replace_missing(w)
-    c.forget_circular_reads(w)
+    w.done.for_each { demand, circular =>
+        if circular && demand.aspect == .Return && (c.rcache.lookup(demand.node) ?? ANY) != ANY { let _ = c.late_returns.insert(demand.node) }
+    }
 }
 
 // ---------------------------------------------------------------- declarations
@@ -486,7 +481,6 @@ priv fn Checker.report_cycle(mut c: Checker, w: Cycles, demand: Demand) {
         let reason = "implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions."
         if w.labels.get_view(demand.node) is .Some(label) { c.err(label.token, 7023, "'${label.name}' $reason") }
         else { c.err(c.n[demand.node].t, 7024, "Function $reason") }
-        c.replace_overload_error(demand.node)
         return
     }
     let token = demand.node
@@ -496,35 +490,6 @@ priv fn Checker.report_cycle(mut c: Checker, w: Cycles, demand: Demand) {
         name = if c.n[demand.node].kind == .Assignment { c.member_name(demand.node) } else { c.declared_spelling(c.n[demand.node]) }
     } else { c.forget_unassigned(token) }
     c.err(token, 7022, "'$name' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.")
-}
-
-/// A circular function returns `any`, which fits every overload.
-priv fn Checker.replace_overload_error(mut c: Checker, implementation: u64) {
-    let .Some(error) = c.dependencies.overload_errors.lookup(implementation) else { return }
-    if error.reported == error.otherwise { return }
-    if error.reported != 0 {
-        let start = c.tok[error.reported].start
-        c.out.retain { d => d.code != 2394 || d.start != start }
-    }
-    if error.otherwise != 0 { c.incompatible_overload(error.otherwise) }
-}
-
-/// A call of a circular function is `any`, which has every property. So is one
-/// that no overload accepts if any of them is circular.
-priv fn Checker.forget_circular_reads(mut c: Checker, w: Cycles) {
-    if !c.out.any({ d => d.code == 2339 || d.code == 2551 }) { return }
-    let circular: Set<u64> = Set.new()
-    w.done.for_each { demand, found => if found && demand.aspect == .Return { let _ = circular.insert(demand.node) } }
-    if circular.is_empty() { return }
-    let reads: Set<u64> = Set.new()
-    for n in c.n {
-        if n.kind != .PropertyAccess { continue }
-        let object = c.bare(n.a)
-        while c.n[object].kind == .PropertyAccess { object = c.bare(c.n[object].a) }
-        let call = c.n[object]
-        if call.kind == .Call && c.called(w, call).any({ callee => circular.contains(callee) }) { let _ = reads.insert(c.tok[n.c].start) }
-    }
-    c.out.retain { d => d.code != 2339 && d.code != 2551 || !reads.contains(d.start) }
 }
 
 /// A circular variable is `any`, which can be read before it is assigned.
@@ -622,11 +587,33 @@ priv fn Checker.overloads(c: Checker, x: u64) -> Vec<u64> {
 /// The functions whose return types give `call` its type.
 priv fn Checker.called(c: Checker, w: Cycles, call: Node) -> Vec<u64> {
     let signatures = c.overloads(call.a)
-    if signatures.len() == 1 { return signatures }
-    if signatures.is_empty() { return c.callees(w, call.a) }
+    if signatures.is_empty() { c.callees(w, call.a) } else { c.resolved(call, signatures) }
+}
+
+/// Those of `signatures` that `call` resolves to.
+priv fn Checker.resolved(c: Checker, call: Node, signatures: Vec<u64>) -> Vec<u64> {
+    if signatures.len() == 1 { return signatures.clone() }
     let .Some(resolution) = c.dependencies.resolutions.lookup(call.c) else { return [] }
     if resolution.count != signatures.len() { return [] }
-    if resolution.chosen is .Some(i) { [signatures[i]] } else { signatures }
+    if resolution.chosen is .Some(i) { [signatures[i]] } else { signatures.clone() }
+}
+
+/// Whether `x` calls a function or reads a getter that is known to be circular.
+pub fn Checker.reads_circular(c: Checker, x: u64) -> bool {
+    if c.circular_returns.is_empty() { return false }
+    let n = c.n[x]
+    if n.kind == .PropertyAccess {
+        let .Some(owner) = c.dependencies.owners.lookup(n.c) else { return false }
+        return c.circular_returns.contains(c.find_member(owner, n.s))
+    }
+    if n.kind != .Call { return false }
+    let signatures = c.overloads(n.a)
+    if !signatures.is_empty() { return c.resolved(n, signatures).any({ f => c.circular_returns.contains(f) }) }
+    let callee = c.n[c.bare(n.a)]
+    if callee.kind != .Identifier { return false }
+    let symbol = c.syms[c.find_val(callee.s)]
+    let declaration = c.n[symbol.node]
+    symbol.kind == .Const && declaration.a == 0 && c.circular_returns.contains(c.bare(declaration.b))
 }
 
 /// The name of the class member `x`, which a computed key can tell.
