@@ -46,6 +46,9 @@ def prepare(p, reuse=False):
         PUPPETEER_SKIP_CHROMIUM_DOWNLOAD="true",
         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1",
         npm_config_registry="https://registry.npmjs.org",
+        # Parallel npm exec calls install pinned package managers. Give
+        # each checkout its own lock directory, outside the input tree.
+        npm_config_cache=str(BASE / ".cache" / "npm" / slug),
         COREPACK_ENABLE_DOWNLOAD_PROMPT="0",
     )
     with (BASE / f"{slug}.log").open("w") as log:

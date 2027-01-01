@@ -96,11 +96,12 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual([cmd[0] for cmd in self.commands], ["fork"])
 
     def test_records_the_host_before_builds_and_measurements(self):
-        for mode in ("check", "consumers", "exports", "compare", "bench"):
+        for mode in ("check", "consumers", "exports", "compare", "declarations", "bench"):
             with self.subTest(mode=mode):
                 script = boat.job(mode, [], 10, "a" * 64)
                 subprocess.run(["bash", "-n"], input=script, text=True, check=True)
                 prelude = script.split("blood load --stage-only", 1)[0]
+                self.assertIn("export BLOOD_CACHE_MAX_GB=32\n", prelude)
                 for command in ("blood --version", "node --version", "/etc/os-release",
                                 "uname -a", "/proc/cpuinfo", "nproc", "/proc/meminfo", "ulimit -s"):
                     self.assertIn(command, prelude)
@@ -227,6 +228,24 @@ class PreparedCheckoutTest(unittest.TestCase):
 
     def verify(self):
         setup.verify_checkout(self.root, "date-fns", self.pin)
+
+    def test_parallel_package_manager_installs_use_separate_caches(self):
+        caches = []
+        with patch.object(setup, "BASE", self.base), patch.object(setup.subprocess, "run") as run:
+            run.return_value.stdout = self.pin["sha"]
+            for name in ("valibot", "zod"):
+                root = self.base / "inputs" / name
+                root.mkdir()
+                (root / self.pin["config"]).write_text("{}")
+                pin = dict(self.pin, name=f"example/{name}", manager="pnpm@12.27.0")
+                self.assertTrue(setup.prepare(pin))
+                args, kwargs = run.call_args
+                self.assertIn("--frozen-lockfile", args[0])
+                self.assertIn("--ignore-scripts", args[0])
+                cache = Path(kwargs["env"]["npm_config_cache"])
+                self.assertFalse(cache.is_relative_to(self.base / "inputs"))
+                caches.append(cache)
+        self.assertNotEqual(*caches)
 
     def test_only_the_suite_configuration_is_allowed(self):
         self.verify()

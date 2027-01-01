@@ -71,6 +71,9 @@ def job(mode, projects, timeout, digest, *, prepared=False):
 echo '{digest}  source.tar.gz' | sha256sum -c -
 export PATH="$HOME/.local/bin:$PATH"
 export BLOOD_TOOLCHAIN=local
+# Keep the staged compiler sources available across the separate Blood
+# invocations on forks with an existing build cache.
+export BLOOD_CACHE_MAX_GB=32
 ./verify-blood.sh
 mkdir compiler
 tar -C compiler -xzf source.tar.gz
