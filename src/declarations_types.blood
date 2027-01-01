@@ -67,6 +67,11 @@ const KEYED: u64 = 1 << 43
 /// A source that a union with the type parameter took in by its other members. It counts when nothing
 /// else is known.
 const COVERED: u64 = 1 << 45
+/// Candidate priority per parameter. Direct evidence (0) wins over a
+/// bare parameter in an intersection, then over a reverse mapped type.
+const INFERENCE_RANK: u64 = 1 << 50
+const BARE_ARGUMENT: u64 = 1
+const FROM_MAPPING: u64 = 2
 /// A member that a mapped type made from a unique symbol, so that no declaration has its name.
 const UNNAMED: u64 = 1 << 44
 /// Flags a property that is declared to be `null` or `undefined`, which stays that.
@@ -3947,7 +3952,7 @@ fn Checker.in_context_of(mut c: Checker, s: Signature, own: Vec<u64>, t: Signatu
     let from = c.signature_return(t)
     let to = c.signature_return(s)
     c.infer(from, to, own, mut back, false)
-    for p in own { if !got.contains(p) { for key in [p, p + CO, p + CONTRA] { if back.lookup(key) is .Some(xs) { got.insert(key, xs) } } } }
+    for p in own { if !got.contains(p) { for key in [p, p + CO, p + CONTRA, p + INFERENCE_RANK] { if back.lookup(key) is .Some(xs) { got.insert(key, xs) } } } }
     let m = c.solve(s, own, got, true)
     c.close_signature(s, m)
 }
@@ -3967,18 +3972,29 @@ fn Checker.param_at(mut c: Checker, ps: Vec<Parameter>, i: u64) -> u64 {
 }
 fn Checker.new_index(mut c: Checker, t: u64, i: u64) -> u64 { let k = c.number_literal("$i", false); c.index_type(t, k) }
 
+fn Checker.infer_candidate(mut c: Checker, source: u64, p: u64, mut out: Map<u64, Vec<u64>>, contra: bool, rank: u64) {
+    c.inferences += 1
+    if out.contains(p + FIXED) { return }
+    // Evidence from different arguments combines only at equal priority.
+    // A more specific argument replaces all weaker candidates, in either order.
+    if out.contains(p) {
+        let prior = if out.lookup(p + INFERENCE_RANK) is .Some(xs) { xs[0] } else { 0 }
+        if prior < rank { return }
+        if prior > rank {
+            for k in [p, p + CO, p + CONTRA, p + INFERENCE_RANK] { let _ = out.remove(k) }
+        }
+    }
+    if rank != 0 { out.insert(p + INFERENCE_RANK, [rank]) }
+    for key in if contra { [p, p + CONTRA] } else { [p, p + CO] } {
+        let list = out.lookup(key) ?? []
+        if !list.contains(source) { list.push(source) }
+        out.insert(key, list)
+    }
+}
+
 /// Collects candidates for the type parameters in `ps` by matching `s` against `t`.
 fn Checker.infer(mut c: Checker, s0: u64, t0: u64, ps: Vec<u64>, mut out: Map<u64, Vec<u64>>, contra: bool) {
-    if ps.contains(t0) {
-        c.inferences += 1
-        if out.contains(t0 + FIXED) { return }
-        for key in if contra { [t0, t0 + CONTRA] } else { [t0, t0 + CO] } {
-            let list = out.lookup(key) ?? []
-            if !list.contains(s0) { list.push(s0) }
-            out.insert(key, list)
-        }
-        return
-    }
+    if ps.contains(t0) { c.infer_candidate(s0, t0, mut out, contra, 0); return }
     if t0 < 15 || !c.may_infer(t0) || !c.spend() { return }
     c.recursion += 1
     c.compared.push(TypeArgument { param: s0, value: t0 })
@@ -4165,7 +4181,13 @@ fn Checker.infer_inner(mut c: Checker, s0: u64, t0: u64, ps: Vec<u64>, mut out: 
         }
         return
     }
-    if kt == .Intersection { for x in c.types[t].members.clone() { c.infer(s, x, ps, mut out, contra) }; return }
+    if kt == .Intersection {
+        let targets = c.types[t].members.clone()
+        let bare = targets.filter { x => ps.contains(x) }
+        for x in targets { if !ps.contains(x) { c.infer(s, x, ps, mut out, contra) } }
+        if bare.len() == 1 { c.infer_candidate(s0, bare[0], mut out, contra, BARE_ARGUMENT) }
+        return
+    }
     if kt == .Keyof && ps.contains(c.types[t].members[0]) && c.parts(s).all({ x => x == STRING || c.type_kind(x) is .StringLiteral | .NumberLiteral }) {
         // A key says no more than that there is such a property, which counts when nothing else is known.
         let p = c.types[t].members[0]
@@ -4260,7 +4282,7 @@ fn Checker.infer_inner(mut c: Checker, s0: u64, t0: u64, ps: Vec<u64>, mut out: 
             if open.is_empty() { break }
             let found: Map<u64, Vec<u64>> = Map.new()
             c.infer(s, c.type_of_node(branch, m), open, mut found, contra)
-            for p in open { for key in [p, p + CO, p + CONTRA] { if found.lookup(key) is .Some(xs) { out.insert(key, xs) } } }
+            for p in open { for key in [p, p + CO, p + CONTRA, p + INFERENCE_RANK] { if found.lookup(key) is .Some(xs) { out.insert(key, xs) } } }
         }
         return
     }
@@ -4554,7 +4576,7 @@ fn Checker.infer_mapped_over(mut c: Checker, s: u64, t: u64, keys: u64, limit: u
         let e = c.types[s].members[0]
         c.infer(if loose { c.without(e, [UNDEFINED]) } else { e }, body, [slot], mut got, false)
         let xs = got.lookup(slot) ?? []
-        if !xs.is_empty() { let u = c.union(xs); let a = c.array(u); c.infer(a, target, ps, mut out, false) }
+        if !xs.is_empty() { let u = c.union(xs); let a = c.array(u); c.infer_candidate(a, target, mut out, false, FROM_MAPPING) }
         return
     }
     if c.type_kind(s) == .Tuple {
@@ -4574,7 +4596,7 @@ fn Checker.infer_mapped_over(mut c: Checker, s: u64, t: u64, keys: u64, limit: u
         let fs: Vec<u64> = []
         for f in v.member_flags { fs.push(if loose { f & REST } else { f }) }
         let made = c.tuple(xs, fs, v.text, v.flags & READONLY)
-        c.infer(made, target, ps, mut out, false)
+        c.infer_candidate(made, target, mut out, false, FROM_MAPPING)
         return
     }
     if !(c.type_kind(s) is .Literal | .Declared | .Ref) { return }
@@ -4609,5 +4631,5 @@ fn Checker.infer_mapped_over(mut c: Checker, s: u64, t: u64, keys: u64, limit: u
     }
     let r = c.intern_type(Type { kind: .Literal, properties: made, indexes: ix })
     c.reverse_sources.insert(r, TypeArgument { param: t, value: s })
-    c.infer(r, target, ps, mut out, false)
+    c.infer_candidate(r, target, mut out, false, FROM_MAPPING)
 }
