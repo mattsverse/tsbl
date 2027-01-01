@@ -38,3 +38,10 @@ export const Settings = type({
   "hint?": "string | undefined",
   retries: "number",
 });
+
+export const Identity = Account.pick("email", "role");
+export const Details = Account.omit("email", "plan");
+export const Complete = Account.required();
+export const Patch = Account.partial();
+export const Owner = Account.get("name");
+export const Staff = Account.merge({ role: "'admin'" });
