@@ -1838,6 +1838,43 @@ fn Checker.has_first(mut c: Checker, t0: u64) -> bool {
     !c.is_array(bound) && c.prop(bound, "0") is .Some(_)
 }
 
+/// The fixed ends of a contextual tuple line up with the fixed ends of
+/// an array literal. The elements between them can come from any rest.
+@derive(Copy)
+priv struct TupleContext {
+    tuple: u64
+    leading: u64
+    trailing: u64
+    middle: u64
+}
+
+fn Checker.tuple_context(mut c: Checker, i: u64, want: u64) -> Option<TupleContext> {
+    let t = c.plain(want)
+    if c.type_kind(t) != .Tuple { return .None }
+    let size = c.types[t].members.len()
+    let head = c.types[t].member_flags.find_index({ f => has(f, REST) }) ?? size
+    if head == size { return .None }
+    let tail: u64 = 0
+    while tail < size && !has(c.types[t].member_flags[size - tail - 1], REST) { tail += 1 }
+    let count = c.nodes[i].items.len()
+    for j in 0..count {
+        if c.kind(c.nodes[i].items[j]) == .Spread {
+            head = std.num.min(head, j)
+            tail = std.num.min(tail, count - j - 1)
+        }
+    }
+    let candidates: Vec<u64> = []
+    for j in head..size - tail {
+        let v = c.types[t].members[j]
+        // Keep V[number] for ...V. Reading from its constraint too
+        // early would widen literal candidates to their primitive type.
+        if has(c.types[t].member_flags[j], REST) {
+            candidates.push(if c.type_kind(v) == .Param { c.index_type(v, NUMBER) } else { c.element_type(v) })
+        } else { candidates.push(v) }
+    }
+    .Some(TupleContext { tuple: t, leading: head, trailing: tail, middle: c.union(candidates) })
+}
+
 fn Checker.array_type(mut c: Checker, i: u64, want0: u64, pattern: bool) -> u64 {
     let konst = c.in_const(i) || c.kind(c.nodes[i].parent) == .As && has(c.nodes[c.nodes[i].parent].flags, CONST)
     let want = if want0 != 0 { c.wanted(want0) } else { 0 }
@@ -1856,6 +1893,8 @@ fn Checker.array_type(mut c: Checker, i: u64, want0: u64, pattern: bool) -> u64 
         elem = c.element_type(want)
         if elem == ANY { elem = 0 }
     }
+    let expected = if tuple && c.type_kind(want) == .Param { c.constraint(want) } else { want }
+    let context: Option<TupleContext> = if tuple && expected != 0 { c.tuple_context(i, expected) } else { .None }
     let xs: Vec<u64> = []
     let fs: Vec<u64> = []
     let n: u64 = 0
@@ -1870,7 +1909,15 @@ fn Checker.array_type(mut c: Checker, i: u64, want0: u64, pattern: bool) -> u64 
             n += 1
             continue
         }
-        let w = if tuple && want != 0 { let k = c.number_literal("$n", false); let q = if c.type_kind(want) == .Param { c.constraint(want) } else { want }; c.lookup_key(q, k) ?? { let own = c.want_prop(want, "$n"); if own != 0 { own } else { elem } } } else { elem }
+        let w = if context is .Some(ctx) {
+            let from_end = c.nodes[i].items.len() - n
+            if n < ctx.leading { c.types[ctx.tuple].members[n] }
+            else if from_end <= ctx.trailing { c.types[ctx.tuple].members[c.types[ctx.tuple].members.len() - from_end] }
+            else { ctx.middle }
+        } else if tuple && want != 0 {
+            let k = c.number_literal("$n", false)
+            c.lookup_key(expected, k) ?? { let own = c.want_prop(want, "$n"); if own != 0 { own } else { elem } }
+        } else { elem }
         let t = c.mutable(e, w)
         xs.push(t)
         fs.push(0)
@@ -3009,6 +3056,20 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         }
         c.note_literal(x, pt, m, tps.filter { p => !got.contains(p) })
         let w = c.instantiate(pt, m)
+        // A callback in an array delays the whole argument. Keep
+        // unsolved variadics open while giving the callback the types
+        // already inferred from other arguments.
+        if !tps.is_empty() && c.kind(c.skip_parens(x)) == .Array && c.type_kind(pt) == .Tuple {
+            let open: Set<u64> = Set.new()
+            for j in 0..c.types[pt].members.len() {
+                let v = c.types[pt].members[j]
+                if has(c.types[pt].member_flags[j], REST) && tps.contains(v) && !got.contains(v) { open.insert(v) }
+            }
+            if !open.is_empty() {
+                let known = c.type_maps[m].filter { arg => !open.contains(arg.param) }
+                w = c.instantiate(pt, c.new_map(move known))
+            }
+        }
         // An element of the arguments that a rest parameter takes together is what their constraint says.
         if c.type_kind(pt) == .Index && tps.contains(c.types[pt].members[0]) && !c.tells_parameters(w) {
             let bound = c.constraint(c.types[pt].members[0])
