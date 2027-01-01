@@ -150,12 +150,16 @@ class Pretty(unittest.TestCase):
             try:
                 proc = subprocess.run([EXE, '--noEmit', 'a.ts', *arguments], cwd=self.root, stdout=secondary, stderr=secondary,
                                       timeout=30, env=environment(variables))
-                os.close(secondary)
+                # macOS can discard queued output when the last writer closes.
+                # The child has exited, so drain just the bytes already waiting.
+                os.set_blocking(primary, False)
                 output = b''
                 try:
                     while part := os.read(primary, 65536): output += part
-                except OSError: pass  # Linux reports the end like this.
-            finally: os.close(primary)
+                except BlockingIOError: pass
+            finally:
+                os.close(secondary)
+                os.close(primary)
             self.assertEqual(proc.returncode, 2)
             return re.sub('\x1b\\[(\\d+)m', r'<\1>', output.decode().replace('\r\n', '\n'))
         self.assertEqual(run(), FRAME + SUMMARY)
