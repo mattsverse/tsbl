@@ -1,0 +1,132 @@
+namespace tsbl.checker
+
+/// The interfaces of the library that describe every function. The last two
+/// replace `apply`, `call` and `bind` with overloads that check the receiver.
+const FUNCTION_INTERFACES: str = "Function CallableFunction NewableFunction"
+const STRICT_FUNCTIONS: str = "CallableFunction NewableFunction"
+
+pub fn Checker.function_interface(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Library) && one_of(c.ty[t].name, FUNCTION_INTERFACES)
+}
+
+pub fn Checker.strict_function(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Library) && one_of(c.ty[t].name, STRICT_FUNCTIONS)
+}
+
+/// The `apply`, `call` or `bind` that `CallableFunction` or `NewableFunction` declares.
+pub fn Checker.strict_invocation(mut c: Checker, owner: str, key: str) -> u64 {
+    let label = "$owner.$key"
+    if c.function_methods.lookup(label) is .Some(known) { return known }
+    let construct = owner == "NewableFunction"
+    let method = if key == "bind" { c.strict_bind(construct) } else {
+        let receiver = c.add(Node { kind: .TypeParameter, s: "T" })
+        let inputs = c.rest_parameter("A")
+        let result = c.add(Node { kind: .TypeParameter, s: "R" })
+        let t = c.type_key(receiver)
+        // A constructor has no receiver of its own. T is what it creates.
+        let output = if construct { VOID } else { c.type_key(result) }
+        let this_arg = Prop { name: "thisArg", ty: t }
+        let args = Prop { name: "args", ty: c.type_key(inputs), fl: REST }
+        let bare = c.mk(if construct { Ty { kind: .Function, ret: t } } else { Ty { kind: .Function, this_ty: t, ret: output } })
+        let full = c.mk(if construct { Ty { kind: .Function, ps: [args.clone()], ret: t } }
+            else { Ty { kind: .Function, this_ty: t, ps: [args.clone()], ret: output } })
+        let bare_this = c.invocable(bare, construct)
+        let full_this = c.invocable(full, construct)
+        let parameters: Vec<u64> = if construct { [receiver, inputs] } else { [receiver, inputs, result] }
+        if key == "call" {
+            c.mk(Ty { kind: .Function, xs: move parameters, this_ty: full_this, ps: [this_arg, args], ret: output, bivariant: true })
+        } else {
+            let listed = Prop { name: "args", ty: c.type_key(inputs) }
+            let alone: Vec<u64> = if construct { [receiver] } else { [receiver, result] }
+            let first = c.mk(Ty { kind: .Function, xs: move alone, this_ty: bare_this, ps: [this_arg.clone()], ret: output, bivariant: true })
+            let second = c.mk(Ty { kind: .Function, xs: move parameters, this_ty: full_this, ps: [this_arg, listed], ret: output, bivariant: true })
+            c.mk(Ty { kind: .Overloads, xs: [first, second] })
+        }
+    }
+    c.function_methods.insert(move label, method)
+    method
+}
+
+/// Binding only the receiver keeps the function. Any further arguments are
+/// taken off the front of its parameters.
+priv fn Checker.strict_bind(mut c: Checker, construct: bool) -> u64 {
+    let whole = c.add(Node { kind: .TypeParameter, s: "T" })
+    let function = c.type_key(whole)
+    let receiver_only = c.mk(Ty { kind: .Function, xs: [whole], this_ty: function, ps: [Prop { name: "thisArg", ty: ANY }], ret: function, bivariant: true })
+    let receiver = c.add(Node { kind: .TypeParameter, s: "T" })
+    let bound = c.rest_parameter("A")
+    let left = c.rest_parameter("B")
+    let result = c.add(Node { kind: .TypeParameter, s: "R" })
+    let t = if construct { ANY } else { c.type_key(receiver) }
+    let r = c.type_key(result)
+    let a = c.type_key(bound)
+    let b = c.type_key(left)
+    let joined = c.mk(Ty { kind: .Tuple, xs: [c.tuple_spread(a), c.tuple_spread(b)] })
+    let source = c.mk(Ty { kind: .Function, this_ty: if construct { 0 } else { t }, ps: [Prop { name: "args", ty: joined, fl: REST }], ret: r })
+    let target = c.mk(Ty { kind: .Function, ps: [Prop { name: "args", ty: b, fl: REST }], ret: r })
+    let parameters: Vec<u64> = if construct { [bound, left, result] } else { [receiver, bound, left, result] }
+    let ps: Vec<Prop> = [Prop { name: "thisArg", ty: t }, Prop { name: "args", ty: a, fl: REST }]
+    let partial = c.mk(Ty { kind: .Function, xs: move parameters, this_ty: c.invocable(source, construct), ps: move ps, ret: c.invocable(target, construct), bivariant: true })
+    c.mk(Ty { kind: .Overloads, xs: [receiver_only, partial] })
+}
+
+priv fn Checker.rest_parameter(mut c: Checker, name: str) -> u64 {
+    let parameter = c.add(Node { kind: .TypeParameter, s: name.clone() })
+    c.bounds.insert(parameter, c.arr(ANY))
+    parameter
+}
+
+/// The type of a value that has `signature` as its call or construct signature.
+priv fn Checker.invocable(mut c: Checker, signature: u64, construct: bool) -> u64 {
+    if construct { c.mk(Ty { kind: .Object, name: "new ${c.show(signature)}", ps: [Prop { name: "new", ty: signature }] }) } else { signature }
+}
+
+/// The member that `t` declares, or that its signatures give it. A call
+/// signature wins over a construct signature.
+priv fn Checker.supplied_function_member(mut c: Checker, t: u64, name: str) -> Option<Prop> {
+    if !(c.ty[t].kind is .Function | .Overloads) && c.prop(t, name) is .Some(own) && own.index_key == 0 { return .Some(own) }
+    let owner = if c.ty[t].kind is .Function | .Overloads { "CallableFunction" }
+        else if c.is_k(t, .Constructor) { "NewableFunction" }
+        else {
+            let members = c.members_of(t)
+            if members.any({ p => p.name == "()" && signature_field(p) }) { "CallableFunction" }
+            else if members.any({ p => p.name == "new" && signature_field(p) }) { "NewableFunction" }
+            else { return .None }
+        }
+    // Without strict checks, a signature supplies the members of Function.
+    if !c.options.bind_call_apply { owner = "Function" }
+    c.prop(c.mk(Ty { kind: .Library, name: owner }), name)
+}
+
+/// Whether `source` has the members of `CallableFunction` or `NewableFunction`.
+pub fn Checker.fits_strict_function(mut c: Checker, source: u64, target: u64) -> bool {
+    if source == target { return true }
+    c.members_of(target).all({ wanted =>
+        if c.supplied_function_member(source, wanted.name) is .Some(field) {
+            !has(field.fl, OPT) && (field.ty == wanted.ty || c.ok(field.ty, wanted.ty))
+        } else { false }
+    })
+}
+
+/// The required members of `target` that `source` lacks altogether.
+pub fn Checker.missing_function_members(mut c: Checker, source: u64, target: u64) -> Vec<str> {
+    c.builtin_requirements(target).filter { name => c.supplied_function_member(source, name).is_none() }
+}
+
+/// Why `source` lacks the members of `CallableFunction` or `NewableFunction`.
+pub fn Checker.strict_function_detail(mut c: Checker, source: u64, target: u64, pad: str) -> str {
+    for wanted in c.members_of(target) {
+        let .Some(field) = c.supplied_function_member(source, wanted.name) else { return "" }
+        if field.ty == wanted.ty || c.ok(field.ty, wanted.ty) { continue }
+        return c.property_detail(Relation { source, target }, wanted, field.ty, wanted.ty, pad)
+    }
+    ""
+}
+
+/// The construct signature of class `owner` with its type parameters replaced
+/// by their constraints.
+pub fn Checker.base_construct_signature(mut c: Checker, owner: u64, signature: u64) -> u64 {
+    let generic = c.t(signature)
+    generic.xs = c.n[c.syms[c.ty[owner].sym].node].ys.clone()
+    if generic.xs.is_empty() { signature } else { c.base_signature(c.mk(move generic)) }
+}

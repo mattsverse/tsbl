@@ -1370,7 +1370,7 @@ priv fn Checker.prototype_conflict(mut c: Checker, source: u64, target: u64) -> 
         let .Some(field) = c.prop(fields, key) else { continue }
         if field.index_key != 0 { continue }
         let expected = if key == "apply" {
-            c.mk(Ty { kind: .Function, this_ty: target, ps: [
+            c.mk(Ty { kind: .Function, bivariant: true, this_ty: target, ps: [
                 Prop { name: "thisArg", ty: ANY }, Prop { name: "argArray", ty: ANY, fl: OPT }
             ], ret: ANY })
         } else {
@@ -1433,16 +1433,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         }
         return true
     }
-    if b.kind == .Library && one_of(b.name, "CallableFunction NewableFunction") {
-        // The two specialized forms of apply, call and bind use different
-        // this types. Function itself declares the unrestricted overloads.
-        if a.kind == .Library { return a.name == b.name || a.name == "Function" }
-        let call = b.name == "CallableFunction"
-        if a.kind is .Function | .Overloads { return call }
-        if a.kind == .Constructor { return !call }
-        let member = if call { "()" } else { "new" }
-        return c.members_of(s).any({ p => p.name == member && (c.ty[p.ty].kind is .Function | .Overloads) })
-    }
+    if c.strict_function(t) { return !prim && c.fits_strict_function(s, t) }
     if b.kind == .Library && b.name == "Function" {
         if a.kind is .Function | .Overloads | .Constructor { return true }
         if a.kind == .Library && one_of(a.name, "SymbolConstructor CallableFunction NewableFunction") { return true }
@@ -1646,7 +1637,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         if a.kind is .Object | .Reference { return c.members_of(s).any({ p => p.name == "new" || p.fallback }) }
         // The global Function type has a prototype but no construct signature.
         if prim || (a.kind is .Function | .Overloads | .Array | .Tuple | .EnumObject) ||
-            a.kind == .Library && a.name == "Function" { return false }
+            c.function_interface(s) { return false }
     }
     if b.kind == .Reference || b.kind == .Object {
         // The members of an intersection leave out its type parameters.
@@ -1749,7 +1740,7 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
             }
             return true
         }
-        if a.kind != .Reference && a.kind != .Object && a.kind != .Constructor && !c.is_platform(s) && !c.library_structure(s) && !(a.kind == .Library && a.name == "Function") && !c.has_global_bindings(s) {
+        if a.kind != .Reference && a.kind != .Object && a.kind != .Constructor && !c.is_platform(s) && !c.library_structure(s) && !c.function_interface(s) && !c.has_global_bindings(s) {
             let owner = c.wrapper_name(s)
             if owner.is_empty() { return c.lacked_members(s, want).is_empty() }
             for p in want {
@@ -1922,6 +1913,10 @@ pub fn Checker.nested_detail(mut c: Checker, s: u64, wanted: u64, pad: str) -> s
         for field in c.inherited_members(t) {
             if c.prop(s, field.name).is_none() { missing.push(field.name.clone()) }
         }
+        if !missing.is_empty() { return "\n${pad}${missing_message(missing, c.show(s), c.show(t))}" }
+    }
+    if (c.ty[s].kind is .Reference | .Object) && c.strict_function(t) {
+        let missing = c.missing_function_members(s, t)
         if !missing.is_empty() { return "\n${pad}${missing_message(missing, c.show(s), c.show(t))}" }
     }
     if (c.ty[s].kind is .Reference | .Object | .Mapped | .Tuple) && (c.ty[t].kind is .Reference | .Object) && !c.parameter_intersection(t) && !c.structural_intersection(t) {
@@ -2099,6 +2094,7 @@ pub fn Checker.relation_detail(mut c: Checker, s: u64, t: u64, pad: str) -> str 
             return c.relation_detail(part, t, pad)
         }
     }
+    if c.strict_function(t) { return c.strict_function_detail(s, t, pad) }
     if c.is_k(t, .Library) && c.ty[t].name == "ReadonlySetLike" && c.is_k(s, .Library) &&
         one_of(c.ty[s].name, "Set ReadonlySet Map ReadonlyMap ReadonlySetLike") && !c.ty[s].xs.is_empty() && !c.ty[t].xs.is_empty() {
         let from = c.ty[s].xs[0]
@@ -2972,7 +2968,7 @@ priv fn Checker.structural_detail(mut c: Checker, s: u64, t: u64, pad: str) -> s
         let b = c.ty[t].xs[0]
         return c.nested_detail(a, b, pad)
     }
-    let callable = c.is_k(s, .Library) && one_of(c.ty[s].name, "Function Generator AsyncGenerator") || c.is_k(s, .Constructor)
+    let callable = c.function_interface(s) || c.is_k(s, .Library) && one_of(c.ty[s].name, "Generator AsyncGenerator") || c.is_k(s, .Constructor)
     if c.is_k(t, .Function) && (callable || (c.ty[s].kind is .Reference | .Object) && c.prop(s, "()") is .None) {
         return c.missing_signature(s, t, false, pad)
     }
@@ -3543,7 +3539,7 @@ pub fn Checker.member_error_type(mut c: Checker, t: u64) -> str {
 
 /// Whether a declared base of `t` is the library's `Function`, however far up.
 pub fn Checker.extends_function(mut c: Checker, t: u64, depth: u64) -> bool {
-    if t == ANY || c.is_k(t, .Library) && c.ty[t].name == "Function" { return true }
+    if t == ANY || c.function_interface(t) { return true }
     if !c.is_k(t, .Reference) || depth > 20 { return false }
     let args = c.ty[t].xs.clone()
     let symbol = c.syms[c.ty[t].sym].clone()
@@ -3829,9 +3825,16 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
             return Mismatch { code, message: missing_message(missing, a, b) }
         }
     }
+    if object_source && c.strict_function(t) {
+        let missing = c.missing_function_members(s, t)
+        if !missing.is_empty() {
+            let code: u64 = if missing.len() == 1 { 2741 } else if missing.len() < 6 { 2739 } else { 2740 }
+            return Mismatch { code, message: missing_message(missing, a, b) }
+        }
+    }
     let instances = c.library_structure(s) && c.library_structure(t) && !(buffer_view(c.ty[s].name) && c.ty[s].name == c.ty[t].name)
-    if (object_source || instances) && c.is_k(t, .Library) && (b == "Symbol" || !arg &&
-        (if buffer_view(c.ty[t].name) { c.prop(s, "subarray").is_none() } else { c.is_k(s, .Reference) || b == "Function" || c.library_structure(t) })) &&
+    if (object_source || instances) && c.is_k(t, .Library) && !c.strict_function(t) && (b == "Symbol" || b == "Function" || !arg &&
+        (if buffer_view(c.ty[t].name) { c.prop(s, "subarray").is_none() } else { c.is_k(s, .Reference) || c.library_structure(t) })) &&
         c.prototype_conflict(s, t).is_none() {
         let missing = c.builtin_requirements(t).filter { name => if c.prop(s, name) is .Some(p) { p.index_key != 0 } else { true } }
         if !missing.is_empty() {
@@ -3852,7 +3855,7 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
             return Mismatch { code, message: missing_message(missing, a, b) }
         }
     }
-    let library_source = c.library_structure(s) || c.has_global_bindings(s) || c.is_k(s, .Library) && (one_of(c.ty[s].name, "Function Generator AsyncGenerator") || unboxed(c.ty[s].name) != 0)
+    let library_source = c.library_structure(s) || c.has_global_bindings(s) || c.function_interface(s) || c.is_k(s, .Library) && (one_of(c.ty[s].name, "Generator AsyncGenerator") || unboxed(c.ty[s].name) != 0)
     let structural = (c.ty[t].kind is .Object | .Reference | .EnumObject) && (object_source || platform || library_source || (c.ty[s].kind is .Array | .Tuple | .Constructor | .Mapped) || c.is_k(s, .Function) && (c.ty[s].statics != 0 || c.members_of(t).any({ p => p.name == "()" })))
     let arguments = c.is_k(s, .Library) && c.ty[s].name == "IArguments"
     if structural || object_source && (c.array_like(t) || c.template_strings(t)) || (object_source || arguments) && c.is_k(t, .Array) || arguments && (c.ty[t].kind is .Object | .Reference) {
@@ -3885,7 +3888,7 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
         }
     }
     if c.is_k(t, .Constructor) && (object_source && c.prop(s, "prototype").is_none() ||
-        c.is_k(s, .Library) && c.ty[s].name == "Function") {
+        c.function_interface(s)) {
         let miss = c.missing_fields(s, t)
         miss.retain { name => name != "prototype" }
         if object_source { miss.push("prototype") }
