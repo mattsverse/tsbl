@@ -988,36 +988,37 @@ with tempfile.TemporaryDirectory() as work:
     root = Path(work).resolve()
     (root/'entry.ts').write_text('import { x } from "./dep"; const y: number = x;')
     (root/'dep.ts').write_text('export const x = "no";')
-    output = run('--listFilesOnly','entry.ts')
+    # Check source order independently of installed library declarations.
+    output = run('--listFilesOnly','--noLib','entry.ts')
     assert output.stdout.splitlines() == [str(root/'dep.ts'),str(root/'entry.ts')], output
     assert not output.stderr and not list(root.glob('*.js'))
     assert 'TSBL' in run('-v').stdout
     (root/'src').mkdir()
     (root/'src/a.ts').write_text('const n: number = "skip checking";')
     (root/'tsconfig.json').write_text('{"compilerOptions":{"outDir":"dist"},"include":["src"]}')
-    listing = run('--listFilesOnly','-p','.',expected=1)
+    listing = run('--listFilesOnly','--noLib','-p','.',expected=1)
     assert listing.stderr.startswith('tsconfig.json(1,21): error TS5011') and 'TS2322' not in listing.stderr, listing
     assert listing.stdout.splitlines() == [str(root/'src/a.ts')], listing
     assert not (root/'dist').exists()
-    assert not run('--noEmit','--listFilesOnly','-p','.').stderr
+    assert not run('--noEmit','--listFilesOnly','--noLib','-p','.').stderr
     (root/'tsconfig.json').write_text('{"compilerOptions":{"rootDir":"src"},"files":["dep.ts"]}')
-    listing = run('--listFilesOnly','-p','.',expected=1)
+    listing = run('--listFilesOnly','--noLib','-p','.',expected=1)
     assert 'TS6059' in listing.stderr and listing.stdout.splitlines() == [str(root/'dep.ts')], listing
     (root/'tsconfig.json').write_text('{"compilerOptions":{"declarationMap":true,"declaration":false},"files":["entry.ts"]}')
-    assert 'TS5069' in run('--listFilesOnly','-p','.',expected=1).stderr
+    assert 'TS5069' in run('--listFilesOnly','--noLib','-p','.',expected=1).stderr
     (root/'tsconfig.json').write_text('{"files":[]}')
-    assert 'TS18002' in run('--listFilesOnly','-p','.',expected=1).stderr
+    assert 'TS18002' in run('--listFilesOnly','--noLib','-p','.',expected=1).stderr
     (root/'tsconfig.json').write_text('{"files":["absent.ts"]}')
-    listing = run('--listFilesOnly','-p','.',expected=1)
+    listing = run('--listFilesOnly','--noLib','-p','.',expected=1)
     assert f"TS6053: File '{root/'absent.ts'}' not found." in listing.stderr, listing
     (root/'a.js').write_text('let x')
     (root/'tsconfig.json').write_text('{"compilerOptions":{"allowJs":true},"files":["a.js"]}')
-    listing = run('--listFilesOnly','-p','.',expected=1)
+    listing = run('--listFilesOnly','--noLib','-p','.',expected=1)
     assert f"TS5055: Cannot write file '{root/'a.js'}'" in listing.stderr, listing
     assert (root/'a.js').read_text() == 'let x'
     (root/'src/b.ts').write_text("import '../dep'")
     (root/'tsconfig.json').write_text('{"compilerOptions":{"rootDir":"src"},"files":["src/b.ts"]}')
-    listing = run('--listFilesOnly','-p','.')
+    listing = run('--listFilesOnly','--noLib','-p','.')
     assert not listing.stderr and listing.stdout.splitlines() == [str(root/'dep.ts'),str(root/'src/b.ts')], listing
     print('Program file listing passed')
 

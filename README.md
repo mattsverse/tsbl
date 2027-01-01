@@ -30,6 +30,13 @@ blood build --release -o .cache/tsbl
 
 Diagnostics go to standard error. Use `--pretty` to include source lines, underlines and an error summary, or `--pretty false` for plain output. By default, TSBL checks whether standard error is a terminal. Some underlines differ from TypeScript's, and TSBL omits related locations and source lines for library files.
 
+`--listFilesOnly` prints absolute paths in program order without checking function bodies or writing output. TSBL embeds its standard library index. To include physical library paths in the listing, install TypeScript 7.1.2's declaration files in a `lib` directory beside the binary. After installing the pinned references below, run these commands for `.cache/tsbl`.
+
+```sh
+mkdir -p .cache/lib
+cp .cache/reference/node_modules/@typescript/typescript-*/lib/lib*.d.ts .cache/lib/
+```
+
 Project content mappers can run external programs. TSBL requires the explicit `--runExternalCode` command-line flag to start them. Enable this only for projects and mapper commands you trust.
 
 ## Verification
@@ -49,6 +56,7 @@ To run individual suites, use the commands below. The CLI tests use Node to exec
 ```sh
 python3 tests/cli.py
 python3 tests/config_roots.py
+python3 tests/library_listing.py
 python3 tests/pretty.py .cache/tsbl .cache/reference/node_modules/.bin/tsc
 python3 tests/modules.py
 python3 tests/mappers.py
