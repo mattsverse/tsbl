@@ -6,13 +6,14 @@ This suite checks one project per checkout with its dependencies installed. [Mic
 
 ## Diagnostic parity
 
-TSBL `3f11172` matched TypeScript 7.1.2 on [all ten pinned projects](diagnostics.json). Both compilers loaded the same 18,739 first-party files and reported the same 433 diagnostics, including continuation lines and repeated messages. The comparison checks the project config listed for each repository. It does not cover every package in the monorepos.
+TSBL `48f2a14` matched TypeScript 7.1.2 on [all 13 pinned projects](diagnostics.json). Both compilers loaded the same 21,294 first-party files and reported the same 463 diagnostics, including continuation lines and repeated messages. The ten timed projects account for 18,739 files and 433 diagnostics. Zod, Valibot and ArkType add 2,555 files, including all 575 type-test files, and 30 diagnostics. Each comparison covers the selected project configuration.
 
-The Linux release binary built with Blood 0.0.28 had SHA-256 `97a9eaf0981400f04c4b22eecdae14634391b0ab42575bf2dad9ee5775de1bac`. To reproduce the comparison from a [prepared snapshot](#run-a-revision-on-a-disposable-boat-sandbox), run
+The Linux release binary built with Blood 0.0.28 had SHA-256 `c0b14a4aa413aef827918410e78b4355da199976e5f186f253a37ce3c528427a`. This run used a fork of a [prepared sandbox](#run-a-revision-on-a-disposable-boat-sandbox) with the ten timed repositories installed. The runner verified their revisions, installed the three additional packages and ran the comparison on the fork.
 
 ```bash
-python3 bench/projects/boat.py --ref 3f11172 compare \
-  t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode
+python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 48f2a14 --timeout 1650 compare \
+  t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode \
+  zod valibot arktype
 ```
 
 ## How to read the chart
