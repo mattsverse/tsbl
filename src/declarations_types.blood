@@ -3319,7 +3319,7 @@ fn Checker.signature_predicate(mut c: Checker, s: Signature) -> u64 {
 
 // ---- Relations and inference ----
 
-fn Checker.assignable(mut c: Checker, s0: u64, t0: u64) -> bool {
+fn Checker.assignable(mut c: Checker, s0: u64, t0: u64, component: bool = false) -> bool {
     let s = c.plain(s0)
     let t = c.plain(t0)
     if c.is_unresolved(s) { s = ANY }
@@ -3340,7 +3340,13 @@ fn Checker.assignable(mut c: Checker, s0: u64, t0: u64) -> bool {
         if ks is .Param | .Index | .Keyof { return c.via_constraint(s, t) }
         return s == BOOLEAN && c.assignable(TRUE, t) && c.assignable(FALSE, t)
     }
-    if kt == .Intersection { for x in c.types[t].members.clone() { if !c.assignable(s, x) { return false } }; return true }
+    if kt == .Intersection {
+        let parts = c.types[t].members.clone()
+        for x in parts { if !c.assignable(s, x, true) { return false } }
+        // Only the whole intersection has to share a key. A required
+        // member or a call signature in any part makes it non-weak.
+        return component || !parts.all({ x => c.unrelated_weak_part(s, x) }) || !c.has_source_members(s)
+    }
     if s == UNDEFINED { return t == VOID }
     if s == NULL || s == VOID { return false }
     match kt {
@@ -3369,7 +3375,7 @@ fn Checker.assignable(mut c: Checker, s0: u64, t0: u64) -> bool {
         _ => {}
     }
     if ks is .Param | .ThisType | .Index | .Conditional { let k = c.constraint(s); if k == s || k == UNKNOWN { return !c.strict_nulls && c.props(t).is_empty() }; return c.assignable(k, t) }
-    let key = "$s<$t"
+    let key = if component { "$s<&$t" } else { "$s<$t" }
     if c.resolving.contains(key) { return true }
     if c.recursion > 45 || !c.spend() { return true }
     let settled = "$key ${c.exact} ${c.strict}"
@@ -3383,7 +3389,7 @@ fn Checker.assignable(mut c: Checker, s0: u64, t0: u64) -> bool {
     let _ = c.resolving.insert(key.clone())
     c.relating.push(pair)
     c.recursion += 1
-    let r = c.assignable_object(s, t)
+    let r = c.assignable_object(s, t, component)
     c.recursion -= 1
     c.relating.truncate(c.relating.len() - 1)
     let _ = c.resolving.remove(key)
@@ -3557,7 +3563,21 @@ fn Checker.stored_input(mut c: Checker, sym: u64, index: u64) -> bool {
     stored && used
 }
 
-fn Checker.assignable_object(mut c: Checker, s: u64, t: u64) -> bool {
+fn Checker.has_source_members(mut c: Checker, s: u64) -> bool {
+    let apparent = c.apparent(s)
+    !c.props(apparent).is_empty() || !c.call_signatures(apparent).is_empty() || !c.construct_signatures(apparent).is_empty()
+}
+
+fn Checker.unrelated_weak_part(mut c: Checker, s: u64, part: u64) -> bool {
+    let t = c.plain(part)
+    if c.type_kind(t) == .Intersection { return c.types[t].members.clone().all({ x => c.unrelated_weak_part(s, x) }) }
+    if !(c.type_kind(t) is .Declared | .Literal | .Ref | .Mapped) { return false }
+    let fields = c.props(t)
+    !fields.is_empty() && fields.all({ p => has(p.flags, OPTIONAL) && c.prop(s, p.name).is_none() }) &&
+        c.call_signatures(t).is_empty() && c.construct_signatures(t).is_empty() && c.indexes(t).is_empty()
+}
+
+fn Checker.assignable_object(mut c: Checker, s: u64, t: u64, component: bool) -> bool {
     let ks = c.type_kind(s)
     let kt = c.type_kind(t)
     if ks == .Ref && kt == .Ref && c.types[s].symbol == c.types[t].symbol {
@@ -3615,8 +3635,11 @@ fn Checker.assignable_object(mut c: Checker, s: u64, t: u64) -> bool {
         for want in ns { let ok = false; for h in have { if (!has(h.flags, ABSTRACT) || has(want.flags, ABSTRACT)) && c.assignable_signature(h, want, alone) { ok = true } }; if !ok { return false } }
     }
     if kt == .Ref && c.library.core && c.symbols[c.types[t].symbol].name == "Function" && c.symbols[c.types[t].symbol].scope == 1 { return c.as_base(s, c.types[t].symbol) != 0 || !c.call_signatures(s).is_empty() || !c.construct_signatures(s).is_empty() }
-    for p in c.props(t) {
+    let fields = c.props(t)
+    let common = false
+    for p in fields {
         if c.prop(s, p.name) is .Some(q) {
+            common = true
             // The same accessor in both. Its type can depend on the answer.
             if q.value_type + p.value_type == 0 && !p.declarations.is_empty() && q.declarations == p.declarations && q.type_map == p.type_map && q.flags == p.flags { continue }
             if has(q.flags, OPTIONAL) && !has(p.flags, OPTIONAL) { return false }
@@ -3627,6 +3650,12 @@ fn Checker.assignable_object(mut c: Checker, s: u64, t: u64) -> bool {
             if has(p.flags | q.flags, PRIVATE | PROTECTED) && p.declarations != q.declarations { return false }
         } else if !has(p.flags, OPTIONAL) || (c.exact || c.strict) && ks != .Tuple && !c.is_literal_shape(s) { return false }
     }
+
+    // A weak target has only optional members. A source with a property or
+    // a signature must share at least one key with it. An empty object can
+    // still provide none of those optional members.
+    if !component && !common && !fields.is_empty() && cs.is_empty() && ns.is_empty() &&
+        c.indexes(t).is_empty() && c.has_source_members(s) { return false }
     // What an expression just made has all the properties that there are.
     if c.strict && (c.is_literal_shape(s) || c.is_literal_shape(t)) || c.exact && c.is_literal_shape(t) { let known = c.props(t); for q in c.props(s) { if !known.any({ p => p.name == q.name }) { return false } } }
     for i in c.indexes(t) {
