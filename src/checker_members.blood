@@ -268,7 +268,8 @@ priv fn Checker.interface_method_type(mut c: Checker, x: u64, owner: u64) -> u64
         c.pending_infer_bound != 0 || !c.tentative.is_empty() || !c.capture_parameters(owner).is_empty() {
         return c.fn_type(x)
     }
-    let key = MethodAt { receiver, declaration: x, bounds: c.bounds_within([receiver]) }
+    let fixed = c.fixed[receiver]
+    let key = MethodAt { receiver, declaration: x, bounds: if fixed { [] } else { c.bounds_within([receiver]) } }
     if c.method_types.lookup(key) is .Some(known) && c.reaches(known.reach) {
         c.reuse(known.reach)
         return known.ty
@@ -278,7 +279,7 @@ priv fn Checker.interface_method_type(mut c: Checker, x: u64, owner: u64) -> u64
     let outer = c.begin()
     let ty = c.fn_type(x)
     if c.conclude(outer) is .Some(reach) && c.denied == denied && c.out.len() == reports &&
-        key.bounds == c.bounds_within([receiver]) {
+        (fixed || key.bounds == c.bounds_within([receiver])) {
         c.method_types.insert(move key, Resolved { ty, reach })
     }
     ty
@@ -287,10 +288,11 @@ priv fn Checker.interface_method_type(mut c: Checker, x: u64, owner: u64) -> u64
 /// Properties declared by member nodes; `stat` selects the static side. If `xs`
 /// is one body of a merged declaration, `merged` tells about the others.
 pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool, merged: Option<MergedMembers> = .None) -> Vec<Prop> {
-    let r: Vec<Prop> = []
+    let r: Vec<Prop> = Vec.with_capacity(xs.len())
     let grouped: Set<str> = Set.new()
     let indexes: Map<u64, u64> = Map.new()
-    let ordered = c.binding_order(xs)
+    let order: Vec<u64> = c.binding_order(xs) ?? []
+    let reordered = !order.is_empty() && order != xs
     // Members that are not part of the type, because they conflict with others
     // of their name. The order of plain members tells, except for late names and
     // `accessor` fields. Only looked up once a name repeats.
@@ -299,9 +301,10 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
     // Whether an accessor shares its name with a field or a method.
     let mixed = false
     // Where the declaration of each result is in `ordered`.
-    let places: Vec<u64> = []
-    for place in 0..ordered.len() {
-        let x = ordered[place]
+    let places: Vec<u64> = Vec.with_capacity(xs.len())
+    let order_len = if reordered { order.len() } else { xs.len() }
+    for place in 0..order_len {
+        let x = if reordered { order[place] } else { xs[place] }
         while places.len() < r.len() { places.push(place - 1) }
         let n = c.node(x)
         if n.kind == .StaticBlock { continue }
@@ -412,7 +415,8 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
             if n.kind == .Method && !has(n.fl, GET | REST) {
                 // A single scan includes every signature, including later ones.
                 if !grouped.insert(name.clone()) { continue }
-                for d in ordered {
+                for di in 0..order_len {
+                    let d = if reordered { order[di] } else { xs[di] }
                     if c.n[d].kind == .Method && !has(c.n[d].fl, GET | REST) && has(c.n[d].fl, STATIC) == stat && c.resolved_member_name(c.node(d)) == name {
                         if detached is .Some(others) { if others.contains(d) { continue } }
                         overloads.push(d)
@@ -536,9 +540,10 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         c.declare_key(mut field, n, binding.1)
         r.push(move field)
     }
-    if ordered != xs {
-        while places.len() < r.len() { places.push(ordered.len() - 1) }
-        r = c.written_order(xs, ordered, places, r)
+    if reordered {
+        while places.len() < r.len() { places.push(order_len - 1) }
+        let props = std.mem.take(mut r)
+        r = c.written_order(xs, order, places, move props)
     }
     // The symbols of all bodies complete the members of a merged declaration.
     if mixed && merged.is_none() { c.finish_shared_accessors(xs, stat, mut r) }
@@ -594,20 +599,35 @@ priv fn Checker.late_property(c: Checker, p: Prop) -> bool {
 
 /// Names that need a type are bound after all others, so a plain declaration
 /// of the same name comes first wherever it is written.
-priv fn Checker.binding_order(c: Checker, xs: Vec<u64>) -> Vec<u64> {
-    let late = xs.filter { x => c.late_name(c.n[x]) }
-    if late.is_empty() { return xs.clone() }
-    let order = xs.filter { x => !c.late_name(c.n[x]) }
+priv fn Checker.binding_order(c: Checker, xs: Vec<u64>) -> Option<Vec<u64>> {
+    if !xs.any({ x => c.late_name(c.n[x]) }) { return .None }
+    let late: Vec<u64> = Vec.with_capacity(xs.len())
+    let order: Vec<u64> = Vec.with_capacity(xs.len())
+    for x in xs {
+        if c.late_name(c.n[x]) { late.push(x) } else { order.push(x) }
+    }
     order.append_move(late)
-    order
+    .Some(order)
 }
 
 /// Puts members that were bound in the order of `bound` back in that of `xs`.
 /// `places` has the position in `bound` of the declaration of each member.
-priv fn Checker.written_order(c: Checker, xs: Vec<u64>, bound: Vec<u64>, places: Vec<u64>, props: Vec<Prop>) -> Vec<Prop> {
-    let written: Vec<Prop> = []
-    for x in xs {
-        for i in 0..props.len() { if bound[places[i]] == x { written.push(props[i].clone()) } }
+priv fn Checker.written_order(c: Checker, xs: Vec<u64>, bound: Vec<u64>, places: Vec<u64>, move props: Vec<Prop>) -> Vec<Prop> {
+    let rank: Map<u64, u64> = Map.with_capacity(xs.len())
+    for i in 0..xs.len() { rank.insert(xs[i], i) }
+    let keyed: Vec<(u64, u64, Prop)> = Vec.with_capacity(props.len())
+    let i: u64 = 0
+    for p in move props {
+        keyed.push((rank.lookup(bound[places[i]]) ?? 0, i, p))
+        i += 1
+    }
+    keyed.sort_by { a, b =>
+        if a.0 != b.0 { std.Ord.cmp(a.0, b.0) } else { std.Ord.cmp(a.1, b.1) }
+    }
+    let written: Vec<Prop> = Vec.with_capacity(keyed.len())
+    for item in move keyed {
+        let (_, _, p) = move item
+        written.push(p)
     }
     written
 }
@@ -1070,6 +1090,18 @@ priv fn Checker.function_members(mut c: Checker, t: u64) -> Vec<Prop> {
     fields
 }
 
+/// Whether a member list that `known_members` can return still holds
+/// deferred declaration-file exports. Cached lists record this once.
+priv fn Checker.members_have_exports(c: Checker, t: u64) -> bool {
+    if c.ty[t].statics != 0 { return c.ty[c.ty[t].statics].ps.any({ p => p.export_symbol != 0 }) }
+    if c.ty[t].kind == .EnumObject || c.ty[t].kind == .Object && c.ty[t].xs.is_empty() { return c.ty[t].ps.any({ p => p.export_symbol != 0 }) }
+    for depth in [ANY_DEPTH, c.depth] {
+        let .Some(results) = c.members.get_view(MembersAt { ty: t, depth }) else { continue }
+        for known in results { if c.reaches(known.reach) { return known.unresolved_export } }
+    }
+    false
+}
+
 pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     // Members do not depend on the relation that asks for them first.
     if c.comparable {
@@ -1092,10 +1124,12 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     c.use_members(t)
     if c.known_members(t) is .Some(known) {
         let fields = known.to_owned()
-        for i in 0..fields.len() {
-            if fields[i].export_symbol != 0 {
-                fields[i].ty = c.sym_type(fields[i].export_symbol)
-                fields[i].export_symbol = 0
+        if c.members_have_exports(t) {
+            for i in 0..fields.len() {
+                if fields[i].export_symbol != 0 {
+                    fields[i].ty = c.sym_type(fields[i].export_symbol)
+                    fields[i].export_symbol = 0
+                }
             }
         }
         return fields
@@ -1145,38 +1179,43 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         c.enter_relation(move state)
         return fields
     }
-    let y = c.t(t)
+    let ty_kind = c.ty[t].kind
+    let ty_name = c.ty[t].name.clone()
+    let ty_sym = c.ty[t].sym
+    let ty_xs = c.ty[t].xs.clone()
+    let ty_captures = c.ty[t].captures
+    let ty_omitted = c.ty[t].omitted
     let outer = c.begin()
     c.resolving_members.insert(t, c.open)
     c.entered.push(MEMBERS + t)
-    if y.omitted != 0 {
+    if ty_omitted != 0 {
         let base = c.t(t)
         base.omitted = 0
         let source = c.mk(move base)
-        let fields: Vec<Prop> = []
+        let fields: Vec<Prop> = Vec.with_capacity(c.ty[t].ps.len())
         for p in c.members_of(source) {
             // The projection maps the public keys, which leaves out signatures.
             if has(p.fl, PRIV | PROT | PRIVATE_NAME) || c.unkeyed_signature(source, p) { continue }
-            if !c.ok(c.member_key_type(p), y.omitted) { fields.push(p.clone()) }
+            if !c.ok(c.member_key_type(p), ty_omitted) { fields.push(p.clone()) }
         }
         c.leave_members(t)
         c.finish(outer)
         return fields
     }
-    let s = c.syms[y.sym].clone()
-    let r = y.ps.clone()
-    if y.kind == .Reference && y.name == "RawJSON" && c.library.files.contains("es2026.json") &&
-        c.sc[0].types.lookup(y.name) == .Some(y.sym) { r = c.raw_json_fields() }
+    let s = c.syms[ty_sym].clone()
+    let r: Vec<Prop> = c.ty[t].ps.clone()
+    if ty_kind == .Reference && ty_name == "RawJSON" && c.library.files.contains("es2026.json") &&
+        c.sc[0].types.lookup(ty_name) == .Some(ty_sym) { r = c.raw_json_fields() }
     // A runtime can reopen a standard constructor, including with an
     // empty forward declaration. Retain the prototype and new signature.
-    if y.kind == .Reference && one_of(y.name, "WeakRefConstructor FinalizationRegistryConstructor") && c.library_interface(y.sym) {
-        let base = c.weak_constructor(if y.name == "WeakRefConstructor" { "WeakRef" } else { "FinalizationRegistry" })
+    if ty_kind == .Reference && one_of(ty_name, "WeakRefConstructor FinalizationRegistryConstructor") && c.library_interface(ty_sym) {
+        let base = c.weak_constructor(if ty_name == "WeakRefConstructor" { "WeakRef" } else { "FinalizationRegistry" })
         r.append_cloned(c.ty[base].ps)
     }
     // Ambient declarations extend the global Error interface. Its library
     // properties remain available even if an augmentation has an open base.
-    if y.kind == .Reference && y.name == "ErrorConstructor" && !c.options.no_lib && s.kind == .Interface &&
-        c.sc[0].types.lookup(y.name) == .Some(y.sym) {
+    if ty_kind == .Reference && ty_name == "ErrorConstructor" && !c.options.no_lib && s.kind == .Interface &&
+        c.sc[0].types.lookup(ty_name) == .Some(ty_sym) {
         let error = c.error_instance("Error")
         let signature = c.mk(Ty { kind: .Function, ps: [Prop { name: "message", ty: STR, fl: OPT }], ret: error })
         r.push(Prop { name: "new", ty: signature })
@@ -1184,14 +1223,14 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         r.push(Prop { name: "prototype", ty: error, fl: RO })
         if c.library.files.contains("es2026.error") { r.push(c.error_guard()) }
     }
-    if y.kind == .Reference && one_of(y.name, ERROR_TYPES) && !c.options.no_lib && s.kind == .Interface && c.sc[0].types.lookup(y.name) == .Some(y.sym) {
-        for field in c.error_fields(y.name) { r.push(field.clone()) }
+    if ty_kind == .Reference && one_of(ty_name, ERROR_TYPES) && !c.options.no_lib && s.kind == .Interface && c.sc[0].types.lookup(ty_name) == .Some(ty_sym) {
+        for field in c.error_fields(ty_name) { r.push(field.clone()) }
     }
-    if y.kind == .Constructor {
+    if ty_kind == .Constructor {
         for field in c.merged_statics(t) { if !r.any({ known => known.name == field.name }) { r.push(field.clone()) } }
     }
-    let web = y.kind == .Reference && y.xs.is_empty() && c.web_augmentation(y.name) == y.sym
-    if web { r.append_move(c.reopened_members(y.name, false)) }
+    let web = ty_kind == .Reference && ty_xs.is_empty() && c.web_augmentation(ty_name) == ty_sym
+    if web { r.append_move(c.reopened_members(ty_name, false)) }
     let old = c.cur
     c.quiet += 1
     c.deepen()
@@ -1204,32 +1243,37 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     // The fields with an `accessor` modifier in the bodies so far.
     let accessors: Vec<Prop> = []
     let met = c.endless_met.len()
-    if reopened && (s.kind is .Interface | .Class) && !c.library_interface(y.sym) {
+    if reopened && (s.kind is .Interface | .Class) && !c.library_interface(ty_sym) {
         c.cur = s.scope
-        merged = c.merged_members(y.sym)
+        merged = c.merged_members(ty_sym)
     }
+    let own = 0
+    if s.kind != .TypeAlias {
+        for d in s.decls { own += c.n[d].xs.len() }
+    }
+    if own != 0 { r.reserve(own) }
     for d in s.decls {
         let n = c.node(d)
         c.cur = c.augmentation_scopes.lookup(d) ?? s.scope
         let mark = c.enter_types(0)
         let bindings: Map<u64,u64> = Map.new()
-        if y.captures != 0 {
-            let outer_params = c.capture_parameters(y.sym)
-            let args = c.ty[y.captures].xs.clone()
+        if ty_captures != 0 {
+            let outer_params = c.capture_parameters(ty_sym)
+            let args = c.ty[ty_captures].xs.clone()
             c.bind_tparams(outer_params, args)
             for i in 0..outer_params.len() { bindings.insert(c.type_key(outer_params[i]), args[i]) }
         }
-        c.bind_tparams(n.ys, y.xs)
+        c.bind_tparams(n.ys, ty_xs)
         if s.kind == .TypeAlias {
-            c.syms[y.sym].open = c.open
+            c.syms[ty_sym].open = c.open
             r = c.member_types(c.n[c.object_body(n.a)].xs.clone(), 0, false)
-            c.syms[y.sym].open = s.open
+            c.syms[ty_sym].open = s.open
             c.leave_types(mark)
             continue
         }
-        if y.kind == .Reference { c.sc[c.cur].member_owner = t }
-        else if y.kind == .Constructor { c.sc[c.cur].static_owner = t }
-        let declared = c.member_types(n.xs, y.sym, y.kind == .Constructor, merged)
+        if ty_kind == .Reference { c.sc[c.cur].member_owner = t }
+        else if ty_kind == .Constructor { c.sc[c.cur].static_owner = t }
+        let declared = c.member_types(n.xs, ty_sym, ty_kind == .Constructor, merged)
         // A method's type parameter can read the class declaration again
         // in its bound, as in 'C extends typeof Base<any>'. That reference
         // needs the same outer arguments as the rest of the signature.
@@ -1239,66 +1283,92 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
                 if c.ty[signature].kind is .Function | .Overloads { declared[i].ty = c.subst(signature, bindings, false) }
             }
         }
-        for p in declared {
-            if web { c.merge_reopened(mut r, p, y.name) } else { c.merge_member(mut r, p, .Declared) }
-            if merged is .Some(all) {
-                if c.auto_accessor(n.xs, all.detached, p.name, y.kind == .Constructor) { accessors.push(p.clone()) }
-                for field in accessors { if field.name == p.name { adopt_accessor_type(mut r, field) } }
+        if web {
+            for p in declared {
+                c.merge_reopened(mut r, p, ty_name)
+                if merged is .Some(all) {
+                    if c.auto_accessor(n.xs, all.detached, p.name, ty_kind == .Constructor) { accessors.push(p.clone()) }
+                    for field in accessors { if field.name == p.name { adopt_accessor_type(mut r, field) } }
+                }
             }
+        } else if merged is .Some(all) {
+            for p in move declared {
+                let reported = p.clone()
+                c.merge_member_owned(mut r, move p, .Declared)
+                if c.auto_accessor(n.xs, all.detached, reported.name, ty_kind == .Constructor) { accessors.push(reported.clone()) }
+                for field in accessors { if field.name == reported.name { adopt_accessor_type(mut r, field) } }
+            }
+        } else {
+            for p in move declared { c.merge_member_owned(mut r, move p, .Declared) }
         }
-        if y.kind == .Constructor {
-            for p in c.class_expandos.lookup(d) ?? [] { c.merge_member(mut r, p, .Declared) }
+        if ty_kind == .Constructor {
+            let expandos = c.class_expandos.lookup(d) ?? []
+            r.reserve(expandos.len())
+            for p in move expandos { c.merge_member_owned(mut r, move p, .Declared) }
         }
-        let bases: Vec<u64> = []
-        if n.kind == .Interface && n.b != 0 && !c.circular_root(y.sym) { for h in c.n[n.b].xs.clone() { bases.push(c.interface_base(h)) } }
-        if n.kind == .Class && n.a != 0 && !(c.n[n.a].kind == .Identifier && c.find_type(c.n[n.a].s) == y.sym) {
-            bases.push(c.inherited_base(n, y.kind == .Constructor))
+        let bases: Vec<u64> = Vec.with_capacity(2)
+        if n.kind == .Interface && n.b != 0 && !c.circular_root(ty_sym) { for h in c.n[n.b].xs.clone() { bases.push(c.interface_base(h)) } }
+        if n.kind == .Class && n.a != 0 && !(c.n[n.a].kind == .Identifier && c.find_type(c.n[n.a].s) == ty_sym) {
+            bases.push(c.inherited_base(n, ty_kind == .Constructor))
         }
         for base in bases {
             let b = if bindings.is_empty() { base } else { c.subst(base, bindings, false) }
             if b == ANY { r.push(unknown_member()) }
             let layout = c.projected_base(b, d, r)
+            r.reserve(8)
             let fields = if layout is .Some(props) { props.clone() } else if n.kind == .Interface { c.interface_members(b) } else { c.inherited_members(b) }
+            r.reserve(fields.len())
             let partial = n.kind == .Interface && c.is_k(b, .Reference) &&
-                fields.any({ p => p.name == INDEX_NAME }) && c.index_requires_derived(c.ty[b].sym, y.sym)
+                fields.any({ p => p.name == INDEX_NAME }) && c.index_requires_derived(c.ty[b].sym, ty_sym)
             // A static method of a base class can be called "new".
-            let signatures = y.kind == .Constructor && !c.is_k(b, .Constructor)
+            let signatures = ty_kind == .Constructor && !c.is_k(b, .Constructor)
             for p in fields {
                 if partial && p.name == INDEX_NAME { continue }
-                if y.kind == .Constructor && p.name.starts_with("#") { continue }
+                if ty_kind == .Constructor && p.name.starts_with("#") { continue }
                 // A class value has only the properties of its base value. Its
                 // own declaration determines how it is constructed.
                 if signatures && one_of(p.name, "() new") && (c.ty[p.ty].kind is .Function | .Overloads) &&
                     !has(p.fl, SINGLE_QUOTED_KEY | DOUBLE_QUOTED_KEY) { continue }
-                let field = c.inherited_visibility(p, b, y.sym)
-                if reopened { inherited.push(field) } else { c.merge_member(mut r, field, .Inherited) }
+                let field = c.inherited_visibility(p, b, ty_sym)
+                if reopened { inherited.push(field) } else { c.merge_member_owned(mut r, field, .Inherited) }
             }
         }
         c.leave_types(mark)
     }
-    if merged is .Some(all) { c.finish_merged_members(y.sym, all, y.kind == .Constructor, mut r) }
+    if merged is .Some(all) { c.finish_merged_members(ty_sym, all, ty_kind == .Constructor, mut r) }
     if aside is .Some(state) { c.restore_aliases(move state) }
-    if y.kind == .Reference && y.name == "Promise" && y.xs.len() == 1 && s.kind == .Interface &&
-        c.global_type(y.name) && c.sc[0].types.lookup(y.name) == .Some(y.sym) {
-        let base = c.mk(Ty { kind: .Library, name: "Promise", xs: y.xs.clone() })
-        for method in c.inherited_members(base) {
-            let field = method.clone()
-            field.owner = y.sym
-            if field.name == "then" { field.ty = c.promise_then_signature(y.xs[0]) }
-            c.merge_member(mut r, field, .Declared)
+    if ty_kind == .Reference && ty_name == "Promise" && ty_xs.len() == 1 && s.kind == .Interface &&
+        c.global_type(ty_name) && c.sc[0].types.lookup(ty_name) == .Some(ty_sym) {
+        let base = c.mk(Ty { kind: .Library, name: "Promise", xs: ty_xs.clone() })
+        let methods = c.inherited_members(base)
+        r.reserve(methods.len())
+        for method in move methods {
+            let field = move method
+            field.owner = ty_sym
+            if field.name == "then" { field.ty = c.promise_then_signature(ty_xs[0]) }
+            c.merge_member_owned(mut r, field, .Declared)
         }
     }
-    if y.kind == .Reference && y.name == "Object" && c.library_interface(y.sym) {
+    if ty_kind == .Reference && ty_name == "Object" && c.library_interface(ty_sym) {
         let base = c.mk(Ty { kind: .Library, name: "Object" })
-        for method in c.inherited_members(base) { c.merge_member(mut r, method, .Inherited) }
+        let methods = c.inherited_members(base)
+        r.reserve(methods.len())
+        for method in move methods { c.merge_member_owned(mut r, method, .Inherited) }
     }
     // Declaration packages reopen these for older editions of the library.
-    if y.kind == .Reference && !y.xs.is_empty() && c.reopens_iterator(y.sym) {
-        let base = c.mk(Ty { kind: .Library, name: y.name.clone(), xs: y.xs.clone() })
-        for method in c.iterator_members(base) { c.merge_member(mut r, method, .Declared) }
+    if ty_kind == .Reference && !ty_xs.is_empty() && c.reopens_iterator(ty_sym) {
+        let base = c.mk(Ty { kind: .Library, name: ty_name.clone(), xs: ty_xs.clone() })
+        let methods = c.iterator_members(base)
+        r.reserve(methods.len())
+        for method in move methods { c.merge_member_owned(mut r, method, .Declared) }
     }
-    for p in inherited { c.merge_member(mut r, p, .Inherited) }
-    if web { for p in c.reopened_members(y.name, true) { c.merge_member(mut r, p, .Inherited) } }
+    r.reserve(inherited.len())
+    for p in move inherited { c.merge_member_owned(mut r, move p, .Inherited) }
+    if web {
+        let more = c.reopened_members(ty_name, true)
+        r.reserve(more.len())
+        for p in move more { c.merge_member_owned(mut r, move p, .Inherited) }
+    }
     if c.endless_met.len() != met { c.keep_ended(t, mut r, met) }
     c.depth -= 1
     c.quiet -= 1
@@ -1312,7 +1382,8 @@ priv fn Checker.store_members(mut c: Checker, t: u64, reach: Reach, props: Vec<P
     let key = MembersAt { ty: t, depth: reach.depth }
     let results = c.members.remove(key) ?? []
     results.retain { other => !replaces(reach, other.reach) }
-    results.push(Members { props: props.clone(), reach })
+    let unresolved = props.any({ p => p.export_symbol != 0 })
+    results.push(Members { props: props.clone(), reach, unresolved_export: unresolved })
     c.members.insert(key, move results)
 }
 /// Keep inherited members shareable. Bind a polymorphic this only when
@@ -2255,6 +2326,10 @@ priv fn adopt_accessor_type(mut members: Vec<Prop>, field: Prop) {
 /// Overloads in later declarations take precedence. Inherited signatures
 /// follow the local ones, even when both sets use the same member name.
 pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Prop, origin: MemberSource) {
+    c.merge_member_owned(mut members, incoming.clone(), origin)
+}
+/// The same, taking the member to merge by move.
+priv fn Checker.merge_member_owned(mut c: Checker, mut members: Vec<Prop>, move incoming: Prop, origin: MemberSource) {
     let inherited = origin != .Declared
     for i in 0..members.len() {
         if members[i].name != incoming.name || members[i].index_key != incoming.index_key { continue }
@@ -2302,7 +2377,7 @@ pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Pr
         }
         break
     }
-    members.push(incoming.clone())
+    members.push(incoming)
 }
 
 pub fn Checker.check_member_names(mut c: Checker, xs: Vec<u64>, sym: u64, container: NodeKind) {
