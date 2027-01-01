@@ -305,6 +305,16 @@ var b = { p : true ? { foo : 'v'} : null };
 var c = { p : true ? { [K] : 'v'} : { [K] : 'x'} };
 var d = { p : true ? { foo : 'v'} : { foo: 'x' } };
 ''',
+    'leadingDoc.ts': '''export type A =
+/** head */
+| "one"
+/** next */
+| "two"
+export type Combo =
+/** first */
+& {a:1}
+& {b:2}
+''',
     'annotated.ts': r'''/** doc */
 export const a: string = "x", b = 1, c = { q: 1, w(x: number) { return x }, r: (y: string) => y };
 export function f<T extends string = "a">(this: Date, x: T, y = 2, z?: Array<T>, ...rest: string[]): x is T { return true }
