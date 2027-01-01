@@ -1,0 +1,187 @@
+namespace tsbl.checker
+
+/// What the import and export clauses of an ambient module name. The scope of the module holds a
+/// name only if its declaration was found, so it can't tell an unresolved export from a missing one.
+priv struct AmbientClauses {
+    /// The names that export clauses list, with what each one is called inside the module.
+    /// That is empty for a name from another module.
+    listed: Map<str,str> = Map.new()
+    /// The names that imports bind, which the module doesn't export by itself.
+    imported: Set<str> = Set.new()
+    /// The specifier tokens of `export * from "other"`.
+    stars: Vec<u64> = []
+    assigned: bool = false
+}
+
+/// The names that a module exports, apart from its default export.
+priv struct AmbientNames {
+    names: Set<str> = Set.new()
+    /// Whether it may export more, because it passes on what JavaScript assigns.
+    open: bool = false
+}
+
+/// Notes the clauses among the statements `members` of the ambient module in the current scope.
+pub fn Checker.note_clauses(mut c: Checker, members: Vec<u64>) {
+    let clauses = c.ambient_clauses.remove(c.cur) ?? AmbientClauses {}
+    for d in members {
+        let item = c.node(d)
+        if item.kind == .ExportAssignment { clauses.assigned = true }
+        if item.kind == .Import && !has(item.fl, EXPORTED) {
+            for binding in item.xs { clauses.imported.insert(c.n[binding].s.clone()) }
+        }
+        if item.kind == .LocalExport {
+            for binding in item.xs { clauses.listed.insert(c.n[binding].s.clone(), unquote(c.at(c.n[binding].a))) }
+        }
+        if item.kind != .ReExport { continue }
+        if item.c != 0 { clauses.listed.insert(item.s.clone(), "") }
+        else if c.at(item.b) == "*" { clauses.stars.push(item.a) }
+        else { for binding in item.xs { clauses.listed.insert(c.n[binding].s.clone(), "") } }
+    }
+    c.ambient_clauses.insert(c.cur, move clauses)
+}
+
+/// Notes that the ambient module of the current scope has an `export default`.
+pub fn Checker.note_default(mut c: Checker) {
+    let clauses = c.ambient_clauses.remove(c.cur) ?? AmbientClauses {}
+    clauses.listed.insert("default", "")
+    c.ambient_clauses.insert(c.cur, move clauses)
+}
+
+/// Whether the ambient module of `scope` itself exports `name`, or gets it from another ambient module.
+priv fn Checker.ambient_offers(c: Checker, scope: u64, name: str) -> bool {
+    let imported = false
+    if c.ambient_clauses.get_view(scope) is .Some(clauses) {
+        if clauses.listed.contains(name) { return true }
+        imported = clauses.imported.contains(name)
+    }
+    for id in [c.sc[scope].vals.lookup(name) ?? 0, c.sc[scope].types.lookup(name) ?? 0] {
+        if id == 0 || c.hidden_ambient_name(id, name) { continue }
+        // Linking an import puts the type that it leads to in this scope.
+        if imported && (c.syms[id].scope != scope || c.awaits_link(id)) { continue }
+        return true
+    }
+    c.query_exports.contains((scope, name.clone()))
+}
+
+/// Adds the names that the ambient module of `scope` exports, including those from files.
+priv fn Checker.add_ambient_names(mut c: Checker, scope: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>, mut seen: Set<u64>, mut found: AmbientNames) {
+    if !seen.insert(scope) { return }
+    let own = c.sc[scope].vals.keys()
+    own.append_cloned(c.sc[scope].types.keys())
+    let stars: Vec<u64> = []
+    if c.ambient_clauses.get_view(scope) is .Some(clauses) {
+        for name in clauses.listed.keys_view() { own.push(name.clone()) }
+        stars = clauses.stars.clone()
+    }
+    for name in own { if !one_of(name, "default export=") && c.ambient_offers(scope, name) { found.names.insert(name.clone()) } }
+    for t in stars {
+        let spec = unquote(c.at(t))
+        let i = c.boundary_after(t) - 1
+        if files[i].target(spec, c.tok[t].start - files[i].offset) is .Some(target) {
+            if units[target].commonjs { found.open = true }
+            if units[target].export_assignment { continue }
+            for name in units[target].exports.keys_view() { if name != "default" { found.names.insert(name.clone()) } }
+        } else if c.ambient_scopes.lookup(spec) is .Some(next) { c.add_ambient_names(next, files, units, mut seen, mut found) }
+    }
+}
+
+/// Whether the exports of an ambient module are the members of one value.
+pub fn Checker.assigns_ambient(c: Checker, scope: u64) -> bool {
+    if c.sc[scope].vals.contains("export=") || c.sc[scope].types.contains("export=") { return true }
+    if c.ambient_clauses.get_view(scope) is .Some(clauses) { clauses.assigned } else { false }
+}
+
+/// Reports the names that `n` imports or passes on from the ambient module of `scope` although it doesn't export
+/// them. The module hides a package of the same name, so what that exports doesn't count.
+pub fn Checker.check_ambient_import(mut c: Checker, n: Node, scope: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
+    if !(n.kind is .Import | .ReExport) || n.kind == .ReExport && (n.c != 0 || c.at(n.b) == "*") { return }
+    if n.a == 0 || n.s == REQUIRE || c.require_specifier(n.a) { return }
+    let spec = unquote(c.at(n.a))
+    if !c.ambient_units.contains(spec) || c.assigns_ambient(scope) { return }
+    let missing: Vec<u64> = []
+    for binding in n.xs {
+        let name = if c.n[binding].a == 0 { "default" } else { unquote(c.at(c.n[binding].a)) }
+        if name == "*" || c.ambient_offers(scope, name) { continue }
+        // A module without a default export can still be imported as a whole.
+        if name == "default" && (!c.sc[scope].vals.contains("__esModule") || c.ambient_defaults.contains(scope)) { continue }
+        missing.push(binding)
+    }
+    if missing.is_empty() { return }
+    let found = AmbientNames {}
+    let seen: Set<u64> = Set.new()
+    c.add_ambient_names(scope, files, units, mut seen, mut found)
+    for binding in missing {
+        let b = c.node(binding)
+        if b.a == 0 {
+            if found.names.contains(b.s) { c.err(b.t, 2613, "Module '\"$spec\"' has no default export. Did you mean to use 'import { ${b.s} } from \"$spec\"' instead?") }
+            else { c.err(b.t, 1192, "Module '\"$spec\"' has no default export.") }
+            continue
+        }
+        let name = unquote(c.at(b.a))
+        if found.open || found.names.contains(name) { continue }
+        if hidden_import(b.s) { c.missing_import(b.a, spec, name, false); continue }
+        c.missing_ambient_member(b.a, spec, scope, found.names.items_view().to_vec())
+        if n.kind == .ReExport { continue }
+        // The binding stands for an unknown symbol, like one of a missing module.
+        let id = c.find_val(b.s)
+        if id == 0 || c.syms[id].kind != .Import { continue }
+        c.missing_imports.insert(id)
+        if c.syms[id].ty == ANY { c.unresolved_imports.insert(id) }
+    }
+}
+
+/// Checks what the ambient module `block` imports and passes on from other ambient modules.
+pub fn Checker.check_ambient_imports(mut c: Checker, block: Node, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
+    let .Some(own) = c.ambient_scopes.lookup(block.s) else { return }
+    let old = c.cur
+    c.cur = own
+    for x in c.n[block.a].xs.clone() {
+        let item = c.node(x)
+        if !(item.kind is .Import | .ReExport) || item.a == 0 { continue }
+        if c.ambient_scopes.lookup(unquote(c.at(item.a))) is .Some(scope) { c.check_ambient_import(item, scope, files, units) }
+    }
+    c.cur = old
+}
+
+/// Reports a name that an ambient module does not export, as `missing_member` does for files.
+priv fn Checker.missing_ambient_member(mut c: Checker, t: u64, spec: str, scope: u64, names: Vec<str>) {
+    let shown = c.at(t)
+    let name = unquote(shown)
+    let similar = if shown == name { spelling(name, names) } else { "" }
+    if !similar.is_empty() { c.err(t, 2724, "'\"$spec\"' has no exported member named '$shown'. Did you mean '$similar'?"); return }
+    if name != "default" && c.ambient_offers(scope, "default") {
+        c.err(t, 2614, "Module '\"$spec\"' has no exported member '$shown'. Did you mean to use 'import $shown from \"$spec\"' instead?")
+        return
+    }
+    if !c.sc[scope].vals.contains(name) && !c.sc[scope].types.contains(name) {
+        c.err(t, 2305, "Module '\"$spec\"' has no exported member '$shown'.")
+        return
+    }
+    let public: Vec<str> = []
+    if c.ambient_clauses.get_view(scope) is .Some(clauses) {
+        for (key, local) in clauses.listed.entries() { if local == name { public.push(key.clone()) } }
+    }
+    public.sort()
+    if public.is_empty() { c.err(t, 2459, "Module '\"$spec\"' declares '$shown' locally, but it is not exported.") }
+    else { c.err(t, 2460, "Module '\"$spec\"' declares '$shown' locally, but it is exported as '${public[0]}'.") }
+}
+
+/// Notes that the import type `x` names nothing that the ambient module `spec` exports. `member` is
+/// the token of the first name after the module.
+pub fn Checker.check_ambient_import_type(mut c: Checker, x: u64, spec: str, member: u64, files: Vec<tsbl.modules.File>, units: Vec<Unit>) {
+    let .Some(scope) = c.ambient_scopes.lookup(spec) else { return }
+    if !c.ambient_units.contains(spec) || c.assigns_ambient(scope) || c.inline_types.contains(x) { return }
+    let name = c.at(member)
+    if c.ambient_offers(scope, name) {
+        // A variable or function alone is no type.
+        let value = c.sc[scope].vals.lookup(name) ?? 0
+        let plain = value != 0 && (c.syms[value].kind is .Const | .Let | .Var | .Function) && !c.sc[scope].types.contains(name)
+        if !plain || c.at(c.n[x].t) == "typeof" || c.at(member+1) == "." { return }
+    } else {
+        let found = AmbientNames {}
+        let seen: Set<u64> = Set.new()
+        c.add_ambient_names(scope, files, units, mut seen, mut found)
+        if found.open || found.names.contains(name) { return }
+    }
+    c.inline_types.insert(x, InlineImport { symbol: 0, token: member, query: false, module: spec.clone() })
+}
