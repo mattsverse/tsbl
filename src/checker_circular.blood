@@ -603,20 +603,167 @@ priv fn Checker.resolved(c: Checker, call: Node, signatures: Vec<u64>) -> Vec<u6
 
 /// Whether `x` calls a function or reads a getter that is known to be circular.
 pub fn Checker.reads_circular(c: Checker, x: u64) -> bool {
-    if c.circular_returns.is_empty() { return false }
+    !c.circular_returns.is_empty() && c.result_sources(x).any({ f => c.circular_returns.contains(f) })
+}
+
+/// The functions whose results give the call or the property read `x` its
+/// type, as far as the declarations tell.
+pub fn Checker.result_sources(c: Checker, x: u64) -> Vec<u64> {
     let n = c.n[x]
     if n.kind == .PropertyAccess {
-        let .Some(owner) = c.dependencies.owners.lookup(n.c) else { return false }
-        return c.circular_returns.contains(c.find_member(owner, n.s))
+        if c.dependencies.owners.lookup(n.c) is .Some(owner) { return [c.find_member(owner, n.s)] }
+        return c.literal_function(n, GET)
     }
-    if n.kind != .Call { return false }
+    if n.kind != .Call { return [] }
     let signatures = c.overloads(n.a)
-    if !signatures.is_empty() { return c.resolved(n, signatures).any({ f => c.circular_returns.contains(f) }) }
+    if !signatures.is_empty() { return c.resolved(n, signatures) }
     let callee = c.n[c.bare(n.a)]
-    if callee.kind != .Identifier { return false }
+    if callee.kind == .PropertyAccess { return c.literal_function(callee, 0) }
+    if callee.kind != .Identifier { return [] }
     let symbol = c.syms[c.find_val(callee.s)]
+    if symbol.kind == .FunctionName { return [symbol.node] }
     let declaration = c.n[symbol.node]
-    symbol.kind == .Const && declaration.a == 0 && c.circular_returns.contains(c.bare(declaration.b))
+    if symbol.kind == .Function { return [declaration.a] }
+    if symbol.kind == .Const && declaration.a == 0 { [c.bare(declaration.b)] } else { [] }
+}
+
+/// The function that `access` reads from an object literal, which `this` or a
+/// constant stands for. `accessor` is GET for a getter and 0 for a method.
+priv fn Checker.literal_function(c: Checker, access: Node, accessor: u64) -> Vec<u64> {
+    let object = c.n[c.bare(access.a)]
+    let literal: u64 = 0
+    if object.kind == .This {
+        let i = c.jump_stack.len()
+        while i > 0 {
+            i -= 1
+            let around = c.n[c.jump_stack[i]]
+            if around.kind != .Function || has(around.fl, ARROW) { continue }
+            literal = c.receivers.lookup(c.jump_stack[i]) ?? 0
+            break
+        }
+        if c.literal_this.contains(literal) || c.literal_contexts.contains(literal) { return [] }
+    } else if object.kind == .Identifier {
+        let symbol = c.syms[c.find_val(object.s)]
+        if symbol.kind == .Const && c.n[symbol.node].a == 0 { literal = c.bare(c.n[symbol.node].b) }
+    }
+    if c.n[literal].kind != .ObjectLiteral { return [] }
+    for y in c.n[literal].xs {
+        let item = c.n[y]
+        if item.kind != .PropertyAssignment || item.s != access.s || item.fl & (GET | REST) != accessor { continue }
+        let value = c.bare(item.a)
+        return if c.n[value].kind == .Function { [value] } else { [] }
+    }
+    []
+}
+
+// ---------------------------------------------------------------- nested results
+
+// A function can return another one that returns what the outer function does,
+// as in `function f() { return { again: () => f() }; }`. That is no cycle: the
+// inner result is found only when something asks for it. It is a reference to
+// the outer function until then, which messages show as `...` inside itself.
+
+/// The reference that stands for `value`, the type of `x` in a function being
+/// inferred, if `x` has the result of a function around that one. Otherwise 0.
+/// A known type stays as it is where the context `want` has to accept it.
+pub fn Checker.nested_result(mut c: Checker, x: u64, value: u64, want: u64) -> u64 {
+    if c.jump_stack.len() < 2 || value != ANY && !(want is 0 | ANY) { return 0 }
+    let at = x
+    if c.n[at].kind == .Identifier {
+        let symbol = c.syms[c.find_val(c.n[at].s)]
+        let declaration = c.n[symbol.node]
+        if symbol.kind != .Const || declaration.kind != .Variable || declaration.a != 0 || c.n[declaration.c].kind != .BindingIdentifier { return 0 }
+        at = c.unparenthesized(declaration.b)
+    }
+    while c.n[at].kind == .NonNull { at = c.unparenthesized(c.n[at].a) }
+    if !(c.n[at].kind is .Call | .PropertyAccess) { return 0 }
+    let sources = c.result_sources(at)
+    let function: u64 = if sources.len() == 1 { sources[0] } else { 0 }
+    let own = value == ANY || function != 0 && c.rcache.lookup(function) == .Some(value)
+    if !own || !c.defers_result(function) {
+        // Another function can have the same result, as the one that calls it.
+        // Equal values alone cannot establish recursion. A property of
+        // a callback argument can legitimately be the same array type
+        // as the result of the surrounding function.
+        if sources.is_empty() || c.deferred_results.is_empty() { return 0 }
+        let result = c.unfold(value)
+        if !(c.ty[result].kind is .Object | .Array) { return 0 }
+        function = c.jump_stack.find({ f => c.n[f].kind == .Function && c.rcache.lookup(f) == .Some(result) && c.defers_result(f) }) ?? 0
+    }
+    if function == 0 { return 0 }
+    // An async function resolves the promise of another before it returns it.
+    if has(c.n[function].fl, ASYNC) && c.n[c.jump_stack[c.jump_stack.len()-1]].kind == .Function &&
+        has(c.n[c.jump_stack[c.jump_stack.len()-1]].fl, ASYNC) { return 0 }
+    if !c.deferred_results.contains(function) { c.deferred_results.insert(function, 0) }
+    // The result itself has its own type parameters for arguments.
+    let args: Vec<u64> = []
+    if value != ANY {
+        for parameter in c.parameters_within(value) {
+            if c.n[parameter].kind != .TypeParameter { return 0 }
+            args.push(c.type_key(parameter))
+        }
+    }
+    c.mk(Ty { kind: .Recursive, literal_syntax: function, xs: move args })
+}
+
+/// The type `value` of the item `x` of a literal. It stays a reference where
+/// the literal is part of what the function around it returns.
+pub fn Checker.contained_result(mut c: Checker, x: u64, value: u64, want: u64) -> u64 {
+    let result = c.nested_result(c.unparenthesized(x), value, want)
+    if result == 0 { return value }
+    let values: Vec<u64> = [c.n[c.jump_stack[c.jump_stack.len()-1]].b]
+    if c.n[values[0]].kind == .Block { values = c.returned(values[0]) }
+    while !values.is_empty() {
+        let at = c.unparenthesized(values.pop() ?? 0)
+        let n = c.n[at]
+        if at == c.unparenthesized(x) { return result }
+        match n.kind {
+            .ArrayLiteral | .ObjectLiteral => for y in n.xs { values.push(y) },
+            .PropertyAssignment => values.push(n.a),
+            .Conditional => { values.push(n.b); values.push(n.c) }
+            _ => {}
+        }
+    }
+    value
+}
+
+/// Whether `function` is being inferred, and what is inferred now is part of a
+/// function inside another one that it led to.
+priv fn Checker.defers_result(c: Checker, function: u64) -> bool {
+    let n = c.n[function]
+    if n.kind != .Function || n.a != 0 || c.circular_returns.contains(function) { return false }
+    let outer: u64 = 0
+    for x in c.jump_stack {
+        if c.n[x].kind != .Function { continue }
+        if outer != 0 && c.n[outer].t <= c.n[x].t && c.n[x].e <= c.n[outer].e && x != outer { return true }
+        if outer != 0 || x == function { outer = x }
+    }
+    false
+}
+
+pub fn Checker.is_nested_result(c: Checker, t: u64) -> bool { c.is_k(t, .Recursive) && c.ty[t].sym == 0 && c.ty[t].literal_syntax != 0 }
+
+/// Gives the references to the result of `function` its type.
+pub fn Checker.settle_nested_result(mut c: Checker, function: u64, result: u64) {
+    c.deferred_results.insert(function, result)
+    let _ = c.read_nested_result(c.mk(Ty { kind: .Recursive, literal_syntax: function }))
+}
+
+/// The type that the reference `t` stands for. The type parameters in it have
+/// the arguments of the reference, and without these it is `any`.
+pub fn Checker.read_nested_result(mut c: Checker, t: u64) -> u64 {
+    let result = c.deferred_results.lookup(c.ty[t].literal_syntax) ?? 0
+    let args = c.ty[t].xs.clone()
+    let parameters = c.parameters_within(result)
+    if result is 0 | ANY || c.is_k(result, .Recursive) || args.len() != parameters.len() {
+        let _ = c.receiver_results.remove(t)
+        return ANY
+    }
+    let bindings: Map<u64,u64> = Map.new()
+    for i in 0..args.len() { bindings.insert(c.type_key(parameters[i]), args[i]) }
+    let known = if args.is_empty() { result } else { c.subst(result, bindings, false) }
+    c.receiver_results.insert(t, known)
+    known
 }
 
 /// The name of the class member `x`, which a computed key can tell.
