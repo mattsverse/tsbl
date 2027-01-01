@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from compare import (
-    check_exports, check_markers, check_program, declaration, diagnostics,
+    check_declarations, check_exports, check_markers, check_program, declaration, declaration_tree, diagnostics,
     difference, export_modes, invoke, project_files, type_tests,
 )
 from pins import CORRECTNESS, TIMED
@@ -103,6 +103,7 @@ class CompareTest(unittest.TestCase):
         for item in CORRECTNESS.values():
             self.assertRegex(item["sha"], "^[0-9a-f]{40}$")
             self.assertTrue(item["type_tests"].endswith(".ts"))
+            self.assertFalse(Path(item["declaration_root"]).is_absolute())
 
     def test_a_missing_type_test_cannot_silently_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -117,6 +118,56 @@ class CompareTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "excludes 1 type tests"):
                 type_tests(root, pattern, {"src/first.test-d.ts"})
             self.assertEqual(type_tests(root, pattern, files | {"src/index.ts"}), files)
+
+
+class ProjectDeclarationTest(unittest.TestCase):
+    def test_project_output_keeps_relative_paths_and_reports_all_byte_differences(self):
+        args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=10)
+        before = {"a/x.d.ts": b"a\nb\n", "b/x.d.ts": b"b", "c/y.d.cts": b"c", "z.d.mts": b"z"}
+        after = {"a/x.d.ts": b"a\nc\n", "b/x.d.ts": b"b", "x/y.d.cts": b"c", "z.d.mts": b"z\n"}
+        for output in (before, after):
+            with self.subTest(output=output), patch("compare.declaration_tree", side_effect=[before, output]):
+                result = check_declarations(Path("."), ["-p", "tsconfig.json"], args,
+                                            {"declaration_root": "."}, incremental=False)
+                self.assertEqual(result["passed"], output == before)
+                self.assertEqual(result["matching_declarations"], 4 if output == before else 1)
+                if output != before:
+                    self.assertEqual(result["missing_files"], ["c/y.d.cts"])
+                    self.assertEqual(result["extra_files"], ["x/y.d.cts"])
+                    changed = result["changed_files"]
+                    self.assertEqual(set(changed), {"a/x.d.ts", "z.d.mts"})
+                    self.assertEqual(changed["a/x.d.ts"]["first_difference"]["line"], 2)
+                    self.assertEqual(changed["z.d.mts"]["first_difference"]["offset"], 1)
+
+    @patch("compare.invoke")
+    def test_project_emit_is_isolated_and_fails_on_unexpected_files_or_output(self, run):
+        folders = []
+        for files, stdout in (({}, ""), ({"x.d.ts": b""}, ""), ({"x.d.ts": b"A", "x.js": b"B"}, ""),
+                              ({"x.d.ts": b"A"}, "warning"), ({"a/x.d.ts": b"A", "b/x.d.ts": b"B"}, "")):
+            with self.subTest(files=files, stdout=stdout):
+                def emit(command, root, timeout):
+                    self.assertEqual(command[command.index("--rootDir") + 1], "library/src")
+                    self.assertEqual(command[command.index("--noEmit") + 1], "false")
+                    for flag in ("--noCheck", "--declaration", "--emitDeclarationOnly"):
+                        self.assertIn(flag, command)
+                    out = command[command.index("--outDir") + 1]
+                    info = command[command.index("--tsBuildInfoFile") + 1]
+                    self.assertFalse(info.is_relative_to(out))
+                    info.write_bytes(b"cache")
+                    self.assertNotIn(out, folders)
+                    folders.append(out)
+                    for name, data in files.items():
+                        (out / name).parent.mkdir(exist_ok=True, parents=True)
+                        (out / name).write_bytes(data)
+                    return SimpleNamespace(stdout=stdout)
+                run.side_effect = emit
+                args = ("tsbl", Path("."), ["-p", "tsconfig.json"], "library/src", 10)
+                if "a/x.d.ts" in files:
+                    self.assertEqual(declaration_tree(*args, incremental=True), files)
+                else:
+                    with self.assertRaises(ValueError):
+                        declaration_tree(*args, incremental=True)
+                self.assertFalse(folders[-1].parent.exists())
 
 
 class DeclarationCheckTest(unittest.TestCase):

@@ -177,6 +177,21 @@ class SandboxTest(unittest.TestCase):
                 boat.main()
             create.assert_not_called()
 
+    def test_project_declarations_use_pinned_sources_and_exclude_timing_projects(self):
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared):
+                script = boat.job("declarations", [], 90, "a" * 64, prepared=prepared)
+                self.assertIn("compare.py --project-declarations --timeout 90", script)
+                self.assertIn("configure.py", script)
+                self.assertEqual("setup.py --reuse" in script, prepared)
+                self.assertNotIn("npm ci --prefix consumers", script)
+                for package in ("arktype", "zod", "valibot"):
+                    self.assertIn(package, script)
+                self.assertNotIn("vitest", script)
+        subset = boat.job("declarations", ["zod"], 90, "a" * 64)
+        self.assertIn("setup.py zod", subset)
+        self.assertNotIn("arktype", subset)
+
     def test_published_packages_use_the_lockfile_without_source_checkouts(self):
         for mode in ("consumers", "exports"):
             with self.subTest(mode=mode):

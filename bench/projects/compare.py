@@ -1,4 +1,4 @@
-"""Compare diagnostics, first-party inputs and published-package declarations."""
+"""Compare diagnostics, first-party inputs and declaration output."""
 
 import argparse
 from collections import Counter
@@ -128,6 +128,10 @@ def declaration(binary, root, config, timeout):
 def check_exports(root, config, args):
     reference = declaration(args.tsc, root, config, args.timeout)
     actual = declaration(args.tsbl, root, config, args.timeout)
+    return compare_bytes(reference, actual)
+
+
+def compare_bytes(reference, actual):
     result = {
         "passed": reference == actual,
         "reference_bytes": len(reference), "actual_bytes": len(actual),
@@ -143,6 +147,50 @@ def check_exports(root, config, args):
             "actual": actual[offset:offset + 120].decode(errors="replace"),
         }
     return result
+
+
+def declaration_tree(binary, root, config, source_root, timeout, *, incremental):
+    """Emit the whole project into a fresh directory, separate from build state."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out"
+        flags = [*config, "--pretty", "false", "--noCheck", "--noEmit", "false", "--declaration",
+                 "--emitDeclarationOnly", "--rootDir", source_root, "--outDir", out]
+        if incremental:
+            flags += ["--tsBuildInfoFile", Path(tmp) / "project.tsbuildinfo"]
+        proc = invoke([binary, *flags], root, timeout)
+        if proc.stdout.strip():
+            raise ValueError(f"{binary} reported unexpected output: {proc.stdout[:240]}")
+        files = {}
+        for path in out.rglob("*"):
+            if path.is_symlink() or not (path.is_dir() or path.name.endswith((".d.ts", ".d.cts", ".d.mts"))):
+                raise ValueError(f"{binary} emitted unexpected file {path.relative_to(out)}")
+            if path.is_file():
+                files[path.relative_to(out).as_posix()] = path.read_bytes()
+        if not files or not any(data.strip() for data in files.values()):
+            raise ValueError(f"{binary} produced no declarations")
+        return files
+
+
+def check_declarations(root, config, args, item, *, incremental):
+    """Compare every relative path, then every byte including line endings."""
+    source_root = item["declaration_root"]
+    reference = declaration_tree(args.tsc, root, config, source_root, args.timeout, incremental=incremental)
+    actual = declaration_tree(args.tsbl, root, config, source_root, args.timeout, incremental=incremental)
+    shared = reference.keys() & actual.keys()
+    changed = {
+        path: compare_bytes(reference[path], actual[path])
+        for path in sorted(shared) if reference[path] != actual[path]
+    }
+    return {
+        "passed": reference == actual,
+        "root_dir": source_root,
+        "expected": len(reference),
+        "reported": len(actual),
+        "matching_declarations": len(shared) - len(changed),
+        "missing_files": sorted(reference.keys() - actual.keys()),
+        "extra_files": sorted(actual.keys() - reference.keys()),
+        "changed_files": changed,
+    }
 
 
 def export_modes(root, config, args):
@@ -179,6 +227,8 @@ def compare(item, args):
     shown = invoke([args.tsc, *config, "--showConfig"], root, args.timeout)
     options = json.loads(shown.stdout)["compilerOptions"]
     incremental = options.get("incremental", options.get("composite", False))
+    if args.project_declarations:
+        return check_declarations(root, config, args, item, incremental=incremental)
     return check_program(root, config, args, incremental=incremental, pattern=item.get("type_tests"))
 
 
@@ -211,9 +261,10 @@ def check_program(root, config, args, *, incremental=False, pattern=None, source
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, action="append", help="prepared checkout directory, repeatable")
-    published = parser.add_mutually_exclusive_group()
-    published.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
-    published.add_argument("--exports", action="store_true", help="compare declarations emitted by valid package consumers")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
+    mode.add_argument("--exports", action="store_true", help="compare declarations emitted by valid package consumers")
+    mode.add_argument("--project-declarations", action="store_true", help="compare declarations for pinned schema projects")
     parser.add_argument("--tsc", type=Path, default=CACHE / "reference/node_modules/.bin/tsc")
     parser.add_argument("--tsbl", type=Path, default=CACHE / "tsbl")
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per process")
@@ -224,7 +275,7 @@ def main():
     args.tsbl = args.tsbl.absolute()
     args.inputs = args.inputs or [BASE / "inputs"]
     packages = args.consumers or args.exports
-    available = CORRECTNESS if packages else PROJECTS
+    available = CORRECTNESS if packages or args.project_declarations else PROJECTS
     if set(args.projects) - available.keys():
         parser.error("available projects: " + ", ".join(available))
     if args.timeout <= 0:
@@ -239,7 +290,13 @@ def main():
             print(f"FAIL {slug}  {exc}", flush=True)
         else:
             status = "PASS" if row["passed"] else "FAIL"
-            if args.exports:
+            if args.project_declarations:
+                print(
+                    f"{status} {slug}  {row['matching_declarations']}/{row['expected']} declarations identical, "
+                    f"{len(row['changed_files'])} changed, {len(row['missing_files'])} missing, "
+                    f"{len(row['extra_files'])} extra", flush=True,
+                )
+            elif args.exports:
                 details = []
                 for mode in ("strict", "exact_optional"):
                     result = row[mode]

@@ -119,6 +119,26 @@ python3 bench/projects/compare.py --exports --output .cache/exports.json
 
 Each compiler has to exit cleanly and produce exactly one nonempty declaration file in a fresh directory. A project passes when the files match byte for byte in both modes. The JSON records SHA-256 digests and the position and text of any first difference separately under `strict` and `exact_optional`. Passing the diagnostic suite alone does not establish declaration compatibility.
 
+### Declaration output from the schema repositories
+
+Run this check on the three pinned source trees after setup. It also accepts
+individual project names, such as `zod` or `arktype`.
+
+```bash
+python3 bench/projects/boat.py declarations
+python3 bench/projects/compare.py --project-declarations --output .cache/project-declarations.json
+```
+
+Both compilers emit into separate temporary directories with `--noCheck`,
+`--noEmit false`, `--declaration` and `--emitDeclarationOnly`. The source root
+is the repository root for ArkType and Zod and `library/src` for Valibot.
+Setting it explicitly keeps the Zod files outside the config directory in
+the comparison. The check fails if either compiler reports a diagnostic,
+emits no declarations or writes an unexpected file. Every relative path
+and every byte must match. The JSON lists missing, extra and changed files
+and gives the first differing line, byte offset and hashes for each changed
+file. Run `compare` separately to check type errors and source coverage.
+
 ## Reproduce
 
 The recorded run used a fork of the same prepared sandbox as the diagnostic comparison. The fork stopped after the runner downloaded the raw results.
