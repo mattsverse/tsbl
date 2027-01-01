@@ -3182,7 +3182,10 @@ pub fn Checker.complete_argument(mut c: Checker, param: u64, params: Vec<u64>, m
         }
         bindings.remove(key)
     }
-    bindings.insert(key, c.subst(fallback, bindings, true))
+    // A limit such as `S extends T` can name a parameter around the call.
+    let known = bindings.clone()
+    c.keep_enclosing(fallback, params, mut known)
+    bindings.insert(key, c.subst(fallback, known, true))
 }
 
 /// `m` with the type parameters it lacks standing for themselves if their
@@ -3249,7 +3252,7 @@ priv fn Checker.without_boolean_context(mut c: Checker, t: u64) -> u64 {
 /// Binds the type parameters of enclosing declarations that `t` mentions to
 /// themselves. A call only infers its own parameters `ys`. To an argument, any
 /// other is a type like any other, which the context must not turn into `any`.
-priv fn Checker.keep_enclosing(mut c: Checker, t: u64, ys: Vec<u64>, mut m: Map<u64, u64>) {
+pub fn Checker.keep_enclosing(mut c: Checker, t: u64, ys: Vec<u64>, mut m: Map<u64, u64>) {
     if c.fixed[t] { return }
     for p in c.free_parameters(t) {
         if !m.contains(p) && !ys.any({ y => c.type_key(y) == p }) { m.insert(p, p) }
@@ -3701,7 +3704,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
     if callee.kind == .PropertyAccess && one_of(callee.s, "resolve reject all race allSettled any") &&
         c.n[callee.a].kind == .Identifier && c.n[callee.a].s == "Promise" && c.find_val("Promise") == 0 &&
         c.library.files.contains("es2015.promise") {
-        if one_of(callee.s, "resolve reject") { return c.promise_factory(n, callee.s == "reject", context) }
+        if one_of(callee.s, "resolve reject") && n.xs.len() <= 1 { return c.promise_factory(n, callee.s == "reject", context) }
         if n.xs.len() == 1 && n.ys.is_empty() && tsbl.libindex.required_year("PromiseConstructor", callee.s, c.library.files) == 0 {
             let mode: PromiseSequence = if callee.s == "all" { .All } else if callee.s == "allSettled" { .Settled } else { .First }
             return c.promise_sequence(n.xs[0], mode, context)
@@ -3723,7 +3726,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         return c.array_factory(n, context)
     }
     if callee.kind == .PropertyAccess && callee.s == "from" && c.n[callee.a].kind == .Identifier &&
-        c.n[callee.a].s == "Array" && c.find_val("Array") == 0 && c.global_value("Array") && !n.xs.is_empty() && n.ys.is_empty() &&
+        c.n[callee.a].s == "Array" && c.find_val("Array") == 0 && c.global_value("Array") && !n.xs.is_empty() && n.xs.len() <= 3 && n.ys.is_empty() &&
         tsbl.libindex.required_year("ArrayConstructor", "from", c.library.files) == 0 {
         return c.array_from(n, context)
     }
@@ -3878,6 +3881,10 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
     if c.is_k(t, .Callback) && one_of(c.ty[t].name, "reduce reduceRight") {
         t = c.reduce_overloads(c.ty[t].xs[0], c.ty[t].readonly, n.t)
     }
+    if c.is_k(t, .Callback) && c.needs_declared_method(n) {
+        let method = c.called_method(t)
+        if method != 0 && !c.fits_arguments(n, method) { t = method }
+    }
     let selection = Selection { signature: 0, step: .None }
     let receiver: u64 = 0
     let overloads: Vec<u64> = []
@@ -3946,10 +3953,6 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         let array = c.mk(Ty { kind: .Array, xs: [e], readonly: y.readonly })
         let cb = c.mk(Ty { kind: .Function, this_ty: receiver, ps: [Prop { name: "value", ty: e }, Prop { name: "index", ty: NUM }, Prop { name: "array", ty: array }], ret })
         let check = mapping && n.ys.len() <= maximum && !n.xs.any({ x => c.n[x].kind == .Spread })
-        if check && (n.xs.is_empty() && !c.unfinished_call(n) || n.xs.len() > 2) {
-            let at = if n.xs.len() > 2 { c.n[n.xs[2]].t } else if c.n[n.a].kind == .PropertyAccess { c.n[n.a].c } else { n.t }
-            c.err(at, 2554, "Expected 1-2 arguments, but got ${n.xs.len()}.")
-        }
         // Only `forEach` ignores what its callback returns.
         if y.name != "forEach" && !n.xs.is_empty() { c.dependencies.callbacks.insert(n.xs[0]) }
         let got = ANY
@@ -3994,7 +3997,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
                 }
                 item = c.union(items)
             }
-            if check && !n.xs.is_empty() && n.xs.len() <= 2 {
+            if check && !n.xs.is_empty() {
                 let signature = c.t(cb)
                 signature.ret = if flat { c.union([item, c.mk(Ty { kind: .Array, xs: [item], readonly: true })]) } else { item }
                 let target = c.mk(move signature)
@@ -4020,8 +4023,7 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         let m: Map<u64, u64> = Map.new()
         let count = n.ys.len()
         let max = y.xs.len()
-        let min = max
-        while min > 0 && c.n[y.xs[min - 1]].b != 0 { min -= 1 }
+        let min = c.required_type_arguments(y)
         if count > 0 && (count < min || count > max) {
             let range = if max == min { "$min" } else { "$min-$max" }
             c.err_over(c.n[n.ys[0]].t, c.n[n.ys[n.ys.len() - 1]].e, 2558, "Expected $range type arguments, but got $count.")
@@ -4169,6 +4171,20 @@ pub fn Checker.call(mut c: Checker, n: Node, surrounding: u64) -> u64 {
         } else { c.not_callable(n, at, reason) }
     }
     ANY
+}
+
+/// Whether the shorthand of an array or promise method cannot answer `call`.
+/// All of these methods take one argument, and most of them a second one.
+priv fn Checker.needs_declared_method(c: Checker, call: Node) -> bool {
+    if call.xs.any({ x => c.n[x].kind == .Spread }) { return true }
+    call.xs.len() != 1 && !(call.xs.is_empty() && c.unfinished_call(call))
+}
+
+/// Whether `call` has no spreads and as many arguments as `method` can take.
+priv fn Checker.fits_arguments(c: Checker, call: Node, method: u64) -> bool {
+    if call.xs.any({ x => c.n[x].kind == .Spread }) { return false }
+    if c.is_k(method, .Overloads) { return c.ty[method].xs.any({ id => c.takes_arguments(c.ty[id], call.xs.len()) }) }
+    c.takes_arguments(c.ty[method], call.xs.len())
 }
 
 /// Reports a call of a value without signatures. Parentheses after a getter
