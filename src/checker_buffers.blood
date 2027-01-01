@@ -62,3 +62,153 @@ pub fn Checker.buffer_source(mut c: Checker) -> u64 {
     let view = c.mk(Ty { kind: .Library, name: "ArrayBufferView", xs: [storage] })
     c.aliased(c.union([view, storage]), "BufferSource", [])
 }
+
+/// ArrayBufferTypes includes shared storage only when its library is loaded.
+pub fn Checker.buffer_storage(mut c: Checker) -> u64 {
+    let name = if c.library_declares("SharedArrayBuffer") { "ArrayBufferLike" } else { "ArrayBuffer" }
+    c.mk(Ty { kind: .Library, name })
+}
+
+/// The constructor itself is a value. Its prototype accepts any backing
+/// buffer. Lengths and element sources allocate fresh storage, while a
+/// buffer argument preserves its concrete type.
+pub fn Checker.typed_array_constructor(mut c: Checker, name: str) -> u64 {
+    let label = "${name}Constructor"
+    if c.buffer_ctors.lookup(label) is .Some(known) { return known }
+    let element = array_element(name)
+    let storage = c.mk(Ty { kind: .Library, name: "ArrayBuffer" })
+    let buffers = c.buffer_storage()
+    let prototype = c.mk(Ty { kind: .Library, name: name.clone(), xs: [buffers] })
+    let copy = c.mk(Ty { kind: .Library, name: name.clone(), xs: [storage] })
+    let values = c.mk(Ty { kind: .Library, name: "ArrayLike", xs: [element] })
+    let items = c.mk(Ty { kind: .Library, name: "Iterable", xs: [element] })
+    let recent = element == BIG || name == "Float16Array"
+    let iterable = recent || c.library.files.contains("es2015.iterable")
+    let constructors: Vec<u64> = []
+    let size = Prop { name: "length", ty: NUM, fl: if recent { OPT } else { 0 } }
+    constructors.push(c.mk(Ty { kind: .Function, ps: [size], ret: copy }))
+    let source = if recent { c.union([values, items]) } else { values }
+    constructors.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "array", ty: source }], ret: copy }))
+    let parameter = c.add(Node { kind: .TypeParameter, s: "TArrayBuffer" })
+    c.bounds.insert(parameter, buffers)
+    c.defaults.insert(parameter, storage)
+    let backing = c.type_key(parameter)
+    for buffer in [backing, storage] {
+        let parameters: Vec<u64> = if buffer == backing { [parameter] } else { [] }
+        let view = c.mk(Ty { kind: .Library, name: name.clone(), xs: [buffer] })
+        let args: Vec<Prop> = [Prop { name: "buffer", ty: buffer },
+            Prop { name: "byteOffset", ty: NUM, fl: OPT }, Prop { name: "length", ty: NUM, fl: OPT }]
+        constructors.push(c.mk(Ty { kind: .Function, xs: move parameters, ps: move args, ret: view }))
+    }
+    let either = Prop { name: "array", ty: c.union([values, storage]) }
+    constructors.push(c.mk(Ty { kind: .Function, ps: [either], ret: copy }))
+    let groups: Vec<u64> = [0]
+    if iterable && !recent {
+        groups.push(constructors.len())
+        constructors.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "elements", ty: items }], ret: copy }))
+    }
+    if !recent && c.library.files.contains("es2017.typedarrays") {
+        groups.push(constructors.len())
+        constructors.push(c.mk(Ty { kind: .Function, ret: copy }))
+    }
+    let order: OverloadOrder = if groups.len() > 1 { .Groups(move groups) } else { .Declared }
+    let create = c.mk(Ty { kind: .Overloads, xs: move constructors, overload_order: move order })
+    let of = c.mk(Ty { kind: .Function, ps: [Prop { name: "items", ty: c.arr(element), fl: REST }], ret: copy })
+    let fields: Vec<Prop> = [
+        Prop { name: "new", ty: create },
+        Prop { name: "prototype", ty: prototype, fl: RO },
+        Prop { name: "BYTES_PER_ELEMENT", ty: NUM, fl: RO },
+        Prop { name: "of", ty: of, fl: METHOD },
+        Prop { name: "from", ty: c.typed_array_from(element, copy, iterable, recent), fl: METHOD }
+    ]
+    if name == "Uint8Array" && c.library.files.contains("es2026.typedarrays") {
+        let text = Prop { name: "string", ty: STR }
+        let hex = c.mk(Ty { kind: .Function, ps: [text.clone()], ret: copy })
+        let alphabet = c.union([c.lit(.StringLiteral, "base64"), c.lit(.StringLiteral, "base64url"), UNDEF])
+        let last = c.union([c.lit(.StringLiteral, "loose"), c.lit(.StringLiteral, "strict"), c.lit(.StringLiteral, "stop-before-partial"), UNDEF])
+        let options = c.mk(Ty { kind: .Object, ps: [Prop { name: "alphabet", ty: alphabet, fl: OPT },
+            Prop { name: "lastChunkHandling", ty: last, fl: OPT }] })
+        let base64 = c.mk(Ty { kind: .Function, ps: [text, Prop { name: "options", ty: options, fl: OPT }], ret: copy })
+        fields.push(Prop { name: "fromBase64", ty: base64, fl: METHOD })
+        fields.push(Prop { name: "fromHex", ty: hex, fl: METHOD })
+    }
+    let constructor = c.mk(Ty { kind: .Object, name: label.clone(), ps: move fields })
+    c.buffer_ctors.insert(move label, constructor)
+    constructor
+}
+
+/// Each source has a direct overload and one with a mapping callback.
+/// Only the iterable overload makes that callback optional.
+priv fn Checker.typed_array_from(mut c: Checker, element: u64, result: u64, iterable: bool, recent: bool) -> u64 {
+    let signatures: Vec<u64> = []
+    for source in ["ArrayLike", "Iterable"] {
+        let sequence = source == "Iterable"
+        if sequence && !iterable { continue }
+        let name = if sequence { "elements" } else { "arrayLike" }
+        let values = c.mk(Ty { kind: .Library, name: source.clone(), xs: [element] })
+        signatures.push(c.mk(Ty { kind: .Function, ps: [Prop { name: name.clone(), ty: values }], ret: result }))
+        let parameter = c.add(Node { kind: .TypeParameter, s: "T" })
+        let input = c.type_key(parameter)
+        let items = c.mk(Ty { kind: .Library, name: source.clone(), xs: [input] })
+        let mapper = c.mk(Ty { kind: .Function, ps: [Prop { name: "v", ty: input }, Prop { name: "k", ty: NUM }], ret: element })
+        let args: Vec<Prop> = [Prop { name, ty: items },
+            Prop { name: "mapfn", ty: mapper, fl: if sequence { OPT } else { 0 } },
+            Prop { name: "thisArg", ty: ANY, fl: OPT }]
+        signatures.push(c.mk(Ty { kind: .Function, xs: [parameter], ps: move args, ret: result }))
+    }
+    // The ES2015 iterable overloads reopen the ES5 constructor.
+    // Later typed arrays declare all the signatures together.
+    let order: OverloadOrder = if iterable && !recent { .Groups([0, 2]) } else { .Declared }
+    c.mk(Ty { kind: .Overloads, xs: move signatures, overload_order: move order })
+}
+
+/// The constructor signatures of buffers and views are also available
+/// through aliases and type queries.
+pub fn Checker.buffer_constructor(mut c: Checker, name: str) -> u64 {
+    if one_of(name, TYPED_ARRAYS) { return c.typed_array_constructor(name) }
+    let label = "${name}Constructor"
+    if c.buffer_ctors.lookup(label) is .Some(known) { return known }
+    let fields: Vec<Prop> = []
+    let buffers = c.buffer_storage()
+    if name == "DataView" {
+        let non_view = c.mk(Ty { kind: .Object, ps: [Prop { name: "BYTES_PER_ELEMENT", ty: if c.options.exact_optional { NEVER } else { UNDEF }, fl: OPT }] })
+        let parameter = c.add(Node { kind: .TypeParameter, s: "TArrayBuffer" })
+        c.bounds.insert(parameter, c.both(buffers, non_view))
+        let prototype = c.mk(Ty { kind: .Library, name: "DataView", xs: [buffers] })
+        let view = c.mk(Ty { kind: .Library, name: "DataView", xs: [c.type_key(parameter)] })
+        let inputs: Vec<Prop> = [Prop { name: "buffer", ty: c.type_key(parameter) },
+            Prop { name: "byteOffset", ty: NUM, fl: OPT }, Prop { name: "byteLength", ty: NUM, fl: OPT }]
+        let create = c.mk(Ty { kind: .Function, ps: move inputs, xs: [parameter], ret: view })
+        fields.push(Prop { name: "new", ty: create })
+        fields.push(Prop { name: "prototype", ty: prototype, fl: RO })
+    } else {
+        let shared = name == "SharedArrayBuffer"
+        let instance = c.mk(Ty { kind: .Library, name: name.clone() })
+        let signatures: Vec<u64> = []
+        let length = Prop { name: "byteLength", ty: NUM, fl: if shared { OPT } else { 0 } }
+        signatures.push(c.mk(Ty { kind: .Function, ps: [length], ret: instance }))
+        if !shared && c.library.files.contains("es2017.arraybuffer") {
+            signatures.push(c.mk(Ty { kind: .Function, ret: instance }))
+        }
+        let library = if shared { "es2024.sharedmemory" } else { "es2024.arraybuffer" }
+        if c.library.files.contains(library) {
+            let options = c.mk(Ty { kind: .Object, ps: [Prop { name: "maxByteLength", ty: NUM, fl: OPT }] })
+            let args: Vec<Prop> = [Prop { name: "byteLength", ty: NUM }, Prop { name: "options", ty: options, fl: OPT }]
+            signatures.push(c.mk(Ty { kind: .Function, ps: move args, ret: instance }))
+        }
+        let create = if signatures.len() == 1 { signatures[0] } else { c.mk(Ty { kind: .Overloads, xs: move signatures, overload_order: .NewestFirst }) }
+        fields.push(Prop { name: "new", ty: create })
+        fields.push(Prop { name: "prototype", ty: instance, fl: RO })
+        if !shared {
+            let view = c.mk(Ty { kind: .Library, name: "ArrayBufferView", xs: [buffers] })
+            let is_view = c.mk(Ty { kind: .Function, ps: [Prop { name: "arg", ty: ANY }], ret: BOOL, guard: view, guarded: 1 })
+            fields.push(Prop { name: "isView", ty: is_view, fl: METHOD })
+        }
+        if shared || c.library.files.contains("es2015.symbol.wellknown") {
+            fields.push(Prop { name: "[Symbol.species]", ty: ANY, fl: RO })
+        }
+    }
+    let constructor = c.mk(Ty { kind: .Object, name: label.clone(), ps: move fields })
+    c.buffer_ctors.insert(move label, constructor)
+    constructor
+}
