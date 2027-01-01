@@ -293,6 +293,22 @@ priv fn Checker.continues(c: Checker, x: u64) -> bool {
     false
 }
 
+/// Whether every path through a statement leaves the current loop without
+/// continuing to its next iteration.
+priv fn Checker.escapes_loop(c: Checker, x: u64, breaks_out: bool) -> bool {
+    if x == 0 { return false }
+    let n = c.n[x]
+    match n.kind {
+        .Return | .Throw => true,
+        .Break => breaks_out && n.s.is_empty(),
+        .Continue => false,
+        .Block => n.xs.any({ y => c.escapes_loop(y, breaks_out) }),
+        .If => n.c != 0 && c.escapes_loop(n.b, breaks_out) && c.escapes_loop(n.c, breaks_out),
+        .Try => c.escapes_loop(n.c, breaks_out) || c.escapes_loop(n.a, breaks_out) && (n.b == 0 || c.escapes_loop(n.b, breaks_out)),
+        _ => false,
+    }
+}
+
 /// Collect possible writes reaching the next iteration. Walk expressions
 /// instead of scanning tokens so property names and nested functions are
 /// kept separate from assignments to the enclosing function's locals.
@@ -302,13 +318,17 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
     let tests: Vec<u64> = []
     let guarded: Set<u64> = Set.new()
     let steps: Map<u64, Step> = Map.new()
-    let todo: Vec<u64> = [loop_node]
+    let todo: Vec<(u64, bool, bool)> = [(loop_node, false, true)]
     let writes: Vec<Narrow> = []
     while !todo.is_empty() {
-        let x = todo.pop() ?? 0
+        let (x, exit_only, breaks_out) = todo.pop() ?? (0, false, true)
         let n = c.node(x)
         if n.kind is .Function | .FunctionDeclaration | .Class { continue }
-        for child in c.children(x) { todo.push(child) }
+        let child_breaks = if x != loop_node && n.kind is .While | .DoWhile | .For | .ForOf | .Switch | .Label { false } else { breaks_out }
+        for child in c.children(x) {
+            let escapes = exit_only || c.escapes_loop(child, child_breaks)
+            todo.push((child, escapes, child_breaks))
+        }
         if n.kind == .Block {
             // `x = next(); if (!x) { break }` keeps nullish values from
             // reaching the next iteration.
@@ -463,7 +483,7 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
         // on the first iteration, or after a loop that may never run.
         let empty = c.evolving_element(id) == NEVER && c.n[loop_node].kind != .DoWhile
         let pending = !automatic && c.is_k(declared, .Union) && incoming != ANY && incoming != declared
-        writes.push(Narrow { key, ty: result, symbol: id, pending, evolving: if empty { NEVER } else { 0 } })
+        writes.push(Narrow { key, ty: result, symbol: id, pending, exit_only, evolving: if empty { NEVER } else { 0 } })
     }
     if !appends.is_empty() {
         appends.retain { call =>
@@ -478,7 +498,11 @@ priv fn Checker.loop_writes(mut c: Checker, loop_node: u64) -> (Vec<Narrow>, Vec
 /// A loop may run zero times. Join the incoming type with the values
 /// actually assigned in the loop, without reviving other constituents
 /// of the declared type. Writes still invalidate earlier property facts.
-priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narrow>, jumps: bool) {
+priv fn Checker.leave_loop(mut c: Checker, mark: u64, am: u64, writes: Vec<Narrow>, jumps: bool, stops: bool = false) {
+    if stops {
+        c.restore_narrow(mark)
+        return
+    }
     // When the body completes normally, an intermediate write can be
     // overwritten before it reaches the next iteration. An early jump
     // can expose a value before the last assignment.
@@ -670,6 +694,7 @@ priv fn Checker.check_catch_names(mut c: Checker, clause: Node) {
 
 priv fn Checker.enter_loop(mut c: Checker, writes: Vec<Narrow>) {
     for write in writes {
+        if write.exit_only { continue }
         let old = c.narrowed(write.key) ?? write.ty
         // Writing a new receiver invalidates earlier property tests.
         if old != ANY && write.ty != ANY { c.set_nar(write.key, ANY) }
@@ -720,7 +745,7 @@ pub fn Checker.context_signature_for(mut c: Checker, wanted: u64, x: u64) -> u64
         let right = c.t(signature)
         if left.ps.len() != right.ps.len() { return ANY }
         for i in 0..left.ps.len() {
-            if left.ps[i].fl != right.ps[i].fl || !c.identical(left.ps[i].ty, right.ps[i].ty) { return ANY }
+            if left.ps[i].fl & (OPT | REST) != right.ps[i].fl & (OPT | REST) || !c.identical(left.ps[i].ty, right.ps[i].ty) { return ANY }
         }
         returns.push(right.ret)
     }
@@ -1722,7 +1747,7 @@ pub fn Checker.st(mut c: Checker, x: u64) {
             if other_stops || edge == .True { c.flow_depth.branches = yes_depth }
             else if edge != .False { c.flow_depth.branches = std.num.max(yes_depth, c.flow_depth.branches) + 1 }
             if other_stops { c.unassigned = move yes } else { c.join_flow(yes) }
-            let joined = c.join_writes(branch, writes, first, other_stops)
+            let joined = c.join_writes(branch, writes, live, other_stops)
             if !other_stops { c.join_instance(n.a, branch, first, mut joined) }
             // A guard or assertion inside either branch can refine a
             // value beyond the condition. The implicit else contributes
@@ -1940,7 +1965,9 @@ pub fn Checker.st(mut c: Checker, x: u64) {
                 if c.narrowed(write.key) is .Some(ty) && ty != ANY { finals.push(Narrow { key: write.key.clone(), ty }) }
             }
         }
-        c.leave_loop(mark, am, writes, jumps)
+        let loop_body_node = if k is .While | .DoWhile { n.b } else { n.c }
+        let body_stops = c.exits(loop_body_node) && !c.continues(loop_body_node)
+        c.leave_loop(mark, am, writes, jumps, body_stops)
         // Other loops can end at their entry, before their body runs. The
         // breaks of a for-of loop are joined here and those of others below.
         let exits = c.loop_exits.remove(x) ?? Map.new()
