@@ -1356,6 +1356,12 @@ priv fn Checker.bounded_fits(mut c: Checker, s: u64, t: u64) -> bool {
     bound != s && c.ok(bound, t)
 }
 
+/// Whether a tuple declares its first position as a required element.
+/// A variadic prefix has no such property even if a fixed suffix follows.
+priv fn Checker.match_head(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Tuple) && c.ty[t].xs.len() > c.ty[t].tuple_optional && !c.ty[c.ty[t].xs[0]].spread_element
+}
+
 priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bool) -> bool {
     if (b.kind is .Keys | .Indexed | .Mapped) || b.kind == .SignatureUtility && one_of(b.name, "Awaited Exclude Extract NonNullable") { return false }
     if a.kind == .Object && b.kind == .Object && c.record_fits(a, b) { return true }
@@ -1521,6 +1527,19 @@ priv fn Checker.ok_struct(mut c: Checker, s: u64, a: Ty, t: u64, b: Ty, prim: bo
         // The library declares this name as a union of both buffers.
         if c.comparable && a.kind == .Library && a.name == "ArrayBufferLike" && buffer_type(b.name) { return true }
         if a.kind == .Library && a.name == "RegExpExecArray" && b.name == "RegExpMatchArray" { return true }
+        if c.match_array(t) {
+            if a.kind == .Tuple { return b.name == "RegExpMatchArray" && c.match_head(s) && c.ok(s, c.arr(STR)) }
+            if (a.kind is .Reference | .Object) && c.ok(s, c.arr(STR)) {
+                for field in c.match_fields(t) {
+                    let .Some(own) = c.prop(s, field.name) else {
+                        if has(field.fl, OPT) { continue }
+                        return false
+                    }
+                    if own.index_key != 0 || has(own.fl, OPT) && !has(field.fl, OPT) || !c.ok(own.ty, field.ty) { return false }
+                }
+                return true
+            }
+        }
         if a.kind == .Library && one_of(a.name, ERROR_TYPES) && one_of(b.name, ERROR_TYPES) { return b.name != "AggregateError" || a.name == b.name }
         if a.kind == .Library && b.name == "ArrayBufferLike" && buffer_type(a.name) { return true }
         if a.kind == .Library && b.name == "ArrayBufferView" && buffer_view(a.name) {
@@ -3797,6 +3816,21 @@ pub fn Checker.explain(mut c: Checker, s: u64, target: u64, arg: bool) -> Mismat
         let missing = c.members_of(t).filter({ field => !has(field.fl, OPT) && c.prop(s, field.name).is_none() }).map({ field => field.name.clone() })
         if !missing.is_empty() { return Mismatch { code: if missing.len() == 1 { 2741 } else { 2739 }, message: missing_message(missing, a, b) } }
     }
+    if c.match_array(t) && (object_source || c.is_k(s, .Array)) && c.ok(s, c.arr(STR)) {
+        let missing: Vec<str> = []
+        for field in c.match_fields(t) {
+            if has(field.fl, OPT) || field.name == "0" && c.ty[t].name == "RegExpExecArray" { continue }
+            if c.prop(s, field.name) is .Some(own) && own.index_key == 0 { continue }
+            missing.push(field.name.clone())
+        }
+        if !missing.is_empty() {
+            return Mismatch { code: if missing.len() == 1 { 2741 } else { 2739 }, message: missing_message(missing, a, b) }
+        }
+    }
+    if c.is_k(t, .Library) && c.ty[t].name == "RegExpMatchArray" && c.is_k(s, .Tuple) &&
+        !c.match_head(s) && c.ty[s].tuple_optional == 0 && c.ok(s, c.arr(STR)) {
+        return Mismatch { code: 2741, message: missing_message(["0"], a, b) }
+    }
     // The one member of a template's strings that an array does not have.
     if c.is_k(t, .Library) && c.ty[t].name == "TemplateStringsArray" && c.is_k(s, .Array) && c.ok(c.ty[s].xs[0], STR) {
         return Mismatch { code: 2741, message: missing_message(["raw"], a, b) }
@@ -3949,8 +3983,10 @@ priv fn Checker.exact_optional_mismatch(mut c: Checker, s: u64, t: u64) -> bool 
     if c.is_k(s, .Library) && c.is_k(t, .Library) {
         return c.options.strict_nulls && c.ty[s].name == "RegExpMatchArray" && c.ty[t].name == "RegExpExecArray"
     }
-    if !(c.ty[t].kind is .Object | .Reference) || !(c.ty[s].kind is .Object | .Reference) { return false }
-    for p in c.members_of(t) {
+    if !(c.ty[s].kind is .Object | .Reference) { return false }
+    if !(c.ty[t].kind is .Object | .Reference) && !c.match_array(t) { return false }
+    let fields = if c.match_array(t) { c.match_fields(t) } else { c.members_of(t) }
+    for p in fields {
         if !has(p.fl, OPT) || p.ty == ANY || p.ty == UNKNOWN || c.parts(p.ty).contains(UNDEF) { continue }
         // An optional source property can be absent as well, which reads as undefined.
         if c.prop(s, p.name) is .Some(q) && (has(q.fl, OPT) || c.parts(q.ty).contains(UNDEF)) { return true }
@@ -4364,6 +4400,13 @@ pub fn Checker.assignable(mut c: Checker, x: u64, s: u64, t: u64, tok: u64, arg:
                 if c.out.len() != before { return }
             }
         }
+    }
+    if n.kind == .ArrayLiteral && c.is_k(s, .Tuple) && !n.xs.is_empty() && c.match_head(s) &&
+        c.match_array(t) && !c.ok(c.ty[s].xs[0], STR) &&
+        c.n[n.xs[0]].kind != .Spread {
+        let first = n.xs[0]
+        c.assignable(first, c.ty[s].xs[0], STR, c.n[c.unparenthesized(first)].t, false)
+        return
     }
     if n.kind == .ArrayLiteral && c.is_k(s, .Tuple) && (c.ty[t].kind is .Reference | .Object) &&
         c.ty[s].xs.len() == n.xs.len() && !n.xs.any({ id => c.n[id].kind == .Spread }) &&
