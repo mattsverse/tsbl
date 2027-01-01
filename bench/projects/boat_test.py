@@ -13,6 +13,8 @@ import unittest
 from unittest.mock import patch, Mock
 
 import boat
+import configure
+import setup
 
 
 class SandboxTest(unittest.TestCase):
@@ -20,7 +22,7 @@ class SandboxTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.output = Path(directory.name)
-        self.args = Namespace(snapshot="private", ref="HEAD", mode="compare",
+        self.args = Namespace(snapshot="private", prepared_sandbox=None, ref="HEAD", mode="compare",
                               ttl=60, timeout=10, projects=["vitest"])
         self.commands = []
         self.provision = '{"id":"box","state":"starting"}\n{"id":"box","state":"ready"}\n'
@@ -35,8 +37,8 @@ class SandboxTest(unittest.TestCase):
 
     def process(self, command, **kwargs):
         self.commands.append(tuple(command[1:]))
-        process = Mock() if command[1] == "new" else self.executor
-        if command[1] == "new":
+        process = Mock() if command[1] in ("new", "fork") else self.executor
+        if command[1] in ("new", "fork"):
             process.wait.return_value = 0
             process.stdout = io.StringIO(self.provision)
         else:
@@ -74,6 +76,23 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(self.invoke(), 1)
         self.assertTrue((self.output / "result.json").exists())
         self.assert_stopped()
+
+    def test_prepared_checkouts_are_used_only_in_a_disposable_fork(self):
+        self.args.prepared_sandbox = "saved"
+        self.provision = '{"sandbox":{"id":"box"}}\n'
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.commands[0][:4], ("fork", "saved", "--type", "default"))
+        script = (self.output / "run.sh").read_text()
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        self.assertIn('ln -s "$HOME/project/bench/projects/inputs" inputs', script)
+        self.assertIn("python3 setup.py --reuse vitest", script)
+        self.assert_stopped()
+
+    def test_never_stop_the_source_if_a_fork_returns_the_source_id(self):
+        self.args.prepared_sandbox = "box"
+        with self.assertRaisesRegex(RuntimeError, "new sandbox ID"):
+            self.invoke()
+        self.assertEqual([cmd[0] for cmd in self.commands], ["fork"])
 
     def test_records_the_host_before_builds_and_measurements(self):
         for mode in ("check", "consumers", "compare", "bench"):
@@ -166,6 +185,52 @@ class SandboxTest(unittest.TestCase):
             self.assertIn(package, script)
         self.assertNotIn("vitest", script)
         self.assertNotIn("arktype", boat.job("consumers", ["zod"], 10, "a" * 64))
+
+
+class PreparedCheckoutTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.root = self.base / "inputs" / "date-fns"
+        self.root.mkdir(parents=True)
+        self.config = self.root / "tsconfig.json"
+        self.config.write_text('{"compilerOptions": {"composite": true}}')
+        (self.root / ".gitignore").write_text("node_modules/\n")
+        (self.root / "node_modules").mkdir()
+        self.git("init", "-q")
+        self.git("add", ".gitignore", "tsconfig.json")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                 "commit", "-qm", "test fixture", "--no-gpg-sign")
+        self.pin = dict(sha=self.git("rev-parse", "HEAD").strip(), config=self.config.name)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, text=True)
+
+    def verify(self):
+        setup.verify_checkout(self.root, "date-fns", self.pin)
+
+    def test_only_the_suite_configuration_is_allowed(self):
+        self.verify()
+        with patch.object(configure, "BASE", self.base):
+            configure.configure("date-fns", self.pin["config"])
+        self.verify()
+        self.config.write_text('{"compilerOptions": {"noCheck": true}}')
+        with self.assertRaisesRegex(ValueError, "unexpected change"):
+            self.verify()
+
+    def test_dirty_source_or_stale_dependency_graph_is_rejected(self):
+        source = self.root / "stale.ts"
+        source.write_text("export {}")
+        with self.assertRaisesRegex(ValueError, "stale.ts"):
+            self.verify()
+        source.unlink()
+        (self.root / "node_modules").rmdir()
+        with self.assertRaisesRegex(ValueError, "dependencies"):
+            self.verify()
+        self.pin["sha"] = "different"
+        with self.assertRaisesRegex(ValueError, "revision"):
+            self.verify()
 
 
 if __name__ == "__main__":

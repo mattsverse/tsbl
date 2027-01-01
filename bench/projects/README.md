@@ -70,6 +70,17 @@ The runner archives committed files only. Each machine records the Blood and Nod
 
 Each invocation creates one machine with `--no-env --no-snapshots`. It saves the revision, sandbox ID, commands, log and available project results under `.cache/boat-*/`, then stops the machine even on failure or interruption. Stopping erases this machine. The source snapshot stays available. A five-hour TTL limits abandoned runs if the client loses connectivity. Set `--ttl` in seconds for longer runs.
 
+### Reuse installed dependencies
+
+For repeated runs, you can fork a trusted, stopped Boat sandbox with the same toolchain and dependencies already installed under `~/project/bench/projects/inputs/<project>`. The runner creates a disposable fork on the default machine size. It checks each Git revision, requires an installed dependency directory, and rejects tracked edits and untracked files visible to Git except for the exact changes made by [configure.py](configure.py). It installs any missing checkout from its pin. Ignored files such as installed packages and generated declarations come from the trusted snapshot.
+
+```bash
+python3 bench/projects/boat.py --prepared-sandbox "$TSBL_PROJECT_SANDBOX" compare
+python3 bench/projects/boat.py --prepared-sandbox "$TSBL_PROJECT_SANDBOX" bench
+```
+
+In January 2027 the date-fns lockfile referenced three JSR archives whose current registry URLs and SHA-512 digests differed from the pins. pnpm rejected a fresh install. Use a previously verified installation for this revision and keep the lockfile and package verification policies intact.
+
 ### Schema library correctness
 
 [The three additional pins](correctness.json) include the packages' own type tests. Installations use each repository's frozen lockfile with lifecycle scripts disabled. The comparison fails if the type-test pattern finds no files or if TypeScript omits any of them. TSBL must list the same first-party paths and match all diagnostics, including nested explanations and duplicates. These checks do not execute the packages' runtime tests.

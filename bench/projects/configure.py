@@ -10,14 +10,15 @@ from pins import PROJECTS
 BASE = Path(__file__).resolve().parent
 
 
-def configure(slug, config):
-    root = BASE / "inputs" / slug
-    spec = root / config
+def adjustments(slug, config, read):
+    """Derive the permitted configuration changes from the pinned files."""
+    spec = Path(config)
     if slug == "drizzle-orm":
         spec = spec.with_name("tsconfig.json")
     if slug not in ("drizzle-orm", "typeorm", "date-fns", "excalidraw", "t3code", "valibot"):
-        return
-    text = spec.read_text()
+        return {}
+    changes = {}
+    text = read(spec)
     if slug == "excalidraw":
         text = re.sub(r'^\s*"baseUrl":.*$', "", text, flags=re.MULTILINE)
     else:
@@ -25,10 +26,10 @@ def configure(slug, config):
         opt = data["compilerOptions"]
         if slug == "t3code":
             # Some CLIs read the base directly when loading the Effect plugin.
-            base = root / "tsconfig.base.json"
-            shared = json.loads(base.read_text())
+            base = Path("tsconfig.base.json")
+            shared = json.loads(read(base))
             shared["compilerOptions"]["plugins"] = []
-            base.write_text(json.dumps(shared, indent=2) + "\n")
+            changes[base] = json.dumps(shared, indent=2) + "\n"
             opt["plugins"] = []
         if slug == "typeorm":
             opt.update(module="esnext", moduleResolution="bundler")
@@ -41,7 +42,14 @@ def configure(slug, config):
         if slug == "date-fns":
             opt.update(composite=False, declaration=True)
         text = json.dumps(data, indent=2) + "\n"
-    spec.write_text(text)
+    changes[spec] = text
+    return changes
+
+
+def configure(slug, config):
+    root = BASE / "inputs" / slug
+    for path, text in adjustments(slug, config, lambda path: (root / path).read_text()).items():
+        (root / path).write_text(text)
 
 
 if __name__ == "__main__":

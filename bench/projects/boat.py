@@ -35,16 +35,19 @@ def stream(*args):
 
 
 @contextlib.contextmanager
-def sandbox(snapshot, ttl, output):
+def sandbox(snapshot, ttl, output, *, prepared=None):
     machine = None
     try:
         # A restore may print several progress frames before becoming ready.
-        with stream("new", "--no-env", "--no-snapshots", "--from", snapshot,
-                    "--ttl", str(ttl), "--json") as child:
+        source = ("fork", prepared, "--type", "default") if prepared else ("new", "--from", snapshot)
+        with stream(*source, "--no-env", "--no-snapshots", "--ttl", str(ttl), "--json") as child:
             for line in child.stdout:
                 event = json.loads(line)
-                if machine is None and event.get("id"):
-                    machine = event["id"]
+                restored = event.get("id") or (event.get("sandbox") or {}).get("id")
+                if machine is None and restored:
+                    if restored == prepared:
+                        raise RuntimeError("The Boat fork did not return a new sandbox ID")
+                    machine = restored
                     print(f"Using {machine}, results in {output}", flush=True)
                     (output / "sandbox.txt").write_text(machine + "\n")
             if child.wait() or not machine:
@@ -61,7 +64,7 @@ def suite(mode):
     return {"bench": TIMED, "compare": PROJECTS, "consumers": CORRECTNESS}[mode]
 
 
-def job(mode, projects, timeout, digest):
+def job(mode, projects, timeout, digest, *, prepared=False):
     prepare = f"""set -eu
 echo '{digest}  source.tar.gz' | sha256sum -c -
 export PATH="$HOME/.local/bin:$PATH"
@@ -99,14 +102,15 @@ sha256sum .cache/tsbl
 npm ci --prefix consumers --ignore-scripts --no-audit --no-fund
 python3 -u compare.py --consumers --timeout {timeout} --output "$HOME/result.json" {args}
 """
-    prepare += f"""\
+    prepare += """\
 ln -s .cache/tsbl tsbl
 ln -s "$HOME/project/node_modules" node_modules
 cc -O2 -Wall -o bench/measure bench/measure.c
 cd bench/projects
-python3 setup.py {args}
-python3 configure.py {args}
 """
+    if prepared:
+        prepare += 'ln -s "$HOME/project/bench/projects/inputs" inputs\n'
+    prepare += f"python3 setup.py {'--reuse ' if prepared else ''}{args}\npython3 configure.py {args}\n"
     script = "compare.py" if mode == "compare" else "run.py"
     return prepare + f'python3 -u {script} --timeout {timeout} --output "$HOME/result.json" {args}\n'
 
@@ -125,8 +129,8 @@ def run(args, output):
     )
     script = output / "run.sh"
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    script.write_text(job(args.mode, args.projects, args.timeout, digest))
-    with sandbox(args.snapshot, args.ttl, output) as machine:
+    script.write_text(job(args.mode, args.projects, args.timeout, digest, prepared=bool(args.prepared_sandbox)))
+    with sandbox(args.snapshot, args.ttl, output, prepared=args.prepared_sandbox) as machine:
         for path in (source, script):
             boat("scp", str(path), f"{machine}:/home/user/{path.name}")
         status = None
@@ -162,15 +166,19 @@ def run(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", default=os.environ.get("TSBL_BOAT_SNAPSHOT"), help="private toolchain snapshot")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--snapshot", default=os.environ.get("TSBL_BOAT_SNAPSHOT"), help="private toolchain snapshot")
+    source.add_argument("--prepared-sandbox", help="fork an installed project sandbox and verify its checkouts")
     parser.add_argument("--ref", default="HEAD", help="committed source to test (default HEAD)")
     parser.add_argument("--ttl", type=int, default=18000, help="sandbox lifetime limit in seconds")
     parser.add_argument("--timeout", type=int, default=1200, help="per project process, in seconds")
     parser.add_argument("mode", choices=["check", "compare", "bench", "consumers"])
     parser.add_argument("projects", nargs="*", help="project slugs, default all projects in the selected suite")
     args = parser.parse_args()
-    if not args.snapshot:
-        parser.error("set TSBL_BOAT_SNAPSHOT or pass --snapshot")
+    if not args.snapshot and not args.prepared_sandbox:
+        parser.error("set TSBL_BOAT_SNAPSHOT, pass --snapshot, or pass --prepared-sandbox")
+    if args.prepared_sandbox and args.mode not in ("bench", "compare"):
+        parser.error("--prepared-sandbox is for the bench and compare suites")
     if args.ttl <= 0 or args.timeout <= 0:
         parser.error("time limits must be positive")
     if args.mode == "check" and args.projects:
