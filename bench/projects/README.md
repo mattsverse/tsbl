@@ -173,6 +173,12 @@ use `--noCheck` and measure emit compatibility separately from type checking.
 
 ### Emit with type checking enabled
 
+TSBL `12a1e78` and TypeScript 7.1.2 produced [10,205 byte-identical
+files](checked-emit.json) on Boat with type checking enabled. Both
+reported the same 30 diagnostics for Valibot and none for ArkType or
+Zod. The Blood 0.0.28 release binary had SHA-256
+`4e9de6565040481a4170a80690f7c891fed4b996845958036bfdfc8b69b5d78a`.
+
 The `checked-emit` suite collects files and diagnostics from the same
 compiler invocation. It explicitly sets `--noCheck false` for both
 compilers. Every output byte and complete diagnostic must match, including
@@ -181,7 +187,7 @@ when the compiler reports diagnostics and returns status 2. This covers
 Valibot's expected errors while still requiring output from both compilers.
 
 ```bash
-python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --timeout 1650 checked-emit
+python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 12a1e78 --timeout 1650 checked-emit
 python3 bench/projects/compare.py --project-checked-emit --output .cache/checked-emit.json
 ```
 
