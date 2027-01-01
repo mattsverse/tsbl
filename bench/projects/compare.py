@@ -160,11 +160,12 @@ def output_kind(name):
     return None
 
 
-def emit_tree(binary, root, config, source_root, timeout, *, incremental, full=False, rewrite=False):
-    """Emit the whole project into a fresh directory, separate from build state."""
+def emit_tree(binary, root, config, source_root, timeout, *, incremental, full=False, rewrite=False, check_types=False):
+    """Collect outputs and diagnostics from the same invocation in a fresh directory."""
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "out"
-        flags = [*config, "--pretty", "false", "--noCheck", "--noEmit", "false", "--declaration",
+        flags = [*config, "--pretty", "false", "--noCheck", "false" if check_types else "true",
+                 "--noEmit", "false", "--declaration",
                  "--rootDir", source_root, "--outDir", out]
         if full:
             flags += ["--emitDeclarationOnly", "false", "--sourceMap", "--declarationMap"]
@@ -174,8 +175,9 @@ def emit_tree(binary, root, config, source_root, timeout, *, incremental, full=F
             flags.append("--emitDeclarationOnly")
         if incremental:
             flags += ["--tsBuildInfoFile", Path(tmp) / "project.tsbuildinfo"]
-        proc = invoke([binary, *flags], root, timeout)
-        if proc.stdout.strip():
+        proc = invoke([binary, *flags], root, timeout, checked=not check_types)
+        messages = diagnostics(proc.stdout, proc.returncode) if check_types else None
+        if not check_types and proc.stdout.strip():
             raise ValueError(f"{binary} reported unexpected output: {proc.stdout[:240]}")
         if out.is_symlink():
             raise ValueError(f"{binary} replaced the output directory with a symlink")
@@ -192,22 +194,22 @@ def emit_tree(binary, root, config, source_root, timeout, *, incremental, full=F
         for kind in required:
             if kind not in populated:
                 raise ValueError(f"{binary} produced no {kind}")
-        return files
+        return files, messages
 
 
-def check_outputs(root, config, args, item, *, incremental, full=False, rewrite=False):
+def check_outputs(root, config, args, item, *, incremental, full=False, rewrite=False, check_types=False):
     """Compare every relative path, then every byte including line endings."""
     source_root = item["declaration_root"]
-    options = dict(incremental=incremental, full=full, rewrite=rewrite)
-    reference = emit_tree(args.tsc, root, config, source_root, args.timeout, **options)
-    actual = emit_tree(args.tsbl, root, config, source_root, args.timeout, **options)
+    options = dict(incremental=incremental, full=full, rewrite=rewrite, check_types=check_types)
+    reference, expected = emit_tree(args.tsc, root, config, source_root, args.timeout, **options)
+    actual, reported = emit_tree(args.tsbl, root, config, source_root, args.timeout, **options)
     shared = reference.keys() & actual.keys()
     changed = {
         path: compare_bytes(reference[path], actual[path])
         for path in sorted(shared) if reference[path] != actual[path]
     }
     result = {
-        "passed": reference == actual,
+        "passed": reference == actual and expected == reported,
         "root_dir": source_root,
         "expected": len(reference),
         "reported": len(actual),
@@ -215,6 +217,8 @@ def check_outputs(root, config, args, item, *, incremental, full=False, rewrite=
         "extra_files": sorted(actual.keys() - reference.keys()),
         "changed_files": changed,
     }
+    if check_types:
+        result["diagnostics"] = difference(expected, reported)
     if full:
         result["rewrite_extensions_added"] = rewrite
         result["matching_files"] = len(shared) - len(changed)
@@ -262,7 +266,8 @@ def compare(item, args):
     if args.project_declarations or args.project_emit:
         # TypeScript requires rewriting relative TS imports when emitting JS.
         rewrite = args.project_emit and options.get("allowImportingTsExtensions", False) and not options.get("rewriteRelativeImportExtensions")
-        return check_outputs(root, config, args, item, incremental=incremental, full=args.project_emit, rewrite=rewrite)
+        return check_outputs(root, config, args, item, incremental=incremental, full=bool(args.project_emit),
+                             rewrite=rewrite, check_types=args.project_emit == "checked")
     return check_program(root, config, args, incremental=incremental, pattern=item.get("type_tests"))
 
 
@@ -299,7 +304,10 @@ def main():
     mode.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
     mode.add_argument("--exports", action="store_true", help="compare declarations emitted by valid package consumers")
     mode.add_argument("--project-declarations", action="store_true", help="compare declarations for pinned schema projects")
-    mode.add_argument("--project-emit", action="store_true", help="compare JS, declarations, maps and JSON for pinned schema projects")
+    mode.add_argument("--project-emit", action="store_const", const="unchecked",
+                      help="compare JS, declarations, maps and JSON with --noCheck")
+    mode.add_argument("--project-checked-emit", dest="project_emit", action="store_const", const="checked",
+                      help="compare all emitted files and diagnostics with type checking enabled")
     parser.add_argument("--tsc", type=Path, default=CACHE / "reference/node_modules/.bin/tsc")
     parser.add_argument("--tsbl", type=Path, default=CACHE / "tsbl")
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per process")
@@ -327,10 +335,15 @@ def main():
             status = "PASS" if row["passed"] else "FAIL"
             if args.project_declarations or args.project_emit:
                 kind = "files" if args.project_emit else "declarations"
+                coverage = ""
+                if "diagnostics" in row:
+                    d = row["diagnostics"]
+                    coverage = (f", {d['matching_diagnostics']}/{d['expected']} complete diagnostics, "
+                                f"{len(d['extra'])} extra diagnostics")
                 print(
                     f"{status} {slug}  {row['matching_' + kind]}/{row['expected']} {kind} identical, "
                     f"{len(row['changed_files'])} changed, {len(row['missing_files'])} missing, "
-                    f"{len(row['extra_files'])} extra", flush=True,
+                    f"{len(row['extra_files'])} extra{coverage}", flush=True,
                 )
             elif args.exports:
                 details = []

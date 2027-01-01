@@ -96,7 +96,7 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual([cmd[0] for cmd in self.commands], ["fork"])
 
     def test_records_the_host_before_builds_and_measurements(self):
-        for mode in ("check", "consumers", "exports", "compare", "declarations", "emit", "bench"):
+        for mode in ("check", "consumers", "exports", "compare", "declarations", "emit", "checked-emit", "bench"):
             with self.subTest(mode=mode):
                 script = boat.job(mode, [], 10, "a" * 64)
                 subprocess.run(["bash", "-n"], input=script, text=True, check=True)
@@ -107,7 +107,7 @@ class SandboxTest(unittest.TestCase):
                     self.assertIn(command, prelude)
 
     def test_build_uses_the_staged_sources_before_checking(self):
-        for mode in ("consumers", "exports", "compare", "declarations", "emit", "bench"):
+        for mode in ("consumers", "exports", "compare", "declarations", "emit", "checked-emit", "bench"):
             with self.subTest(mode=mode):
                 script = boat.job(mode, [], 10, "a" * 64)
                 self.assertIn("blood load --stage-only . --json\n"
@@ -189,7 +189,7 @@ class SandboxTest(unittest.TestCase):
 
     def test_project_emission_uses_pinned_sources_and_excludes_timing_projects(self):
         for prepared in (False, True):
-            for mode in ("declarations", "emit"):
+            for mode in ("declarations", "emit", "checked-emit"):
                 script = boat.job(mode, [], 90, "a" * 64, prepared=prepared)
                 self.assertIn(f"compare.py --project-{mode} --timeout 90", script)
                 self.assertIn("configure.py", script)

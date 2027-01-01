@@ -64,6 +64,7 @@ python3 bench/projects/boat.py compare vitest t3code
 python3 bench/projects/boat.py compare zod valibot arktype
 python3 bench/projects/boat.py consumers
 python3 bench/projects/boat.py exports
+python3 bench/projects/boat.py checked-emit
 python3 bench/projects/boat.py --ref HEAD bench
 python3 bench/projects/boat.py check
 ```
@@ -169,6 +170,20 @@ compiler must produce all four required kinds of output. For Valibot,
 both commands enable `--rewriteRelativeImportExtensions` so that
 `allowImportingTsExtensions` works with JavaScript output. These runs
 use `--noCheck` and measure emit compatibility separately from type checking.
+
+### Emit with type checking enabled
+
+The `checked-emit` suite collects files and diagnostics from the same
+compiler invocation. It explicitly sets `--noCheck false` for both
+compilers. Every output byte and complete diagnostic must match, including
+duplicate messages and continuation lines. A nonzero exit is valid only
+when the compiler reports diagnostics and returns status 2. This covers
+Valibot's expected errors while still requiring output from both compilers.
+
+```bash
+python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --timeout 1650 checked-emit
+python3 bench/projects/compare.py --project-checked-emit --output .cache/checked-emit.json
+```
 
 ## Reproduce
 

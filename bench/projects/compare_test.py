@@ -126,7 +126,7 @@ class ProjectDeclarationTest(unittest.TestCase):
         before = {"a/x.d.ts": b"a\nb\n", "b/x.d.ts": b"b", "c/y.d.cts": b"c", "z.d.mts": b"z"}
         after = {"a/x.d.ts": b"a\nc\n", "b/x.d.ts": b"b", "x/y.d.cts": b"c", "z.d.mts": b"z\n"}
         for output in (before, after):
-            with self.subTest(output=output), patch("compare.emit_tree", side_effect=[before, output]):
+            with self.subTest(output=output), patch("compare.emit_tree", side_effect=[(before, None), (output, None)]):
                 result = check_outputs(Path("."), ["-p", "tsconfig.json"], args,
                                        {"declaration_root": "."}, incremental=False)
                 self.assertEqual(result["passed"], output == before)
@@ -145,7 +145,8 @@ class ProjectDeclarationTest(unittest.TestCase):
         for files, stdout in (({}, ""), ({"x.d.ts": b""}, ""), ({"x.d.ts": b"A", "x.js": b"B"}, ""),
                               ({"x.d.ts": b"A"}, "warning"), ({"a/x.d.ts": b"A", "b/x.d.ts": b"B"}, "")):
             with self.subTest(files=files, stdout=stdout):
-                def emit(command, root, timeout):
+                def emit(command, root, timeout, *, checked):
+                    self.assertTrue(checked)
                     self.assertEqual(command[command.index("--rootDir") + 1], "library/src")
                     self.assertEqual(command[command.index("--noEmit") + 1], "false")
                     for flag in ("--noCheck", "--declaration", "--emitDeclarationOnly"):
@@ -163,7 +164,7 @@ class ProjectDeclarationTest(unittest.TestCase):
                 run.side_effect = emit
                 args = ("tsbl", Path("."), ["-p", "tsconfig.json"], "library/src", 10)
                 if "a/x.d.ts" in files:
-                    self.assertEqual(emit_tree(*args, incremental=True), files)
+                    self.assertEqual(emit_tree(*args, incremental=True), (files, None))
                 else:
                     with self.assertRaises(ValueError):
                         emit_tree(*args, incremental=True)
@@ -174,7 +175,8 @@ class ProjectDeclarationTest(unittest.TestCase):
         files = {"mod.mjs": b"x", "mod.mjs.map": b"{}", "mod.d.mts": b"x",
                  "mod.d.mts.map": b"{}", "sub/data.json": b"{}\n"}
 
-        def emit(command, root, timeout):
+        def emit(command, root, timeout, *, checked):
+            self.assertTrue(checked)
             self.assertEqual(command[command.index("--emitDeclarationOnly") + 1], "false")
             for flag in ("--sourceMap", "--declarationMap", "--declaration", "--rewriteRelativeImportExtensions"):
                 self.assertIn(flag, command)
@@ -199,6 +201,34 @@ class ProjectDeclarationTest(unittest.TestCase):
         del files["mod.d.mts.map"]
         with self.assertRaisesRegex(ValueError, "no declaration_maps"):
             emit_tree("tsc", Path("."), [], ".", 10, incremental=False, full=True, rewrite=True)
+
+
+    @patch("compare.invoke")
+    def test_checked_emit_requires_the_same_files_and_complete_diagnostics(self, run):
+        message = "src/a.ts(2,1): error TS2344: Bad type\n  Missing 'a'.\n"
+        args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=10)
+        item = {"declaration_root": "."}
+        for actual, changed in ((message, False), (message, True), (message * 2, False),
+                                (message.replace("'a'", "'b'"), False), ("", False)):
+            with self.subTest(actual=actual, changed=changed):
+                def emit(command, root, timeout, *, checked):
+                    self.assertFalse(checked)  # A nonzero status can still produce output.
+                    self.assertEqual(command[command.index("--noCheck") + 1], "false")
+                    out = command[command.index("--outDir") + 1]
+                    out.mkdir()
+                    for name in ("a.js", "a.js.map", "a.d.ts", "a.d.ts.map"):
+                        different = changed and command[0] == "tsbl" and name == "a.d.ts"
+                        (out / name).write_bytes(b"changed" if different else b"same")
+                    output = message if command[0] == "tsc" else actual
+                    return SimpleNamespace(stdout=output, returncode=2 if output else 0)
+
+                run.side_effect = emit
+                result = check_outputs(Path("."), ["-p", "."], args, item,
+                                       incremental=False, full=True, check_types=True)
+                self.assertEqual(result["passed"], actual == message and not changed)
+                self.assertEqual(result["matching_files"], 3 if changed else 4)
+                self.assertEqual(result["diagnostics"]["reported"], actual.count("error TS"))
+                self.assertEqual(result["diagnostics"]["matching_diagnostics"], int(message in actual))
 
 
 class DeclarationCheckTest(unittest.TestCase):
