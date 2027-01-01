@@ -1,4 +1,4 @@
-import { type } from "arktype";
+import { scope, type } from "arktype";
 
 export const Text = type("string");
 export const Count = type("number");
@@ -13,3 +13,11 @@ export const Narrowed = type("number > 1");
 export const Dict = type({ "[string]": "string" });
 export const ListViaMethod = type("string").array();
 export type RowOutput = typeof Row.infer;
+
+export const People = scope({ user: { name: "string" } });
+export const Member = People.type("user");
+export const Roles = scope({
+  user: Row,
+  admin: ["user", "&", { role: "'admin'" }],
+});
+export const Aliases = scope({ name: "string", handle: "name" });
