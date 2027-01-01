@@ -1,0 +1,142 @@
+namespace tsbl.checker
+
+// A member can read itself from another application of its own declaration, as
+// in `type G<T> = { f: T extends 1 ? 1 : G<[T]>["f"] | G<T[]>["f"] }`. Only the
+// conditions decide whether that ends. TypeScript follows such reads up to a
+// limit on their nesting and one on their number, and reports TS2589 after that.
+// The first read to exceed a limit decides the result of all those around it, so
+// the other branches do not have to run into the limit one by one.
+
+/// How many reads can be nested in each other. TypeScript nests two of its 100
+/// instantiations for each one. Those that only pass a result on do not count.
+const NESTED_READS: u64 = 48
+/// How many levels of the native stack such reads can take.
+const READ_LEVELS: u64 = 100
+/// How many reads one member can need. TypeScript stops after 5000000
+/// instantiations, which are about 500000 reads. This takes a few seconds.
+const COUNTED_READS: u64 = 200000
+
+/// Prepares to follow `read`. It starts at the depth of the first read of the
+/// same member around it, since these limits apply instead. Gives `false` if
+/// it exceeds one of them, which makes its result `any`.
+pub fn Checker.enter_read(mut c: Checker, mut read: FieldRead) -> bool {
+    let forwards = c.forwards_read
+    if c.field_reads.is_empty() { c.nested_reads = 0 }
+    c.nested_reads += 1
+    let earlier = c.earlier_read(read) ?? return true
+    if c.endless_reads { c.provisional += 1; return false }
+    let outer = c.field_reads[earlier]
+    read.nesting = outer.nesting + if forwards { 0 } else { 1 }
+    read.depth = outer.depth
+    let room = c.has_room(READ_LEVELS)
+    if read.nesting <= NESTED_READS && c.nested_reads <= COUNTED_READS && room {
+        c.regain(outer.depth)
+        return true
+    }
+    // TypeScript has no such limit for those that only pass a result on. A counter
+    // among the arguments may still end them, so there is no error to report.
+    let unknown = !room && forwards && !c.encloses_arguments(read.owner, outer.owner)
+    c.endless_reads = true
+    c.provisional += 1
+    if c.probing_reads { c.probe_endless = true } else { c.endless_found.push(unknown) }
+    false
+}
+
+/// The position in `field_reads` of the innermost read of the same member.
+priv fn Checker.earlier_read(c: Checker, read: FieldRead) -> Option<u64> {
+    let reads = c.field_reads.len()
+    for i in 0..reads {
+        let outer = c.field_reads[reads - 1 - i]
+        if outer.key == read.key && c.ty[outer.owner].sym == c.ty[read.owner].sym { return .Some(reads - 1 - i) }
+    }
+    .None
+}
+
+/// Keeps the result `r` of the member `key` of `t`, which took part in reads that
+/// do not end. All of them share one error, which the first use reports.
+pub fn Checker.end_reads(mut c: Checker, t: u64, key: str, r: Option<Prop>) {
+    let found = c.endless_found.len() - 1
+    c.ended_fields.insert(FieldAt { ty: t, name: key.clone(), depth: ANY_DEPTH }, (r.clone(), found))
+    if !c.field_reads.is_empty() { return }
+    c.endless_reads = false
+    if c.probing_reads { return }
+    // An access that does not end for the type parameters either is `any` for
+    // all arguments, and the declaration has nothing left to report.
+    c.probing_reads = true
+    let sites = std.mem.replace(mut c.endless_sites, Map.new())
+    for (x, id) in sites.entries() {
+        let declaration = c.node(c.syms[id].node)
+        let parameters: Vec<u64> = []
+        for y in declaration.ys { parameters.push(c.type_key(y)) }
+        c.probe_endless = false
+        c.quiet += 1
+        let ty = c.with_args(c.syms[id].scope, declaration.ys, parameters, x)
+        c.quiet -= 1
+        if c.probe_endless && ty == ANY { c.endless_accesses.insert(x, found) }
+    }
+    c.probing_reads = false
+    c.meet_endless(found)
+}
+
+/// Gives `fields`, all members of `t`, the results that were found for those read
+/// on their own. Such a member has its error already.
+pub fn Checker.keep_ended(mut c: Checker, t: u64, mut fields: Vec<Prop>, met: u64) {
+    let kept: Vec<u64> = []
+    for i in 0..fields.len() {
+        let known = c.ended_fields.lookup(FieldAt { ty: t, name: fields[i].name.clone(), depth: ANY_DEPTH }) ?? continue
+        if known.0 is .Some(p) { fields[i].ty = p.ty }
+        kept.push(known.1)
+    }
+    if kept.is_empty() { return }
+    c.endless_met.truncate(met)
+    for found in kept { c.meet_endless(found) }
+}
+
+/// Whether the access at `x`, which came out as `any`, does not end. `met` is
+/// the length of `endless_met` before the access.
+pub fn Checker.endless_access(mut c: Checker, x: u64, met: u64) -> bool {
+    if c.endless_reads {
+        if !c.probing_reads && !c.field_reads.is_empty() { c.endless_sites.insert(x, c.ty[c.field_reads[c.field_reads.len()-1].owner].sym) }
+        return true
+    }
+    // One that is checked where it is written stands for all arguments.
+    if c.quiet != 0 || c.endless_met.len() == met { return false }
+    c.endless_accesses.insert(x, c.endless_met[met])
+    true
+}
+
+/// Records a use of reads that do not end, unless that was reported before.
+pub fn Checker.meet_endless(mut c: Checker, found: u64) {
+    if c.probing_reads { c.probe_endless = true; return }
+    if c.endless_found[found] { return }
+    c.endless_met.push(found)
+    c.provisional += 1
+}
+
+/// Reports the endless reads met since `endless_met` had the length `met` at
+/// `token`. A use that is only tried out leaves them to the one around it.
+pub fn Checker.report_reads(mut c: Checker, met: u64, token: u64) {
+    if c.quiet != 0 || c.endless_met.len() <= met { return }
+    let fresh = false
+    for i in met..c.endless_met.len() {
+        let found = c.endless_met[i]
+        if !c.endless_found[found] { c.endless_found[found] = true; fresh = true }
+    }
+    c.endless_met.truncate(met)
+    if fresh { c.infinite_instantiation(token, []) }
+}
+
+/// Whether each type argument of `outer` is that of `inner`, is built from it or
+/// is a longer tuple, such as a counter, and at least one is not the same.
+pub fn Checker.extends_arguments(c: Checker, outer: u64, inner: u64) -> bool {
+    let larger = c.ty[outer].xs
+    let smaller = c.ty[inner].xs
+    if larger.len() != smaller.len() || larger == smaller { return false }
+    for i in 0..larger.len() {
+        if larger[i] == smaller[i] || c.contains_part(larger[i], smaller[i]) { continue }
+        let counter = c.ty[smaller[i]]
+        if !c.is_k(larger[i], .Tuple) || counter.kind != .Tuple || c.ty[larger[i]].xs.len() <= counter.xs.len() ||
+            !counter.xs.all({ x => c.ty[larger[i]].xs.contains(x) }) { return false }
+    }
+    true
+}
