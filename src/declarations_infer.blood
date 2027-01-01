@@ -1584,7 +1584,8 @@ fn Checker.expression_inner(mut c: Checker, i: u64, want: u64) -> u64 {
         }
         .ClassExpression => { let sym = c.nodes[i].symbol; c.intern_type(Type { kind: .Value, symbol: sym }) }
         .As => {
-            if has(c.nodes[i].flags, CONST) { let t = c.type_of_expression(x, 0); return c.regular(t) }
+            // An array stays mutable where a mutable one is asked for.
+            if has(c.nodes[i].flags, CONST) { let t = c.type_of_expression(x, if c.kind(c.skip_parens(x)) is .Array | .Object { want } else { 0 }); return c.regular(t) }
             c.type_of_node(c.nodes[i].type_node, 0)
         }
         .Satisfies => {
@@ -1751,13 +1752,25 @@ fn Checker.ident_type(mut c: Checker, i: u64, sym: u64) -> u64 {
     t
 }
 
-fn Checker.wants_mutable_array(c: Checker, want: u64) -> bool {
-    if want == 0 { return false }
-    for w in c.parts(want) {
-        if c.type_kind(w) == .Ref && c.types[w].symbol == c.library.array_symbol && c.library.array_symbol != 0 { return true }
-        if c.type_kind(w) == .Tuple && !has(c.types[w].flags, READONLY) { return true }
+/// Whether an array literal is expected to be one that can change, which one choice of a union, or of
+/// what a type parameter extends, is enough for.
+fn Checker.wants_mutable_array(mut c: Checker, want: u64, depth: u64 = 0) -> bool {
+    if want == 0 || depth > 5 { return false }
+    for w in c.parts(c.plain(want)) {
+        let p = c.plain(w)
+        if c.type_kind(p) == .Param {
+            let bound = c.constraint(p)
+            if bound != p && c.wants_mutable_array(bound, depth + 1) { return true }
+        } else if c.is_mutable_array(p) { return true }
     }
     false
+}
+/// Whether all that `t` can be are arrays that can change.
+fn Checker.is_mutable_array(mut c: Checker, t: u64) -> bool {
+    if t is ANY | UNKNOWN | UNDEFINED | NULL | NEVER { return false }
+    c.load_lib()
+    let list = c.array(ANY)
+    c.assignable(t, list)
 }
 /// Whether a mapped type is over the keys of another type and keeps their names, so that an array
 /// it is made from is matched element by element.
@@ -2789,7 +2802,8 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
     }
     // What the call's result is wanted as tells the arguments what to be.
     let hints: Map<u64, Vec<u64>> = Map.new()
-    if want != 0 && !tps.is_empty() { let r = c.signature_return(s); c.infer(want, r, tps, mut hints, false); c.drop_unsettled(call, tps, mut hints) }
+    let wanted = if tps.is_empty() { 0 } else { c.settled_want(call, want) }
+    if wanted != 0 { let r = c.signature_return(s); c.infer(wanted, r, tps, mut hints, false); c.drop_unsettled(call, tps, mut hints); c.join_hints(tps, mut hints) }
     let hinted: Vec<TypeArgument> = []
     for p in tps { if hints.lookup(p) is .Some(xs) { let u = c.union(xs); if !c.parts(u).any({ x => x is ANY | UNKNOWN | STRING | NUMBER | BIGINT | BOOLEAN | SYMBOL }) { hinted.push(TypeArgument { param: p, value: u }) } } }
     let hint_map = c.new_map(hinted)
@@ -2968,12 +2982,13 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
     if !ok { return (false, ANY) }
     if late { c.infer_rest(whole, args, types, tps, mut got) }
     if !tps.is_empty() {
-        if want != 0 && want != c.pattern_want && !c.has_param(want) {
+        if want != c.pattern_want {
             // The expected type helps where arguments say nothing.
-            let r = c.signature_return(s)
-            let hints: Map<u64, Vec<u64>> = Map.new()
-            c.infer(want, r, tps, mut hints, false)
-            for p in tps { if !got.contains(p) { if hints.lookup(p) is .Some(xs) { let kept = c.within_bound(s, p, xs); got.insert(p, kept) } } }
+            for p in tps {
+                if got.contains(p) || got.contains(p + COVERED) { continue }
+                let xs = (hints.lookup(p) ?? []).filter { x => !c.has_param(x) }
+                if !xs.is_empty() { let kept = c.within_bound(s, p, xs); got.insert(p, kept) }
+            }
         }
         m = c.solve(s, tps, got, true)
         // Now `this` in the members of a literal is settled too.
@@ -3007,16 +3022,45 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
     let r = c.instantiate(r, m)
     (true, if adopted.is_empty() { r } else { c.adopting(r, adopted) })
 }
+/// The type expected of `call` without the type parameters that an outer call hasn't settled. Not even
+/// what those extend says anything yet. 0 if nothing else is expected.
+fn Checker.settled_want(mut c: Checker, call: u64, want: u64) -> u64 {
+    if want == 0 { return 0 }
+    let parts = c.parts(c.plain(want))
+    let kept = parts.filter { x => c.type_kind(c.plain(x)) != .Param || !c.is_unsettled(call, x) }
+    if kept.len() == parts.len() { want } else if kept.is_empty() { 0 } else { c.union(kept) }
+}
+/// Whether `t` is, or is read from, a type parameter that a call around `call` hasn't settled. A tuple
+/// or another type that holds one still says what shape is expected.
+fn Checker.is_unsettled(c: Checker, call: u64, t: u64) -> bool {
+    let p = c.plain(t)
+    match c.type_kind(p) {
+        .Param => c.types[p].node != 0 && !c.in_reach(call, c.types[p].node),
+        .Index | .Keyof | .Intersection => c.types[p].members.any({ x => c.is_unsettled(call, x) }),
+        _ => false,
+    }
+}
 /// Discard unresolved type parameters from the enclosing call while
 /// preserving concrete candidates for the same parameter.
 fn Checker.drop_unsettled(mut c: Checker, call: u64, tps: Vec<u64>, mut hints: Map<u64, Vec<u64>>) {
     for p in tps {
         for key in [p, p + CO, p + CONTRA] {
             let xs = hints.lookup(key) ?? []
-            let kept = xs.filter { x => c.type_kind(x) != .Param || c.types[x].node == 0 || c.in_reach(call, c.types[x].node) }
+            let kept = xs.filter { x => !c.is_unsettled(call, x) }
             if kept.len() == xs.len() { continue }
             if kept.is_empty() { let _ = hints.remove(key) } else { hints.insert(key, kept) }
         }
+    }
+}
+/// Leaves one type of all that the expected result says about each type parameter. What it holds
+/// counts before what its functions take, unless none of those take it.
+fn Checker.join_hints(mut c: Checker, tps: Vec<u64>, mut hints: Map<u64, Vec<u64>>) {
+    for p in tps {
+        let taken = hints.lookup(p + CONTRA) ?? []
+        if taken.is_empty() { continue }
+        let held = c.union(hints.lookup(p + CO) ?? [])
+        let t = if held is NEVER | ANY || !c.any_takes(taken, held) { c.intersection(taken) } else { held }
+        hints.insert(p, [t])
     }
 }
 /// The type `t` of the argument `x0` without the `readonly` that a `const` type parameter gives to
@@ -3053,11 +3097,11 @@ fn middle_rest(ps: Vec<Parameter>) -> u64 {
 }
 /// What the arguments seen until now make of the type parameters `tps`, on top of `hints`.
 fn Checker.known_so_far(mut c: Checker, s: Signature, tps: Vec<u64>, got: Map<u64, Vec<u64>>, hints: u64) -> u64 {
-    if !tps.any({ p => got.contains(p) }) { return hints }
+    if !tps.any({ p => got.contains(p) || got.contains(p + COVERED) }) { return hints }
     let m = c.solve(s, tps, got, false)
     let pairs: Vec<TypeArgument> = []
     for p in tps {
-        let t = if got.contains(p) { c.mapped_to(m, p) } else { c.mapped_to(hints, p) }
+        let t = if got.contains(p) || got.contains(p + COVERED) { c.mapped_to(m, p) } else { c.mapped_to(hints, p) }
         if t != 0 && t != ANY && t != UNKNOWN && !tps.any({ q => c.has_this_param(t, q) }) { pairs.push(TypeArgument { param: p, value: t }) }
     }
     c.new_map(pairs)
@@ -3102,7 +3146,7 @@ fn Checker.infer_rest(mut c: Checker, ps: Vec<Parameter>, args: Vec<u64>, types:
             let t = types[j]; let bound = c.constraint(ps[l].value_type); let e = c.element_type(bound); let t = if konst || e != ANY && (c.wants_literal(e, t) || c.mentions(e, c.base_of(t))) { c.regular(t) } else { c.widen_literals(t) }; xs.push(if t == 0 { ANY } else { t }); fs.push(0); j += 1 }
         // Several arguments make a readonly tuple for a `const` parameter, unless its bound is mutable.
         let bound = if own { c.constraint(all) } else { UNKNOWN }
-        let fixed = konst && !c.wants_mutable_array(bound) && !(xs.len() == 1 && fs[0] == REST && c.type_kind(xs[0]) == .Param)
+        let fixed = konst && !c.is_mutable_array(bound) && !(xs.len() == 1 && fs[0] == REST && c.type_kind(xs[0]) == .Param)
         let tuple = if xs.len() == 1 && fs[0] == REST && c.spreads_whole(xs[0]) { xs[0] } else { c.tuple(xs, fs, "", if fixed { READONLY } else { 0 }) }
         if own { got.insert(all, [tuple]) } else { c.infer(tuple, all, tps, mut got, false) }
     }
@@ -3401,10 +3445,20 @@ fn Checker.bound_in(mut c: Checker, s: Signature, p: u64) -> u64 {
     c.constraint(p)
 }
 
+/// Whether a type argument meets its constraint, which takes no more than that it can be assigned,
+/// even while overloads are first compared more strictly.
+fn Checker.satisfies_bound(mut c: Checker, candidate: u64, bound: u64) -> bool {
+    let outer = (c.exact, c.strict)
+    c.exact = false
+    c.strict = false
+    let yes = c.assignable(candidate, bound) || c.satisfies_own_bound(candidate, bound)
+    c.exact = outer.0
+    c.strict = outer.1
+    yes
+}
 /// A constraint's polymorphic receiver is the candidate itself. The
 /// ordinary relation compares each side using its own receiver instead.
-fn Checker.satisfies_bound(mut c: Checker, candidate: u64, bound: u64) -> bool {
-    if c.assignable(candidate, bound) { return true }
+fn Checker.satisfies_own_bound(mut c: Checker, candidate: u64, bound: u64) -> bool {
     if c.type_kind(bound) != .Ref || c.type_kind(candidate) != .Ref { return false }
     let sym = c.types[bound].symbol
     if c.as_base(candidate, sym) == 0 { return false }
@@ -3423,19 +3477,19 @@ fn Checker.solve(mut c: Checker, s: Signature, tps: Vec<u64>, got: Map<u64, Vec<
     let early: Vec<TypeArgument> = []
     for p in tps {
         let taken = got.lookup(p + CONTRA) ?? []
-        let xs = if taken.is_empty() { got.lookup(p) ?? [] } else { got.lookup(p + CO) ?? [] }
+        let xs = if taken.is_empty() { got.lookup(p) ?? got.lookup(p + COVERED) ?? [] } else { got.lookup(p + CO) ?? [] }
         let bound = c.bound_in(s, p)
         let nd = c.types[p].node
         let t: u64 = 0
         if xs.is_empty() && !taken.is_empty() {
             t = c.common_subtype(taken)
-            if bound != UNKNOWN && !c.has_param(bound) && !c.assignable(t, bound) { t = bound }
+            if bound != UNKNOWN && !c.has_param(bound) && !c.satisfies_bound(t, bound) { t = bound }
         }
         else if xs.is_empty() && got.contains(p + KEYED) {
             let all: Vec<u64> = []
             for k in got.lookup(p + KEYED) ?? [] { all.push(c.object_with_keys(k)) }
             t = c.intersection(all)
-            if bound != UNKNOWN && !c.has_param(bound) && !c.assignable(t, bound) { t = bound }
+            if bound != UNKNOWN && !c.has_param(bound) && !c.satisfies_bound(t, bound) { t = bound }
         }
         else if xs.is_empty() {
             let m = c.new_map(pairs.clone())
@@ -3481,7 +3535,7 @@ fn Checker.solve(mut c: Checker, s: Signature, tps: Vec<u64>, got: Map<u64, Vec<
     for e in early {
         let bound = c.instantiate(e.value, c.new_map(pairs.clone()))
         let at = tps.find_index({ p => p == e.param }) ?? tps.len()
-        if !c.has_param(bound) && !c.assignable(pairs[at].value, bound) { pairs[at].value = bound }
+        if !c.has_param(bound) && !c.satisfies_bound(pairs[at].value, bound) { pairs[at].value = bound }
     }
     c.new_map(pairs)
 }
