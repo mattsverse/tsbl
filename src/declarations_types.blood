@@ -292,7 +292,18 @@ fn Checker.instantiate_inner(mut c: Checker, t: u64, m: u64) -> u64 {
         .Mapped => { let mm = c.compose(v.type_map, m); c.mapped_type(v.node, mm) }
         .Conditional => { let mm = c.compose(v.type_map, m); c.conditional_type(v.node, mm) }
         .Keyof => { let x = c.instantiate(v.members[0], m); c.keyof(x) }
-        .Index => { let x = c.instantiate(v.members[0], m); let y = c.instantiate(v.members[1], m); c.index_type(x, y) }
+        .Index => {
+            let x = c.instantiate(v.members[0], m)
+            let y = c.instantiate(v.members[1], m)
+            let value = c.index_type(x, y)
+            // A union of keys forms a new union of property types. That
+            // union carries the alias of the access, even if the properties
+            // themselves share a different alias.
+            if v.alias != 0 && c.type_kind(y) == .Union && c.type_kind(value) == .Union {
+                return c.realiased(t, value, m)
+            }
+            value
+        }
         .TemplateLiteral => { let xs = c.instantiate_all(v.members, m); let parts = v.text.split("\u{0}"); c.template_type(parts, xs) }
         .StringMapping => { let x = c.instantiate(v.members[0], m); c.string_map(v.text, x) }
         .Literal => {
@@ -1754,6 +1765,7 @@ fn Checker.constraint(mut c: Checker, t: u64) -> u64 {
         .Index => {
             let o = c.constraint(c.types[t].members[0])
             let k = c.types[t].members[1]
+            if c.type_kind(k) == .Param && c.mapped_projection(o, k) is .Some(value) { return value }
             let r = c.index_type(o, k)
             if r != t && !(c.type_kind(r) == .Index) { return r }
             let k = if c.type_kind(k) == .Keyof { k } else { c.constraint(k) }
@@ -1880,14 +1892,11 @@ fn Checker.index_type(mut c: Checker, o: u64, key: u64) -> u64 {
     }
     if c.is_postponed(o) && !c.generic(key) { return c.index_type(c.made_now(o), key) }
     if c.type_kind(o) == .Mapped {
-        // `{ [P in K]: X }[k]` is X with k for P.
-        let nd = c.types[o].node
-        if c.nodes[nd].second == 0 && !has(c.nodes[nd].flags, OPTIONAL | ADD_OPTIONAL) {
-            let p = c.param_type(c.nodes[nd].first)
-            let one = c.new_map([TypeArgument { param: p, value: key }])
-            let m = c.compose(c.types[o].type_map, one)
-            return c.type_of_node(c.nodes[nd].type_node, m)
-        }
+        // A generic key can become a union. Substitute each of its
+        // members separately once it is known, so a conditional on T[P]
+        // sees a single property at a time.
+        if c.generic(key) { return c.intern_type(Type { kind: .Index, members: [o, key] }) }
+        if c.mapped_projection(o, key) is .Some(value) { return value }
     }
     if c.generic(o) || c.generic(key) { return c.intern_type(Type { kind: .Index, members: [o, key] }) }
     if c.type_kind(o) == .Union {
@@ -1896,6 +1905,19 @@ fn Checker.index_type(mut c: Checker, o: u64, key: u64) -> u64 {
         return c.union(out)
     }
     c.lookup_key(o, key) ?? ANY
+}
+
+/// The value of one key of an unmodified mapped type. Context and
+/// inference can inspect this value with a symbolic key without changing
+/// the indexed access that will later distribute over concrete keys.
+fn Checker.mapped_projection(mut c: Checker, o: u64, key: u64) -> Option<u64> {
+    if c.type_kind(o) != .Mapped { return .None }
+    let nd = c.types[o].node
+    if c.nodes[nd].second != 0 || has(c.nodes[nd].flags, OPTIONAL | ADD_OPTIONAL) { return .None }
+    let p = c.param_type(c.nodes[nd].first)
+    let one = c.new_map([TypeArgument { param: p, value: key }])
+    let m = c.compose(c.types[o].type_map, one)
+    .Some(c.type_of_node(c.nodes[nd].type_node, m))
 }
 
 /// Whether the members of `t` depend on a type parameter.
@@ -4285,6 +4307,16 @@ fn Checker.infer_inner(mut c: Checker, s0: u64, t0: u64, ps: Vec<u64>, mut out: 
     let t = c.plain(t0)
     let kt = c.type_kind(t)
     if c.type_kind(s) == .Intersection && c.contradicts(s) { return }
+    if kt == .Index {
+        let key = c.types[t].members[1]
+        // Reverse mapping infers T[K] itself, while a call can infer
+        // just K from a discriminant in the projected value.
+        let slot = ps.any({ p => c.type_kind(p) == .Index && c.types[p].members[1] == key })
+        if (ps.contains(key) || slot) && c.mapped_projection(c.types[t].members[0], key) is .Some(value) && value != t {
+            c.infer(s0, value, ps, mut out, contra)
+            return
+        }
+    }
     if kt == .Union {
         // Parts found on both sides cancel out; what is left goes to the bare type parameter. A part
         // that merely extends a member without saying anything about a type parameter is left too.
