@@ -45,3 +45,12 @@ export const Complete = Account.required();
 export const Patch = Account.partial();
 export const Owner = Account.get("name");
 export const Staff = Account.merge({ role: "'admin'" });
+
+export const Action = type({
+  "+": "delete",
+  kind: "'create'",
+  account: Account,
+}).or({
+  kind: "'delete'",
+  id: "string.uuid",
+});
