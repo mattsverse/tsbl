@@ -11,7 +11,7 @@ enum TypeKind {
 }
 
 /// A property. `ty` is 0 while it has to be computed from the declarations and the map `m`.
-struct Property { name: str, name_node: u64 = 0, declarations: Vec<u64> = [], value_type: u64 = 0, type_map: u64 = 0, flags: u64 = 0 }
+struct Property { name: str, name_node: u64 = 0, origin: u64 = 0, declarations: Vec<u64> = [], value_type: u64 = 0, type_map: u64 = 0, flags: u64 = 0 }
 struct Parameter { name: str, node: u64 = 0, value_type: u64 = 0, flags: u64 = 0 }
 /// A signature from the declaration `nd`, or from `ps` when that is 0. `ts` are type parameters.
 /// `pred` is what a type predicate proves, once type arguments were filled in.
@@ -281,7 +281,7 @@ fn Checker.instantiate_inner(mut c: Checker, t: u64, m: u64) -> u64 {
                 let ty = if p.value_type != 0 { c.instantiate(p.value_type, m) } else { 0 }
                 let mm = if p.value_type != 0 { 0 } else if p.declarations.is_empty() { c.compose(p.type_map, m) } else { c.relevant(p.declarations[0], p.type_map, m) }
                 if ty != p.value_type || p.value_type == 0 && mm != p.type_map { same = false }
-                ps.push(Property { name: p.name.clone(), name_node: p.name_node, declarations: if ty == p.value_type || has(v.flags, OBJECT_REST) { p.declarations.clone() } else { [] }, value_type: ty, type_map: mm, flags: p.flags })
+                ps.push(Property { name: p.name.clone(), name_node: p.name_node, origin: p.origin, declarations: if ty == p.value_type || has(v.flags, OBJECT_REST) { p.declarations.clone() } else { [] }, value_type: ty, type_map: mm, flags: p.flags })
             }
             let cs: Vec<Signature> = []
             for s in v.call_signatures { let x = c.instantiate_signature(s, m); cs.push(x) }
@@ -1001,7 +1001,7 @@ fn Checker.widen_literal(mut c: Checker, t: u64, beside: Vec<u64>) -> u64 {
             for q in c.types[x].properties.clone() { if q.name == p.name && q.value_type != 0 { for y in c.parts(q.value_type) { near.push(y) } } }
         }
         let w = if near.len() > 1 { c.widen_beside(p.value_type, near) } else { c.widen(p.value_type) }
-        ps.push(Property { name: p.name.clone(), name_node: p.name_node, declarations: p.declarations.clone(), value_type: w, type_map: p.type_map, flags: p.flags })
+        ps.push(Property { name: p.name.clone(), name_node: p.name_node, origin: p.origin, declarations: p.declarations.clone(), value_type: w, type_map: p.type_map, flags: p.flags })
     }
     let more: Vec<Property> = []
     for x in beside {
@@ -1025,8 +1025,8 @@ fn Checker.widen_literal(mut c: Checker, t: u64, beside: Vec<u64>) -> u64 {
 
 /// Where a property is declared; the library comes first.
 fn Checker.place(c: Checker, p: Property) -> i64 {
-    if p.declarations.is_empty() && p.name_node == 0 { return 9000000000000 }
-    let a = if p.name_node != 0 { c.nodes[p.name_node].first_token } else { c.nodes[p.declarations[0]].first_token }
+    if p.origin == 0 && p.declarations.is_empty() && p.name_node == 0 { return 9000000000000 }
+    let a = if p.origin != 0 { c.nodes[p.origin].first_token } else if p.name_node != 0 { c.nodes[p.name_node].first_token } else { c.nodes[p.declarations[0]].first_token }
     if a >= c.user_tokens { a.to_i64() - 4000000000000 } else { a.to_i64() }
 }
 /// Properties in the order of their declarations.
@@ -2358,11 +2358,14 @@ fn Checker.mapped_write_type(mut c: Checker, i: u64, m: u64, source: u64, key: u
             let o = c.type_of_node(c.nodes[i].first, m)
             let k = c.type_of_node(c.nodes[i].second, m)
             if c.plain(o) == c.plain(source) && k == key {
-                let name = c.name_of_key(k)
-                if !name.is_empty() && c.prop(o, name) is .Some(p) {
-                    c.note_index_read(o)
-                    return c.prop_raw(p)
+                c.note_index_read(o)
+                let members: Vec<u64> = []
+                for item in c.constituents(k) {
+                    let name = c.name_of_key(item)
+                    let ty = if !name.is_empty() && c.prop(o, name) is .Some(p) { c.prop_raw(p) } else { c.index_type(o, item) }
+                    members.push(ty)
                 }
+                return c.union(members)
             }
             c.index_type(o, k)
         }
@@ -2375,6 +2378,15 @@ fn Checker.mapped_write_type(mut c: Checker, i: u64, m: u64, source: u64, key: u
         }
         _ => c.type_of_node(i, m),
     }
+}
+
+/// The input keys behind one output property. All its keys are known
+/// before evaluating the template, even when several share a name.
+@derive(Copy)
+struct MappedValue {
+    key: u64
+    was_optional: bool
+    deferred: bool
 }
 
 /// The object that a mapped type over known keys makes.
@@ -2402,6 +2414,14 @@ fn Checker.mapped_members(mut c: Checker, nd: u64, m: u64) -> u64 {
     for u in units { if !list.contains(u) { texts.push(u) } }
     for u in texts { list.push(u) }
     let names: Vec<u64> = []
+    let positions: Map<str, u64> = Map.new()
+    let values: Vec<MappedValue> = []
+    let inputs: Map<str, u64> = Map.new()
+    for i in 0..from.len() { inputs.insert(from[i].name.clone(), i) }
+    // A name expression limited to the input parameter filters the keys.
+    // Only an actual remap introduces fresh symbols without a declaration.
+    let as_node = c.nodes[nd].second
+    let remap = as_node != 0 && !c.assignable(c.type_of_node(as_node, 0), p)
     for key in list {
         let one = c.new_map([TypeArgument { param: p, value: key }])
         let mm = c.compose(m, one)
@@ -2423,41 +2443,63 @@ fn Checker.mapped_members(mut c: Checker, nd: u64, m: u64) -> u64 {
                 }
                 continue
             }
+            if positions.lookup(name) is .Some(at) {
+                values[at].key = c.union_of_two(values[at].key, key)
+                continue
+            }
             let fl: u64 = if ro { READONLY } else { 0 }
             let opt = has(c.nodes[nd].flags, OPTIONAL | ADD_OPTIONAL)
             let nn: u64 = 0
+            let origin: u64 = 0
             let deferred = false
             let was_optional = false
-            for f in from {
-                if c.name_of_key(key) == f.name {
-                    deferred = c.is_deferred(f)
-                    was_optional = has(f.flags, OPTIONAL)
+            if inputs.lookup(c.name_of_key(key)) is .Some(i) {
+                let f = from[i].clone()
+                // Modifiers come from the input key, even if a different
+                // source member already has the output name.
+                deferred = c.is_deferred(f)
+                was_optional = has(f.flags, OPTIONAL)
+                if !remap {
+                    origin = if f.origin != 0 { f.origin } else { c.name_source(f) }
+                    if name == f.name { nn = c.name_source(f) }
                 }
-                if f.name == name || c.name_of_key(key) == f.name {
-                    if has(f.flags, READONLY) && !has(c.nodes[nd].flags, REMOVE_READONLY) { fl = fl | READONLY }
-                    if has(f.flags, OPTIONAL) && !has(c.nodes[nd].flags, REMOVE_OPTIONAL) { opt = true }
-                    if c.name_of_key(part) == f.name { nn = if f.name_node != 0 { f.name_node } else if f.declarations.is_empty() { 0 } else { c.nodes[f.declarations[0]].name } }
-                }
+                if has(f.flags, READONLY) && !has(c.nodes[nd].flags, REMOVE_READONLY) { fl = fl | READONLY }
+                if was_optional && !has(c.nodes[nd].flags, REMOVE_OPTIONAL) { opt = true }
             }
             if opt { fl = fl | OPTIONAL }
             if nn == 0 && c.type_kind(part) == .UniqueSymbol { fl = fl | UNNAMED }
-            let known = false
-            for q in ps { if q.name == name { known = true } }
-            if known { continue }
-            let ty: u64 = 0
-            let body = c.nodes[nd].type_node
-            let required = has(c.nodes[nd].flags, REMOVE_OPTIONAL)
-            let direct = c.kind(body) is .IndexedAccess | .ParenthesizedType | .UnionType
-            if c.exact_optional && was_optional && !deferred && (required || direct) {
-                ty = c.mapped_write_type(body, mm, source, key)
-            } else if c.kind(body) == .IndexedAccess && !deferred || required {
-                ty = c.type_of_node(body, mm)
-                if required && was_optional && !c.exact_optional { ty = c.without(ty, [UNDEFINED]) }
-            }
-            ps.push(Property { name, name_node: nn, declarations: if ty == 0 { [c.nodes[nd].type_node] } else { [] }, value_type: ty, type_map: mm, flags: fl })
+            positions.insert(name.clone(), ps.len())
+            values.push(MappedValue { key, was_optional, deferred })
+            ps.push(Property { name, name_node: nn, origin, type_map: mm, flags: fl })
         }
     }
-    // A lazy property keeps the template node; see `prop_type`.
+    let body = c.nodes[nd].type_node
+    let required = has(c.nodes[nd].flags, REMOVE_OPTIONAL)
+    let direct = c.kind(body) is .IndexedAccess | .ParenthesizedType | .UnionType
+    for i in 0..ps.len() {
+        let v = values[i]
+        let mm = ps[i].type_map
+        if c.mapped_to(mm, p) != v.key {
+            let one = c.new_map([TypeArgument { param: p, value: v.key }])
+            mm = c.compose(m, one)
+            ps[i].type_map = mm
+        }
+        let optional = v.was_optional || has(ps[i].flags, OPTIONAL)
+        if c.exact_optional && optional && !v.deferred && (required || direct) {
+            ps[i].value_type = c.mapped_write_type(body, mm, source, v.key)
+        } else if c.kind(body) == .IndexedAccess && !v.deferred || required {
+            let ty = c.type_of_node(body, mm)
+            if required && v.was_optional && !c.exact_optional { ty = c.without(ty, [UNDEFINED]) }
+            ps[i].value_type = ty
+        } else {
+            // A lazy property keeps the template node for prop_raw.
+            ps[i].declarations = [body]
+        }
+    }
+    // A key filter keeps the original declarations and their order. A
+    // remapping creates new symbols, which are enumerated by name.
+    if remap { ps.sort_by { a, b => std.Ord.cmp(a.name, b.name) } }
+    else if c.type_kind(c.plain(source)) == .Intersection { ps = c.in_order(ps) }
     let nothing = ps.is_empty() && ix.is_empty()
     let made = c.intern_type(Type { kind: .Literal, properties: ps, indexes: ix, flags: if nothing { MAPPED_AWAY } else { 0 } })
     c.mapped_origins.insert(made, TypeArgument { param: nd, value: m })
@@ -2760,17 +2802,19 @@ fn Checker.props_inner(mut c: Checker, t: u64) -> Vec<Property> {
                     if at == out.len() { out.push(p.clone()); continue }
                     let a = c.prop_raw(out[at].clone())
                     let b = c.prop_raw(p)
-                    // Separate accessor declarations do not share an owner.
-                    // Expose their common property type on the intersection.
-                    if a == b && (p.declarations.is_empty() || out[at].declarations == p.declarations ||
-                        !(c.kind(p.declarations[0]) is .Get | .Set)) { continue }
-                    let ty = if a == b { a } else { c.intersection([a, b]) }
                     let fl = out[at].flags
                     if !has(p.flags, OPTIONAL) { fl = fl & (METHOD * 8 - 1 - OPTIONAL) }
                     if !has(p.flags, READONLY) { fl = fl & (METHOD * 8 - 1 - READONLY) }
+                    // Separate accessor declarations do not share an owner.
+                    // Expose their common property type on the intersection.
+                    if a == b && (p.declarations.is_empty() || out[at].declarations == p.declarations ||
+                        !(c.kind(p.declarations[0]) is .Get | .Set)) { out[at].flags = fl; continue }
+                    let ty = if a == b { a } else { c.intersection([a, b]) }
                     let declarations = if a == b { out[at].declarations.clone() } else { [] }
                     if a == b { declarations.append_cloned(p.declarations) }
-                    out[at] = Property { name: p.name.clone(), value_type: ty, flags: fl, declarations: move declarations }
+                    let first = out[at].clone()
+                    let origin = if first.origin != 0 { first.origin } else { c.name_source(first) }
+                    out[at] = Property { name: p.name.clone(), origin, value_type: ty, flags: fl, declarations: move declarations }
                 }
             }
         }
@@ -3641,7 +3685,18 @@ fn Checker.fits_mapped(mut c: Checker, s: u64, t: u64) -> bool {
 fn Checker.branches_fit(mut c: Checker, s: u64, t: u64) -> bool {
     let nd = c.types[s].node
     let m = c.types[s].type_map
-    let a = c.type_of_node(c.nodes[nd].third, m)
+    // In the true branch of an unresolved conditional, each inferred
+    // parameter contributes its constraint. This can settle a nested
+    // conditional before we compare the branch with the target.
+    let taken = m
+    let nodes: Vec<u64> = []
+    c.infer_nodes(c.nodes[nd].second, mut nodes)
+    for n in nodes {
+        let p = c.param_type(n)
+        let limit = c.instantiate(c.constraint(p), m)
+        taken = c.replaced(taken, p, limit)
+    }
+    let a = c.type_of_node(c.nodes[nd].third, taken)
     if !c.assignable(a, t) { return false }
     let b = c.type_of_node(c.nodes[nd].type_node, m)
     c.assignable(b, t)
