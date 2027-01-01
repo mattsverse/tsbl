@@ -1,0 +1,147 @@
+namespace tsbl.checker
+
+// The declarations of an ambient module share its exports, but each one keeps what it imports to itself. A
+// declaration with such imports has a scope of its own for them, where other names lead to the shared scope.
+
+/// Whether the statement `x` of an ambient module imports names that only its own declaration sees.
+pub fn Checker.private_import(c: Checker, x: u64) -> bool { c.n[x].kind == .Import && !has(c.n[x].fl, EXPORTED) }
+
+/// Binds the private imports in the `body` of an ambient module whose shared scope is the current one. Gives
+/// the scope in which the declaration resolves names. `enclosing` is the scope around it, which differs
+/// between the files that declare the module.
+pub fn Checker.bind_block_imports(mut c: Checker, body: u64, enclosing: u64) -> u64 {
+    let shared = c.cur
+    let imports = c.n[body].xs.filter({ x => c.private_import(x) && !c.n[x].xs.is_empty() })
+    if imports.is_empty() && c.sc[shared].parent == enclosing { return shared }
+    c.cur = enclosing
+    c.push_scope(0)
+    let scope = c.cur
+    c.sc[scope].namespace_exports = shared
+    c.hoist(imports)
+    c.ambient_blocks.insert(body, scope)
+    c.cur = shared
+    scope
+}
+
+/// Lets what `block` declares in the scope `shared` resolve names in `scope`.
+pub fn Checker.own_declarations(mut c: Checker, block: Node, shared: u64, scope: u64) {
+    // A merged declaration can belong to a symbol from another block.
+    for x in c.n[block.a].xs {
+        if c.n[x].kind is .Interface | .Class | .FunctionDeclaration { c.augmentation_scopes.insert(x, scope) }
+    }
+    if scope == shared { return }
+    let ids = c.sc[shared].vals.entries().map({ entry => entry.1 })
+    for (_, id) in c.sc[shared].types.entries() { ids.push(id) }
+    for id in ids {
+        // An exported import resolves no names, and its own one stays in scope.
+        if c.syms[id].kind is .Import | .TypeParameter { continue }
+        if c.syms[id].scope == shared && c.syms[id].pos >= block.t && c.syms[id].pos < block.e { c.syms[id].scope = scope }
+    }
+}
+
+/// The scope in which the declaration with this `body` of the ambient module of `shared` resolves names.
+pub fn Checker.block_scope(c: Checker, body: u64, shared: u64) -> u64 { c.ambient_blocks.lookup(body) ?? shared }
+
+/// The scope that the declarations of a module share, given the scope of one of them.
+pub fn Checker.module_scope(c: Checker, scope: u64) -> u64 {
+    let shared = c.sc[scope].namespace_exports
+    if shared == 0 { scope } else { shared }
+}
+
+/// Whether `name` is in scope inside the ambient module of `scope`, which has the symbol `id` for it. What only
+/// an export clause names is not.
+pub fn Checker.ambient_name_visible(c: Checker, scope: u64, name: str, id: u64) -> bool {
+    let symbol = c.syms[id]
+    if symbol.name == name && symbol.kind != .Export {
+        if symbol.scope == scope { return true }
+        if c.module_scope(symbol.scope) == scope { return !(symbol.kind is .Import | .TypeParameter) }
+    }
+    // An exported alias has the type of its target.
+    let .Some(value) = c.sc[scope].vals.lookup(name) else { return false }
+    value != id && c.syms[value].kind == .Import && c.syms[value].scope == scope
+}
+
+/// The scope that holds the names of the import `n` in a declaration with the scope `block`.
+pub fn Checker.import_scope(c: Checker, n: Node, block: u64) -> u64 {
+    if has(n.fl, EXPORTED) { c.module_scope(block) } else { block }
+}
+
+/// The type called `name` that a module declares or that its declaration with the scope `block` imports.
+pub fn Checker.block_type(c: Checker, block: u64, name: str) -> Option<u64> {
+    if c.sc[block].types.lookup(name) is .Some(id) { .Some(id) } else { c.sc[c.module_scope(block)].types.lookup(name) }
+}
+
+/// The value called `name` that a module declares or that its declaration with the scope `block` imports.
+pub fn Checker.block_value(c: Checker, block: u64, name: str) -> Option<u64> {
+    if c.sc[block].vals.lookup(name) is .Some(id) { .Some(id) } else { c.sc[c.module_scope(block)].vals.lookup(name) }
+}
+
+/// Moves the type that an exported alias found in the scope `block` to the exports of its module.
+pub fn Checker.publish_alias(mut c: Checker, n: Node, block: u64) {
+    let shared = c.import_scope(n, block)
+    if shared == block { return }
+    for binding in n.xs {
+        let name = c.n[binding].s.clone()
+        if c.sc[block].types.remove(name) is .Some(id) { c.sc[shared].types.insert(name, id) }
+    }
+}
+
+/// The declaration spaces of what the import `id` in the scope `block` stands for, as in `declaration_spaces`.
+priv fn Checker.import_spaces(c: Checker, block: u64, name: str) -> u64 {
+    let spaces: u64 = 0
+    if c.sc[block].types.lookup(name) is .Some(id) && !c.awaits_link(id) {
+        spaces = match c.syms[id].kind {
+            .Interface | .TypeAlias | .Class | .Enum => 2,
+            .Namespace => 4,
+            _ => 0,
+        }
+    }
+    let id = c.sc[block].vals.lookup(name) ?? 0
+    if id == 0 { return spaces }
+    if c.namespace_imports.contains(id) { return spaces | 5 }
+    let origin = c.syms[id].origin
+    if origin == 0 { return spaces }
+    if c.erased_namespace(origin) { return spaces | 4 }
+    spaces | (if c.syms[origin].kind == .Namespace { 5 } else { 1 })
+}
+
+/// Checks the clauses of the ambient module `block` against the declarations that they meet.
+pub fn Checker.check_block_clauses(mut c: Checker, block: Node) {
+    let shared = c.pattern_scopes.lookup(block.t) ?? c.ambient_scopes.lookup(block.s) ?? 0
+    if shared == 0 { return }
+    let scope = c.block_scope(block.a, shared)
+    let members = c.n[block.a].xs.clone()
+    let spaces: Map<str, u64> = Map.new()
+    for x in members {
+        let declared: Vec<u64> = if c.n[x].kind == .VariableStatement { c.n[x].xs.clone() } else { [x] }
+        for d in declared {
+            let name = c.n[d].s.clone()
+            if !name.is_empty() { spaces.insert(name.clone(), (spaces.lookup(name) ?? 0) | c.declaration_spaces(d)) }
+        }
+    }
+    for x in members {
+        let n = c.node(x)
+        if n.kind is .LocalExport | .ReExport { c.check_block_export(n, shared, scope) }
+        if !c.private_import(x) || n.a == 0 { continue }
+        for binding in n.xs {
+            let b = c.node(binding)
+            if c.import_spaces(scope, b.s) & (spaces.lookup(b.s) ?? 0) == 0 { continue }
+            let at = if c.require_specifier(n.a) { n.t } else if b.a != 0 && c.at(b.a) != "*" { b.a } else { b.t }
+            c.err(at, 2440, "Import declaration conflicts with local declaration of '${b.s}'.")
+        }
+    }
+}
+
+/// Reports the types that the clause `n` exports under the name of another type which the module declares.
+priv fn Checker.check_block_export(mut c: Checker, n: Node, shared: u64, scope: u64) {
+    for binding in n.xs {
+        let b = c.node(binding)
+        let key = unquote(c.at(b.a))
+        let target = if n.kind == .LocalExport { c.block_type(scope, key) ?? 0 }
+            else if c.clause_scope(n.a) is .Some(source) { c.published_type(source, key) } else { 0 }
+        let declared = c.sc[shared].types.lookup(b.s) ?? 0
+        if target == 0 || declared == 0 || target == declared || c.awaits_link(target) { continue }
+        if c.module_scope(c.syms[declared].scope) != shared || !(c.syms[declared].kind is .Interface | .TypeAlias | .Class | .Enum) { continue }
+        c.err(b.a, 2484, "Export declaration conflicts with exported declaration of '${b.s}'.")
+    }
+}
