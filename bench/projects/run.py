@@ -66,7 +66,9 @@ def measure(tool, root, config, incremental, headers=None, *, timeout=180):
 
 
 def run(item, preflight, *, timeout=180):
-    root = BASE / "inputs" / item["name"].split("/")[-1]
+    # A prepared fork links inputs to its installed workspaces. Compilers
+    # list absolute paths under the physical working directory.
+    root = (BASE / "inputs" / item["name"].split("/")[-1]).resolve()
     config = item["config"]
     assert (
         subprocess.check_output(
