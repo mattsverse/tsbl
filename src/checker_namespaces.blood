@@ -1,15 +1,23 @@
 namespace tsbl.checker
 
+/// Whether the member `x` of the namespace `body` is exported. An ambient body without clauses exports everything.
+priv fn Checker.published_member(c: Checker, body: u64, x: u64) -> bool {
+    has(c.n[x].fl, EXPORTED) || has(c.n[body].fl, AMBIENT) && !c.explicit_exports(c.n[c.n[body].a].xs)
+}
+
 /// Nested namespaces in later bodies have not been hoisted yet. Walk the
 /// enclosing declarations to find all exported reopenings of the same name.
 priv fn Checker.namespace_bodies(c: Checker, owner: u64) -> Vec<u64> {
     let bodies = c.function_namespaces.lookup(owner) ?? []
     let parent = c.sc[c.syms[owner].scope].namespace_owner
-    if parent == 0 || !has(c.n[c.syms[owner].node].fl, EXPORTED) { return bodies }
-    for body in c.namespace_bodies(parent) {
+    if parent == 0 || !has(c.n[c.syms[owner].node].fl, EXPORTED | AMBIENT) { return bodies }
+    let node = c.syms[owner].node
+    let around = c.namespace_bodies(parent)
+    if around.any({ body => c.n[c.n[body].a].xs.contains(node) && !c.published_member(body, node) }) { return bodies }
+    for body in around {
         for member in c.n[c.n[body].a].xs {
             let item = c.n[member]
-            if item.kind == .Namespace && item.s == c.syms[owner].name && has(item.fl, EXPORTED) && !bodies.contains(member) {
+            if item.kind == .Namespace && item.s == c.syms[owner].name && !bodies.contains(member) && c.published_member(body, member) {
                 bodies.push(member)
             }
         }
@@ -67,6 +75,22 @@ priv fn Checker.forward_exports(mut c: Checker, owner: u64, block: u64) {
         c.cur = old
     }
     c.quiet -= 1
+}
+
+/// Exposes what the other ambient bodies of a namespace declare without an export modifier, unless they have been
+/// checked and share it already. These bodies can be in files that come later, or in a global augmentation.
+/// Opens a scope for that and returns it, or 0 if nothing waits.
+priv fn Checker.forward_ambient_exports(mut c: Checker, owner: u64, block: u64, shared: u64) -> u64 {
+    let waiting = c.namespace_bodies(owner).any({ body =>
+        let a = c.n[body].a
+        a != 0 && a != block && !c.checked_namespaces.contains(a) && has(c.n[body].fl, AMBIENT) && !c.explicit_exports(c.n[a].xs)
+    })
+    if !waiting || !c.bind_forward(owner) { return 0 }
+    let .Some(forward) = c.forward_type_scopes.lookup(owner) else { return 0 }
+    c.push_scope(0)
+    for (name, id) in c.sc[forward].vals.entries() { if !c.sc[shared].vals.contains(name) { c.sc[c.cur].vals.insert(name.clone(), id) } }
+    for (name, id) in c.sc[forward].types.entries() { if !c.sc[shared].types.contains(name) { c.sc[c.cur].types.insert(name.clone(), id) } }
+    c.cur
 }
 
 /// Interfaces exported by all bodies of a namespace share one symbol, even
@@ -173,6 +197,7 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
     }
     let shared = c.cur
     c.forward_exports(id, n.a)
+    let forward = c.forward_ambient_exports(id, n.a, shared)
     c.push_scope(0)
     c.sc[c.cur].namespace_owner = id
     c.body_scopes.insert(n.a, c.cur)
@@ -183,6 +208,10 @@ pub fn Checker.namespace_body(mut c: Checker, n: Node) {
     if c.sc[shared].parent != parent {
         c.sc[c.cur].namespace_exports = shared
         c.sc[c.cur].parent = parent
+        if forward != 0 {
+            c.sc[forward].parent = parent
+            c.sc[c.cur].parent = forward
+        }
     }
     if c.augmentation_imports.lookup(n.a) is .Some(aliases) {
         for alias in aliases { c.sc[c.cur].vals.insert(alias.clone(), id) }
@@ -419,6 +448,8 @@ priv fn Checker.bind_forward(mut c: Checker, owner: u64) -> bool {
     defer { c.quiet -= 1 }
     let declarations: Vec<u64> = []
     let bodies: Vec<(Vec<u64>, Vec<u64>)> = []
+    // The body of a global augmentation resolves names in its own file.
+    let homes: Vec<u64> = []
     for body in c.namespace_bodies(owner) {
         let items = c.n[c.n[body].a].xs.clone()
         let implicit = has(c.n[body].fl, AMBIENT) && !c.explicit_exports(items)
@@ -430,12 +461,14 @@ priv fn Checker.bind_forward(mut c: Checker, owner: u64) -> bool {
             if implicit || has(item.fl, EXPORTED) { exported.push(x); declarations.push(x) } else { hidden.push(x) }
         }
         bodies.push((move exported, move hidden))
+        homes.push(c.global_bodies.lookup(c.n[body].a) ?? 0)
     }
     for x in declarations { c.hoist_vars(x) }
     c.hoist(declarations)
-    for (exported, hidden) in bodies {
+    for i in 0..bodies.len() {
+        let (exported, hidden) = bodies[i]
         c.cur = shared
-        if !hidden.is_empty() { c.bind_hidden(shared, exported, hidden) }
+        if !hidden.is_empty() || homes[i] != 0 { c.bind_hidden(shared, exported, hidden, homes[i]) }
         for x in exported { if c.n[x].kind == .Import { c.namespace_alias(x, false) } }
     }
     true
@@ -443,9 +476,13 @@ priv fn Checker.bind_forward(mut c: Checker, owner: u64) -> bool {
 
 /// Open a scope for the declarations that one body keeps to itself. The
 /// exports of that body resolve their own names from there.
-priv fn Checker.bind_hidden(mut c: Checker, shared: u64, exported: Vec<u64>, hidden: Vec<u64>) {
+priv fn Checker.bind_hidden(mut c: Checker, shared: u64, exported: Vec<u64>, hidden: Vec<u64>, home: u64) {
     c.push_scope(0)
     let inner = c.cur
+    if home != 0 {
+        c.sc[inner].namespace_exports = shared
+        c.sc[inner].parent = home
+    }
     c.forward_scopes.insert(inner)
     c.sc[inner].namespace_owner = c.sc[shared].namespace_owner
     for x in hidden { c.hoist_vars(x) }
@@ -629,11 +666,9 @@ pub fn Checker.check_forward_read(mut c: Checker, n: Node, t: u64) {
 }
 
 pub fn Checker.namespace_type(mut c: Checker, n: Node, first: u64) -> u64 {
-    let parent = c.namespace_paths.lookup(first) ?? n.s.clone()
-    if (c.syms[first].kind is .Namespace | .Class) && has(c.n[c.syms[first].node].fl, EXPORTED) &&
-        c.module_names.lookup(c.syms[first].scope) is .Some(path) {
-        parent = "\"$path\".$parent"
-    }
+    // An import type spells out the module that a bare name lacks.
+    let parent = if c.syms[first].kind == .Import { c.namespace_paths.lookup(first) ?? "" } else { c.namespace_path(first) }
+    if parent.is_empty() || parent == c.syms[first].name { parent = n.s.clone() }
     let owner = first
     let at = n.t + 2
     loop {
@@ -648,7 +683,10 @@ pub fn Checker.namespace_type(mut c: Checker, n: Node, first: u64) -> u64 {
         if c.syms[owner].kind == .Import && !c.namespace_paths.contains(owner) && !c.sc[scope].types.contains(key) && !c.sc[scope].vals.contains(key) { return c.unresolved_qualified(n) }
         if c.at(at + 1) != "." {
             let symbol = c.sc[scope].types.lookup(key) ?? 0
-            if symbol == 0 || c.syms[symbol].kind == .Namespace {
+            // An import of a value or from a shorthand module has a placeholder there, but no type.
+            let untyped = symbol != 0 && c.awaits_link(symbol) &&
+                (has(c.n[c.syms[symbol].node].fl, PURE_VALUE) || c.shorthand_symbols.contains(c.sc[scope].vals.lookup(key) ?? 0))
+            if symbol == 0 || c.syms[symbol].kind == .Namespace || untyped {
                 let value = c.sc[scope].vals.lookup(key) ?? 0
                 if value != 0 && (c.syms[value].kind != .Namespace || c.value_namespaces.contains(value)) ||
                     c.js && value == 0 && c.has_expando_path(first, n.t+2, at) {
@@ -688,10 +726,39 @@ pub fn Checker.namespace_type(mut c: Checker, n: Node, first: u64) -> u64 {
             } else { c.missing_namespace_member(scope, at, parent, key) }
             return c.unresolved_qualified(n)
         }
-        parent = "$parent.$key"
+        let path = c.namespace_path(next)
+        parent = if path == c.syms[next].name { "$parent.$key" } else { path }
         owner = next
         at += 2
     }
+}
+
+/// The name of a namespace in messages, which starts at the module or the outermost namespace that exports it.
+pub fn Checker.namespace_path(c: Checker, id: u64) -> str {
+    if c.namespace_paths.lookup(id) is .Some(path) { return path }
+    let symbol = c.syms[id]
+    let scope = symbol.scope
+    let owner = c.sc[scope].namespace_owner
+    if owner != 0 && owner != id {
+        // What the body of a namespace keeps to itself has no parent.
+        let exported = [c.namespace_scopes.lookup(owner) ?? scope, c.forward_type_scopes.lookup(owner) ?? scope].any({ shared =>
+            shared != scope && c.sc[shared].vals.lookup(symbol.name) == .Some(id)
+        })
+        return if exported || c.forward_type_scopes.lookup(owner) == .Some(scope) { "${c.namespace_path(owner)}.${symbol.name}" } else { symbol.name.clone() }
+    }
+    if (symbol.kind is .Namespace | .Class) && has(c.n[symbol.node].fl, EXPORTED) && c.module_names.lookup(scope) is .Some(path) {
+        return "\"$path\".${symbol.name}"
+    }
+    symbol.name.clone()
+}
+
+/// Lets the import `local` stand for the namespace `source`, whose exports are in the scope `shared`.
+pub fn Checker.share_namespace(mut c: Checker, local: u64, source: u64, shared: u64) {
+    c.namespace_scopes.insert(local, shared)
+    c.namespace_paths.insert(local, c.namespace_path(source))
+    if !c.shorthand_symbols.contains(source) { return }
+    if c.syms[local].kind == .Import { c.namespace_imports.insert(local) }
+    let _ = c.shorthand_symbols.insert(local)
 }
 
 /// Keep the parameter list and the static properties of a callable in
@@ -854,7 +921,7 @@ pub fn Checker.namespace_alias(mut c: Checker, x: u64, defer_missing: bool) {
         return
     }
     c.used.insert(c.syms[value].pos)
-    parent = c.namespace_paths.lookup(value) ?? parent.clone()
+    parent = if c.syms[value].kind == .Import { c.namespace_paths.lookup(value) ?? parent.clone() } else { c.namespace_path(value) }
     while c.at(at+1) == "." && c.wordy(at+2) {
         let .Some(scope) = c.namespace_scopes.lookup(value) else { return }
         at += 2

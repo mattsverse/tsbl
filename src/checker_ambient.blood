@@ -18,6 +18,7 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, files: Vec<tsbl.modules.File
     let assignments: Vec<AmbientAssignment> = []
     c.quiet += 1
     c.find_file_clauses(files, units)
+    c.settle_shorthand(units)
     for i in 0..units.len() {
         let unit = units[i]
         if unit.scope == 0 {
@@ -48,6 +49,7 @@ pub fn Checker.bind_ambient_modules(mut c: Checker, files: Vec<tsbl.modules.File
         let n = c.node(imports[i])
         c.cur = scopes[i]
         if c.ambient_source(n.a) is .Some(scope) { c.link_ambient(n, scope) }
+        else if n.a != 0 && !c.ambient_links.targets.contains(n.a) { let _ = c.link_shorthand(n) }
     }
     c.quiet -= 1
     c.cur = old
@@ -95,9 +97,12 @@ pub fn Checker.publish_ambient_types(mut c: Checker, n: Node, scope: u64, into: 
         let source = c.published_value(from, key)
         if source != 0 && c.sc[into].vals.lookup(item.s) is .Some(local) &&
             c.syms[local].kind == .Import && !c.namespace_scopes.contains(local) && c.namespace_scopes.lookup(source) is .Some(shared) {
-            c.namespace_scopes.insert(local, shared)
-            c.namespace_paths.insert(local, c.namespace_paths.lookup(source) ?? c.syms[source].name.clone())
+            c.share_namespace(local, source, shared)
             changed = true
+        }
+        // Modules that import each other read a namespace before its body has been visited.
+        if source != 0 && c.sc[into].vals.lookup(item.s) is .Some(local) && local != source && c.syms[local].kind == .Import {
+            c.import_targets.insert(local, source)
         }
         let id = c.published_type(from, key)
         if id != 0 && c.publish_type(into, item.s, id) { changed = true }
@@ -201,7 +206,7 @@ priv fn Checker.collect_ambient_exports(mut c: Checker, units: Vec<Unit>) {
                 }
                 if item.kind != .ReExport { continue }
                 let display = unquote(c.at(item.a))
-                let .Some(source) = c.clause_scope(item.a) else { continue }
+                let .Some(source) = c.clause_scope(item.a) else { c.export_shorthand(d, target); continue }
                 if c.at(item.b) != "*" {
                     // A specific export wins even if its own target is
                     // resolved on a later pass through the graph.
@@ -357,6 +362,12 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         }
         let members = c.n[block.a].xs.clone()
         let scope = c.cur
+        // In a module, the declaration augments the one that a script provides.
+        if enclosing == 0 {
+            let declarations = c.ambient_declarations.remove(scope) ?? []
+            declarations.push(x)
+            c.ambient_declarations.insert(scope, move declarations)
+        }
         let locals = c.private_declarations(members)
         let block_scope = c.bind_block_locals(block.a, locals, enclosing)
         for d in members {
@@ -372,6 +383,7 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         }
         c.note_clauses(members, locals)
         c.hoist(members.filter({ d => !c.private_import(d) && !locals.contains(d) }))
+        block_scope = c.hide_imports(block.a, scope, block_scope)
         c.own_declarations(block, scope, block_scope)
         c.cur = block_scope
         c.alias_exports_of(members)
@@ -414,6 +426,8 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
                 c.ambient_private.insert(d, block.a)
             }
             if !default_export && item.kind != .ExportAssignment || c.n[item.a].kind != .Identifier { continue }
+            // Only the first of several assignments counts.
+            if item.kind == .ExportAssignment && c.repeats_assignment(scope, d) { continue }
             let name = c.n[c.n[d].a].s.clone()
             assignments.push(AmbientAssignment { scope: c.cur, block: block_scope, name: name.clone(), equals: item.kind == .ExportAssignment })
             if c.block_value(block_scope, name) is .Some(id) { c.sc[c.cur].vals.insert("default", id) }
@@ -443,7 +457,7 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
     let ambient = std.mem.replace(mut c.ambient_scope, true)
     c.quiet += 1
     defer { c.quiet -= 1; c.cur = old; c.ambient_scope = ambient }
-    for x in statements {
+    for x in c.providers_first(statements) {
         let block = c.node(x)
         let global = block.kind == .Augmentation && c.at(block.t) == "global"
         if block.kind != .AmbientModule && !global { continue }
@@ -480,7 +494,7 @@ pub fn Checker.fill_ambient_namespaces(mut c: Checker, statements: Vec<u64>) {
             // target. A qualified name can end in a type-only declaration
             // or a value, even when both share one namespace.
             let member = c.node(d)
-            if member.kind != .ExportAssignment { continue }
+            if member.kind != .ExportAssignment || !global && c.repeats_assignment(module, d) { continue }
             let target = c.node(member.a)
             if !(target.kind is .Identifier | .PropertyAccess) { continue }
             let name = target.s.clone()
@@ -589,7 +603,8 @@ pub fn Checker.bind_ambient_exports(mut c: Checker, files: Vec<tsbl.modules.File
                     // A shorthand declaration has no enumerable surface.
                     // Failed explicit aliases are also visible to importers:
                     // the error belongs at the re-export, not every use.
-                    c.declare(local, .Export, ANY, b, c.n[b].t)
+                    let id = c.declare(local, .Export, ANY, b, c.n[b].t)
+                    if c.shorthand_module(spec) is .Some(module) { c.bind_shorthand(id, module) }
                     units[i].exports.insert(name.clone(), local)
                     units[i].origins.remove(name)
                 }
@@ -739,7 +754,9 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
                 } else if n.kind == .Import && c.unfilled_export(assigned ?? 0, name) is .Some(ty) {
                     let local = c.find_val(b.s)
                     if local != 0 && (c.syms[local].ty == 0 || c.syms[local].ty == ANY) { c.syms[local].ty = ty }
-                } else if value != ANY {
+                } else if c.shorthand_symbols.contains(assigned ?? 0) && c.syms[assigned ?? 0].name == name {
+                    c.report_assigned_import(b.a, name, display)
+                } else if value != ANY || c.shorthand_symbols.contains(assigned ?? 0) {
                     c.err(b.a, 2305, "Module '\"$display\"' has no exported member '$name'.")
                 }
                 continue
@@ -784,13 +801,12 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
                 }
                 c.syms[local].ty = value
                 c.syms[local].origin = id
-                if c.namespace_scopes.lookup(id) is .Some(shared) {
-                    c.namespace_scopes.insert(local, shared)
-                    c.namespace_paths.insert(local, c.namespace_paths.lookup(id) ?? c.syms[id].name.clone())
-                }
+                if c.namespace_scopes.lookup(id) is .Some(shared) { c.share_namespace(local, id, shared) }
             }
             continue
         }
+        // `require` gives the whole module, even if that has a default export.
+        if require { name = "*" }
         let query = c.query_exports.lookup((scope, name.clone()))
         if c.sc[scope].types.lookup(name) is .Some(id) {
             c.sc[c.cur].types.insert(b.s.clone(), id)
@@ -801,8 +817,7 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
                     let local = c.find_val(b.s)
                     if local != 0 {
                         c.n[binding].fl = b.fl | TYPE_EXPORT
-                        c.namespace_scopes.insert(local, shared)
-                        c.namespace_paths.insert(local, c.namespace_paths.lookup(id) ?? name.clone())
+                        c.share_namespace(local, id, shared)
                         c.syms[local].ty = c.sym_type(id)
                     }
                     continue
@@ -830,10 +845,7 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
             // An exported import can itself lack a value.
             if c.syms[id].kind == .Import { c.n[binding].fl = c.n[binding].fl | (c.n[c.syms[id].node].fl & (TYPE_IMPORT | TYPE_EXPORT | PURE_TYPE)) }
             c.link_alias(local, id, if b.a == 0 { n.t } else { b.t })
-            if c.namespace_scopes.lookup(id) is .Some(shared) {
-                c.namespace_scopes.insert(local, shared)
-                c.namespace_paths.insert(local, c.namespace_paths.lookup(id) ?? c.syms[id].name.clone())
-            }
+            if c.namespace_scopes.lookup(id) is .Some(shared) { c.share_namespace(local, id, shared) }
             let value = c.sym_type(id)
             if name == "default" && c.namespace_declarations.contains(id) {
                 // A namespace merged with an export assignment contributes
@@ -854,8 +866,12 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
             }
             c.syms[local].ty = value
         } else if name == "*" || require || name == "default" && c.whole_default(unquote(c.at(n.a)), scope) {
+            // Nothing is known about a module that assigns a missing name.
+            if c.assigns_ambient(c.ambient_scopes.lookup(display) ?? scope) { continue }
             c.namespace_scopes.insert(local, scope)
-            if name == "*" { c.namespace_paths.insert(local, "\"$display\"") }
+            c.namespace_paths.insert(local, "\"$display\"")
+            // An augmentation does not declare the module that it names.
+            if c.syms[local].kind == .Import && c.ambient_units.contains(display) { c.namespace_imports.insert(local) }
             c.relink()
             c.ambient_namespace(AmbientNamespace { local, scope, display: display.clone() })
         }
@@ -924,6 +940,7 @@ pub fn Checker.check_ambient_members(mut c: Checker, block: Node) {
             }
         }
     }
+    if block.kind == .AmbientModule && c.external { c.check_augmented_assignment(block) }
     if block.kind == .AmbientModule && !c.external {
         if c.quiet == 0 && (c.ambient_units.lookup(block.s) ?? []).len() > 1 { c.check_ambient_bindings(block) }
         if relative_module_name(block.s) {
@@ -936,7 +953,7 @@ pub fn Checker.check_ambient_members(mut c: Checker, block: Node) {
             }
         }
     }
-    c.check_export_assignments(c.n[block.a].xs.clone())
+    if block.kind == .AmbientModule && !c.external { c.check_ambient_assignments(block) } else { c.check_export_assignments(c.n[block.a].xs.clone()) }
     c.check_merge_exports(c.n[block.a].xs.clone(), true)
     let augmenting = block.kind == .Augmentation && c.external
     if augmenting {
@@ -981,16 +998,8 @@ pub fn Checker.check_ambient_members(mut c: Checker, block: Node) {
             }
         }
     }
-    let exported_value = !augmenting && c.n[block.a].xs.any({ item =>
-        let member = c.n[item]
-        has(member.fl, EXPORTED) && ((member.kind is .FunctionDeclaration | .VariableStatement | .Class | .Enum) ||
-            member.kind == .Namespace && c.namespace_has_value(item, true))
-    })
     for item in c.n[block.a].xs.clone() {
         let n = c.node(item)
-        if n.kind == .ExportAssignment && exported_value {
-            c.err(n.t, 2309, "An export assignment cannot be used in a module with other exported elements.")
-        }
         if n.kind == .ExportAssignment && !augmenting && c.n[n.a].kind == .Identifier {
             c.cur = scope
             let name = c.n[n.a].s.clone()
