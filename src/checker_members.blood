@@ -257,8 +257,9 @@ priv fn Checker.leave_members(mut c: Checker, t: u64) {
     c.drafts += 1
 }
 
-/// Properties declared by member nodes; `stat` selects the static side.
-pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool) -> Vec<Prop> {
+/// Properties declared by member nodes; `stat` selects the static side. `apart`
+/// has the members that conflict with others in any body of a merged declaration.
+pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool, apart: Option<Set<u64>> = .None) -> Vec<Prop> {
     let r: Vec<Prop> = []
     let grouped: Set<str> = Set.new()
     let indexes: Map<u64, u64> = Map.new()
@@ -267,7 +268,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
     // of their name. The order of plain members tells, except for late names and
     // `accessor` fields. Only looked up once a name repeats.
     let unordered = xs.any { x => c.late_name(c.n[x]) || has(c.n[x].fl, AUTO_ACCESSOR) }
-    let detached: Option<Set<u64>> = .None
+    let detached: Option<Set<u64>> = apart.clone()
     // Where the declaration of each result is in `ordered`.
     let places: Vec<u64> = []
     for place in 0..ordered.len() {
@@ -278,11 +279,13 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         if n.kind == .Method && n.s == "constructor" && !stat && has(c.n[n.a].fl, CLASS_METHOD) {
             for p in c.n[n.a].xs.clone() {
                 let q = c.node(p)
+                if apart is .Some(others) { if others.contains(p) { continue } }
                 if has(q.fl, ACC) { r.push(c.parameter_property(q, owner)) }
             }
             continue
         }
         if has(n.fl, STATIC) != stat { continue }
+        if apart is .Some(others) { if others.contains(x) { continue } }
         if owner == 0 && c.options.implicit_any && !c.js {
             if n.kind == .Property && n.a == 0 && n.b == 0 && n.s != INDEX_NAME {
                 let written = if c.kind(n.t) == "string" { c.at(n.t) } else { n.s.clone() }
@@ -1172,6 +1175,15 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
     let reopened = s.decls.len() > 1
     let inherited: Vec<Prop> = []
     let aside = c.aliases_aside(t)
+    let merged: Vec<MemberSymbol> = []
+    let apart: Option<Set<u64>> = .None
+    if reopened && (s.kind is .Interface | .Class) && !c.library_interface(y.sym) {
+        c.cur = s.scope
+        merged = c.merged_symbols(y.sym)
+        let others: Set<u64> = Set.new()
+        for symbol in merged { if symbol.detached { for x in symbol.members { others.insert(x) } } }
+        if !merged.is_empty() { apart = .Some(others) }
+    }
     for d in s.decls {
         let n = c.node(d)
         c.cur = c.augmentation_scopes.lookup(d) ?? s.scope
@@ -1193,7 +1205,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         }
         if y.kind == .Reference { c.sc[c.cur].member_owner = t }
         else if y.kind == .Constructor { c.sc[c.cur].static_owner = t }
-        let declared = c.member_types(n.xs, y.sym, y.kind == .Constructor)
+        let declared = c.member_types(n.xs, y.sym, y.kind == .Constructor, apart)
         // A method's type parameter can read the class declaration again
         // in its bound, as in 'C extends typeof Base<any>'. That reference
         // needs the same outer arguments as the rest of the signature.
@@ -1205,6 +1217,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         }
         for p in declared {
             if web { c.merge_reopened(mut r, p, y.name) } else { c.merge_member(mut r, p, .Declared) }
+            if !merged.is_empty() && c.auto_accessor(n.xs, apart, p.name, y.kind == .Constructor) { adopt_accessor_type(mut r, p) }
         }
         if y.kind == .Constructor {
             for p in c.class_expandos.lookup(d) ?? [] { c.merge_member(mut r, p, .Declared) }
@@ -1236,6 +1249,7 @@ pub fn Checker.members_of(mut c: Checker, t: u64) -> Vec<Prop> {
         }
         c.leave_types(mark)
     }
+    c.finish_merged_members(y.sym, merged, y.kind == .Constructor, mut r)
     if aside is .Some(state) { c.restore_aliases(move state) }
     if y.kind == .Reference && y.name == "Promise" && y.xs.len() == 1 && s.kind == .Interface &&
         c.global_type(y.name) && c.sc[0].types.lookup(y.name) == .Some(y.sym) {
@@ -2185,7 +2199,35 @@ priv fn join_accessor(mut known: Prop, incoming: Prop) -> bool {
 }
 
 @derive(Copy, Eq)
-pub enum MemberSource { Declared, Inherited, Intersection }
+pub enum MemberSource { Declared, Reopened, Inherited, Intersection }
+
+/// The signatures of a method, without the undefined of an optional one.
+pub fn Checker.method_signatures(mut c: Checker, p: Prop) -> u64 {
+    if !has(p.fl, OPT) || !has(p.fl, METHOD | CLASS_METHOD) { return p.ty }
+    let present = c.parts(p.ty).filter { t => t != UNDEF }
+    if present.len() == 1 { present[0] } else { p.ty }
+}
+
+/// Whether a field with an `accessor` modifier in `xs` declares `name`.
+priv fn Checker.auto_accessor(mut c: Checker, xs: Vec<u64>, apart: Option<Set<u64>>, name: str, stat: bool) -> bool {
+    for x in xs {
+        if apart is .Some(others) { if others.contains(x) { continue } }
+        let member = c.node(x)
+        if member.kind == .Property && has(member.fl, AUTO_ACCESSOR) && has(member.fl, STATIC) == stat && c.resolved_member_name(member) == name { return true }
+    }
+    false
+}
+
+/// An `accessor` field decides the type of a field in an earlier body. Another
+/// accessor comes before it.
+priv fn adopt_accessor_type(mut members: Vec<Prop>, field: Prop) {
+    for i in 0..members.len() {
+        if members[i].name != field.name || has(members[i].fl, PRIVATE_NAME) != has(field.fl, PRIVATE_NAME) || accessor_property(members[i]) { continue }
+        members[i].ty = field.ty
+        members[i].fl = members[i].fl & ~OPT
+        members[i].implicit_undefined = false
+    }
+}
 
 /// Overloads in later declarations take precedence. Inherited signatures
 /// follow the local ones, even when both sets use the same member name.
@@ -2197,7 +2239,6 @@ pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Pr
         // when their source spellings are identical.
         if has(incoming.fl, PRIVATE_NAME) != has(members[i].fl, PRIVATE_NAME) { continue }
         if has(incoming.fl, PRIVATE_NAME) && members[i].owner != incoming.owner { continue }
-        let existing = members[i].ty
         // A method that several declarations of one type name has all of their overloads.
         let reopened = !inherited && incoming.name != INDEX_NAME && members[i].owner == incoming.owner
         // A callable property is still a field. Reopening its interface
@@ -2207,15 +2248,29 @@ pub fn Checker.merge_member(mut c: Checker, mut members: Vec<Prop>, incoming: Pr
             c.syms[incoming.owner].decls.len() > 1 && !one_of(incoming.name, "() new") &&
             !has(members[i].fl | incoming.fl, METHOD | GET) && incoming.setter_access == 0 && members[i].setter_access == 0 &&
             !c.late_property(members[i]) && !c.late_property(incoming) { return }
+        let existing = if reopened { c.method_signatures(members[i]) } else { members[i].ty }
+        let added = if reopened { c.method_signatures(incoming) } else { incoming.ty }
         if (one_of(incoming.name, "() new") || reopened) && (c.ty[existing].kind is .Function | .Overloads) &&
-            (c.ty[incoming.ty].kind is .Function | .Overloads) {
+            (c.ty[added].kind is .Function | .Overloads) {
             // A library signature can be materialized after an augmentation.
             // Its declaration still precedes every user-defined signature.
-            let first = reopened && (c.ty[incoming.ty].library_overload || c.late_property(members[i]) && !c.late_property(incoming))
-            members[i].ty = if first { c.joined_method(incoming.ty, existing, origin) } else { c.joined_method(existing, incoming.ty, origin) }
+            // Every declaration in the source adds a signature, even one that
+            // repeats another. The library can list a declaration twice.
+            let source = if reopened && incoming.owner != 0 && !c.library_interface(incoming.owner) { MemberSource.Reopened } else { origin }
+            // The names that need a type are put last once all bodies are merged.
+            let first = reopened && (c.ty[added].library_overload || source != .Reopened && c.late_property(members[i]) && !c.late_property(incoming))
+            let joined = if first { c.joined_method(added, existing, source) } else { c.joined_method(existing, added, source) }
+            // One optional declaration makes the method optional.
+            if reopened && has(members[i].fl | incoming.fl, OPT) {
+                members[i].fl = members[i].fl | OPT
+                if !c.options.exact_optional { joined = c.union([joined, UNDEF]) }
+            }
+            members[i].ty = joined
             return
         }
         if inherited { return }
+        // An accessor decides the type of a field in any later body.
+        if reopened && incoming.owner != 0 && accessor_property(members[i]) && !accessor_property(incoming) { return }
         if reopened && incoming.owner != 0 && accessor_property(incoming) && join_accessor(mut members[i], incoming) { return }
         if reopened && (c.late_property(members[i]) || c.late_property(incoming)) {
             if !c.late_property(members[i]) || c.late_property(incoming) { return }
