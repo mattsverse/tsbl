@@ -1,7 +1,8 @@
-"""Compare complete diagnostics and first-party inputs on the pinned projects."""
+"""Compare diagnostics, first-party inputs and published-package declarations."""
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -105,16 +106,57 @@ def check_markers(source, expected):
         raise ValueError(f"reference diagnostics changed for {source.name}: expected {marked}, found {reported}")
 
 
+def declaration(binary, root, config, timeout):
+    """Emit one valid consumer in isolation and keep the original bytes."""
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder)
+        flags = [*config, "--pretty", "false", "--declaration", "--emitDeclarationOnly", "--outDir", out]
+        proc = invoke([binary, *flags], root, timeout)
+        if proc.stdout.strip():
+            raise ValueError(f"{binary} reported unexpected output: {proc.stdout[:240]}")
+        expected = out / Path(config[-1]).with_suffix(".d.ts").name
+        files = [p for p in out.rglob("*") if p.is_file()]
+        if files != [expected]:
+            names = sorted(str(p.relative_to(out)) for p in files)
+            raise ValueError(f"{binary} should emit just {expected.name}, found {names}")
+        text = expected.read_bytes()
+        if not text.strip():
+            raise ValueError(f"{binary} emitted an empty {expected.name}")
+        return text
+
+
+def check_exports(root, config, args):
+    reference = declaration(args.tsc, root, config, args.timeout)
+    actual = declaration(args.tsbl, root, config, args.timeout)
+    result = {
+        "passed": reference == actual,
+        "reference_bytes": len(reference), "actual_bytes": len(actual),
+        "reference_sha256": hashlib.sha256(reference).hexdigest(),
+        "actual_sha256": hashlib.sha256(actual).hexdigest(),
+    }
+    if reference != actual:
+        end = min(len(reference), len(actual))
+        offset = next((i for i in range(end) if reference[i] != actual[i]), end)
+        result["first_difference"] = {
+            "offset": offset, "line": reference.count(b"\n", 0, offset) + 1,
+            "reference": reference[offset:offset + 120].decode(errors="replace"),
+            "actual": actual[offset:offset + 120].decode(errors="replace"),
+        }
+    return result
+
+
 def consumer(slug, args):
     root = BASE / "consumers"
     requested = json.loads((root / "package.json").read_text())["dependencies"][slug]
     installed = json.loads((root / "node_modules" / slug / "package.json").read_text())["version"]
     if installed != requested:
         raise ValueError(f"expected {slug}@{requested}, found {installed}")
+    if args.exports:
+        root = root / "exports"
     source = root / f"{slug}.ts"
     config = ["--ignoreConfig", "--strict", "--target", "esnext", "--module", "nodenext",
               "--skipLibCheck", source.name]
-    row = check_program(root, config, args, source=source)
+    row = check_exports(root, config, args) if args.exports else check_program(root, config, args, source=source)
     return {"package": slug, "version": installed, **row}
 
 
@@ -163,17 +205,20 @@ def check_program(root, config, args, *, incremental=False, pattern=None, source
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, action="append", help="prepared checkout directory, repeatable")
-    parser.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
+    published = parser.add_mutually_exclusive_group()
+    published.add_argument("--consumers", action="store_true", help="check examples against pinned npm packages")
+    published.add_argument("--exports", action="store_true", help="compare declarations emitted by valid package consumers")
     parser.add_argument("--tsc", type=Path, default=CACHE / "reference/node_modules/.bin/tsc")
     parser.add_argument("--tsbl", type=Path, default=CACHE / "tsbl")
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per process")
-    parser.add_argument("--output", type=Path, help="write all missing and extra diagnostics as JSON")
+    parser.add_argument("--output", type=Path, help="write detailed comparison results as JSON")
     parser.add_argument("projects", nargs="*", help="project slugs, e.g. date-fns vitest")
     args = parser.parse_args()
     args.tsc = args.tsc.absolute()
     args.tsbl = args.tsbl.absolute()
     args.inputs = args.inputs or [BASE / "inputs"]
-    available = CORRECTNESS if args.consumers else PROJECTS
+    packages = args.consumers or args.exports
+    available = CORRECTNESS if packages else PROJECTS
     if set(args.projects) - available.keys():
         parser.error("available projects: " + ", ".join(available))
     if args.timeout <= 0:
@@ -182,22 +227,28 @@ def main():
     for slug in args.projects or available:
         item = available[slug]
         try:
-            row = consumer(slug, args) if args.consumers else compare(item, args)
+            row = consumer(slug, args) if packages else compare(item, args)
         except (OSError, ValueError, KeyError) as exc:
             row = {"passed": False, "failure": str(exc)}
             print(f"FAIL {slug}  {exc}", flush=True)
         else:
             status = "PASS" if row["passed"] else "FAIL"
-            coverage = ""
-            if "type_test_files" in row:
-                coverage = f", {row['loaded_type_test_files']}/{row['type_test_files']} type test files"
-            print(
-                f"{status} {slug}  {row['matching_diagnostics']}/{row['expected']} complete, "
-                f"{row['matching_headers']} headers, {len(row['extra'])} extra, "
-                f"{len(row['missing_files'])} missing files, {len(row['extra_files'])} extra files{coverage}",
-                flush=True,
-            )
-        results[slug] = row if args.consumers else {
+            if args.exports:
+                detail = f"{row['actual_bytes']}/{row['reference_bytes']} declaration bytes"
+                if not row["passed"]:
+                    detail += f", first difference on line {row['first_difference']['line']}"
+                print(f"{status} {slug}  {detail}", flush=True)
+            else:
+                coverage = ""
+                if "type_test_files" in row:
+                    coverage = f", {row['loaded_type_test_files']}/{row['type_test_files']} type test files"
+                print(
+                    f"{status} {slug}  {row['matching_diagnostics']}/{row['expected']} complete, "
+                    f"{row['matching_headers']} headers, {len(row['extra'])} extra, "
+                    f"{len(row['missing_files'])} missing files, {len(row['extra_files'])} extra files{coverage}",
+                    flush=True,
+                )
+        results[slug] = row if packages else {
             "project": item["name"], "sha": item["sha"], "config": item["config"], **row,
         }
         if args.output:

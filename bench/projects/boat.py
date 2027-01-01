@@ -61,7 +61,7 @@ def sandbox(snapshot, ttl, output, *, prepared=None):
 
 
 def suite(mode):
-    return {"bench": TIMED, "compare": PROJECTS, "consumers": CORRECTNESS}[mode]
+    return {"bench": TIMED, "compare": PROJECTS, "consumers": CORRECTNESS, "exports": CORRECTNESS}[mode]
 
 
 def job(mode, projects, timeout, digest, *, prepared=False):
@@ -97,10 +97,10 @@ blood check --json
     prepare += """blood build --release -o .cache/tsbl
 sha256sum .cache/tsbl
 """
-    if mode == "consumers":
+    if mode in ("consumers", "exports"):
         return prepare + f"""cd bench/projects
 npm ci --prefix consumers --ignore-scripts --no-audit --no-fund
-python3 -u compare.py --consumers --timeout {timeout} --output "$HOME/result.json" {args}
+python3 -u compare.py --{mode} --timeout {timeout} --output "$HOME/result.json" {args}
 """
     prepare += """\
 ln -s .cache/tsbl tsbl
@@ -124,7 +124,7 @@ def run(args, output):
     subprocess.run(
         ["git", "archive", "-o", str(source), revision, "package.blood", "src", "tests", "scripts",
          "bench/measure.c", "bench/projects/*.py", "bench/projects/*.json",
-         *(["bench/projects/consumers"] if args.mode == "consumers" else [])],
+         *(["bench/projects/consumers"] if args.mode in ("consumers", "exports") else [])],
         cwd=ROOT, check=True
     )
     script = output / "run.sh"
@@ -172,7 +172,7 @@ def main():
     parser.add_argument("--ref", default="HEAD", help="committed source to test (default HEAD)")
     parser.add_argument("--ttl", type=int, default=18000, help="sandbox lifetime limit in seconds")
     parser.add_argument("--timeout", type=int, default=1200, help="per project process, in seconds")
-    parser.add_argument("mode", choices=["check", "compare", "bench", "consumers"])
+    parser.add_argument("mode", choices=["check", "compare", "bench", "consumers", "exports"])
     parser.add_argument("projects", nargs="*", help="project slugs, default all projects in the selected suite")
     args = parser.parse_args()
     if not args.snapshot and not args.prepared_sandbox:

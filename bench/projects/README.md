@@ -63,6 +63,7 @@ Set `TSBL_BOAT_SNAPSHOT` to a private, clean toolchain snapshot or pass `--snaps
 python3 bench/projects/boat.py compare vitest t3code
 python3 bench/projects/boat.py compare zod valibot arktype
 python3 bench/projects/boat.py consumers
+python3 bench/projects/boat.py exports
 python3 bench/projects/boat.py --ref HEAD bench
 python3 bench/projects/boat.py check
 ```
@@ -106,6 +107,17 @@ These are strict NodeNext checks with `skipLibCheck`. They exercise applications
 npm ci --prefix bench/projects/consumers --ignore-scripts --no-audit --no-fund
 python3 bench/projects/compare.py --consumers --output .cache/consumers.json
 ```
+
+### Declaration output from published packages
+
+The `exports` command checks [valid examples](consumers/exports) that export inferred schemas. They exercise optional object fields, tuple inference, transformations, chained validation, numeric bounds and branded dates. This suite is separate from the negative examples above. It uses the same pinned packages and strict NodeNext options. Run it on Boat or with an existing build and the installation from the previous section.
+
+```bash
+python3 bench/projects/boat.py exports
+python3 bench/projects/compare.py --exports --output .cache/exports.json
+```
+
+Each compiler has to exit cleanly and produce exactly one nonempty declaration file in a fresh directory. A project passes when both files match byte for byte. The JSON includes SHA-256 digests and the position and text of the first difference. Passing the diagnostic suite alone does not establish declaration compatibility.
 
 ## Reproduce
 

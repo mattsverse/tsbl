@@ -96,7 +96,7 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual([cmd[0] for cmd in self.commands], ["fork"])
 
     def test_records_the_host_before_builds_and_measurements(self):
-        for mode in ("check", "consumers", "compare", "bench"):
+        for mode in ("check", "consumers", "exports", "compare", "bench"):
             with self.subTest(mode=mode):
                 script = boat.job(mode, [], 10, "a" * 64)
                 subprocess.run(["bash", "-n"], input=script, text=True, check=True)
@@ -177,15 +177,17 @@ class SandboxTest(unittest.TestCase):
                 boat.main()
             create.assert_not_called()
 
-    def test_consumers_use_the_published_packages_without_source_checkouts(self):
-        script = boat.job("consumers", [], 90, "a" * 64)
-        self.assertIn("npm ci --prefix consumers --ignore-scripts", script)
-        self.assertIn("compare.py --consumers --timeout 90", script)
-        self.assertNotIn("setup.py", script)
-        for package in ("arktype", "zod", "valibot"):
-            self.assertIn(package, script)
-        self.assertNotIn("vitest", script)
-        self.assertNotIn("arktype", boat.job("consumers", ["zod"], 10, "a" * 64))
+    def test_published_packages_use_the_lockfile_without_source_checkouts(self):
+        for mode in ("consumers", "exports"):
+            with self.subTest(mode=mode):
+                script = boat.job(mode, [], 90, "a" * 64)
+                self.assertIn("npm ci --prefix consumers --ignore-scripts", script)
+                self.assertIn(f"compare.py --{mode} --timeout 90", script)
+                self.assertNotIn("setup.py", script)
+                for package in ("arktype", "zod", "valibot"):
+                    self.assertIn(package, script)
+                self.assertNotIn("vitest", script)
+                self.assertNotIn("arktype", boat.job(mode, ["zod"], 10, "a" * 64))
 
 
 class PreparedCheckoutTest(unittest.TestCase):

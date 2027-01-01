@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import check_markers, check_program, diagnostics, difference, invoke, project_files, type_tests
+from compare import (
+    check_exports, check_markers, check_program, declaration, diagnostics,
+    difference, invoke, project_files, type_tests,
+)
 from pins import CORRECTNESS, TIMED
 
 
@@ -114,6 +117,42 @@ class CompareTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "excludes 1 type tests"):
                 type_tests(root, pattern, {"src/first.test-d.ts"})
             self.assertEqual(type_tests(root, pattern, files | {"src/index.ts"}), files)
+
+
+class DeclarationCheckTest(unittest.TestCase):
+    def test_equal_counts_and_prefixes_do_not_hide_byte_changes(self):
+        args = SimpleNamespace(tsc="tsc", tsbl="tsbl", timeout=10)
+        expected = b"export declare const x: 1;\nexport declare const y: 2;\n"
+        for actual, line in ((expected, None), (expected.replace(b"2", b"3"), 2),
+                             (expected[:-1], 2), (expected + b" ", 3), (expected.replace(b"\n", b"\r\n"), 1)):
+            with self.subTest(actual=actual), patch("compare.declaration", side_effect=[expected, actual]):
+                result = check_exports(Path("."), ["a.ts"], args)
+                self.assertEqual(result["passed"], line is None)
+                if line is None:
+                    self.assertEqual(result["reference_sha256"], result["actual_sha256"])
+                    self.assertNotIn("first_difference", result)
+                else:
+                    self.assertEqual(result["first_difference"]["line"], line)
+                    self.assertNotEqual(result["reference_sha256"], result["actual_sha256"])
+
+    def test_requires_clean_run_and_only_the_expected_nonempty_output(self):
+        for files, stdout in (({}, ""), ({"x.d.ts": b""}, ""), ({"other.d.ts": b"A"}, ""),
+                              ({"x.d.ts": b"A", "x.js": b"B"}, ""), ({"x.d.ts": b"A"}, "warning"),
+                              ({"x.d.ts": b"A"}, "")):
+            with self.subTest(files=files, stdout=stdout), patch("compare.invoke") as run:
+                def emit(command, root, timeout):
+                    self.assertIn("--declaration", command)
+                    self.assertIn("--emitDeclarationOnly", command)
+                    out = command[command.index("--outDir") + 1]
+                    for name, data in files.items():
+                        (out / name).write_bytes(data)
+                    return SimpleNamespace(stdout=stdout)
+                run.side_effect = emit
+                if files == {"x.d.ts": b"A"} and not stdout:
+                    self.assertEqual(declaration("tsbl", Path("."), ["x.ts"], 10), b"A")
+                else:
+                    with self.assertRaises(ValueError):
+                        declaration("tsbl", Path("."), ["x.ts"], 10)
 
 
 if __name__ == "__main__":
