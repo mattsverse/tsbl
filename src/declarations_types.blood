@@ -57,6 +57,9 @@ const TRUE: u64 = 11
 const FALSE: u64 = 12
 const OBJECT: u64 = 13
 const NEVER: u64 = 14
+/// Like undefined on a read, but removed from a mapped optional write.
+/// A separately written undefined takes precedence over this member.
+const MISSING: u64 = 15
 /// Added to a type parameter: where to find candidates from results only, and from parameters only.
 const CO: u64 = 1 << 40
 const CONTRA: u64 = 1 << 41
@@ -104,6 +107,7 @@ fn Checker.setup_types(mut c: Checker) {
     c.type_maps.push([])
     let kinds: [TypeKind; 14] = [.Any, .Unknown, .Undefined, .Null, .Void, .String, .Number, .BigInt, .Boolean, .EsSymbol, .True, .False, .ObjectKeyword, .Never]
     for k in kinds { let _ = c.intern_type(Type { kind: k }) }
+    let _ = c.intern_type(Type { kind: .Undefined, flags: OPTIONAL })
 }
 
 fn type_order(k: TypeKind) -> u64 {
@@ -463,6 +467,7 @@ fn Checker.union(mut c: Checker, xs: Vec<u64>) -> u64 {
     for x in xs { for y in c.parts(x) { if !all.contains(y) { all.push(y) } } }
     if all.any({ x => x == ANY || c.is_unresolved(x) }) { return ANY }
     if all.contains(UNKNOWN) { return UNKNOWN }
+    if all.contains(UNDEFINED) && all.contains(MISSING) { all = all.filter { x => x != MISSING } }
     // Of an enum with both numbers and texts, only the members that such a primitive doesn't cover stay.
     if all.contains(NUMBER) != all.contains(STRING) {
         for x in all.clone() {
@@ -1181,7 +1186,17 @@ fn Checker.type_node_inner(mut c: Checker, i: u64, m: u64) -> u64 {
             if c.type_kind(x) == .Tuple { let v = c.types[x].clone(); v.flags = READONLY; return c.intern_type(move v) }
             x
         }
-        .IndexedAccess => { let x = c.type_of_node(c.nodes[i].first, m); let y = c.type_of_node(c.nodes[i].second, m); c.index_type(x, y) }
+        .IndexedAccess => {
+            let x = c.type_of_node(c.nodes[i].first, m)
+            let y = c.type_of_node(c.nodes[i].second, m)
+            let t = c.index_type(x, y)
+            // A written access on a concrete property is a read. When
+            // instantiating a generic index the missing member survives
+            // until the surrounding mapped property is materialized.
+            if c.exact_optional && c.parts(t).contains(MISSING) && (m == 0 || !c.mentions_params(i, i)) {
+                c.union_of_two(t, UNDEFINED)
+            } else { t }
+        }
         .ConditionalType => c.conditional_type(i, m),
         .MappedType => c.mapped_type(i, m),
         .TemplateType => {
@@ -1901,7 +1916,10 @@ fn Checker.mapped_member(mut c: Checker, t: u64) -> u64 {
 fn Checker.lookup_key(mut c: Checker, o: u64, key: u64) -> Option<u64> {
     let name = c.name_of_key(key)
     if !name.is_empty() {
-        if c.prop(o, name) is .Some(p) { return .Some(c.prop_type(p)) }
+        if c.prop(o, name) is .Some(p) {
+            if c.exact_optional && has(p.flags, OPTIONAL) { return .Some(c.union_of_two(c.prop_raw(p), MISSING)) }
+            return .Some(c.prop_type(p))
+        }
     }
     let base = c.base_of(key)
     if c.type_kind(o) == .Tuple && base == NUMBER && !(c.type_kind(key) == .NumberLiteral) {
@@ -2299,7 +2317,11 @@ fn Checker.mapped_type(mut c: Checker, nd: u64, m: u64) -> u64 {
                     }
                     else if has(f, REST) { e = c.array(e) }
                     else if has(c.nodes[nd].flags, OPTIONAL | ADD_OPTIONAL) { f = f | OPTIONAL }
-                    else if has(c.nodes[nd].flags, REMOVE_OPTIONAL) { f = f & REST; e = c.without(e, [UNDEFINED]) }
+                    else if has(c.nodes[nd].flags, REMOVE_OPTIONAL) && has(f, OPTIONAL) {
+                        f = f & REST
+                        e = c.without(e, [if c.exact_optional { MISSING } else { UNDEFINED }])
+                    }
+                    if has(f, OPTIONAL) && c.exact_optional { e = c.without(e, [MISSING]) }
                     xs.push(e)
                     fs.push(f)
                     i += 1
@@ -2349,37 +2371,6 @@ fn Checker.made_now(mut c: Checker, t0: u64) -> u64 {
     c.eager = outer
     t
 }
-/// With exact optional types an absent property contributes `undefined`
-/// to a read, but not to a mapped copy of its write type. A nested use,
-/// such as `[T[P]]`, still reads the member.
-fn Checker.mapped_write_type(mut c: Checker, i: u64, m: u64, source: u64, key: u64) -> u64 {
-    match c.kind(i) {
-        .IndexedAccess => {
-            let o = c.type_of_node(c.nodes[i].first, m)
-            let k = c.type_of_node(c.nodes[i].second, m)
-            if c.plain(o) == c.plain(source) && k == key {
-                c.note_index_read(o)
-                let members: Vec<u64> = []
-                for item in c.constituents(k) {
-                    let name = c.name_of_key(item)
-                    let ty = if !name.is_empty() && c.prop(o, name) is .Some(p) { c.prop_raw(p) } else { c.index_type(o, item) }
-                    members.push(ty)
-                }
-                return c.union(members)
-            }
-            c.index_type(o, k)
-        }
-        .ParenthesizedType => c.mapped_write_type(c.nodes[i].first, m, source, key),
-        .UnionType => {
-            let parts = c.nodes[i].items.clone()
-            let xs: Vec<u64> = []
-            for part in parts { xs.push(c.mapped_write_type(part, m, source, key)) }
-            c.after_checked(c.union(xs), parts, xs)
-        }
-        _ => c.type_of_node(i, m),
-    }
-}
-
 /// The input keys behind one output property. All its keys are known
 /// before evaluating the template, even when several share a name.
 @derive(Copy)
@@ -2491,11 +2482,10 @@ fn Checker.mapped_members(mut c: Checker, nd: u64, m: u64) -> u64 {
             ps[i].type_map = mm
         }
         let optional = v.was_optional || has(ps[i].flags, OPTIONAL)
-        if c.exact_optional && optional && !v.deferred && (required || direct) {
-            ps[i].value_type = c.mapped_write_type(body, mm, source, v.key)
-        } else if c.kind(body) == .IndexedAccess && !v.deferred || required {
+        if (c.kind(body) == .IndexedAccess || c.exact_optional && optional && direct) && !v.deferred || required {
             let ty = c.type_of_node(body, mm)
-            if required && v.was_optional && !c.exact_optional { ty = c.without(ty, [UNDEFINED]) }
+            if c.exact_optional && optional { ty = c.without(ty, [MISSING]) }
+            else if required && v.was_optional { ty = c.without(ty, [UNDEFINED]) }
             ps[i].value_type = ty
         } else {
             // A lazy property keeps the template node for prop_raw.
@@ -2946,7 +2936,10 @@ fn Checker.prop_raw(mut c: Checker, p: Property) -> u64 {
     let nd = p.declarations[0]
     if c.kind(nd) is .Declarator | .BindingElement | .FunctionDeclaration | .Class | .Enum | .Module | .ImportEq | .Specifier && c.nodes[nd].symbol != 0 { return c.value_of(c.nodes[nd].symbol) }
     let t = c.member_type(nd, p.declarations)
-    if c.kind(c.nodes[nd].parent) == .MappedType { return c.type_of_node(nd, p.type_map) }
+    if c.kind(c.nodes[nd].parent) == .MappedType {
+        let v = c.type_of_node(nd, p.type_map)
+        return if c.exact_optional && has(p.flags, OPTIONAL) { c.without(v, [MISSING]) } else { v }
+    }
     c.instantiate(t, p.type_map)
 }
 fn Checker.prop_type(mut c: Checker, p: Property) -> u64 {
@@ -3593,6 +3586,8 @@ fn Checker.signature_predicate(mut c: Checker, s: Signature) -> u64 {
 fn Checker.assignable(mut c: Checker, s0: u64, t0: u64, component: bool = false) -> bool {
     let s = c.plain(s0)
     let t = c.plain(t0)
+    if s == MISSING { s = UNDEFINED }
+    if t == MISSING { t = UNDEFINED }
     if c.is_unresolved(s) { s = ANY }
     if c.is_unresolved(t) { t = ANY }
     if c.exact && s == ANY && t != ANY && (t != UNKNOWN || c.strict) { return false }
