@@ -54,3 +54,7 @@ export const Action = type({
   kind: "'delete'",
   id: "string.uuid",
 });
+
+export const Content = type("(string <= 65536) | null");
+export const Bounded = type("string <= 1000000 | number[] >= 10000");
+export const label = (max: number) => type(`string <= ${max}`);
