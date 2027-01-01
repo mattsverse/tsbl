@@ -357,9 +357,10 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         }
         let members = c.n[block.a].xs.clone()
         let scope = c.cur
-        let block_scope = c.bind_block_imports(block.a, enclosing)
+        let locals = c.private_declarations(members)
+        let block_scope = c.bind_block_locals(block.a, locals, enclosing)
         for d in members {
-            c.hoist_vars(d)
+            if !locals.contains(d) { c.hoist_vars(d) }
             if c.n[d].kind == .Import { imports.push(d); scopes.push(c.import_scope(c.n[d], block_scope)) }
             // A namespace re-export is an explicit module export.
             if c.n[d].kind == .ReExport && c.at(c.n[d].b) == "*" && c.n[d].c != 0 { c.ambient_defaults.insert(c.cur) }
@@ -369,8 +370,8 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
                 c.ambient_reexports.insert(c.cur, move list)
             }
         }
-        c.note_clauses(members)
-        c.hoist(members.filter({ d => !c.private_import(d) }))
+        c.note_clauses(members, locals)
+        c.hoist(members.filter({ d => !c.private_import(d) && !locals.contains(d) }))
         c.own_declarations(block, scope, block_scope)
         c.cur = block_scope
         c.alias_exports_of(members)
@@ -380,7 +381,7 @@ priv fn Checker.bind_ambient_blocks(mut c: Checker, statements: Vec<u64>, mut im
         let explicit = c.explicit_exports(members)
         if explicit {
             for d in members {
-                if has(c.n[d].fl, EXPORTED) || (c.n[d].kind is .ReExport | .Import) { continue }
+                if has(c.n[d].fl, EXPORTED) || (c.n[d].kind is .ReExport | .Import) || locals.contains(d) { continue }
                 if c.n[d].kind == .VariableStatement {
                     for binding in c.n[d].xs { c.ambient_private.insert(binding, block.a) }
                 } else { c.ambient_private.insert(d, block.a) }
@@ -632,16 +633,7 @@ priv fn Checker.ambient_reexport(mut c: Checker, n: Node, scope: u64, surface: u
             let value = c.sym_type(owner)
             if value == ANY { continue }
             if c.members_of(value).find({ field => field.name == key }) is .Some(field) { c.syms[id].ty = field.ty; continue }
-        } else if scope != surface {
-            let declared = c.sc[scope].types.lookup(key) ?? c.sc[scope].vals.lookup(key) ?? 0
-            if declared != 0 {
-                let alias = c.sc[surface].types.keys().find({ name => c.sc[surface].types.lookup(name) == .Some(declared) }) ??
-                    c.sc[surface].vals.keys().find({ name => c.sc[surface].vals.lookup(name) == .Some(declared) }) ?? ""
-                if alias.is_empty() { c.err(b.a, 2459, "Module '\"$display\"' declares '$key' locally, but it is not exported.") }
-                else { c.err(b.a, 2460, "Module '\"$display\"' declares '$key' locally, but it is exported as '$alias'.") }
-                continue
-            }
-        }
+        } else if c.unexported_member(b.a, display, scope) { continue }
         c.err(b.a, 2305, "Module '\"$display\"' has no exported member '$key'.")
     }
 }
@@ -654,23 +646,13 @@ pub fn Checker.link_ambient(mut c: Checker, n: Node, scope: u64) {
         return
     }
     // `check_ambient_import` covers the modules that are declared by their own name.
-    if surface != scope && !c.sc[scope].vals.contains("export=") && n.kind == .Import && !c.ambient_units.contains(display) {
+    if !c.sc[scope].vals.contains("export=") && n.kind == .Import && !c.ambient_units.contains(display) {
         for binding in n.xs {
             let item = c.node(binding)
             if item.a == 0 { continue }
             let name = unquote(c.at(item.a))
             if c.sc[surface].vals.contains(name) || c.sc[surface].types.contains(name) { continue }
-            if c.sc[scope].vals.contains(name) || c.sc[scope].types.contains(name) {
-                let local = c.sc[scope].vals.lookup(name) ?? 0
-                if local != 0 && c.syms[local].kind == .Import {
-                    let alias = c.sc[surface].vals.keys().find({ key => c.sc[surface].vals.lookup(key) == .Some(local) })
-                    if alias is .Some(public_name) {
-                        c.err(item.a, 2460, "Module '\"$display\"' declares '$name' locally, but it is exported as '$public_name'.")
-                        continue
-                    }
-                }
-                c.err(item.a, 2459, "Module '\"$display\"' declares '$name' locally, but it is not exported.")
-            }
+            let _ = c.unexported_member(item.a, display, scope)
         }
     }
     c.link_ambient_named(n, surface, display)
@@ -873,6 +855,7 @@ pub fn Checker.link_ambient_named(mut c: Checker, n: Node, scope: u64, display: 
             c.syms[local].ty = value
         } else if name == "*" || require || name == "default" && c.whole_default(unquote(c.at(n.a)), scope) {
             c.namespace_scopes.insert(local, scope)
+            if name == "*" { c.namespace_paths.insert(local, "\"$display\"") }
             c.relink()
             c.ambient_namespace(AmbientNamespace { local, scope, display: display.clone() })
         }
@@ -985,7 +968,7 @@ pub fn Checker.check_ambient_members(mut c: Checker, block: Node) {
     let old = c.cur
     defer { c.cur = old }
     // A global augmentation's own bindings shadow module locals, but its
-    // annotations still see imports and other names from the enclosing file.
+    // annotations and signatures still see imports and other names from the enclosing file.
     let variables = scope
     if scope == 0 && block.kind == .Augmentation {
         c.push_scope(0)
@@ -1033,7 +1016,7 @@ pub fn Checker.check_ambient_members(mut c: Checker, block: Node) {
         if n.kind == .FunctionDeclaration {
             // Validate every signature in the module's own scope, even
             // when no importer instantiates it or selects its overload.
-            c.cur = scope
+            c.cur = variables
             let _ = c.fn_type(n.a)
             continue
         }
