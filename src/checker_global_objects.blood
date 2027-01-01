@@ -1,0 +1,190 @@
+namespace tsbl.checker
+
+// The global objects of the library that are not constructors. Their values
+// have the interface of the same name, which a program can reopen.
+
+const MATH_CONSTANTS: str = "E LN10 LN2 LOG2E LOG10E PI SQRT1_2 SQRT2"
+
+/// The methods of Math in the order of their declarations.
+const MATH_METHODS: str = "abs acos asin atan atan2 ceil cos exp floor log max min pow random round sin sqrt tan clz32 imul sign log10 log2 log1p expm1 cosh sinh tanh acosh asinh atanh hypot trunc fround cbrt f16round sumPrecise"
+
+const ATOMICS_METHODS: str = "add and compareExchange exchange isLockFree load or store sub wait notify xor waitAsync"
+
+/// Whether `t` is the type of one of the objects that `global_object_type` supplies.
+pub fn Checker.global_object_shape(c: Checker, t: u64) -> bool {
+    c.is_k(t, .Object) && one_of(c.ty[t].name, "Math Atomics JSON") && c.global_type(c.ty[t].name)
+}
+
+/// The type of the global value `Math` or `Atomics`.
+pub fn Checker.global_object_type(mut c: Checker, name: str) -> u64 {
+    if c.global_objects.lookup(name) is .Some(known) { return known }
+    let fields: Vec<Prop> = []
+    if name == "Math" {
+        for key in MATH_CONSTANTS.split(" ") { fields.push(Prop { name: key.clone(), ty: NUM, fl: RO }) }
+        for key in MATH_METHODS.split(" ") {
+            if tsbl.libindex.required_year(name, key, c.library.files) != 0 { continue }
+            fields.push(Prop { name: key.clone(), ty: c.primitive_method(name, key), fl: METHOD })
+        }
+    } else {
+        for key in ATOMICS_METHODS.split(" ") {
+            if tsbl.libindex.required_year(name, key, c.library.files) != 0 { continue }
+            fields.push(Prop { name: key.clone(), ty: c.atomics_method(key), fl: METHOD })
+        }
+        if c.library.files.contains("esnext.sharedmemory") {
+            fields.push(Prop { name: "pause", ty: c.primitive_method(name, "pause"), fl: METHOD })
+        }
+    }
+    if name == "Math" && c.library.files.contains("es2015.symbol.wellknown") {
+        fields.push(Prop { name: "[Symbol.toStringTag]", ty: STR, fl: RO })
+    } else if name == "Atomics" && c.library.files.contains("es2017.sharedmemory") {
+        fields.push(Prop { name: "[Symbol.toStringTag]", ty: c.lit(.StringLiteral, name), fl: RO })
+    }
+    let complete = c.add_reopened(mut fields, name)
+    let object = c.mk(Ty { kind: .Object, name: name.clone(), ps: move fields })
+    if complete {
+        c.global_objects.insert(name.clone(), object)
+        return object
+    }
+    // The members being read supply themselves once they are known.
+    let id = c.sc[0].types.lookup(name) ?? 0
+    let extension = c.mk(Ty { kind: .Reference, sym: id, name: name.clone() })
+    c.mk(Ty { kind: .Object, name: name.clone(), xs: [object, extension] })
+}
+
+/// A member that the program adds to the library interface of `owner`.
+pub fn Checker.reopened_member(mut c: Checker, value: u64, key: str) -> Option<Prop> {
+    let owner = if c.ty[value].statics != 0 { c.ty[value].statics } else { value }
+    let id = c.sc[0].types.lookup(c.ty[owner].name)?
+    if !c.library_constructor_shape(owner) || !c.library_interface(id) { return .None }
+    c.prop(c.mk(Ty { kind: .Reference, sym: id, name: c.ty[owner].name.clone() }), key)
+}
+
+/// Add what the program declares in the library interface `name` to `fields`.
+/// Returns whether the members are final. One that mentions the interface
+/// reads it while they are still being resolved.
+pub fn Checker.add_reopened(mut c: Checker, mut fields: Vec<Prop>, name: str) -> bool {
+    let .Some(id) = c.sc[0].types.lookup(name) else { return true }
+    if c.syms[id].kind != .Interface { return true }
+    let extension = c.mk(Ty { kind: .Reference, sym: id, name: name.clone() })
+    if c.resolving_members.contains(extension) || !c.reopening.insert(id) { return false }
+    // A method of the same name adds its overloads to those of the library.
+    for i in 0..fields.len() { fields[i].owner = id }
+    for member in c.members_of(extension) { c.merge_member(mut fields, member, .Declared) }
+    c.reopening.remove(id)
+    true
+}
+
+/// One signature for the views of numbers, and one for those of bigints in
+/// the editions that have them.
+priv fn Checker.atomics_method(mut c: Checker, name: str) -> u64 {
+    if name == "isLockFree" { return c.primitive_method("Atomics", name) }
+    // Waiting needs memory that another agent can share, so only views of
+    // signed integers in the width of a futex take part.
+    let waits = one_of(name, "wait notify waitAsync")
+    let signatures: Vec<u64> = []
+    for (views, value) in [("Int16Array Int32Array Int8Array Uint16Array Uint32Array Uint8Array", NUM), ("BigInt64Array BigUint64Array", BIG)] {
+        let library = if name == "waitAsync" { "es2024.sharedmemory" } else if value == NUM { "es2017.sharedmemory" } else { "es2020.sharedmemory" }
+        if !c.library.files.contains(library) { continue }
+        let names = if !waits { views } else if value == NUM { "Int32Array" } else { "BigInt64Array" }
+        let storage = c.mk(Ty { kind: .Library, name: "ArrayBufferLike" })
+        let arrays: Vec<u64> = []
+        for view in names.split(" ") { arrays.push(c.mk(Ty { kind: .Library, name: view.clone(), xs: [storage] })) }
+        let ps: Vec<Prop> = [Prop { name: "typedArray", ty: c.union(arrays) }, Prop { name: "index", ty: NUM }]
+        if name == "compareExchange" {
+            ps.push(Prop { name: "expectedValue", ty: value })
+            ps.push(Prop { name: "replacementValue", ty: value })
+        } else if name == "notify" { ps.push(Prop { name: "count", ty: NUM, fl: OPT }) }
+        else if name != "load" { ps.push(Prop { name: "value", ty: value }) }
+        if waits && name != "notify" { ps.push(Prop { name: "timeout", ty: NUM, fl: OPT }) }
+        let ret = match name {
+            "wait" => c.literal_union(["ok", "not-equal", "timed-out"]),
+            "waitAsync" => c.waiting_result(),
+            "notify" => NUM,
+            _ => value,
+        }
+        signatures.push(c.mk(Ty { kind: .Function, bivariant: true, regular_result: true, ps: move ps, ret }))
+    }
+    // A call tries the declarations of the newest library first.
+    if signatures.len() == 1 { signatures[0] } else { c.mk(Ty { kind: .Overloads, xs: move signatures, overload_order: .NewestFirst }) }
+}
+
+priv fn Checker.literal_union(mut c: Checker, names: Vec<str>) -> u64 {
+    let parts: Vec<u64> = []
+    for name in names { parts.push(c.lit(.StringLiteral, name)) }
+    c.union(parts)
+}
+
+/// The result of Atomics.waitAsync, which settles at once or later.
+priv fn Checker.waiting_result(mut c: Checker) -> u64 {
+    let settled = c.literal_union(["not-equal", "timed-out"])
+    let later = c.literal_union(["ok", "timed-out"])
+    let promise = c.mk(Ty { kind: .Library, name: "Promise", xs: [later] })
+    let now = c.mk(Ty { kind: .Object, ps: [Prop { name: "async", ty: FALSE }, Prop { name: "value", ty: settled }] })
+    let deferred = c.mk(Ty { kind: .Object, ps: [Prop { name: "async", ty: TRUE }, Prop { name: "value", ty: promise }] })
+    c.union([now, deferred])
+}
+
+/// The overloads of Array.from. The library first takes anything with a
+/// length, and then anything that can be iterated as well.
+pub fn Checker.array_from_signatures(mut c: Checker) -> u64 {
+    let signatures: Vec<u64> = []
+    for (library, name) in [("es2015.core", "arrayLike"), ("es2015.iterable", "iterable")] {
+        if !c.library.files.contains(library) { continue }
+        for mapped in [false, true] {
+            let element = c.add(Node { kind: .TypeParameter, s: "T" })
+            let item = c.type_key(element)
+            let source = c.mk(Ty { kind: .Library, name: "ArrayLike", xs: [item] })
+            if name == "iterable" { source = c.union([source, c.mk(Ty { kind: .Library, name: "Iterable", xs: [item] })]) }
+            let parameters: Vec<u64> = [element]
+            let ps: Vec<Prop> = [Prop { name: name.clone(), ty: source }]
+            let result = item
+            if mapped {
+                let output = c.add(Node { kind: .TypeParameter, s: "U" })
+                result = c.type_key(output)
+                parameters.push(output)
+                let mapper = c.mk(Ty { kind: .Function, ps: [Prop { name: "v", ty: item }, Prop { name: "k", ty: NUM }], ret: result })
+                ps.push(Prop { name: "mapfn", ty: mapper })
+                ps.push(Prop { name: "thisArg", ty: ANY, fl: OPT })
+            }
+            signatures.push(c.mk(Ty { kind: .Function, xs: move parameters, ps: move ps, ret: c.arr(result) }))
+        }
+    }
+    let order: OverloadOrder = if signatures.len() == 4 { .Groups([0, 2]) } else { .Declared }
+    c.mk(Ty { kind: .Overloads, xs: move signatures, overload_order: move order })
+}
+
+/// The value Iterator. An instance has the methods of an iterator object.
+pub fn Checker.iterator_constructor(mut c: Checker) -> u64 {
+    let name = "IteratorConstructor"
+    if c.global_objects.lookup(name) is .Some(known) { return known }
+    let parameters: Vec<u64> = []
+    let args: Vec<u64> = []
+    for label in ["T", "TResult", "TNext"] {
+        let parameter = c.add(Node { kind: .TypeParameter, s: label.clone() })
+        if label != "T" { c.defaults.insert(parameter, if label == "TNext" { UNKNOWN } else { UNDEF }) }
+        parameters.push(parameter)
+        args.push(c.type_key(parameter))
+    }
+    let instance = c.mk(Ty { kind: .Library, name: "IteratorObject", xs: move args })
+    let create = c.mk(Ty { kind: .Function, xs: move parameters, ret: instance })
+    let element = c.add(Node { kind: .TypeParameter, s: "T" })
+    let item = c.type_key(element)
+    let iterable = c.mk(Ty { kind: .Library, name: "Iterable", xs: [item, UNKNOWN, UNDEF] })
+    let iterator = c.mk(Ty { kind: .Library, name: "Iterator", xs: [item, UNKNOWN, UNDEF] })
+    let wrap = c.mk(Ty { kind: .Function, xs: [element], ps: [Prop { name: "value", ty: c.union([iterable, iterator]) }], ret: c.iterator_object(item) })
+    let fields: Vec<Prop> = [
+        Prop { name: "new", ty: create, fl: ABS | METHOD },
+        Prop { name: "prototype", ty: c.mk(Ty { kind: .Library, name: "IteratorObject", xs: [ANY, ANY, ANY] }), fl: RO },
+        Prop { name: "from", ty: wrap, fl: METHOD },
+    ]
+    // Direct calls of the other factories have checks of their own. Their
+    // signatures are not modeled.
+    for (library, methods) in [("es2026.iterator", "concat"), ("esnext.iterator", "zip zipKeyed")] {
+        if !c.library.files.contains(library) { continue }
+        for method in methods.split(" ") { fields.push(Prop { name: method.clone(), ty: ANY, fl: METHOD }) }
+    }
+    let complete = c.add_reopened(mut fields, name)
+    let object = c.mk(Ty { kind: .Object, name: name.clone(), ps: move fields })
+    if complete { c.global_objects.insert(move name, object) }
+    object
+}

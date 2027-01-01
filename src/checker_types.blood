@@ -2978,6 +2978,7 @@ pub fn Checker.named_instance(mut c: Checker, move n: Node, id: u64, qualified: 
     if n.s == "ObjectConstructor" && c.global_type(n.s) && (id == 0 || c.library_interface(id)) {
         return c.standard_object()
     }
+    if n.s is "Math" | "Atomics" && c.global_type(n.s) && (id == 0 || c.library_interface(id)) { return c.global_object_type(n.s) }
     // Global augmentations extend the built-in arrays, buffers and views. Keep
     // their index signatures, storage types and methods. A declaration
     // local to a module can shadow the global instead.
@@ -4829,6 +4830,20 @@ priv fn Checker.query_member(mut c: Checker, target: u64, key: str) -> Option<Pr
     .None
 }
 
+/// Report the name at `token`, which the library type `owner` does not have.
+priv fn Checker.missing_query(mut c: Checker, owner: u64, token: u64) -> u64 {
+    let key = c.at(token)
+    if c.window_object(owner) { return ANY }
+    if c.ty[owner].kind is .Function | .Overloads && c.builtin_requirements(c.mk(Ty { kind: .Library, name: "Function" })).contains(key) { return ANY }
+    let access = Node { kind: .PropertyAccess, s: key, c: token }
+    if c.missing_feature(access, owner) { return ANY }
+    let suggestion = c.suggest_member(owner, access.s)
+    let message = "Property '${access.s}' does not exist on type '${c.show(owner)}'."
+    if suggestion.is_empty() { c.err(token, 2339, message) }
+    else { c.err(token, 2551, "$message Did you mean '$suggestion'?") }
+    ANY
+}
+
 /// Follow the names after a global value in a type query.
 priv fn Checker.global_query(mut c: Checker, n: Node, root: u64) -> u64 {
     let value = root
@@ -4836,14 +4851,15 @@ priv fn Checker.global_query(mut c: Checker, n: Node, root: u64) -> u64 {
     while token < n.e && c.at(token - 1) == "." {
         let key = c.at(token)
         if c.is_k(value, .Object) {
-            let .Some(field) = c.prop(value, key) else { return ANY }
-            value = field.ty
+            value = if c.query_member(value, key) is .Some(field) { field.ty }
+                else if c.reopened_member(value, key) is .Some(field) { field.ty }
+                else { return c.missing_query(value, token) }
             token += 2
             continue
         }
         // The members of a window can be declared by the program.
-        if c.window_object(value) || (c.ty[value].kind is .Reference | .Constructor) {
-            let .Some(field) = c.query_member(value, key) else { return ANY }
+        if c.window_object(value) || (c.ty[value].kind is .Reference | .Constructor | .Function | .Overloads) {
+            let field = c.query_member(value, key) ?? c.reopened_member(value, key) ?? return c.missing_query(value, token)
             let member = c.receiver_member(value, field)
             value = if has(field.fl, OPT) { c.union([member, UNDEF]) } else { member }
             token += 2
@@ -4859,8 +4875,10 @@ priv fn Checker.global_query(mut c: Checker, n: Node, root: u64) -> u64 {
         } else if c.ty[value].name == "SymbolConstructor" && one_of(key, WELL_KNOWN_SYMBOLS) &&
             tsbl.libindex.required_year("SymbolConstructor", key, c.library.files) <= c.library.year {
             value = c.mk(Ty { kind: .UniqueSymbol, name: "typeof Symbol.$key" })
-        } else if c.ty[value].name == "SymbolConstructor" && c.merged_symbol(key) is .Some(symbol) {
-            value = symbol
+        } else if c.ty[value].name == "SymbolConstructor" {
+            value = if c.symbol_static(key) is .Some(known) { known }
+                else if c.query_member(value, key) is .Some(field) { field.ty }
+                else { return c.missing_query(value, token) }
         } else { value = c.library_member(value, key) }
         token += 2
     }
@@ -4870,7 +4888,7 @@ priv fn Checker.global_query(mut c: Checker, n: Node, root: u64) -> u64 {
 /// Apply the type arguments of a query such as `typeof f<string>`. The result
 /// is named after the query, unless no signature could take the arguments.
 priv fn Checker.instantiated_query(mut c: Checker, ty: u64, n: Node, args: Vec<u64>, local: u64) -> u64 {
-    if args.is_empty() || !(c.ty[ty].kind is .Constructor | .Object | .Reference | .Library | .Overloads | .Function) { return ty }
+    if args.is_empty() || ty == ANY { return ty }
     let result = c.instantiate_with(ty, n, args)
     if result == ty { return ty }
     let name = n.s.clone()
@@ -4897,8 +4915,11 @@ priv fn Checker.query_type(mut c: Checker, n: Node) -> u64 {
     }
     if id == 0 && !receiver {
         let args = c.query_arguments(n)
-        if n.s == "undefined" { return if c.options.strict_nulls { UNDEF } else { ANY } }
-        if n.s == "NaN" || n.s == "Infinity" { return NUM }
+        if n.s == "undefined" {
+            c.instantiated_query(UNDEF, n, args, 0)
+            return if c.options.strict_nulls { UNDEF } else { ANY }
+        }
+        if n.s == "NaN" || n.s == "Infinity" { return c.instantiated_query(NUM, n, args, 0) }
         if !c.global_value(n.s) {
             if c.initializing != 0 && !c.static_context && c.constructor_locals.contains(n.s) {
                 c.err(n.t+1, 2844, "Type of instance member variable '${c.n[c.initializing].s}' cannot reference identifier '${n.s}' declared in the constructor.")
@@ -4907,7 +4928,6 @@ priv fn Checker.query_type(mut c: Checker, n: Node) -> u64 {
             if n.s != "this" && n.s != "import" { c.missing_value(n.t + 1, n.s, false) }
             return ANY
         }
-        if n.s == "Array" && !n.ys.is_empty() && c.at(n.t+2) != "." { return c.instantiate_array(n) }
         return c.instantiated_query(c.global_query(n, c.global_value_type(n.s)), n, args, 0)
     }
     if id != 0 {
@@ -5019,20 +5039,23 @@ priv fn Checker.query_type(mut c: Checker, n: Node) -> u64 {
         i += 2
     }
     if !n.ys.is_empty() {
-        if c.ty[ty].kind is .Constructor | .Object | .Reference | .Overloads | .Function {
-            let local = if id != 0 && c.sc[c.syms[id].scope].func != 0 { id } else { 0 }
-            if local != 0 {
-                let scope = c.cur
-                while scope != 0 {
-                    let owner = c.sc[scope].func
-                    if owner != 0 { c.local_queries.insert(owner) }
-                    if owner == c.sc[c.syms[local].scope].func { break }
-                    scope = c.sc[scope].parent
-                }
-            }
-            return c.instantiated_query(ty, n, c.query_arguments(n), local)
+        if ty == ANY {
+            let args = c.query_arguments(n)
+            // An any that stands for a failure was reported already.
+            if c.at(n.t + 2) != "." && c.any_symbol(id) { c.instantiate_with(ty, n, args) }
+            return ty
         }
-        return c.instantiate_query(ty, n)
+        let local = if id != 0 && c.sc[c.syms[id].scope].func != 0 { id } else { 0 }
+        if local != 0 {
+            let scope = c.cur
+            while scope != 0 {
+                let owner = c.sc[scope].func
+                if owner != 0 { c.local_queries.insert(owner) }
+                if owner == c.sc[c.syms[local].scope].func { break }
+                scope = c.sc[scope].parent
+            }
+        }
+        return c.instantiated_query(ty, n, c.query_arguments(n), local)
     }
     ty
 }
