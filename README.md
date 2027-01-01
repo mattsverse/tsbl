@@ -77,11 +77,11 @@ python3 tests/skipped_cli.py --jobs 8
 
 ### Verified coverage
 
-The [Boat runner](bench/projects/README.md) ran `bash scripts/check.sh` on compiler revision `9169dd6` with Blood 0.0.28. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed along with the comparisons below.
+The [Boat runner](bench/projects/README.md) ran `bash scripts/check.sh` on compiler revision `8a48046` with Blood 0.0.28. The CLI, module, content mapper, harness, JSX, isolated, interop and downlevel suites passed along with the comparisons below.
 
 | Check | Matched or passed | Scope |
 | --- | ---: | --- |
-| Blood tests | 4,396 / 4,396 | No skips or refusals |
+| Blood tests | 4,522 / 4,522 | No skips or refusals |
 | Diagnostics | 14,133 / 14,133 | Active configurations, none with ignored options |
 | Declaration text | 3,002 / 3,002 | Upstream baselines |
 | Declaration text | 9,988 / 9,988 | Single-file npm comparisons |
