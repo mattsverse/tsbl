@@ -1,0 +1,116 @@
+/// Prints resolved JSON modules the way TypeScript 7.1.2 does. It doesn't copy them: it reads a module as one
+/// expression and prints that like JavaScript, so the layout changes but every literal keeps its spelling.
+namespace tsbl.emit
+
+/// The JSON file that `source` becomes in the output directory.
+pub fn emit_json(source: str, options: Options) -> str {
+    let Parsed { tree, root, .. } = parse_json(source)
+    let x = bind_file(move tree, root, false, true, Map.new())
+    // Only code that JSON can't contain changes here. TypeScript reports it, but still prints it.
+    x.target = options.target
+    x.define_fields = options.define_fields ?? (options.target >= 2022)
+    x.legacy_decorators = options.legacy_decorators
+    x.t.crlf = options.crlf
+    let list = x.t.at(root).list
+    x.statements(list)
+    // JSON has no prologue and no imports, so the steps that write those don't run.
+    if x.downlevel(list) { x.name_temps(list) }
+    let Tx { t, .. } = move x
+    drop_object_commas(mut t)
+    let w = Printer.new(move t)
+    w.off = options.remove_comments
+    w.json_file(root)
+    w.out.to_str() ?? ""
+}
+
+/// Reads a JSON module. What can't start another value is read as an object without its `{`, and several
+/// values become one array.
+fn parse_json(source: str) -> Parsed {
+    let t = Tree { src: source.clone(), nodes: [], lists: [] }
+    t.nodes.push(Node { kind: .Unknown })
+    t.lists.push(List {})
+    let p = Parser { t: move t, jsx: true, js: true, not_arrow: Set.new() }
+    p.next()
+    let pos = p.pos()
+    let values: Vec<u32> = []
+    while p.c.kind != .Eof { values.push(p.json_value()) }
+    let end = p.pos()
+    let statements: Vec<u32> = []
+    if values.len() > 0 {
+        let a = values[0]
+        if values.len() > 1 {
+            p.error()
+            let list = p.t.add_list(List { pos, end, nodes: move values })
+            a = p.fin(Node { kind: .ArrayLit, pos, list })
+        }
+        statements.push(p.fin(Node { kind: .ExprStmt, pos, a }))
+    }
+    let errors = p.c.errors
+    let size = p.t.src.len().to_i64()
+    let eof = p.t.add(Node { kind: .Eof, pos: end, end: size })
+    let list = p.t.add_list(List { pos, end, nodes: move statements })
+    let root = p.t.add(Node { kind: .SourceFile, pos, end: size, a: eof, list })
+    let Parser { t: tree, .. } = move p
+    Parsed { tree: move tree, root, errors, module: false }
+}
+
+priv fn Parser.json_value(mut p: Parser) -> u32 {
+    let scalar = match p.c.kind {
+        .OpenBracket | .KwTrue | .KwFalse | .KwNull => true,
+        .Number | .String => p.look(Parser.next_not_colon),
+        .Minus => p.look(Parser.next_json_number),
+        _ => false,
+    }
+    if scalar { return if p.c.kind == .Minus { p.simple_unary() } else { p.primary() } }
+    let pos = p.pos()
+    p.expect(.OpenBrace)
+    let flags = if p.c.newline { MULTILINE } else { 0 }
+    let list = p.delimited(.ObjectMembers, Parser.object_member)
+    p.expect(.CloseBrace)
+    p.fin(Node { kind: .ObjectLit, pos, list, flags })
+}
+priv fn Parser.next_not_colon(mut p: Parser) -> bool { p.next() != .Colon }
+priv fn Parser.next_json_number(mut p: Parser) -> bool { p.next() == .Number && p.next() != .Colon }
+
+/// Unlike arrays, objects lose their trailing comma in JSON files.
+priv fn drop_object_commas(mut t: Tree) {
+    for n in 0..t.nodes.len() {
+        if t.nodes[n].kind != .ObjectLit { continue }
+        let l = t.nodes[n].list.to_u64()
+        // A last item that reaches the end of its list has no comma behind it.
+        t.lists[l].last = t.lists[l].end
+    }
+}
+
+/// Prints the file's value without the semicolon of a statement. Upstream writes no helpers here, even if the
+/// code that JSON can't contain calls them.
+priv fn Printer.json_file(mut w: Printer, root: u32) {
+    let l = w.t.at(root).list
+    // A lone string passes for a directive, which has no header and no comments at the end of the file.
+    let directive = w.t.count(l) > 0 && w.is_directive_statement(w.t.items(l)[0])
+    if w.off && !directive { w.json_license(w.t.lists[l.to_u64()].pos) }
+    for i in 0..w.t.count(l) {
+        let n = w.t.items(l)[i]
+        if w.t.kind(n) != .ExprStmt { w.node(n, 0); w.line(); continue }
+        let a = w.t.at(n).a
+        let s = w.enter(n)
+        w.expr(a, LOWEST)
+        if !w.real(a) { w.write(";") }
+        w.exit(n, s)
+        w.line()
+    }
+    if !directive { w.after_list(w.t.lists[l.to_u64()].end) }
+}
+
+/// Without comments, the first `/*!` ones still stay if a blank line sets them apart.
+priv fn Printer.json_license(mut w: Printer, pos: i64) {
+    let pinned: Vec<Comment> = []
+    for c in comments_at(w.t.src, pos, false) {
+        if !w.t.src[c.pos..c.end].starts_with("/*!") { continue }
+        if pinned.len() > 0 && w.line_of(c.pos) >= w.line_of(pinned[pinned.len() - 1].end) + 2 { break }
+        pinned.push(c)
+    }
+    if pinned.is_empty() || w.line_of(w.skip(pos).to_u64()) < w.line_of(pinned[pinned.len() - 1].end) + 2 { return }
+    let _ = w.comments(pinned, .After)
+    w.line()
+}

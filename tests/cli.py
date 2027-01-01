@@ -501,7 +501,8 @@ with tempfile.TemporaryDirectory() as work:
     src = root/'main.ts'
     src.write_text('import config from "./config.json"; const port: number = config.port; const mode:string = config.nested.mode;')
     run('--resolveJsonModule','--outDir','build','main.ts')
-    assert (root/'build/config.json').read_bytes()==data.read_bytes()
+    assert data.read_bytes() == b'{"port":8080,"nested":{"mode":"dev"}}'
+    assert (root/'build/config.json').read_bytes() == b'{ "port": 8080, "nested": { "mode": "dev" } }\n'
     assert not (root/'build/config.json.js').exists()
     src.write_text('import config = require("./config.json"); const port: string = config.port;')
     assert 'TS2322' in run('--resolveJsonModule','--noEmit','main.ts',expected=2).stderr
@@ -1372,7 +1373,8 @@ with tempfile.TemporaryDirectory() as work:
     shared.write_text('{"value":2}')
     run('-p', 'src')
     assert shared.read_text() == '{"value":2}'
-    assert (root / 'build/inner.json').read_text() == '{"value":1}'
+    assert (src / 'inner.json').read_bytes() == b'{"value":1}'
+    assert (root / 'build/inner.json').read_bytes() == b'{ "value": 1 }\n'
     assert not (root / 'build/shared.json').exists()
     js = root / 'shared.js'
     js.write_text('export const value = 2;')
