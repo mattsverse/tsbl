@@ -326,6 +326,8 @@ fn Checker.realiased(mut c: Checker, t: u64, r: u64, m: u64) -> u64 {
     if c.types[t].alias == 0 || r == t || c.type_kind(t) == .Keyof && c.type_kind(r) == .Union { return r }
     // What is left of a union when all other members are gone is that member itself.
     if c.type_kind(t) == .Union && c.type_kind(r) != .Union { return r }
+    // So is what is left of an intersection.
+    if c.type_kind(t) == .Intersection && !(c.type_kind(r) is .Intersection | .Union) { return r }
     let args = c.instantiate_all(c.types[t].alias_args.clone(), m)
     c.with_alias(r, c.types[t].alias, args)
 }
@@ -1411,7 +1413,9 @@ fn Checker.type_ref(mut c: Checker, i: u64, m: u64) -> u64 {
         if args.len() > c.own_param_nodes(sym).len() { return ANY }
     } else if !c.accepts_count(sym, args.len()) { return ANY }
     if c.reenters_mapped(sym, i, args, m) is .Some(t) { return t }
-    c.type_of_symbol(sym, args, m)
+    let t = c.type_of_symbol(sym, args, m)
+    // A name that is imported itself, and not a member of a namespace, is given to what it stands for.
+    if first != sym && !args.is_empty() && c.sole_part(c.alias_body(sym)) != 0 && !c.keeps_alias(sym, i, m) { c.with_alias(t, sym, c.fill_args(sym, args)) } else { t }
 }
 /// What the reference `i` with the type arguments `args` means if it occurs in the alias `sym` of a
 /// `{ [K in keyof T]: X }` and gives one of the alias's own type parameters for `T`. The compiler
@@ -1547,16 +1551,44 @@ fn Checker.alias_type(mut c: Checker, sym: u64, nd: u64, args: Vec<u64>) -> u64 
     let _ = c.resolving.insert(key.clone())
     let m = c.args_map(sym, args, 0)
     let before = c.postponements
-    let inner = c.type_of_node(body, m)
     let bare = body
     while c.kind(bare) == .ParenthesizedType { bare = c.nodes[bare].first }
+    let sole = c.sole_part(bare)
+    let inner = c.type_of_node(if sole != 0 { sole } else { body }, m)
     // The keys of a type are written as `keyof` that type, not under the name of an alias for them.
     // With type arguments, neither those keys nor a template ever have a name.
     let unnamed = !args.is_empty() && (c.kind(bare) == .TemplateType || c.kind(bare) == .TypeOperator && c.nodes[bare].operator == "keyof")
-    let t = if unnamed || c.type_kind(inner) == .Union && c.kind(bare) == .TypeOperator && c.nodes[bare].operator == "keyof" { inner } else if c.kind(body) == .IntersectionType && c.type_kind(inner) == .Literal { inner } else if c.kind(body) == .TemplateType && c.type_kind(inner) == .Union || c.is_variadic(body) || c.names_param(body) || c.kind(body) == .MappedType && (c.is_array(inner) || c.type_kind(inner) == .Tuple) { inner } else if c.kind(bare) == .ConditionalType && !c.conditional_named(bare, m, inner) || c.kind(body) == .IndexedAccess && !c.index_named(body, m, inner) || c.kind(bare) == .UnionType && c.type_kind(inner) != .Union || c.keeps_alias(sym, body, m) { inner } else { c.with_alias(inner, sym, args) }
+    let t = if unnamed || c.type_kind(inner) == .Union && c.kind(bare) == .TypeOperator && c.nodes[bare].operator == "keyof" { inner } else if sole != 0 || c.kind(bare) == .IntersectionType && !(c.type_kind(inner) is .Intersection | .Union) { inner } else if c.kind(body) == .TemplateType && c.type_kind(inner) == .Union || c.is_variadic(body) || c.names_param(body) || c.kind(body) == .MappedType && (c.is_array(inner) || c.type_kind(inner) == .Tuple) { inner } else if c.kind(bare) == .ConditionalType && !c.conditional_named(bare, m, inner) || c.kind(body) == .IndexedAccess && !c.index_named(body, m, inner) || c.kind(bare) == .UnionType && c.type_kind(inner) != .Union || c.keeps_alias(sym, body, m) { inner } else { c.with_alias(inner, sym, args) }
     let _ = c.resolving.remove(key)
     if c.postponements == before { c.memo.aliases.insert(move key, t) }
     t
+}
+
+/// What the alias `sym` is declared as, without parentheses, or 0.
+fn Checker.alias_body(c: Checker, sym: u64) -> u64 {
+    for d in c.symbols[sym].declarations {
+        if c.kind(d) != .Alias { continue }
+        let x = c.nodes[d].type_node
+        while c.kind(x) == .ParenthesizedType { x = c.nodes[x].first }
+        return x
+    }
+    0
+}
+/// The only part of the intersection `i` that counts, as in `{ [K in keyof T]: T[K] } & {}`, or 0.
+/// Such an intersection is that part from the start, before any type arguments are known, so an
+/// alias for it has nothing of its own to name. `T & {}` stays an intersection until `T` is known.
+fn Checker.sole_part(mut c: Checker, i: u64) -> u64 {
+    if c.kind(i) != .IntersectionType { return 0 }
+    let nodes = c.nodes[i].items.clone()
+    let types = c.types_of_nodes(nodes, 0)
+    let known = nodes.len()
+    let count: u64 = 0
+    for k in 0..nodes.len() { if types[k] != UNKNOWN { known = k; count += 1 } }
+    if count == 1 { return nodes[known] }
+    let t = c.intersection(types)
+    if !(c.type_kind(t) is .Literal | .Declared | .Function | .Mapped | .Ref | .Tuple) { return 0 }
+    let at = types.find_index({ x => x == t }) ?? nodes.len()
+    if at < nodes.len() { nodes[at] } else { 0 }
 }
 
 /// Whether an alias whose body is another alias leaves the type under the name of that one. Type
@@ -1578,14 +1610,22 @@ fn Checker.keeps_alias(mut c: Checker, sym: u64, body: u64, m: u64) -> bool {
     if c.own_param_nodes(to).is_empty() || c.is_local(sym) && !c.is_local(to) { return true }
     let made = c.nodes[ds[at]].type_node
     while c.kind(made) == .ParenthesizedType { made = c.nodes[made].first }
+    let sole = c.sole_part(made)
+    if sole != 0 {
+        made = sole
+        while c.kind(made) == .ParenthesizedType { made = c.nodes[made].first }
+        // Arrays, tuples and what an interface or a class declares never take a name.
+        if c.type_kind(c.type_of_node(made, 0)) is .Ref | .Tuple { return true }
+    }
     // What a conditional type or an operator gives has its own name or none, unless it goes over a union.
     if c.kind(made) == .TemplateType || c.kind(made) == .TypeOperator && c.nodes[made].operator == "keyof" { return true }
+    // One that is just its type parameter gives the argument back as it is.
+    if c.names_param(made) { return true }
     if c.kind(made) is .ConditionalType | .TypeReference {
         let given = c.types_of_nodes(c.nodes[x].type_params.clone(), m)
         let inner = c.args_map(to, given, 0)
         return if c.kind(made) == .ConditionalType { !c.goes_over_union(made, inner) } else { c.keeps_alias(to, made, inner) }
     }
-    if c.kind(made) == .IntersectionType && c.nodes[made].items.any({ n => c.kind(n) == .MappedType }) && c.nodes[made].items.any({ n => c.kind(n) == .KeywordType && c.text_of(n) == "unknown" }) { return true }
     if c.kind(made) != .MappedType { return false }
     let keys = c.nodes[c.nodes[made].first].first
     if c.kind(keys) != .TypeOperator || c.nodes[keys].operator != "keyof" || c.kind(c.nodes[keys].first) != .TypeReference { return false }
@@ -1595,7 +1635,8 @@ fn Checker.keeps_alias(mut c: Checker, sym: u64, body: u64, m: u64) -> bool {
     let i = params.find_index({ p => p == c.symbols[over].declarations[0] }) ?? params.len()
     let args = c.nodes[x].type_params.clone()
     if i >= args.len() { return false }
-    let t = c.type_of_node(args[i], m)
+    // What counts is the argument as it is written: a type parameter isn't a union, whatever it is later.
+    let t = c.type_of_node(args[i], 0)
     c.type_kind(t) != .Union
 }
 
