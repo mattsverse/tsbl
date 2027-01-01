@@ -3022,7 +3022,14 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
     // What the call's result is wanted as tells the arguments what to be.
     let hints: Map<u64, Vec<u64>> = Map.new()
     let wanted = if tps.is_empty() { 0 } else { c.settled_want(call, want) }
-    if wanted != 0 { let r = c.signature_return(s); c.infer(wanted, r, tps, mut hints, false); c.drop_unsettled(call, tps, mut hints); c.join_hints(tps, mut hints) }
+    let told = false
+    if wanted != 0 {
+        let r = c.signature_return(s)
+        c.infer(wanted, r, tps, mut hints, false)
+        told = !whole.is_empty() && c.tells_rest(whole, tps, hints)
+        c.drop_unsettled(call, tps, mut hints)
+        c.join_hints(tps, mut hints)
+    }
     let hinted: Vec<TypeArgument> = []
     for p in tps { if hints.lookup(p) is .Some(xs) { let u = c.union(xs); if !c.parts(u).any({ x => x is ANY | UNKNOWN | STRING | NUMBER | BIGINT | BOOLEAN | SYMBOL }) { hinted.push(TypeArgument { param: p, value: u }) } } }
     let hint_map = c.new_map(hinted)
@@ -3101,7 +3108,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         }
         else { let e = c.element_type(t); let j = at; while j < ps.len() { c.infer(e, ps[j].value_type, tps, mut got, false); j += 1 } }
     }
-    c.infer_rest(whole, args, types, tps, mut got)
+    c.infer_rest(whole, args, types, tps, told, mut got)
     i = 0
     let ok = true
     let late = false
@@ -3221,7 +3228,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         else if !force && !c.assignable(t, w) { ok = false; break }
     }
     if !ok { return (false, ANY) }
-    if late { c.infer_rest(whole, args, types, tps, mut got) }
+    if late { c.infer_rest(whole, args, types, tps, told, mut got) }
     if !tps.is_empty() {
         if want != c.pattern_want {
             // The expected type helps where arguments say nothing.
@@ -3367,16 +3374,77 @@ fn Checker.spread_out(mut c: Checker, ps: Vec<Parameter>, args: Vec<u64>) -> Vec
     out.append_cloned(ps.slice(at + 1, ps.len()))
     out
 }
+/// Whether the expected result says something about the type parameter that takes the rest of the
+/// arguments, and about those that its constraint reads unless it says all there is to know.
+fn Checker.tells_rest(mut c: Checker, ps: Vec<Parameter>, tps: Vec<u64>, hints: Map<u64, Vec<u64>>) -> bool {
+    let middle = middle_rest(ps)
+    let all = ps[if middle < ps.len() { middle } else { ps.len() - 1 }].value_type
+    if !tps.contains(all) { return false }
+    let .Some(xs) = hints.lookup(all) else { return false }
+    if !xs.any({ x => x is ANY | UNKNOWN || c.has_param(x) }) { return true }
+    let bound = c.constraint(all)
+    for p in tps {
+        if p == all || hints.contains(p) { continue }
+        let m = c.new_map([TypeArgument { param: p, value: UNKNOWN }])
+        if c.instantiate(bound, m) != bound { return false }
+    }
+    true
+}
+/// The constraint `t` with what each conditional type that isn't decided yet can at most be in its place.
+/// What such a type would infer is no more than the constraint of the `infer`, so that `keyof Q` is
+/// `never` in `E extends { k: infer Q } ? keyof Q : never`.
+fn Checker.widest_bound(mut c: Checker, t: u64, depth: u64) -> u64 {
+    let v = c.types[c.plain(t)].clone()
+    if depth > 4 { return t }
+    if v.kind is .Union | .Intersection {
+        let xs: Vec<u64> = []
+        for x in v.members { let y = c.widest_bound(x, depth + 1); xs.push(y) }
+        return if xs == v.members { t } else if v.kind == .Union { c.union(xs) } else { c.intersection(xs) }
+    }
+    if v.kind != .Conditional { return t }
+    let p = c.bare_param(c.nodes[v.node].first)
+    let check = if p == 0 { 0 } else { c.mapped_to(v.type_map, p) }
+    if check == 0 { check = p }
+    if c.type_kind(check) == .Param {
+        let bound = c.constraint(check)
+        if !(bound is ANY | UNKNOWN) && !c.has_param(bound) {
+            let one = c.conditional_type(v.node, c.replaced(v.type_map, p, bound))
+            return c.widest_bound(one, depth + 1)
+        }
+    }
+    let nodes: Vec<u64> = []
+    c.infer_nodes(c.nodes[v.node].second, mut nodes)
+    let m = v.type_map
+    for nd in nodes { let q = c.param_type(nd); let value = c.constraint(q); m = c.replaced(m, q, value) }
+    let yes = c.type_of_node(c.nodes[v.node].third, m)
+    let no = c.type_of_node(c.nodes[v.node].type_node, v.type_map)
+    let yes = c.widest_bound(yes, depth + 1)
+    let no = c.widest_bound(no, depth + 1)
+    c.union_of_two(yes, no)
+}
+/// What the constraint of the type parameter `all` for the rest of the arguments says about each of them.
+/// An expected result that is `told` gives them the constraint as it is written.
+fn Checker.rest_element(mut c: Checker, all: u64, told: bool) -> u64 {
+    let bound = c.constraint(all)
+    if told { return c.element_type(bound) }
+    let bound = c.widest_bound(bound, 0)
+    let e = c.element_type(bound)
+    c.widest_bound(e, 0)
+}
+/// The type `t` of an argument that a rest parameter takes, whose literal stays if its constraint asks for it.
+fn Checker.rest_argument(mut c: Checker, t: u64, e: u64, konst: bool) -> u64 {
+    if t == 0 { ANY } else if konst || e != ANY && (c.wants_literal(e, t) || c.mentions(e, c.base_of(t))) { c.regular(t) } else { c.widen_literals(t) }
+}
 /// A rest parameter of tuple or parameter type sees all remaining arguments together.
-fn Checker.infer_rest(mut c: Checker, ps: Vec<Parameter>, args: Vec<u64>, types: Vec<u64>, tps: Vec<u64>, mut got: Map<u64, Vec<u64>>) {
+fn Checker.infer_rest(mut c: Checker, ps: Vec<Parameter>, args: Vec<u64>, types: Vec<u64>, tps: Vec<u64>, told: bool, mut got: Map<u64, Vec<u64>>) {
     if ps.is_empty() || tps.is_empty() { return }
     let middle = middle_rest(ps)
     if middle < ps.len() {
         let all = ps[middle].value_type
         if !tps.contains(all) || args.len() + 1 < ps.len() || args.any({ x => c.kind(x) == .Spread }) { return }
         let konst = c.is_const_param(all, 0)
-        let e = c.element_type(c.constraint(all))
-        let xs = types.slice(middle, args.len() + 1 + middle - ps.len()).map { t => if t == 0 { ANY } else if konst || e != ANY && (c.wants_literal(e, t) || c.mentions(e, c.base_of(t))) { c.regular(t) } else { c.widen_literals(t) } }
+        let e = c.rest_element(all, told)
+        let xs = types.slice(middle, args.len() + 1 + middle - ps.len()).map { t => c.rest_argument(t, e, konst) }
         got.insert(all, [c.tuple(xs, Vec.filled(xs.len(), 0), "", 0)])
         return
     }
@@ -3385,12 +3453,17 @@ fn Checker.infer_rest(mut c: Checker, ps: Vec<Parameter>, args: Vec<u64>, types:
     let own = tps.contains(all)
     if has(ps[l].flags, REST) && (own || c.type_kind(c.plain(all)) == .Mapped) && args.len() >= l {
         let konst = c.is_const_param(all, 0)
+        let e = c.rest_element(all, told)
         let xs: Vec<u64> = []
         let fs: Vec<u64> = []
         let j = l
         while j < args.len() {
             if c.kind(args[j]) == .Spread { let t = c.type_of_expression(c.nodes[args[j]].first, 0); let p = c.plain(t); let e = if c.type_kind(p) is .Tuple | .Param || c.is_array(p) { p } else { let e = c.element_type(p); c.array(e) }; xs.push(e); fs.push(REST); j += 1; continue }
-            let t = types[j]; let bound = c.constraint(ps[l].value_type); let e = c.element_type(bound); let t = if konst || e != ANY && (c.wants_literal(e, t) || c.mentions(e, c.base_of(t))) { c.regular(t) } else { c.widen_literals(t) }; xs.push(if t == 0 { ANY } else { t }); fs.push(0); j += 1 }
+            let t = c.rest_argument(types[j], e, konst)
+            xs.push(t)
+            fs.push(0)
+            j += 1
+        }
         // Several arguments make a readonly tuple for a `const` parameter, unless its bound is mutable.
         let bound = if own { c.constraint(all) } else { UNKNOWN }
         let fixed = konst && !c.is_mutable_array(bound) && !(xs.len() == 1 && fs[0] == REST && c.type_kind(xs[0]) == .Param)
