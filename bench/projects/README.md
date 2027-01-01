@@ -110,7 +110,7 @@ python3 bench/projects/compare.py --consumers --output .cache/consumers.json
 
 ### Declaration output from published packages
 
-The `exports` command checks [valid examples](consumers/exports) that export inferred schemas. They exercise optional object fields, tuple inference, transformations, chained validation, numeric bounds and branded dates. This suite is separate from the negative examples above. It uses the same pinned packages and strict NodeNext options. Run it on Boat or with an existing build and the installation from the previous section.
+The `exports` command checks [valid examples](consumers/exports) that export inferred schemas. They exercise object selection and omission, optional and required fields, tuple inference, transformations, chained validation, numeric bounds and branded dates. This suite is separate from the negative examples above. It uses the same pinned packages and strict NodeNext options. Run it on Boat or with an existing build and the installation from the previous section.
 
 ```bash
 python3 bench/projects/boat.py exports
