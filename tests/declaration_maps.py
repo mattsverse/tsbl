@@ -339,6 +339,12 @@ interface I<A> { m: { a: A; b: string }; g(x: A): A }
 declare const i: I<string>; declare const j: I<number>;
 export const im = i.m, jm = { ...j }, ig = i.g;
 ''',
+    'setterReceiver.ts': r'''type Owner = { n: number }
+export const value = { get x() { return 1 }, set x(this: Owner, n: number) {} }
+export const receiver = { get x() { return 1 }, set x(this: number, n: number) {} }
+export const explicit = { set x(this: Owner, n: 2 | 1) {} }
+export const ordinary = { set x(n: 2 | 1) {} }
+''',
     'accessors.ts': r'''export class A { get a(): string { return "" } set a(v) {} get b() { return "" } set b(v: string) {} set c(v: number) {} static get d(): Date { return null! } static set d(v) {} }
 export const o = { get a(): string { return "" }, set a(v) {}, get b() { return 1 as number }, set b(v: number) {} };
 const sy: any = Symbol(); 
