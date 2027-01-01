@@ -15,6 +15,16 @@ pub struct MemberSymbol {
     detached: bool = false
 }
 
+/// What the bodies of a merged declaration tell about each other's members.
+pub struct MergedMembers {
+    /// The members whose names repeat.
+    symbols: Vec<MemberSymbol> = []
+    /// The members that conflict with the symbol of their name.
+    detached: Set<u64> = Set.new()
+    /// The methods that only implement the declaration before them.
+    implementations: Set<u64> = Set.new()
+}
+
 /// The symbols of a declaration space in which names repeat.
 priv struct MemberBinding {
     symbols: Vec<MemberSymbol> = []
@@ -109,34 +119,50 @@ pub fn Checker.detached_members(mut c: Checker, xs: Vec<u64>) -> Set<u64> {
     detached
 }
 
-/// The members in all bodies of the merged declaration `sym` whose names repeat.
-pub fn Checker.merged_symbols(mut c: Checker, sym: u64) -> Vec<MemberSymbol> {
+/// The members in all bodies of the merged declaration `sym` whose names
+/// repeat, if any do.
+pub fn Checker.merged_members(mut c: Checker, sym: u64) -> Option<MergedMembers> {
     let all: Vec<u64> = []
+    // The member before each one in the same body.
+    let previous: Map<u64, u64> = Map.new()
     for d in c.syms[sym].decls.clone() {
-        if c.n[d].kind is .Interface | .Class { all.append_move(c.declared_members(c.n[d].xs)) }
+        if !(c.n[d].kind is .Interface | .Class) { continue }
+        let xs = c.n[d].xs
+        for i in 1..xs.len() { previous.insert(xs[i], xs[i-1]) }
+        all.append_move(c.declared_members(xs))
     }
-    c.bind_members(all).symbols
+    let merged = MergedMembers { symbols: c.bind_members(all).symbols }
+    if merged.symbols.is_empty() { return .None }
+    for symbol in merged.symbols {
+        if symbol.detached { for x in symbol.members { merged.detached.insert(x) } }
+        // Declarations in other bodies can come between two neighbors.
+        for i in 1..symbol.members.len() {
+            let x = symbol.members[i]
+            if member_kind(c.n[x]) == METHOD && c.implemented(x) && previous.lookup(x) == .Some(symbol.members[i-1]) { merged.implementations.insert(x) }
+        }
+    }
+    .Some(merged)
 }
 
 /// Completes the properties `props` of the merged declaration `sym`, whose
 /// bodies were added one by one.
-pub fn Checker.finish_merged_members(mut c: Checker, sym: u64, symbols: Vec<MemberSymbol>, stat: bool, mut props: Vec<Prop>) {
-    c.finish_merged_accessors(symbols, stat, mut props)
-    for symbol in symbols {
+pub fn Checker.finish_merged_members(mut c: Checker, sym: u64, merged: MergedMembers, stat: bool, mut props: Vec<Prop>) {
+    c.finish_symbols(merged.symbols, stat, mut props)
+    for symbol in merged.symbols {
         if symbol.detached || symbol.kinds != METHOD || has(c.n[symbol.members[0]].fl, STATIC) != stat { continue }
         let late = symbol.members.filter({ x => c.late_name(c.n[x]) }).len()
-        if late > 0 && late < symbol.members.len() { c.order_late_overloads(sym, symbol, mut props) }
+        if late > 0 && late < symbol.members.len() { c.order_late_overloads(sym, symbol, merged.implementations, mut props) }
     }
 }
 
 /// Overloads whose names need a type follow those of all bodies that do not.
-priv fn Checker.order_late_overloads(mut c: Checker, sym: u64, symbol: MemberSymbol, mut props: Vec<Prop>) {
+priv fn Checker.order_late_overloads(mut c: Checker, sym: u64, symbol: MemberSymbol, implementations: Set<u64>, mut props: Vec<Prop>) {
     // The declaration of each signature, body by body, and its body.
     let declared: Vec<u64> = []
     let bodies: Map<u64, u64> = Map.new()
     for d in c.syms[sym].decls.clone() {
         let xs = c.n[d].xs.clone()
-        for x in c.visible_overloads(xs, symbol.members.filter({ x => xs.contains(x) })) { declared.push(x); bodies.insert(x, d) }
+        for x in symbol.members.filter({ x => xs.contains(x) && !implementations.contains(x) }) { declared.push(x); bodies.insert(x, d) }
     }
     let name = c.resolved_member_name(c.node(symbol.members[0]))
     for i in 0..props.len() {
@@ -162,22 +188,36 @@ priv fn Checker.order_late_overloads(mut c: Checker, sym: u64, symbol: MemberSym
     }
 }
 
-/// Applies what only the whole symbol tells to the properties `props` of a
-/// merged declaration. An accessor without a setter is readonly, and a getter
-/// without an annotation has the type of its setter. A field of the same name
-/// makes the type to write that to read.
-priv fn Checker.finish_merged_accessors(mut c: Checker, symbols: Vec<MemberSymbol>, stat: bool, mut props: Vec<Prop>) {
+/// Completes the properties `props` of a declaration whose fields, methods or
+/// bodies share names with its accessors. The symbols in `members` tell.
+pub fn Checker.finish_shared_accessors(mut c: Checker, members: Vec<u64>, stat: bool, mut props: Vec<Prop>) {
+    c.finish_symbols(c.bind_members(c.declared_members(members)).symbols, stat, mut props)
+}
+
+/// Applies what only the whole symbol tells to `props`. An accessor without a
+/// setter is readonly, and a getter without an annotation has the type of its
+/// setter. A field of the same name makes the type to write that to read. The
+/// name and the modifiers are those of the first declaration, but the modifiers
+/// of an accessor come before those of other declarations.
+priv fn Checker.finish_symbols(mut c: Checker, symbols: Vec<MemberSymbol>, stat: bool, mut props: Vec<Prop>) {
     for symbol in symbols {
-        if symbol.detached || !has(symbol.kinds, HALVES) { continue }
+        // A late symbol that was merged into a plain one is left without members.
+        if symbol.detached || symbol.members.is_empty() { continue }
         let first = c.node(symbol.members[0])
         if has(first.fl, STATIC) != stat { continue }
-        let name = c.resolved_member_name(first)
+        let (name, literal) = c.member_binding(first)
+        let private_name = name.starts_with("#") && c.at(first.t).starts_with("#")
         let getter = symbol.members.find { x => member_kind(c.n[x]) == GET }
-        // The modifiers of a getter count before those of a field.
-        let readonly = !has(symbol.kinds, REST) || getter.is_none() && first.kind != .Method && has(first.fl, RO)
+        let setter = symbol.members.find { x => member_kind(c.n[x]) == REST }
+        let value = if getter is .Some(x) { c.node(x) } else { first }
+        let readonly = !has(symbol.kinds, REST) || getter.is_none() && value.kind != .Method && has(value.fl, RO)
         let inferred = if getter is .Some(x) { c.n[c.n[x].a].a == 0 } else { false }
         for i in 0..props.len() {
-            if props[i].name != name { continue }
+            if props[i].name != name || has(props[i].fl, PRIVATE_NAME) != private_name { continue }
+            c.declare_key(mut props[i], first, literal)
+            props[i].fl = props[i].fl & ~(PRIV | PROT) | value.fl & (PRIV | PROT)
+            if !has(symbol.kinds, HALVES) { continue }
+            if setter is .Some(x) { props[i].setter_access = REST | c.n[x].fl & (PRIV | PROT) }
             props[i].fl = if readonly { props[i].fl | RO } else { props[i].fl & ~RO }
             if inferred && props[i].write_ty != 0 { props[i].ty = props[i].write_ty }
             if has(symbol.kinds, FIELD) { props[i].write_ty = 0 }
@@ -458,9 +498,10 @@ priv fn Checker.visible_overloads(c: Checker, xs: Vec<u64>, declarations: Vec<u6
     visible
 }
 
-/// The type of a method with several declarations in the body `xs`.
-pub fn Checker.declared_overloads(mut c: Checker, xs: Vec<u64>, declarations: Vec<u64>) -> u64 {
-    let visible = c.visible_overloads(xs, declarations)
+/// The type of a method with several declarations in the body `xs`. If the
+/// body is one of several, `merged` tells which ones have a signature.
+pub fn Checker.declared_overloads(mut c: Checker, xs: Vec<u64>, declarations: Vec<u64>, merged: Option<MergedMembers>) -> u64 {
+    let visible = if merged is .Some(all) { declarations.filter({ x => !all.implementations.contains(x) }) } else { c.visible_overloads(xs, declarations) }
     if visible.all({ x => !c.implemented(x) }) { return c.overload_type(visible, .None) }
     let signatures = visible.map { x => c.fn_type(c.n[x].a) }
     if signatures.len() == 1 { return signatures[0] }
