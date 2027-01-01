@@ -56,3 +56,129 @@ priv fn Checker.concrete_access(mut c: Checker, x: u64) -> bool {
 priv fn Checker.waits_for_arguments(c: Checker, t: u64) -> bool {
     c.parts(t).any({ part => c.generic(part) || c.is_k(part, .Tuple) && c.ty[part].xs.any({ item => c.ty[item].spread_element }) })
 }
+
+/// An indexed access type whose object was unfinished when it was resolved.
+@derive(Copy)
+pub struct WrittenAccess {
+    object: u64
+    index: u64
+    /// The first token of the access, the one after it, and the one of its key.
+    start: u64
+    end: u64
+    key: u64
+}
+
+/// Whether an access into `t`, which consists of several types, is deferred as
+/// a whole. Its key is then checked once, against the keys of all of `t`.
+pub fn Checker.open_object(c: Checker, t: u64) -> bool {
+    (c.ty[t].kind is .Union | .Tuple) && c.waits_for_arguments(t) ||
+        c.is_k(t, .Object) && !c.scalar_intersection(t) && c.ty[t].xs.any({ part => c.generic(part) })
+}
+
+/// The type of the access `n` into an open object.
+pub fn Checker.open_access(mut c: Checker, n: Node, object: u64, index: u64) -> u64 {
+    c.check_index_access(n.t, n.e, c.mk(Ty { kind: .Indexed, xs: [object, index], sym: n.t }))
+    c.index_again(object, index, n.t)
+}
+
+/// Whether `t` is a type alias that is still being resolved, or a member of one.
+pub fn Checker.unsettled_object(c: Checker, t: u64) -> bool {
+    let owner = t
+    while c.is_k(owner, .Indexed) { owner = c.ty[owner].xs[0] }
+    c.recursive_alias(owner)
+}
+
+/// Leaves the check of the access `n` until its object has all its members.
+pub fn Checker.postpone_access(mut c: Checker, n: Node, object: u64, index: u64) {
+    if c.quiet == 0 { c.postponed_accesses.push(WrittenAccess { object, index, start: n.t, end: n.e, key: c.n[n.b].t }) }
+}
+
+/// Checks what was left by `postpone_access` within a finished statement.
+pub fn Checker.check_postponed_accesses(mut c: Checker) {
+    if c.quiet > 0 || c.postponed_accesses.is_empty() { return }
+    for access in std.mem.take(mut c.postponed_accesses) {
+        let object = c.settled_object(access.object)
+        if c.check_declared_names(object, access) { continue }
+        object = c.unfold(object)
+        if object == ANY || c.unsettled_object(object) { continue }
+        if c.open_object(object) || c.generic(object) || c.generic(access.index) {
+            c.check_index_access(access.start, access.end, c.mk(Ty { kind: .Indexed, xs: [object, access.index], sym: access.start }))
+        } else { c.written_index(object, access.index, access.key) }
+    }
+}
+
+/// What the unfinished type `t` has become. The application of an alias can
+/// contain larger ones of itself without end, so it stays as it is.
+priv fn Checker.settled_object(mut c: Checker, t: u64) -> u64 {
+    if !c.is_k(t, .Indexed) { return t }
+    let object = c.settled_object(c.ty[t].xs[0])
+    let index = c.ty[t].xs[1]
+    if c.is_k(index, .StringLiteral) && c.aliased_member(object, c.ty[index].name.clone()) is .Found(field) && field.ty != ANY { return field.ty }
+    object = c.unfold(object)
+    if object == ANY { ANY } else { c.index_again(object, index, 0) }
+}
+
+/// Checks literal keys against the names that the alias `object` declares.
+/// Returns false if only the type itself can tell which names it has.
+priv fn Checker.check_declared_names(mut c: Checker, object: u64, access: WrittenAccess) -> bool {
+    let missing: Vec<str> = []
+    for key in c.parts(access.index) {
+        if !c.is_k(key, .StringLiteral) { return false }
+        let name = c.ty[key].name.clone()
+        match c.aliased_member(object, name) {
+            .Unknown => return false,
+            .Absent => missing.push(name),
+            .Found(_) => {},
+        }
+    }
+    for name in missing { c.err(access.key, 2339, "Property '${key_text(name)}' does not exist on type '${c.show(object)}'.") }
+    true
+}
+
+/// Checks the template of the mapped type `n` for any of its `keys`, rather
+/// than for each of them.
+pub fn Checker.check_template(mut c: Checker, n: Node, source: u64, keys: u64) {
+    let mark = c.enter_types(0)
+    let key = c.mk(Ty { kind: .TypeParameter, name: n.s.clone(), sym: n.a })
+    let known = c.bounds.lookup(n.a)
+    c.set_bound(n.a, c.implied_key(source, keys))
+    c.declare_type(n.s, .TypeParameter, n.a, key)
+    c.resolve(n.b)
+    if n.c != 0 { c.resolve(n.c) }
+    c.leave_types(mark)
+    if known is .Some(bound) { c.set_bound(n.a, bound) }
+}
+
+/// The members of an object type literal. `this` is an error within, so nothing
+/// that it selects is another one.
+pub fn Checker.literal_members(mut c: Checker, members: Vec<u64>) -> Vec<Prop> {
+    let mark = c.enter_types(0)
+    c.declare_type("this", .TypeParameter, 0, ANY)
+    let fields = c.member_types(members, 0, false)
+    c.leave_types(mark)
+    fields
+}
+
+/// Whether `t` is an indexed access that is only known to give some value, as
+/// for the `T[K]` of an unconstrained `T`. It has no properties, like `unknown`.
+pub fn Checker.unknown_projection(mut c: Checker, t: u64) -> bool {
+    if !c.options.strict_nulls || c.pending_infer_bound != 0 { return false }
+    let access = if c.is_k(t, .SignatureUtility) && c.ty[t].name == "NonNullable" { c.ty[t].xs[0] } else { t }
+    for _ in 0..8 {
+        if !c.is_k(access, .Indexed) || !(c.ty[c.ty[access].xs[0]].kind is .TypeParameter | .Indexed | .Mapped) { return false }
+        let bound = c.projected_bound(access)
+        if bound == 0 || bound == UNKNOWN { return true }
+        let next = c.without(bound, [NULL, UNDEF])
+        if next == access { return false }
+        access = next
+    }
+    false
+}
+
+/// Whether an error about a property of the receiver `t` names the indexed
+/// access itself. A union that it is known to give takes its place.
+pub fn Checker.names_access(mut c: Checker, t: u64) -> bool {
+    if !c.is_k(t, .Indexed) { return false }
+    let bound = c.projected_bound(t)
+    !c.is_k(bound, .Union)
+}
