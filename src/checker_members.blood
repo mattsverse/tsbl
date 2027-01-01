@@ -274,7 +274,8 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
                 let _ = c.sym_type(id)
             }
         }
-        let name = c.resolved_member_name(n)
+        let binding = c.member_binding(n)
+        let name = binding.0
         if n.kind == .IndexSignature {
             if owner != 0 && c.recursive_index(x, owner) {
                 if c.index_queries.lookup(x) == .Some(.IncompleteBase) { continue }
@@ -422,7 +423,7 @@ pub fn Checker.member_types(mut c: Checker, xs: Vec<u64>, owner: u64, stat: bool
         if n.kind == .Method && owner != 0 && c.syms[owner].kind == .Class { flags = flags | CLASS_METHOD }
         else if n.kind == .Method && !has(n.fl, GET | REST) { flags = flags | METHOD }
         let setter_access = if has(n.fl, REST) { REST | (n.fl & (PRIV | PROT)) } else { 0 }
-        let field = Prop { name, ty, write_ty, setter_access, fl: flags, owner, implicit_undefined }
+        let field = Prop { name, ty, write_ty, setter_access, fl: flags, owner, implicit_undefined, literal_key: binding.1 }
         if ty == ANY && n.kind == .Property && c.explicit_any_type(n.a) { field.any_origin = .Explicit }
         if field.name == INDEX_NAME && n.c != 0 && c.n[n.c].kind == .Identifier {
             let id = c.find_val(c.n[n.c].s)
@@ -1423,11 +1424,27 @@ pub fn Checker.check_base_arguments(mut c: Checker, class_: Node) {
     else { c.err(base.t, 8027, "Expected $shown-${min} type arguments; provide these with an '@extends' tag.") }
 }
 
-/// A static unique symbol declares one computed property. Resolve the
-/// annotation directly so asking for its name cannot re-enter the class.
 pub fn Checker.resolved_member_name(mut c: Checker, member: Node) -> str {
+    c.member_binding(member).0
+}
+
+/// A computed key has a property name for lookup and a literal type for
+/// keyof. An enum member keeps its type even through a chain of imports.
+priv fn Checker.member_binding(mut c: Checker, member: Node) -> (str, u64) {
     let name = c.bound_name(member)
-    if name != INDEX_NAME || member.kind == .IndexSignature { return name }
+    if member.s != INDEX_NAME || member.kind == .IndexSignature { return (name, 0) }
+    if name != INDEX_NAME {
+        let key = c.node(member.c)
+        if key.kind == .PropertyAccess && c.n[key.a].kind == .Identifier {
+            let owner = c.find_val(c.n[key.a].s)
+            if c.syms[owner].kind == .Enum {
+                let sym = c.ty[c.syms[owner].ty].sym
+                let field = c.enum_member(sym, key.s)
+                if field != 0 { return (name, c.enum_literal(sym, field)) }
+            }
+        }
+        return (name, 0)
+    }
     let access = c.node(member.c)
     if access.kind == .Identifier {
         // An import cycle can ask for the name before the statement pass types
@@ -1435,14 +1452,14 @@ pub fn Checker.resolved_member_name(mut c: Checker, member: Node) -> str {
         // unique symbol names one property and not an index signature.
         let key = c.find_val(access.s)
         let source = c.import_source(key) ?? key
-        if key == 0 || c.syms[source].kind != .Const || c.n[c.syms[source].node].kind != .Variable || c.computed_depth >= 16 { return name }
+        if key == 0 || c.syms[source].kind != .Const || c.n[c.syms[source].node].kind != .Variable || c.computed_depth >= 16 { return (name, 0) }
         c.computed_depth += 1
         let value = c.symbol_type(source, true)
         c.computed_depth -= 1
-        if c.ty[value].kind is .StringLiteral | .NumberLiteral { return c.ty[value].name.clone() }
-        return if c.is_k(value, .UniqueSymbol) { c.symbol_property(value) } else { name }
+        if c.keyed_member(value) is .Some(field) { return (field.name.clone(), field.literal_key) }
+        return (name, 0)
     }
-    if access.kind != .PropertyAccess || !c.entity_key(member.c) { return name }
+    if access.kind != .PropertyAccess || !c.entity_key(member.c) { return (name, 0) }
     // An object can supply names through literal-typed fields, including a
     // mapped table of keys. Resolve the access before treating it as an index.
     let root = access.a
@@ -1450,31 +1467,30 @@ pub fn Checker.resolved_member_name(mut c: Checker, member: Node) -> str {
     let symbol = c.find_val(c.n[root].s)
     // A name below a static field of a class only reads that field.
     let nested = root != access.a && c.syms[symbol].kind == .Class
-    if symbol != 0 && (nested || (c.syms[symbol].kind is .Const | .Let | .Var | .Import)) && c.computed_depth < 16 {
+    if symbol != 0 && (nested || (c.syms[symbol].kind is .Const | .Let | .Var | .Import | .Namespace)) && c.computed_depth < 16 {
         c.computed_depth += 1
         let value = c.peek(member.c, 0)
         c.computed_depth -= 1
-        if c.ty[value].kind is .StringLiteral | .NumberLiteral { return c.ty[value].name.clone() }
-        if c.is_k(value, .UniqueSymbol) { return c.symbol_property(value) }
+        if c.keyed_member(value) is .Some(field) { return (field.name.clone(), field.literal_key) }
     }
-    if c.n[access.a].kind != .Identifier { return name }
+    if c.n[access.a].kind != .Identifier { return (name, 0) }
     // Libraries merge symbols of their own into the global constructor.
     if c.n[access.a].s == "Symbol" && c.global_symbol_constructor() {
         let value = c.peek(member.c, 0)
-        if c.is_k(value, .UniqueSymbol) { return c.symbol_property(value) }
+        if c.is_k(value, .UniqueSymbol) { return (c.symbol_property(value), 0) }
     }
     let id = c.find_val(c.n[access.a].s)
-    if id == 0 { return name }
+    if id == 0 { return (name, 0) }
     let d = c.syms[id].node
     if c.n[d].kind == .Class {
         for field in c.n[d].xs.clone() {
             let key = c.n[field]
             if key.s != access.s || !has(key.fl, STATIC) || c.n[key.a].kind != .UniqueType { continue }
             let value = c.resolve(key.a)
-            if c.is_k(value, .UniqueSymbol) { return c.symbol_property(value) }
+            if c.is_k(value, .UniqueSymbol) { return (c.symbol_property(value), 0) }
         }
     }
-    name
+    (name, 0)
 }
 
 /// A computed literal identifies one property.
@@ -2770,10 +2786,11 @@ priv fn Checker.collect_keys(mut c: Checker, id: u64, stat: bool, mut seen: Set<
                 continue
             }
             if c.at(item.t).starts_with("#") { continue }
-            let name = c.resolved_member_name(c.node(x))
+            let binding = c.member_binding(c.node(x))
+            let name = binding.0
             // The enum, constant or import that gives the name can still be bound later.
             if name == INDEX_NAME { c.loose_keys += 1 }
-            let field = Prop { name, fl: c.n[x].fl, ty: ANY, owner: id }
+            let field = Prop { name, fl: c.n[x].fl, ty: ANY, owner: id, literal_key: binding.1 }
             c.record_key(mut field, c.n[x].t)
             fields.push(move field)
         }
