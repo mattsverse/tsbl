@@ -674,7 +674,7 @@ priv fn finish(mut log: tsbl.report.Log, mut written: Vec<str>, file: tsbl.modul
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let log = tsbl.report.Log {}
         let status = try run(mut log)
         log.finish()
@@ -689,7 +689,7 @@ priv fn takes_value(option: str) -> bool {
 }
 
 /// Runs the compiler and returns the exit status.
-priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
     let files: Vec<str> = []
     let output = Output { aliases: Map.new(), values: Map.new(), flags: Map.new() }
     let config_path = ""
@@ -1336,7 +1336,7 @@ priv fn list_inputs(files: Vec<tsbl.modules.File>, options: tsbl.checker.Options
 /// Compiles the root `files` and returns the exit status. `earlier` is that of earlier errors, and
 /// `failure` that of errors in the program.
 priv fn compile(mut log: tsbl.report.Log, files: Vec<str>, settings: Output, options: tsbl.checker.Options, earlier: u8, failure: u8) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let output = settings.clone()
     let status = earlier
     log.compiled = true
@@ -1407,7 +1407,7 @@ priv struct ParsedFile {
 @derive(Copy)
 priv enum Outcome { Clean, Errors, Withheld }
 priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, options: tsbl.checker.Options) -> Outcome
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let output = settings.clone()
     let resolved = resolution(output, options)
     let loaded = tsbl.mappers.load_mapped(paths, resolved, mapper_setting(output)?)?
@@ -1430,13 +1430,18 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
     let isolated_emit = options.isolated_declarations && output.declaration && !output.no_emit
     // Syntax diagnostics take precedence over options for the entire
     // program, even when the bad syntax is in a later file.
-    let parsed_files: Vec<ParsedFile> = []
-    let syntax_errors = false
-    for file in files {
+    // Parse each file independently in parallel; the results stay in file order.
+    let parsed_files = std.tasks.par_map(files, { file =>
         let (syntax, grammar) = tsbl.syntax.file_diagnostics(file.text, file.path)
-        let foreign: Vec<tsbl.checker.Diagnostic> = if file.mapped is .Some(m) { mapped_syntax(file, m, output, resolved)? } else { [] }
-        if !syntax.is_empty() || !foreign.is_empty() { syntax_errors = true }
-        parsed_files.push(ParsedFile { syntax: move syntax, grammar: move grammar, foreign: move foreign })
+        ParsedFile { syntax, grammar, foreign: [] }
+    })
+    let syntax_errors = false
+    for j in 0..files.len() {
+        let file = files[j]
+        if file.mapped is .Some(m) {
+            parsed_files[j].foreign = mapped_syntax(file, m, output, resolved)?
+        }
+        if !parsed_files[j].syntax.is_empty() || !parsed_files[j].foreign.is_empty() { syntax_errors = true }
     }
     let syntax_only = !output.no_write && syntax_errors
     let option_errors = log.has_options()
@@ -1449,6 +1454,11 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
         tsbl.checker.check_globals(files, options)
     } else { [] }
     let semantics = !output.no_check && !option_errors && !syntax_only && globals.is_empty()
+    let target_year = script_target(output.values)
+    // Regex checks are independent per file too, and only matter once syntax passed.
+    let regexes: Vec<Vec<tsbl.checker.Diagnostic>> = if semantics {
+        std.tasks.par_map(files, { file => tsbl.syntax.check_file_regexes(file.text, file.path, target_year) })
+    } else { [] }
     let checked = if metadata || semantics && options.check_order != .Isolated { tsbl.checker.check_files(files, options) } else {
         let reports = if semantics { tsbl.checker.check_program(files, options) }
             else if isolated_emit { tsbl.checker.check_surface(files, options) } else { [] }
@@ -1496,7 +1506,10 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
         }
         let messages = if semantics {
             for issue in grammar { local.push(issue.clone()) }
-            if syntax.is_empty() && !file.path.ends_with(".json") { for e in tsbl.syntax.check_file_regexes(file.text, file.path, script_target(output.values)) { local.push(e.clone()) } }
+            if syntax.is_empty() && !file.path.ends_with(".json") {
+                let found = std.mem.take(mut regexes[j])
+                for e in move found { local.push(move e) }
+            }
             local.sort_by { a, b =>
                 if a.start != b.start { std.Ord.cmp(a.start, b.start) }
                 else if a.length != b.length { std.Ord.cmp(a.length, b.length) }
