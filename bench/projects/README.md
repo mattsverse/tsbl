@@ -18,7 +18,7 @@ python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 48f2a14 -
 
 ## How to read the chart
 
-Each command runs from the repository root with `--noEmit -p <config>`. The runner requests `--pretty false` from all four compilers so that color settings cannot affect diagnostic counts. For the recorded run, TSBL emitted plain text by default and only the reference binaries needed the flag.
+Each command runs from the repository root with `--noEmit -p <config>`. The runner requests `--pretty false` from all four compilers so that color settings cannot affect diagnostic counts. The runner checks that each timed process repeats its warm-up diagnostics and exit code.
 
 There is one warm-up, then four fresh processes per compiler in balanced order. Each compiler appears once per position and once after each other compiler within rounds. Incremental projects use a fresh build-info file each time. TSBL has no persistent incremental state.
 
@@ -28,22 +28,24 @@ The file counts come from TypeScript's `--listFilesOnly`. Project files exclude 
 
 ## Results and limitations
 
-All four compilers completed every project, loaded the same 18,739 first-party paths and matched all 433 TypeScript error headers. The TSBL binary timed here has the same SHA-256 digest as the binary used for the complete diagnostic comparison on `3f11172`. Dependency lists differ. TSBL uses a generated library index and models only some standard library members.
+All four compilers completed every project, loaded the same 18,739 first-party paths and matched all 433 TypeScript error headers. The TSBL binary timed here has the same SHA-256 digest as the binary used for the complete diagnostic comparison on `48f2a14`. Dependency lists differ. TSBL uses a generated library index and models only some standard library members.
 
 On the first T3 Code run, pingdotgg's CLI also reported 31 Effect diagnostics. The recorded run disables the plugin in both the server config and its shared base for every compiler. No diagnostics were filtered out.
 
 | Compiler | Wall seconds | CPU seconds | Highest median peak RSS in MiB |
 | --- | ---: | ---: | ---: |
-| TypeScript 7.1.2 | 26.696 | 94.089 | 4,469 |
-| Oxc tsrs 7.1.0 | 8.692 | 28.688 | 1,700 |
-| pingdotgg tsc-rs 0.9.1 | 6.039 | 20.847 | 2,258 |
-| TSBL built with Blood 0.0.28 | 398.689 | 398.607 | 4,843 |
+| TypeScript 7.1.2 | 22.195 | 77.311 | 4,465 |
+| Oxc tsrs 7.1.0 | 7.626 | 25.310 | 1,701 |
+| pingdotgg tsc-rs 0.9.1 | 5.023 | 17.591 | 2,259 |
+| TSBL built with Blood 0.0.28 | 339.139 | 339.080 | 4,879 |
 
-Wall and CPU totals sum the ten project medians. Memory is the maximum of the ten median high-water marks. Each process had a 1,200-second limit. The report retains individual results for every project.
+Wall and CPU totals sum the ten project medians. Memory is the maximum of the ten median high-water marks. Each process had a 1,450-second limit. The report retains individual results for every project.
 
-T3 Code (145.3 s), VS Code (88.0 s) and XState (63.4 s) account for 74% of TSBL wall time. TSBL averaged about one CPU core in use across these checks. TypeScript averaged 3.5 cores. The wall time ratio was 14.9 to 1, and the total CPU time ratio was 4.2 to 1.
+T3 Code (137.9 s), VS Code (78.0 s) and XState (49.6 s) account for 78% of TSBL wall time. TSBL averaged about one CPU core in use across these checks. TypeScript averaged 3.5 cores. TSBL took 15.3 times as long as TypeScript and used 4.4 times as much CPU time.
 
 ## Earlier runs
+
+On revision `3f11172`, TSBL matched all 433 error headers. The ten medians added up to 398.689 wall seconds and 398.607 CPU seconds. The highest median peak RSS was 4,843 MiB. Commit `c7f153d` preserves that run. Differences in host speed affect both TSBL and the comparison compilers.
 
 On revision `2198a8f`, TSBL matched 430 of 433 headers, emitted 967 extra errors and took 1,004.676 wall seconds. Commit `7c1345a` preserves those samples. The machines ran at different speeds, so the change in wall time includes variation in host performance.
 
@@ -107,12 +109,19 @@ python3 bench/projects/compare.py --consumers --output .cache/consumers.json
 
 ## Reproduce
 
-Use a fresh disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node 24.22.1, npm and Blood 0.0.28. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources.
+The recorded run used a fork of the same prepared sandbox as the diagnostic comparison. The fork stopped after the runner downloaded the raw results.
+
+```bash
+python3 bench/projects/boat.py --prepared-sandbox "$PREPARED_ID" --ref 9b70c42 --timeout 1450 bench \
+  t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode
+```
+
+For a fresh installation, use a disposable Boat machine. The run used Ubuntu 24.04 x86-64, four AMD EPYC vCPUs and 8 GiB RAM. Prepare Git, Python 3, a C compiler, Node 24.22.1, npm and Blood 0.0.28. Start at the repository root with the full Git history available. Build before installing dependencies so Blood only sees the compiler sources.
 
 ```bash
 scratch=$(mktemp -d)
 mkdir "$scratch/compiler"
-revision=3f1117284a0c836c8b3fe1cbd7bd06b6bdaa33a6
+revision=9b70c42bb07e8978add50dd730fef675fd3ed4fc
 git archive "$revision" package.blood src | tar -xf - -C "$scratch/compiler"
 git archive "$revision" bench/measure.c bench/projects/{setup.py,pins.py,repos.json,correctness.json,configure.py,run.py} | tar -xf - -C "$scratch"
 git archive HEAD bench/projects/{report.py,results.meta.json} | tar -xf - -C "$scratch"
@@ -128,11 +137,11 @@ cd bench/projects
 projects=(t3code vitest playwright typeorm trpc excalidraw drizzle-orm date-fns xstate vscode)
 python3 setup.py "${projects[@]}"
 python3 configure.py "${projects[@]}"
-python3 run.py --timeout 1200 --output results.json
+python3 run.py --timeout 1450 --output results.json
 python3 report.py
 ```
 
-Setup installs the pinned lockfiles with lifecycle scripts disabled. It generates Playwright's injected sources, builds three prerequisite date-fns packages and supplies VS Code's Electron typings. The configuration step applies TypeScript 7 compatibility settings in the temporary clones. The benchmark includes projects with reference errors, particularly XState where workspace imports are unresolved. Inspect warm-up logs before comparing different setups.
+Fresh installs require the original package archives to remain available with their pinned integrity values. See [Reuse installed dependencies](#reuse-installed-dependencies) if installation fails. Setup installs the pinned lockfiles with lifecycle scripts disabled. It generates Playwright's injected sources, builds three prerequisite date-fns packages and supplies VS Code's Electron typings. The configuration step applies TypeScript 7 compatibility settings in the temporary clones. The benchmark includes projects with reference errors, particularly XState where workspace imports are unresolved. Inspect warm-up logs before comparing different setups.
 
 ## Compare complete diagnostics locally
 
