@@ -69,3 +69,9 @@ export const SettingNames = Numbers.type("keyof settings");
 
 declare const scalar: "string" | "number";
 export const Scalar = type(scalar);
+
+declare function inspect<I, O>(schema: { inferIn: I; infer: O }): {
+  input: I;
+  output: O;
+};
+export const AccountTypes = inspect(Account);
