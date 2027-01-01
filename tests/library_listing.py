@@ -1,4 +1,4 @@
-"""Compare --listFilesOnly with the standard library installed beside the compiler."""
+"""Compare input and output listings with the standard library installed beside the compiler."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +11,65 @@ def listed(command, root, *args, status=0):
                           cwd=root, capture_output=True, text=True, timeout=30)
     assert proc.returncode == status, (args, proc)
     return [Path(line) for line in proc.stdout.splitlines() if Path(line).is_absolute()]
+
+
+def compile_listing(command, app, options, libraries, lib):
+    proc = subprocess.run([command, "--pretty", "false", *options], cwd=app,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode in (0, 1, 2), (options, proc)
+    lines = []
+    messages = []
+    for line in (proc.stdout + proc.stderr).splitlines():
+        if line.startswith("TSFILE: "):
+            path = Path(line.removeprefix("TSFILE: "))
+            assert path.is_absolute() and path.is_file(), (options, line)
+            lines.append(line)
+        elif line.startswith("/"):
+            path = Path(line)
+            lines.append(str(lib / path.name if path.parent == libraries else path))
+        else:
+            messages.append(line)
+    return proc.returncode, lines, messages
+
+
+def check_compile_listings(exe, tsc, app, libraries, lib):
+    # The import puts dep before main in program order. Use the same
+    # destination for each compiler, starting empty both times.
+    (app / "tail.ts").write_text("export const tail = true;")
+    (app / "list.json").write_text(
+        '{"compilerOptions":{"module":"esnext","moduleResolution":"bundler",'
+        '"listFiles":true,"listEmittedFiles":true,"sourceMap":true,'
+        '"declaration":true,"declarationMap":true},"files":["main.ts","tail.ts"]}')
+    out = app / "listing"
+    cases = [
+        (),
+        ("--noEmit",),
+        ("--noEmitOnError",),
+        ("--noCheck", "--listFiles", "false"),
+        ("--listFilesOnly",),
+        ("--noCheck", "--listFiles", "null"),
+        ("--noCheck", "--listEmittedFiles", "null"),
+        ("--listFilesOnly", "false", "--noEmit"),
+        ("--listEmittedFiles", "false"),
+        ("--noCheck", "--emitDeclarationOnly", "--declarationDir", "listing/types"),
+        ("--listfiles", "false", "-listEmittedFiles", "--noCheck"),
+    ]
+    for flags in cases:
+        args = ("-p", "list.json", "--outDir", "listing", *flags)
+        results = []
+        for compiler in (tsc, exe):
+            assert not out.exists()
+            results.append(compile_listing(compiler, app, args, libraries, lib))
+            if out.exists():
+                shutil.rmtree(out)
+        assert results[0] == results[1], (args, results)
+        if not flags:
+            status, paths, errors = results[0]
+            assert status == 2 and errors and "TS2322" in errors[0]
+            outputs = [line for line in paths if line.startswith("TSFILE: ")]
+            assert len(outputs) == 12 and paths[:12] == outputs
+            assert paths[-3:] == [str(app / f"{stem}.ts") for stem in ("dep", "main", "tail")]
+    print(f"Compile listings matched in {len(cases)} configurations")
 
 
 def check(binary, tsc, libraries):
@@ -64,6 +123,7 @@ def check(binary, tsc, libraries):
         expected = listed(tsc, app, *args, status=1)
         assert [lib / p.name for p in expected] == listed(exe, app, *args, status=1)
         assert not list(app.glob("*.js"))
+        check_compile_listings(exe, tsc, app, libraries, lib)
         print(f"Standard library listings matched in {len(cases) + 1} configurations")
 
 

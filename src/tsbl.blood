@@ -476,7 +476,7 @@ priv fn output_conflicts(mut log: tsbl.report.Log, files: Vec<tsbl.modules.File>
     blocked
 }
 
-priv fn write_output(mut log: tsbl.report.Log, path: str, dest: str, text: str, output: Output, dir: str) -> bool
+priv fn write_output(mut log: tsbl.report.Log, mut written: Vec<str>, path: str, dest: str, text: str, output: Output, dir: str) -> bool
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if !output.blocked.is_empty() {
         let target = output_name(output, dest, dir)
@@ -501,6 +501,7 @@ priv fn write_output(mut log: tsbl.report.Log, path: str, dest: str, text: str, 
         if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
     }
     std.sys.write_text(file, data)?
+    if output.flags.lookup("--listEmittedFiles") ?? false { written.push(absolute(output.cwd, file)) }
     false
 }
 
@@ -568,7 +569,7 @@ priv fn isolated_issue(code: u64) -> bool {
     code >= 9007 && code <= 9023 || code == 9025 || code == 9026 || code == 9037 || code == 9038 || code == 9039
 }
 
-priv fn finish(mut log: tsbl.report.Log, file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declarations: Option<tsbl.emit.Mapped>, diagnostics: Vec<tsbl.checker.Diagnostic>, output: Output, write: bool) -> bool
+priv fn finish(mut log: tsbl.report.Log, mut written: Vec<str>, file: tsbl.modules.File, javascript: tsbl.emit.Mapped, declarations: Option<tsbl.emit.Mapped>, diagnostics: Vec<tsbl.checker.Diagnostic>, output: Output, write: bool) -> bool
     needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let path = file.name()
     // Resolve a project selected above the working directory back to the
@@ -600,7 +601,7 @@ priv fn finish(mut log: tsbl.report.Log, file: tsbl.modules.File, javascript: ts
     if write && can_emit(file, output) {
         if path.ends_with(".json") {
             let json = tsbl.emit.emit_json(source, emit_options(output, ""))
-            if write_output(mut log, path, path, json, output, output.dir)? { return true }
+            if write_output(mut log, mut written, path, path, json, output, output.dir)? { return true }
             return !diagnostics.is_empty()
         }
         if !output.declaration_only && file.mapped.is_none() {
@@ -614,12 +615,12 @@ priv fn finish(mut log: tsbl.report.Log, file: tsbl.modules.File, javascript: ts
                     source_root: output.values.lookup("--sourceRoot") ?? "", map_root: output.values.lookup("--mapRoot") ?? ""
                 }
                 let map = tsbl.sourcemaps.generate_emitted(names, source, js, javascript, output.inline_sources)
-                if output.source_map && write_output(mut log, path, "$name.map", map, output, output.dir)? { return true }
+                if output.source_map && write_output(mut log, mut written, path, "$name.map", map, output, output.dir)? { return true }
                 let url = if output.inline_map { tsbl.sourcemaps.inline_url(map) } else { names.url() }
                 if !js.is_empty() && !js.ends_with("\n") { js.push(if output.values.lookup("--newLine") == .Some("crlf") { "\r\n" } else { "\n" }) }
                 js.push("//# sourceMappingURL=$url")
             }
-            if write_output(mut log, path, jsx_path(path, output), js, output, output.dir)? { return true }
+            if write_output(mut log, mut written, path, jsx_path(path, output), js, output, output.dir)? { return true }
         }
         if output.declaration && (!output.stdout || output.declaration_only) {
             let dir = if output.declaration_dir.is_empty() { output.dir.clone() } else { output.declaration_dir.clone() }
@@ -643,12 +644,12 @@ priv fn finish(mut log: tsbl.report.Log, file: tsbl.modules.File, javascript: ts
                         }
                         tsbl.sourcemaps.generate_emitted(names, m.text, text, tsbl.emit.Mapped { text: made.text.clone(), marks }, false)
                     } else { tsbl.sourcemaps.generate_emitted(names, source, text, made, false) }
-                    if write_output(mut log, path, "$name.map", map, output, dir)? { return true }
+                    if write_output(mut log, mut written, path, "$name.map", map, output, dir)? { return true }
                     if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
                     text.push("//# sourceMappingURL=${names.url()}")
                 }
                 let content = if output.values.lookup("--newLine") == .Some("crlf") { text.replace("\r\n", "\n").replace("\n", "\r\n") } else { text.clone() }
-                if write_output(mut log, path, declaration_name(output, file), content, output, dir)? { return true }
+                if write_output(mut log, mut written, path, declaration_name(output, file), content, output, dir)? { return true }
             }
         }
     }
@@ -751,7 +752,20 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             }
             continue
         }
-        if arg == "--composite" && i < args.len() && args[i] == "null" {
+        // Option names on the command line can use either dash
+        // spelling and ignore case. Config keys retain their spelling.
+        if arg.starts_with("-") {
+            let at: u64 = if arg.starts_with("--") { 2 } else { 1 }
+            let name = arg[at..arg.len()]
+            if at == 1 || !bools.contains(name) {
+                let key = name.lower()
+                for option in bools {
+                    if option.lower() == key { arg = "--$option"; break }
+                }
+            }
+        }
+        if (arg is "--composite" | "--listFilesOnly" | "--listFiles" | "--listEmittedFiles") &&
+            i < args.len() && args[i] == "null" {
             flags.insert(move arg, false)
             i += 1
             continue
@@ -1258,6 +1272,19 @@ priv fn list_library(files: Vec<tsbl.modules.File>, options: tsbl.checker.Option
     }
 }
 
+/// Both listing modes follow dependency order, even when the program
+/// reports diagnostics in a different order.
+priv fn list_inputs(files: Vec<tsbl.modules.File>, options: tsbl.checker.Options, cwd: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    list_library(files, options)?
+    let order: Vec<u64> = []
+    for i in 0..files.len() { if !files[i].extra() && files[i].replaces.is_empty() { order.push(i) } }
+    order.sort_by { a, b => std.Ord.cmp((files[a].place, a), (files[b].place, b)) }
+    for i in order {
+        std.sys.Stdio.write_out("${absolute(cwd, files[i].name())}\n")?
+    }
+}
+
 /// Compiles the root `files` and returns the exit status. `earlier` is that of earlier errors, and
 /// `failure` that of errors in the program.
 priv fn compile(mut log: tsbl.report.Log, files: Vec<str>, settings: Output, options: tsbl.checker.Options, earlier: u8, failure: u8) -> u8
@@ -1312,7 +1339,7 @@ priv fn compile(mut log: tsbl.report.Log, files: Vec<str>, settings: Output, opt
             // The compiler reports output that it held back like output it never made.
             .Withheld => status = 1
         }
-    } else if output.flags.lookup("--listFilesOnly") ?? false {
+    } else if (output.flags.lookup("--listFilesOnly") ?? false) || (output.flags.lookup("--listFiles") ?? false) {
         list_library([], options)?
     }
     status
@@ -1345,14 +1372,7 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
     let conflict = !output.blocked.is_empty()
     if output.flags.lookup("--listFilesOnly") ?? false {
         for notice in loaded.notices { notify(mut log, output.mapper_origin, notice) }
-        list_library(files, options)?
-        // The resolver assigns each source its place after its dependencies.
-        let order: Vec<u64> = []
-        for i in 0..files.len() { if !files[i].extra() && files[i].replaces.is_empty() { order.push(i) } }
-        order.sort_by { a, b => std.Ord.cmp((files[a].place, a), (files[b].place, b)) }
-        for i in order {
-            std.sys.Stdio.write_out("${absolute(output.cwd, files[i].name())}\n")?
-        }
+        list_inputs(files, options, output.cwd)?
         return if misplaced || conflict || !loaded.notices.is_empty() { .Withheld } else { .Clean }
     }
     // Only the JavaScript emitter reads decorator metadata. Declaration
@@ -1510,6 +1530,7 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
         if a.1 != b.1 { return std.Ord.cmp(a.1, b.1) }
         std.Ord.cmp(a.2, b.2)
     }
+    let listed: Vec<(u64, u64, Vec<str>)> = []
     let next_library: u64 = 0
     for j in 0..files.len() {
         let file = files[j]
@@ -1529,11 +1550,23 @@ priv fn project(mut log: tsbl.report.Log, paths: Vec<str>, settings: Output, opt
             refer_to_extra(files, file, output, mut made)
             types = .Some(move made)
         }
-        if finish(mut log, file, js, types, reports[j], output, write && !(errors && output.no_emit_on_error))? { errors = true }
+        let written: Vec<str> = []
+        if finish(mut log, mut written, file, js, types, reports[j], output, write && !(errors && output.no_emit_on_error))? { errors = true }
+        if !written.is_empty() { listed.push((file.place, j, move written)) }
     }
     while next_library < library_errors.len() {
         library_error(mut log, library_errors[next_library])
         next_library += 1
+    }
+    // Keep only successful writes, in the order they were made for
+    // each input. A withheld declaration has no entry or companion map.
+    if !listed.is_empty() || (output.flags.lookup("--listFiles") ?? false) {
+        log.flush()
+        listed.sort_by { a, b => std.Ord.cmp((a.0, a.1), (b.0, b.1)) }
+        for item in listed {
+            for path in item.2 { std.sys.Stdio.write_out("TSFILE: $path\n")? }
+        }
+        if output.flags.lookup("--listFiles") ?? false { list_inputs(files, options, output.cwd)? }
     }
     if withheld { .Withheld } else if errors { .Errors } else { .Clean }
 }
