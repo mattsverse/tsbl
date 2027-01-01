@@ -26,9 +26,9 @@ python3 bench/projects/compare_test.py
 python3 bench/projects/boat_test.py
 python3 tests/upstream.py "$binary" --jobs "$jobs"
 python3 tests/skipped_cli.py "$binary" --jobs "$jobs"
-python3 tests/declarations.py --reference --jobs "$jobs"
+python3 tests/declarations.py --reference --show 10 --jobs "$jobs"
 for suite in isolated interop declaration_maps jsx_emit emit commonjs downlevel; do
     python3 "tests/$suite.py" "$binary" --jobs "$jobs"
 done
 python3 tests/sourcemaps.py --emitted "$binary" --jobs "$jobs"
-python3 tests/declaration_maps.py "$binary" --corpus --jobs "$jobs"
+python3 tests/declaration_maps.py "$binary" --corpus --verbose --jobs "$jobs"
