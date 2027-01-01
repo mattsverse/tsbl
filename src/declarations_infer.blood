@@ -550,8 +550,16 @@ fn Checker.checks_literal(mut c: Checker, want: u64, t: u64, depth: u64) -> bool
 fn Checker.wants_literal(mut c: Checker, want: u64, t: u64) -> bool {
     let base = c.base_of(t)
     if is_unit(c.type_kind(t)) && c.checks_literal(want, t, 0) { return true }
-    for x in c.wanted_parts(want) {
+    for x in c.parts(c.plain(want)) {
         let k = c.type_kind(x)
+        // What an undecided conditional type can at most be counts, not its branches as they are written.
+        if k == .Conditional {
+            // One that is still undecided then goes too deep to say anything.
+            let con = c.widest_bound(x, 0)
+            let known = c.parts(con).filter { y => c.type_kind(c.plain(y)) != .Conditional }
+            if known.contains(base) || known.any({ y => c.wants_literal(y, t) }) { return true }
+            continue
+        }
         if k is .Param | .Index { let con = c.constraint(x); if con is UNKNOWN | ANY { continue }; if c.assignable(base, STRING) && c.mentions(con, STRING) || c.assignable(base, NUMBER) && c.mentions(con, NUMBER) || base == BOOLEAN && c.mentions(con, BOOLEAN) || base == BIGINT && c.mentions(con, BIGINT) || c.wants_literal(con, t) { return true } }
         if x == BOOLEAN && base == BOOLEAN { return true }
         if k == .Intersection && c.types[x].members.clone().any({ y => c.wants_literal(y, t) }) { return true }
@@ -3023,16 +3031,19 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
     let hints: Map<u64, Vec<u64>> = Map.new()
     let wanted = if tps.is_empty() { 0 } else { c.settled_want(call, want) }
     let told = false
+    // Type parameters that the expected result names, even if it can't say yet what they are.
+    let named: Vec<u64> = []
     if wanted != 0 {
         let r = c.signature_return(s)
         c.infer(wanted, r, tps, mut hints, false)
         told = !whole.is_empty() && c.tells_rest(whole, tps, hints)
+        named = tps.filter { p => hints.contains(p) }
         c.drop_unsettled(call, tps, mut hints)
         c.join_hints(tps, mut hints)
     }
     let hinted: Vec<TypeArgument> = []
     for p in tps { if hints.lookup(p) is .Some(xs) { let u = c.union(xs); if !c.parts(u).any({ x => x is ANY | UNKNOWN | STRING | NUMBER | BIGINT | BOOLEAN | SYMBOL }) { hinted.push(TypeArgument { param: p, value: u }) } } }
-    let hint_map = c.new_map(hinted)
+    let hint_map = c.new_map(hinted.clone())
     // A generic call among the arguments can use anything that is known.
     let known: Vec<TypeArgument> = []
     for p in tps { if hints.lookup(p) is .Some(xs) { let u = c.union(xs); if u != ANY && u != UNKNOWN && !c.has_param(u) { known.push(TypeArgument { param: p, value: u }) } } }
@@ -3064,6 +3075,9 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
         // What a function before it leads to may be what the call's own functions take.
         if c.kind(c.skip_parens(x)) == .Call && c.nodes[c.skip_parens(x)].items.any({ e => c.sensitive(e) }) && (!generics.is_empty() || c.takes_any_of(pt, awaited.filter { p => !got.contains(p) })) { c.await_result(pt, tps, mut awaited); types.push(0); continue }
         let w = c.instantiate(pt, if tps.is_empty() { m } else if c.kind(c.skip_parens(x)) == .Call { c.known_so_far(s, tps, got, call_map) } else { hint_map })
+        let expected = if hinted.is_empty() || c.kind(c.skip_parens(x)) == .Call { w } else { c.expected_bounds(pt, tps, named, hinted) }
+        let bounded = expected != w
+        w = expected
         let loops = c.loops
         let t = c.type_of_expression(x, w)
         // A recursive binding can only supply a provisional any. Keep it
@@ -3076,7 +3090,7 @@ fn Checker.try_bound(mut c: Checker, call: u64, s: Signature, args: Vec<u64>, wa
             }
         }
         if asked_again && c.is_const_param(pt, 0) { t = c.unlocked(x, t) }
-        if !tps.is_empty() && is_unit(c.type_kind(t)) && c.checks_literal(w, t, 0) { t = c.regular(t) }
+        if !tps.is_empty() && is_unit(c.type_kind(t)) && (c.checks_literal(w, t, 0) || bounded && c.wants_literal(w, t)) { t = c.regular(t) }
         // Generic functions wait for what the other arguments say.
         if !tps.is_empty() && c.waits(t, pt, tps) { types.push(0); generics.push(i); continue }
         if !tps.is_empty() && force { types.push(t); c.infer_rejected(x, t, pt, tps, mut got); continue }
@@ -3338,6 +3352,33 @@ fn Checker.unlocked(mut c: Checker, x0: u64, t: u64) -> u64 {
     }
     t
 }
+/// The parameter type `pt` with what the expected result says in `hinted`. A type parameter whose
+/// constraint reads that is its constraint: where the result names it, or where an array literal is
+/// given for all of it. `[...C]` only asks for the elements of `C`, which say nothing by themselves.
+fn Checker.expected_bounds(mut c: Checker, pt: u64, tps: Vec<u64>, named: Vec<u64>, hinted: Vec<TypeArgument>) -> u64 {
+    let m = c.new_map(hinted.clone())
+    let all = hinted.clone()
+    for p in tps {
+        if hinted.any({ a => a.param == p }) || c.is_const_param(p, 0) { continue }
+        let bound = c.constraint(p)
+        let whole = c.is_list(bound) && c.holds_whole(pt, p, 0)
+        if !named.contains(p) && !whole { continue }
+        let value = c.instantiate(bound, m)
+        if value == bound || c.has_param(value) { continue }
+        // Spreading an array would no longer ask for a tuple, as spreading `C` does.
+        if c.is_list(bound) && !whole { value = c.union([c.tuple([], [], "", 0), value]) }
+        all.push(TypeArgument { param: p, value: value })
+    }
+    c.instantiate(pt, c.new_map(all))
+}
+fn Checker.is_list(c: Checker, t: u64) -> bool { c.is_array(c.plain(t)) || c.type_kind(c.plain(t)) == .Tuple }
+/// Whether `t` is `p`, or a written object type with a property that is.
+fn Checker.holds_whole(mut c: Checker, t: u64, p: u64, depth: u64) -> bool {
+    if t == p { return true }
+    if depth > 4 || c.type_kind(t) != .Literal && c.kind(c.types[t].node) != .ObjectType { return false }
+    for q in c.props(t) { let own = c.prop_type(q); if c.holds_whole(own, p, depth + 1) { return true } }
+    false
+}
 /// Compares the function `x` of type `t` with what its parameter wants. The only signature is taken
 /// whatever comes out, but a function that uses the result of the call finds that it needs itself.
 fn Checker.ask_function(mut c: Checker, x: u64, t: u64, want: u64) {
@@ -3414,7 +3455,7 @@ fn Checker.widest_bound(mut c: Checker, t: u64, depth: u64) -> u64 {
     }
     let nodes: Vec<u64> = []
     c.infer_nodes(c.nodes[v.node].second, mut nodes)
-    let m = v.type_map
+    let m = c.narrowed_map(v.node, v.type_map)
     for nd in nodes { let q = c.param_type(nd); let value = c.constraint(q); m = c.replaced(m, q, value) }
     let yes = c.type_of_node(c.nodes[v.node].third, m)
     let no = c.type_of_node(c.nodes[v.node].type_node, v.type_map)
