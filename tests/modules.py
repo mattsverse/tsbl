@@ -2112,13 +2112,13 @@ case('deferred imports bind a namespace', {
 case('paths are checked where the project writes them', {
     'tsconfig.json': '{"compilerOptions": {"module": "esnext", "paths": {\n"a": ["a"],\n"b": [],\n"*c*": ["./c"],\n"d": ["./*/*"]}},\n"files": ["main.ts"]}',
     'main.ts': 'export {};',
-}, ['-p', '.'], ['./tsconfig.json(2,7): TS5090', './tsconfig.json(3,6): TS5066', './tsconfig.json(4,1): TS5061', './tsconfig.json(5,7): TS5062'], roots=())
+}, ['-p', '.'], ['tsconfig.json(2,7): TS5090', 'tsconfig.json(3,6): TS5066', 'tsconfig.json(4,1): TS5061', 'tsconfig.json(5,7): TS5062'], roots=())
 
 
 case('an inferred output layout is an error', {
     'tsconfig.json': '{"compilerOptions": {"module": "esnext",\n"outDir": "out"}, "files": ["src/main.ts"]}',
     'src/main.ts': 'export {};',
-}, ['-p', '.'], ['./tsconfig.json(2,1): TS5011'], roots=(), emits=['out/src/main.js'])
+}, ['-p', '.'], ['tsconfig.json(2,1): TS5011'], roots=(), emits=['out/src/main.js'])
 
 
 case('source files belong under the root directory', {
@@ -2144,13 +2144,13 @@ case('implicit root layout is diagnosed once', {
     'src/tsconfig.json': '{"compilerOptions":{"module":"esnext","outDir":"../out"},"files":["main.ts"]}',
     'src/main.ts': 'import "../shared";\n',
     'shared.ts': 'export {};',
-}, ['-p', '.'], ['./tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['out/main.js', 'shared.js'])
+}, ['-p', '.'], ['tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['out/main.js', 'shared.js'])
 
 
 case('an explicit external root gets an inclusion diagnostic as well as a layout error', {
     'src/tsconfig.json': '{"compilerOptions":{"module":"esnext","outDir":"../out"},"files":["../outside.ts"]}',
     'outside.ts': 'export {};',
-}, ['-p', '.'], ['TS6059', './tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['outside.js'])
+}, ['-p', '.'], ['TS6059', 'tsconfig.json(1,39): TS5011'], cwd='src', roots=(), emits=['outside.js'])
 
 
 conflict = {'main.ts': 'import "./missing.js";\nexport const x: string = 1;\n'}
@@ -2226,7 +2226,7 @@ case('patterns and lists of files ignore case', {
 
 case('lists in a configuration must be arrays', {
     'tsconfig.json': '{"files": "main.ts",\n"exclude": 1, "include": null}', 'main.ts': 'export {};',
-}, ['-p', '.'], ['./tsconfig.json(1,11): TS5024', './tsconfig.json(2,12): TS5024'], roots=())
+}, ['-p', '.'], ['tsconfig.json(1,11): TS5024', 'tsconfig.json(2,12): TS5024'], roots=())
 case('an ambient module pattern has one asterisk', {
     'main.ts': 'declare module "a*b*c" {}',
 }, BUNDLER, ['main.ts(1,16): TS5061'])
@@ -2238,7 +2238,7 @@ case('composite can be cleared on the CLI', {'main.ts': 'export {};'}, ['--compo
 case('composite can be disabled on the CLI', {'main.ts': 'export {};'}, ['--composite', 'false'])
 case('composite projects declare and build incrementally', {
     'tsconfig.json': '{"compilerOptions": {"composite": true,\n"declaration": false, "incremental": false}, "files": ["main.ts"]}', 'main.ts': 'export {};',
-}, ['-p', '.'], ['./tsconfig.json(2,1): TS6304', './tsconfig.json(2,1): TS6379'], roots=())
+}, ['-p', '.'], ['tsconfig.json(2,1): TS6304', 'tsconfig.json(2,1): TS6379'], roots=())
 case('incremental needs a place for its state', {'main.ts': 'export {};'}, [*BUNDLER, '--incremental'], ['TS5074'])
 case('incremental has a place for its state', {'main.ts': 'export {};'}, [*BUNDLER, '--incremental', '--tsBuildInfoFile', 'x.tsbuildinfo'])
 case('isolated modules keep constant enums', {'main.ts': 'export {};'}, [*BUNDLER, '--isolatedModules', '--preserveConstEnums', 'false'], ['TS5091'])

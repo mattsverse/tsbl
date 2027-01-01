@@ -117,7 +117,7 @@ class Projects(unittest.TestCase):
         self.assertEqual(self.compile(files, '--useCaseSensitiveFileNames'), (0, []))
         self.assertIn('import(__rewriteRelativeImportExtension(path, false, { ".vue": ".js" }))', self.output('dist/index.js'))
         self.assertFalse((self.project/'dist/a.js').exists())
-        self.assertEqual(self.compile({'a.ts': ''}), (1, ["error TS5056: Cannot write file 'dist/a.js' because it would be overwritten by multiple input files."]))
+        self.assertEqual(self.compile({'a.ts': ''}), (1, [f"error TS5056: Cannot write file '{self.project}/dist/a.js' because it would be overwritten by multiple input files."]))
 
     def test_declarations_of_added_files(self):
         files = {'tsconfig.json': config(options=dict(declaration=True, declarationMap=True)), 'node_modules/mapper/package.json': manifest('supplemental-module-mapper'), 'a.vue': ''}
