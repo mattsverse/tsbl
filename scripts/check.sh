@@ -17,7 +17,7 @@ blood lint
 blood test
 binary=.cache/tsbl
 blood build --release -o "$binary"
-for suite in cli modules mappers; do
+for suite in cli modules mappers config_roots; do
     python3 "tests/$suite.py" "$binary"
 done
 python3 tests/pretty.py "$binary" .cache/reference/node_modules/.bin/tsc

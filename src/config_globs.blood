@@ -1,0 +1,298 @@
+/// Finds the files that `include` and `exclude` select. Ported from `internal/vfs/vfsmatch/vfsmatch.go`
+/// and `getFileNamesFromConfigSpecs` in `internal/tsoptions/tsconfigparsing.go`.
+namespace tsbl.config
+
+const CONFIG_DIR: str = "$${configDir}"
+
+/// A pattern as the components of its absolute path, in the case that `path_key` gives them.
+priv struct Glob { parts: Vec<str>, exclude: bool }
+
+priv fn components(path: str) -> Vec<str> { path.split("/").filter { part => !part.is_empty() } }
+
+priv fn wild(text: str) -> bool { text.contains("*") || text.contains("?") }
+
+priv fn package_folder(name: str) -> bool { name.lower() is "node_modules" | "bower_components" | "jspm_packages" }
+
+/// The absolute path of a pattern in the project directory `base`.
+priv fn spec_path(base: str, spec: str) -> str { option_path(base, base, spec) }
+
+/// Why a project can't use a pattern.
+priv fn spec_error(spec: str, exclude: bool) -> Option<(u64, str)> {
+    if spec.starts_with("//") { return .Some((5116, "Network path '$spec' is not supported.")) }
+    let parts = spec.split("/")
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() { let _ = parts.pop() ?? "" }
+    if !exclude && parts[parts.len() - 1] == "**" {
+        return .Some((5010, "File specification cannot end in a recursive directory wildcard ('**'): '$spec'."))
+    }
+    let recursive = false
+    for part in parts {
+        if part == "**" { recursive = true }
+        if recursive && part == ".." {
+            return .Some((5065, "File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): '$spec'."))
+        }
+    }
+    .None
+}
+
+priv fn Glob.new(base: str, spec: str, exclude: bool, case_sensitive: bool) -> Glob {
+    let parts = components(tsbl.modules.path_key(spec_path(base, spec), case_sensitive))
+    // A last component without an extension names a directory, and selects everything in it.
+    let directory = parts.is_empty() || !wild(parts[parts.len() - 1]) && !parts[parts.len() - 1].contains(".")
+    if directory {
+        parts.push("**")
+        parts.push("*")
+    }
+    Glob { parts, exclude }
+}
+
+priv fn Project.globs(config: Project, specs: Vec<str>, base: str, exclude: bool) -> Vec<Glob> {
+    let result: Vec<Glob> = []
+    for spec in specs {
+        if spec_error(spec, exclude).is_none() { result.push(Glob.new(base, spec, exclude, config.case_sensitive)) }
+    }
+    result
+}
+
+/// Whether the pattern from component `part` on matches `path` from `at` on. With `prefix`, `path` is
+/// a directory, and this tells whether the pattern can match anything in it. Only wildcards skip
+/// hidden names and packages, so an include can still spell them out.
+priv fn Glob.accepts(g: Glob, path: Vec<str>, at: u64, part: u64, prefix: bool) -> bool {
+    let i = at
+    let j = part
+    while i < path.len() {
+        if j == g.parts.len() { return g.exclude && !prefix }
+        let name = path[i]
+        let want = g.parts[j]
+        if want == "**" {
+            if g.accepts(path, i, j + 1, prefix) { return true }
+            if !g.exclude && (name.starts_with(".") || package_folder(name)) { return false }
+            i += 1
+            continue
+        }
+        if !wild(want) {
+            if want != name { return false }
+        } else {
+            if !match_part(want, name) { return false }
+            if !g.exclude {
+                if package_folder(name) || name.starts_with(".") && !want.starts_with(".") { return false }
+                if !prefix && name.ends_with(".min.js") && !want.contains(".min.") { return false }
+            }
+        }
+        i += 1
+        j += 1
+    }
+    if prefix { return true }
+    while j < g.parts.len() {
+        if g.parts[j] != "**" { return false }
+        j += 1
+    }
+    true
+}
+
+/// Whether the include pattern `spec` of the project in `base` matches the file at `path`.
+fn Project.selects(config: Project, base: str, spec: str, path: str) -> bool {
+    let parts = components(tsbl.modules.path_key(path, config.case_sensitive))
+    config.globs([spec.clone()], base, false).any { g => g.accepts(parts, 0, 0, false) }
+}
+
+/// The files that each include pattern finds first, and the directories that the search went to.
+priv struct Search { includes: Vec<Glob>, excludes: Vec<Glob>, found: Vec<Vec<str>>, visited: Set<str> }
+
+/// Searches the directory `dir`, which has the components `at` and the real path `real`. The files of
+/// a directory come before those further down.
+priv fn Search.walk(mut s: Search, config: Project, dir: str, real: str, mut at: Vec<str>) needs { std.sys.Fs } {
+    if !s.visited.insert(tsbl.modules.path_key(real, config.case_sensitive)) { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let dirs: Vec<(str, bool)> = []
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        let linked = entry.kind is .Symlink
+        let kind = if linked { tsbl.modules.kind_of(path) } else { Option.Some(entry.kind) }
+        if kind == .Some(std.sys.FileKind.Dir) { dirs.push((entry.name.clone(), linked)); continue }
+        if kind != .Some(std.sys.FileKind.File) || !config.supports(path) { continue }
+        at.push(tsbl.modules.path_key(entry.name, config.case_sensitive))
+        if !s.excludes.any({ g => g.accepts(at, 0, 0, false) }) {
+            for i in 0..s.includes.len() {
+                if s.includes[i].accepts(at, 0, 0, false) { s.found[i].push(path.clone()); break }
+            }
+        }
+        let _ = at.pop() ?? ""
+    }
+    for (name, linked) in dirs {
+        at.push(tsbl.modules.path_key(name, config.case_sensitive))
+        if !s.excludes.any({ g => g.accepts(at, 0, 0, false) }) && s.includes.any({ g => g.accepts(at, 0, 0, true) }) {
+            let path = std.path.join(dir, name)
+            let target = std.path.join(real, name)
+            if linked { target = std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() } }
+            s.walk(config, path, target, mut at)
+        }
+        let _ = at.pop() ?? ""
+    }
+}
+
+/// The directories to search: the project's, and those outside of it where a pattern starts.
+priv fn Project.starts(config: Project, base: str) -> Vec<str> {
+    let outside: Vec<str> = []
+    for spec in config.include {
+        if spec_error(spec, false).is_some() { continue }
+        let parts = components(spec_path(base, spec))
+        let count: u64 = 0
+        while count < parts.len() && !wild(parts[count]) { count += 1 }
+        if count > 0 && count == parts.len() && parts[count - 1].contains(".") { count -= 1 }
+        outside.push("/${std.text.join(parts.slice(0, count), "/")}")
+    }
+    // Parents come before what they contain.
+    outside.sort()
+    let result = [base.clone()]
+    for dir in outside {
+        let key = "${tsbl.modules.path_key(dir, config.case_sensitive)}/"
+        let inside = result.any { start =>
+            start == "/" || key.starts_with("${tsbl.modules.path_key(start, config.case_sensitive)}/")
+        }
+        if !inside { result.push(dir.clone()) }
+    }
+    result
+}
+
+priv fn Project.allows_js(config: Project) -> bool {
+    config.flags.lookup("--allowJs") ?? config.flags.lookup("--checkJs") ?? false
+}
+
+/// Whether patterns can add JSON files, which depends on how the project resolves modules.
+priv fn Project.allows_json(config: Project) -> bool {
+    if config.flags.lookup("--resolveJsonModule") is .Some(value) { return value }
+    let kind = (config.values.lookup("--module") ?? "").lower()
+    if kind is "nodenext" | "node20" { return true }
+    let resolution = (config.values.lookup("--moduleResolution") ?? "").lower()
+    if resolution is "node16" | "nodenext" { return false }
+    resolution == "bundler" || !(kind is "node16" | "node18")
+}
+
+/// Whether a pattern can add the file at an absolute `path`, judging by its extension.
+priv fn Project.supports(config: Project, path: str) -> bool {
+    if path.ends_with(".json") { return config.allows_json() }
+    config.allows_js() && tsbl.modules.javascript(path)
+        || path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts")
+        || !config.mappers.mappers.is_empty() && config.mappers.claim(path).is_some()
+}
+
+/// Extensions of files that replace each other, the preferred ones first.
+priv fn Project.extension_groups(config: Project) -> Vec<Vec<str>> {
+    if config.allows_js() {
+        return [[".ts", ".tsx", ".d.ts", ".js", ".jsx"], [".cts", ".d.cts", ".cjs"], [".mts", ".d.mts", ".mjs"]]
+    }
+    [[".ts", ".tsx", ".d.ts"], [".cts", ".d.cts"], [".mts", ".d.mts"]]
+}
+
+/// Adds a file that a pattern found, unless a sibling that it was compiled from or to takes its place.
+priv fn add_found(groups: Vec<Vec<str>>, literal: Map<str, str>, mut found: Map<str, str>, move key: str, path: str) {
+    for group in groups {
+        let last = group.len()
+        for i in 0..group.len() { if key.ends_with(group[i]) { last = i } }
+        if last == group.len() { continue }
+        let stem = key[0..key.len() - group[last].len()].clone()
+        for extension in group {
+            // The compiler takes `.d.cts` and `.d.mts` for `.cts` and `.mts` here, but not `.d.ts` for `.ts`.
+            if key.ends_with(extension) && !(extension == ".ts" && group[last] == ".d.ts") { break }
+            // It also keeps declarations next to JavaScript.
+            if extension == ".d.ts" { continue }
+            let sibling = "$stem$extension"
+            if literal.contains(sibling) || found.contains(sibling) { return }
+        }
+        for i in last + 1..group.len() { let _ = found.shift_remove("$stem${group[i]}") }
+    }
+    if !literal.contains(key) && !found.contains(key) { found.insert(move key, path.clone()) }
+}
+
+/// An absolute spelling of `path` that keeps its symbolic links.
+priv fn anchored(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    rooted(std.path.resolve(".")?, path)
+}
+
+/// The root files of the project in `dir`: those that `files` lists, in its order, then what each
+/// include pattern adds, and then JSON files.
+pub fn roots(config: Project, dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = anchored(dir)?
+    // Each file once, in the last spelling of `files` if that lists it.
+    let literal: Map<str, str> = Map.new()
+    for item in config.files {
+        literal.insert(tsbl.modules.path_key(rooted(base, item), config.case_sensitive), rooted(dir, item))
+    }
+    let result = literal.values()
+    let includes = config.globs(config.include, base, false)
+    if includes.is_empty() { return result }
+    let search = Search { found: [], visited: Set.new(), excludes: config.globs(config.exclude, base, true), includes }
+    for _ in 0..search.includes.len() { search.found.push([]) }
+    for start in config.starts(base) {
+        let real = std.path.resolve(start) catch { std.sys.IoError { .. } => continue }
+        let at = components(tsbl.modules.path_key(start, config.case_sensitive))
+        search.walk(config, start, real, mut at)
+    }
+    let json_globs = config.globs(config.include.filter { spec => spec.ends_with(".json") }, base, false)
+    let groups = config.extension_groups()
+    let found: Map<str, str> = Map.new()
+    let json: Map<str, str> = Map.new()
+    for paths in search.found {
+        for path in paths {
+            let key = tsbl.modules.path_key(path, config.case_sensitive)
+            if !path.ends_with(".json") { add_found(groups, literal, mut found, move key, path); continue }
+            let parts = components(key)
+            if !literal.contains(key) && json_globs.any({ g => g.accepts(parts, 0, 0, false) }) { json.insert(move key, path.clone()) }
+        }
+    }
+    for files in [found.values(), json.values()] {
+        for path in files {
+            // Files keep the spelling of the project directory, so that imports lead to the same names.
+            result.push(if dir.starts_with("/") { path.clone() } else { rooted(dir, std.path.relative(base, path)) })
+        }
+    }
+    result
+}
+
+/// Where the pattern `spec` is in the list `name` of a configuration file.
+priv fn spec_start(source: str, name: str, spec: str) -> Option<u64> {
+    let tokens = tsbl.scan.scan(source)
+    let depth: u64 = 0
+    let base: u64 = if !tokens.is_empty() && source[tokens[0].start..tokens[0].end] == "[" { 2 } else { 1 }
+    let listed = false
+    for i in 0..tokens.len() {
+        let text = source[tokens[i].start..tokens[i].end]
+        if text == "{" || text == "[" { depth += 1; continue }
+        if text == "}" || text == "]" {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth == base && i + 1 < tokens.len() && source[tokens[i+1].start..tokens[i+1].end] == ":" { listed = json_string(text) == name }
+        if listed && depth == base + 1 && text.starts_with("\"") && json_string(text) == spec { return .Some(tokens[i].start) }
+    }
+    .None
+}
+
+/// Checks the patterns of a project whose own configuration file holds `source`. Inherited ones have
+/// no position.
+pub fn spec_issues(config: Project, source: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for (name, exclude) in [("include", false), ("exclude", true)] {
+        for spec in if exclude { config.exclude } else { config.include } {
+            if spec_error(spec, exclude) is .Some((code, message)) { out.push(Finding { start: spec_start(source, name, spec), code, message }) }
+        }
+    }
+    out
+}
+
+/// Explains why the project in the file `path` has no files, if that is an error.
+pub fn no_inputs(config: Project, path: str, source: str) -> Option<Finding> {
+    if !config.defined.contains("files") && !config.defined.contains("references") {
+        let message = "No inputs were found in config file '$path'. Specified 'include' paths were '${std.json.encode(config.include)}' and 'exclude' paths were '${std.json.encode(config.exclude)}'."
+        return .Some(Finding { start: .None, code: 18003, message })
+    }
+    if !config.references.is_empty() || config.defined.contains("extends") { return .None }
+    let tokens = tsbl.scan.scan(source)
+    for i in 2..tokens.len() {
+        if source[tokens[i].start..tokens[i].end] == "[" && json_string(source[tokens[i-2].start..tokens[i-2].end]) == "files" {
+            return .Some(Finding { start: .Some(tokens[i].start), code: 18002, message: "The 'files' list in config file '$path' is empty." })
+        }
+    }
+    .None
+}

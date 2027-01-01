@@ -48,6 +48,7 @@ To run individual suites, use the commands below. The CLI tests use Node to exec
 
 ```sh
 python3 tests/cli.py
+python3 tests/config_roots.py
 python3 tests/pretty.py .cache/tsbl .cache/reference/node_modules/.bin/tsc
 python3 tests/modules.py
 python3 tests/mappers.py
