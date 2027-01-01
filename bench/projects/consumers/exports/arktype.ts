@@ -66,3 +66,6 @@ export const Numbers = scope({
 });
 export const EvenSettings = Numbers.type("settings");
 export const SettingNames = Numbers.type("keyof settings");
+
+declare const scalar: "string" | "number";
+export const Scalar = type(scalar);
