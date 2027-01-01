@@ -206,6 +206,7 @@ class Runner(unittest.TestCase):
             proc = subprocess.run([sys.executable, runner.__file__, binary, '--filter', self.FIXTURE, '--output', output, *arguments],
                                   capture_output=True, text=True)
             self.assertIn(proc.returncode, (0, 1), proc.stderr)
+            self.summary = json.loads(proc.stdout)
             return proc.returncode, [json.loads(line) for line in output.read_text().splitlines()]
 
     def replay(self, change=''):
@@ -225,6 +226,16 @@ sys.exit(1)''')
         status, records = self.replay()
         self.assertEqual(status, 0)
         self.assertEqual([r['exact'] for r in records], [True, True])
+        self.assertNotIn('first_differences', self.summary)
+
+    def test_summary_keeps_the_first_difference_per_configuration(self):
+        status, records = self.replay('code += 1')
+        self.assertEqual(status, 1)
+        examples = self.summary['first_differences']
+        self.assertEqual([e['path'] for e in examples], [r['path'] for r in records])
+        for example in examples:
+            self.assertEqual(example['status'], 'codes differ')
+            self.assertEqual(example['actual']['code'], example['expected']['code'] + 1)
 
     def test_wrong_position_or_message_is_a_gap(self):
         for change in ('column += 1', 'line += 1', 'message += "."'):

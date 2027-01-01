@@ -241,6 +241,24 @@ def judge(record):
         record['exact'] = actual == record['expected'] and same_transforms(record.get('mapped', {}))
     else: record['exact'] = False
 
+def failure_example(path, record):
+    """Keep the first difference in the run log even after a temporary checkout is gone."""
+    example = dict(path=path, configuration=record['name'], status=record['status'])
+    if 'actual' not in record:
+        example['detail'] = record.get('detail', '')[:500]
+        return example
+    expected, actual = record['expected'], record['actual']
+    for i in range(max(len(expected), len(actual))):
+        want = expected[i] if i < len(expected) else None
+        got = actual[i] if i < len(actual) else None
+        if want != got:
+            for label, item in [('expected', want), ('actual', got)]:
+                example[label] = None if item is None else dict(item, message=item['message'][:300])
+            break
+    else:
+        example['detail'] = 'mapped files differ'
+    return example
+
 def main():
     parser = argparse.ArgumentParser(description='Compare TSBL with the TypeScript 7.1.2 diagnostic baselines.')
     parser.add_argument('binary', nargs='?', default=str(REPO/'.cache/tsbl'))
@@ -279,11 +297,14 @@ def main():
 
     output.parent.mkdir(parents=True, exist_ok=True)
     claimed = collections.defaultdict(set)
+    examples = []
     with output.open('w') as log:
         for (suite, path), (records, _, baselines) in zip(fixtures, prepared):
             claimed[suite] |= baselines
             for record in records:
                 judge(record)
+                if len(examples) < 10 and not record['exact'] and record['status'] != 'skipped upstream':
+                    examples.append(failure_example(os.path.relpath(path, REPO), record))
                 configurations[record['status']] += 1
                 configurations['exact match'] += record['exact']
                 configurations['exact match with ignored options'] += record['exact'] and bool(record['ignored_options'])
@@ -310,6 +331,8 @@ def main():
                 (stale if known else unclaimed).append(f'{suite}/{p.name}')
     summary = dict(files, forwarded_options=sorted(accepted | set(REQUIRED)), configurations=dict(configurations), fixtures=len(fixtures),
                    unclaimed_baselines=unclaimed, stale_upstream_baselines=stale)
+    if examples:
+        summary['first_differences'] = examples
     print(json.dumps(summary, indent=2))
     done = configurations['exact match'] + configurations['skipped upstream']
     sys.exit(int(bool(unclaimed) or done != sum(configurations[s] for s in STATUSES)))
