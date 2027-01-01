@@ -79,9 +79,10 @@ class SandboxTest(unittest.TestCase):
 
     def test_prepared_checkouts_are_used_only_in_a_disposable_fork(self):
         self.args.prepared_sandbox = "saved"
-        self.provision = '{"sandbox":{"id":"box"}}\n'
+        self.provision = '{"event":"created","sandbox":{"id":"box"}}\n{"event":"ready","id":"box"}\n'
         self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.commands[0][:4], ("fork", "saved", "--type", "default"))
+        self.assertIn("--wait", self.commands[0])
         script = (self.output / "run.sh").read_text()
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
         self.assertIn('ln -s "$HOME/project/bench/projects/inputs" inputs', script)

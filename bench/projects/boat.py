@@ -39,7 +39,7 @@ def sandbox(snapshot, ttl, output, *, prepared=None):
     machine = None
     try:
         # A restore may print several progress frames before becoming ready.
-        source = ("fork", prepared, "--type", "default") if prepared else ("new", "--from", snapshot)
+        source = ("fork", prepared, "--type", "default", "--wait") if prepared else ("new", "--from", snapshot)
         with stream(*source, "--no-env", "--no-snapshots", "--ttl", str(ttl), "--json") as child:
             for line in child.stdout:
                 event = json.loads(line)
