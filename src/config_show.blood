@@ -1,0 +1,359 @@
+/// Writes the configuration that a program would use, for `--showConfig`. Ported from
+/// `internal/tsoptions/showconfig.go` and `serializeCompilerOptions` in `options_generated.go`.
+namespace tsbl.config
+
+/// What configuration files and arguments say, as far as `--showConfig` repeats it. The loader only
+/// keeps what the compiler uses, and turns most of that into other types.
+pub struct Written {
+    /// The JSON of each option. The loader makes the paths absolute.
+    options: Map<str, str> = Map.new()
+    references: Vec<WrittenReference> = []
+    compile_on_save: Option<bool> = .None
+}
+
+priv struct WrittenReference { path: str, circular: bool }
+
+/// The options that `--showConfig` prints, in its order. Options about the command line and about the
+/// format of the output are not among them, and neither are `listFiles` and `listEmittedFiles`.
+priv fn shown_options() -> Vec<str> {
+    ["allowJs", "allowArbitraryExtensions", "allowImportingTsExtensions", "allowUmdGlobalAccess", "allowUnreachableCode", "allowUnusedLabels",
+     "assumeChangesOnlyAffectDirectDependencies", "checkJs", "customConditions", "composite", "emitDeclarationOnly", "emitBOM", "emitDecoratorMetadata",
+     "declaration", "declarationDir", "declarationMap", "deduplicatePackages", "disableSizeLimit", "disableSourceOfProjectReferenceRedirect",
+     "disableSolutionSearching", "disableReferencedProjectLoad", "erasableSyntaxOnly", "exactOptionalPropertyTypes", "experimentalDecorators",
+     "forceConsistentCasingInFileNames", "isolatedModules", "isolatedDeclarations", "ignoreDeprecations", "importHelpers", "inlineSourceMap",
+     "inlineSources", "incremental", "jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "lib", "libReplacement", "mapRoot", "module",
+     "moduleResolution", "moduleSuffixes", "moduleDetection", "newLine", "noEmit", "noCheck", "noFallthroughCasesInSwitch", "noImplicitAny",
+     "noImplicitThis", "noImplicitReturns", "noEmitHelpers", "noLib", "noPropertyAccessFromIndexSignature", "noUncheckedIndexedAccess",
+     "noEmitOnError", "noUnusedLocals", "noUnusedParameters", "noResolve", "noImplicitOverride", "noUncheckedSideEffectImports", "outDir", "paths",
+     "plugins", "preserveConstEnums", "preserveSymlinks", "resolveJsonModule", "resolvePackageJsonExports", "resolvePackageJsonImports",
+     "removeComments", "disableDynamicImportExtensionRewriting", "rewriteRelativeImportExtensions", "reactNamespace", "rootDir", "rootDirs",
+     "skipLibCheck", "stableTypeOrdering", "strict", "strictBindCallApply", "strictBuiltinIteratorReturn", "strictFunctionTypes", "strictNullChecks",
+     "strictPropertyInitialization", "stripInternal", "skipDefaultLibCheck", "sourceMap", "sourceRoot", "target", "traceResolution",
+     "tsBuildInfoFile", "typeRoots", "types", "useDefineForClassFields", "useUnknownInCatchVariables", "verbatimModuleSyntax",
+     "maxNodeModuleJsDepth", "allowSyntheticDefaultImports", "alwaysStrict", "baseUrl", "downlevelIteration", "esModuleInterop", "outFile",
+     "diagnostics", "extendedDiagnostics", "generateCpuProfile", "generateTrace", "explainFiles"]
+}
+
+/// What the value of an option means.
+@derive(Copy)
+priv enum Shape { Flag, Text, Path, Choice, Number, Libraries, Names, Paths, Mapping, Plugins }
+
+priv fn shape(name: str) -> Shape {
+    match name {
+        "ignoreDeprecations" | "jsxFactory" | "jsxFragmentFactory" | "jsxImportSource" | "mapRoot" | "reactNamespace" | "sourceRoot" => .Text,
+        "declarationDir" | "outDir" | "rootDir" | "tsBuildInfoFile" | "baseUrl" | "outFile" | "generateCpuProfile" | "generateTrace" => .Path,
+        "jsx" | "module" | "moduleResolution" | "moduleDetection" | "newLine" | "target" => .Choice,
+        "maxNodeModuleJsDepth" => .Number,
+        "lib" => .Libraries,
+        "customConditions" | "moduleSuffixes" | "types" => .Names,
+        "rootDirs" | "typeRoots" => .Paths,
+        "paths" => .Mapping,
+        "plugins" => .Plugins,
+        _ => .Flag,
+    }
+}
+
+/// Reads what the loader otherwise drops from a configuration file.
+priv fn written(root: std.json.Cursor) -> Written fails { std.json.Bad } {
+    let result = Written {}
+    if property(root, "compilerOptions") is .Some(options) {
+        if kind(options) is .Object {
+            let entries = options
+            while entries.next_field()? is .Some(field) {
+                result.options.insert(field.key_str()?, std.text.from_utf8_lossy(field.value.raw()?))
+            }
+        }
+    }
+    if list_field(root, "references")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(item) {
+            if item.opt_str("path")? is .Some(path) {
+                let circular = if property(item, "circular") is .Some(value) { value.as_bool() ?? false } else { false }
+                result.references.push(WrittenReference { path: path.clone(), circular })
+            }
+        }
+    }
+    if root.get_field("compileOnSave")? is .Some(value) { result.compile_on_save = .Some(value.as_bool() ?? false) }
+    result
+}
+
+/// How one source of options changes the value that an earlier one set.
+priv enum Change { Keep, Clear, Set { json: str } }
+
+/// Where an option comes from: the directory `dir` that its paths start at, and that of the project,
+/// `base`. Both are absolute.
+priv struct Site { dir: str, base: str }
+
+/// Interprets the JSON of an option.
+priv fn change(name: str, json: str, site: Site) -> Change {
+    let value = std.json.Cursor.new(json)
+    if kind(value) is .Null { return .Clear }
+    let text: str = value.decode() ?? ""
+    match shape(name) {
+        .Flag => if json == "true" || json == "false" { .Set { json: json.clone() } } else { .Keep },
+        .Text => if text.is_empty() { .Keep } else { .Set { json: std.json.encode(text) } },
+        .Path => if kind(value) is .Str { .Set { json: std.json.encode(option_path(site.dir, site.base, text)) } } else { .Keep },
+        .Choice => if choice_name(name, text) is .Some(choice) { .Set { json: std.json.encode(choice) } } else { .Keep },
+        .Number => {
+            let number = value.as_f64() catch { std.json.Bad { .. } => return .Keep }
+            .Set { json: "${number.to_i64()}" }
+        }
+        .Libraries => {
+            let names = text_items(value).map { item => library_name(item) }
+            .Set { json: std.json.encode(names.filter { item => !item.is_empty() }) }
+        }
+        // An empty suffix means the plain file. Other empty names mean nothing.
+        .Names => .Set { json: std.json.encode(text_items(value).filter { item => !item.is_empty() || name == "moduleSuffixes" }) },
+        .Paths => .Set { json: std.json.encode(text_items(value).map { item => option_path(site.dir, site.base, item) }) },
+        .Mapping => {
+            let fields: Vec<str> = []
+            let targets: Map<str, Vec<str>> = Map.new()
+            if kind(value) is .Object {
+                while (value.next_field() ?? .None) is .Some(field) {
+                    let key = field.key_str() ?? ""
+                    targets.insert(key, text_items(field.value).map { item => if item.starts_with(CONFIG_DIR) { option_path(site.dir, site.base, item) } else { item.clone() } })
+                }
+            }
+            for key in targets.keys_view() { fields.push("${std.json.encode(key)}:${std.json.encode(targets.lookup(key) ?? [])}") }
+            .Set { json: "{${std.text.join(fields, ",")}}" }
+        }
+        .Plugins => {
+            let plugins: Vec<str> = []
+            if kind(value) is .Array {
+                while (value.next_elem() ?? .None) is .Some(item) {
+                    let plugin = if property(item, "name") is .Some(field) { let found: str = field.decode() ?? ""; found } else { "" }
+                    plugins.push("{\"name\":${std.json.encode(plugin)}}")
+                }
+            }
+            .Set { json: "[${std.text.join(plugins, ",")}]" }
+        }
+    }
+}
+
+/// The strings in an array.
+priv fn text_items(value: std.json.Cursor) -> Vec<str> {
+    let result: Vec<str> = []
+    if !(kind(value) is .Array) { return result }
+    let items = value
+    while (items.next_elem() ?? .None) is .Some(item) {
+        if kind(item) is .Str { result.push(item.decode() ?? "") }
+    }
+    result
+}
+
+/// The first name of the library that `written` names, such as `es6` for `ES2015`.
+priv fn library_name(written: str) -> str {
+    let file = tsbl.libindex.named_library(written)
+    if file.is_empty() { return "" }
+    for name in tsbl.libindex.LIBRARY_OPTIONS.split(" ") { if tsbl.libindex.library_file(name) == file { return name.clone() } }
+    ""
+}
+
+/// The options that a file sets to `null`, which drops what it inherits.
+fn Written.cleared(w: Written) -> Vec<str> {
+    w.options.keys_view().to_vec().filter { name => w.options.lookup(name) == .Some("null") }
+}
+
+/// Applies the options of `layer`, a file in `dir`, to those of the files that it extends.
+fn Written.add_layer(mut w: Written, layer: Written, dir: str, base: str) {
+    let site = Site { dir: dir.clone(), base: base.clone() }
+    for name in layer.options.keys_view() { w.apply(name, layer.options.lookup(name) ?? "null", site) }
+    if layer.compile_on_save.is_some() { w.compile_on_save = layer.compile_on_save }
+}
+
+priv fn Written.apply(mut w: Written, name: str, json: str, site: Site) {
+    match change(name, json, site) {
+        .Keep => {}
+        .Clear => { let _ = w.options.remove(name) }
+        .Set { json: value } => w.options.insert(name.clone(), value),
+    }
+}
+
+priv fn Written.text(w: Written, name: str) -> Option<str> {
+    let .Some(json) = w.options.lookup(name) else { return .None }
+    .Some(json_string(json))
+}
+
+/// Options from the command line replace those of the project in `base`. `cleared` names those that
+/// are `null` there. Relative paths start at `cwd`.
+pub fn Project.command_line(mut p: Project, values: Map<str, str>, flags: Map<str, bool>, out_dir: str, cleared: Vec<str>, base: str, cwd: str) {
+    let site = Site { dir: cwd.clone(), base: rooted(cwd, base) }
+    let given = values.clone()
+    if !out_dir.is_empty() { given.insert("--outDir", out_dir.clone()) }
+    for name in shown_options() {
+        if flags.lookup("--$name") is .Some(value) { p.written.apply(name, "$value", site) }
+        if given.lookup("--$name") is .Some(text) {
+            let json = match shape(name) {
+                .Number => text.clone(),
+                .Path => std.json.encode(rooted(cwd, text)),
+                .Libraries | .Names | .Paths => {
+                    let items = text.trim().split(",").filter { item => !item.is_empty() }
+                    std.json.encode(items)
+                }
+                _ => std.json.encode(text),
+            }
+            p.written.apply(name, json, site)
+        }
+    }
+    for name in cleared { let _ = p.written.options.remove(name) }
+    // Without `exclude`, the output is excluded, wherever its place comes from.
+    if p.defined.contains("exclude") { return }
+    p.exclude = []
+    for name in ["outDir", "declarationDir"] { if p.written.text(name) is .Some(dir) { p.exclude.push(dir) } }
+}
+
+/// A project of files from the command line alone.
+pub fn loose_project(case_sensitive: bool) -> Project {
+    Project { defined: Set.new(), aliases: Map.new(), values: Map.new(), flags: Map.new(), case_sensitive }
+}
+
+/// An absolute path as `--showConfig` prints it for the project in `base`.
+priv fn shown_path(base: str, path: str) -> str {
+    let relative = std.path.relative(base, path)
+    if relative.is_empty() || relative == "." { "./" } else { dotted(relative) }
+}
+
+/// The JSON of an option, with its paths relative to `base`.
+priv fn shown_value(name: str, json: str, base: str) -> str {
+    match shape(name) {
+        .Path => std.json.encode(shown_path(base, json_string(json))),
+        .Paths => std.json.encode(text_items(std.json.Cursor.new(json)).map { path => shown_path(base, path) }),
+        _ => json.clone(),
+    }
+}
+
+/// The first of the names that mean the same as `value`, such as `es6` for `ES2015`.
+priv fn choice_name(name: str, value: str) -> Option<str> {
+    let .Some(wanted) = option_number(name, value) else { return .None }
+    for (key, number) in choices(name) { if number == wanted { return .Some(key.clone()) } }
+    .None
+}
+
+priv fn Written.on(w: Written, name: str) -> bool { w.options.lookup(name) == .Some("true") }
+
+/// The number that stands for the value of an enumerated option, or zero if nothing sets it.
+priv fn Written.number(w: Written, name: str) -> u64 { option_number(name, w.text(name) ?? "") ?? 0 }
+
+priv fn Written.module_kind(w: Written) -> str {
+    if w.text("module") is .Some(name) { return name }
+    match w.number("target") {
+        0 => "es2022",
+        99 => "esnext",
+        1 => "commonjs",
+        year if year >= 9 => "es2022",
+        year if year >= 7 => "es2020",
+        _ => "es6",
+    }
+}
+
+priv fn Written.resolution_kind(w: Written) -> str {
+    // Without a replacement, the removed kinds count as none.
+    if w.text("moduleResolution") is .Some(name) { if name != "classic" && name != "node" { return name } }
+    match w.module_kind() {
+        "node16" | "node18" | "node20" => "node16",
+        "nodenext" => "nodenext",
+        _ => "bundler",
+    }
+}
+
+/// Adds the options that follow from others, if they differ from what they are without any options.
+/// `resolvePackageJsonExports`, `resolvePackageJsonImports` and `declarationMap` never do.
+priv fn Written.implied(w: Written) -> Vec<(str, str)> {
+    let module = w.module_kind()
+    let resolution = w.resolution_kind()
+    let node = module is "node16" | "node18" | "node20" | "nodenext"
+    let isolated = w.on("isolatedModules") || w.on("verbatimModuleSyntax")
+    let old = w.options.contains("target") && w.number("target") < 9
+    let json = module is "node20" | "nodenext" || resolution == "bundler"
+    // Each with the options that it depends on and whether it differs.
+    let rules: Vec<(str, str, str, bool)> = [
+        ("module", "target", std.json.encode(module), module != "es2022"),
+        ("moduleResolution", "module target", std.json.encode(resolution), resolution != "bundler"),
+        ("moduleDetection", "module target", "\"force\"", node),
+        ("isolatedModules", "verbatimModuleSyntax", "true", isolated),
+        ("preserveConstEnums", "isolatedModules verbatimModuleSyntax", "true", isolated),
+        ("declaration", "composite", "true", w.on("composite")),
+        ("incremental", "composite", "true", w.on("composite")),
+        ("useDefineForClassFields", "target module", "false", old),
+        ("resolveJsonModule", "moduleResolution module target", "false", !json),
+        ("allowJs", "checkJs", "true", w.on("checkJs")),
+        ("allowImportingTsExtensions", "rewriteRelativeImportExtensions", "true", w.on("rewriteRelativeImportExtensions")),
+    ]
+    let result: Vec<(str, str)> = []
+    for (name, sources, value, differs) in rules {
+        if !differs || w.options.contains(name) { continue }
+        if sources.split(" ").any({ source => w.options.contains(source) }) { result.push((name.clone(), value.clone())) }
+    }
+    result
+}
+
+/// The project in the absolute directory `base` with the root files `files`, as JSON.
+pub fn Project.show(p: Project, base: str, files: Vec<str>) -> str {
+    let options: Vec<str> = []
+    for name in shown_options() {
+        if p.written.options.lookup(name) is .Some(json) { options.push("\"$name\":${shown_value(name, json, base)}") }
+    }
+    for (name, json) in p.written.implied() { options.push("\"$name\":$json") }
+    let fields: Vec<str> = ["\"compilerOptions\":{${std.text.join(options, ",")}}"]
+    if !p.written.references.is_empty() {
+        let items = p.written.references.map { r => "{\"path\":${std.json.encode(r.path)}${if r.circular { ",\"circular\":true" } else { "" }}}" }
+        fields.push("\"references\":[${std.text.join(items, ",")}]")
+    }
+    if !files.is_empty() { fields.push("\"files\":${std.json.encode(files.map { file => shown_path(base, rooted(base, file)) })}") }
+    for (name, specs) in [("include", p.include.clone()), ("exclude", p.exclude.clone())] {
+        if specs.is_empty() || name == "include" && specs == ["**/*"] { continue }
+        let shown = specs.map { spec => if spec.starts_with(CONFIG_DIR) { spec_path(base, spec) } else { spec.clone() } }
+        fields.push("\"$name\":${std.json.encode(shown)}")
+    }
+    if p.written.compile_on_save == .Some(true) { fields.push("\"compileOnSave\":true") }
+    let json = "{${std.text.join(fields, ",")}}"
+    std.json.format_pretty_with(json, std.json.PrettyOptions { indent: 4 }) catch { std.json.Bad { .. } => json.clone() }
+}
+
+test "options keep their order, and the last file that sets one decides" {
+    let p = loose_project(true)
+    let layer = written(std.json.Cursor.new(r#"{"compilerOptions":{"strict":true,"outDir":"o","target":"ES2015","lib":["ES2015"]},"compileOnSave":true}"#))?
+    p.written.add_layer(layer, "/base", "/p")
+    layer = written(std.json.Cursor.new(r#"{"compilerOptions":{"strict":null,"rootDir":"${configDir}/src","jsxFactory":"","allowJs":false}}"#))?
+    p.written.add_layer(layer, "/p", "/p")
+    let compact = p.show("/p", ["/p/a.ts", "/q/b.ts"]).replace("\n", "").replace(" ", "")
+    assert compact == r#"{"compilerOptions":{"allowJs":false,"lib":["es6"],"outDir":"../base/o","rootDir":"./src","target":"es6","module":"es6","useDefineForClassFields":false},"files":["./a.ts","../q/b.ts"],"compileOnSave":true}"#
+}
+
+test "options imply others unless those are set" {
+    let w = Written {}
+    let site = Site { dir: "/p", base: "/p" }
+    for (name, json) in [("module", "\"node18\""), ("composite", "true"), ("declaration", "false"), ("checkJs", "false")] { w.apply(name, json, site) }
+    assert w.implied() == [("moduleResolution", "\"node16\""), ("moduleDetection", "\"force\""), ("incremental", "true"), ("resolveJsonModule", "false")]
+    w.apply("module", "\"ES2022\"", site)
+    w.apply("composite", "null", site)
+    assert w.implied().is_empty()
+}
+
+test "arguments replace options and decide what is excluded" {
+    let p = loose_project(true)
+    let site = Site { dir: "/p", base: "/p" }
+    p.written.apply("outDir", "\"old\"", site)
+    p.written.apply("composite", "true", site)
+    let values: Map<str, str> = Map.new()
+    values.insert("--types", "node,,jest")
+    p.command_line(values, Map.new(), "new", ["composite"], "/p", "/cwd")
+    assert p.exclude == ["/cwd/new"]
+    assert p.written.options.lookup("types") == .Some("[\"node\",\"jest\"]")
+    assert !p.written.options.contains("composite")
+}
+
+test "null drops inherited options, and patterns go through each file on the way" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.make_dir_all("/q")?
+        std.sys.write_text("/p/root.json", r#"{"include":["./src"],"compilerOptions":{"allowJs":true,"outDir":"o","lib":["es5"],"paths":{"a":["b"]}}}"#)?
+        std.sys.write_text("/q/base.json", r#"{"extends":"../p/root.json"}"#)?
+        std.sys.write_text("/p/tsconfig.json", r#"{"extends":"../q/base.json","compilerOptions":{"allowJs":null,"outDir":null,"lib":null,"paths":null}}"#)?
+        let p = load("/p/tsconfig.json", "/p", true)?
+        assert p.error.is_none()
+        assert p.include == ["../q/../p/./src"]
+        assert p.flags.is_empty() && p.values.is_empty() && p.aliases.is_empty() && p.out_dir.is_empty()
+        assert p.exclude.is_empty()
+    }
+}

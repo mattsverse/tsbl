@@ -28,6 +28,8 @@ pub struct Project {
     pub mapper_origin: Origin = Origin {}
     /// These count in the file of `mapper_origin`.
     pub mapper_issues: Vec<Finding> = []
+    /// What `--showConfig` prints.
+    pub written: Written = Written {}
 }
 
 // Token ranges preserve escaped strings and skip comments. Only a comma
@@ -76,6 +78,12 @@ priv fn list_field(root: std.json.Cursor, name: str) -> Option<std.json.Cursor> 
     if value.raw()?.starts_with("[") { .Some(value) } else { .None }
 }
 
+/// The property `name`, unless it is `null`, which only clears what the file inherits.
+priv fn set_field(options: std.json.Cursor, name: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(value) = options.get_field(name)? else { return .None }
+    if kind(value) is .Null { .None } else { .Some(value) }
+}
+
 pub fn parse(source: str) -> Project fails { std.json.Bad } {
     let json = jsonc(source)
     let root = std.json.Cursor.new(json)
@@ -101,7 +109,7 @@ pub fn parse(source: str) -> Project fails { std.json.Bad } {
     if list_field(root, "exclude")? is .Some(exclude) { result.exclude = exclude.decode()? }
     if root.get_field("contentMappers")?.is_some() { result.defined.insert("contentMappers") }
     if root.get_field("compilerOptions")? is .Some(opts) {
-        if opts.get_field("paths")? is .Some(paths) {
+        if set_field(opts, "paths")? is .Some(paths) {
             // Keep the valid substitutions of a malformed mapping. The
             // original token tells mapping_issues whether it was an array.
             result.aliases = paths.decode() catch {
@@ -124,7 +132,7 @@ pub fn parse(source: str) -> Project fails { std.json.Bad } {
             }
             result.defined.insert("paths")
         }
-        if opts.get_field("lib")? is .Some(libs) {
+        if set_field(opts, "lib")? is .Some(libs) {
             let names: Vec<str> = libs.decode()?
             result.values.insert("--lib", std.text.join(names.filter { name => tsbl.libindex.valid_option(name) }, ","))
         }
@@ -137,7 +145,7 @@ pub fn parse(source: str) -> Project fails { std.json.Bad } {
             }
         }
         for name in list_options() {
-            if opts.get_field(name)? is .Some(list) {
+            if set_field(opts, name)? is .Some(list) {
                 let items: Vec<str> = list.decode()?
                 result.values.insert("--$name", std.text.join(items, ","))
             }
@@ -150,6 +158,7 @@ pub fn parse(source: str) -> Project fails { std.json.Bad } {
             result.out_dir = dir.clone()
         }
     }
+    result.written = written(root)?
     result
 }
 
@@ -261,6 +270,20 @@ priv fn rebase(specs: Vec<str>, dir: str, base: str) -> Vec<str> {
     specs.map { spec => if spec.starts_with("/") || spec.starts_with(CONFIG_DIR) { spec.clone() } else { "$way/$spec" } }
 }
 
+/// Rebases the patterns of a file in `from` for each of the files in `stack`, which lead to it.
+priv fn inherited_specs(specs: Vec<str>, from: str, stack: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = specs.clone()
+    let dir = from.clone()
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        let next = anchored(std.path.parent(stack[i]) ?? ".")?
+        result = rebase(result, dir, next)
+        dir = next
+    }
+    result
+}
+
 priv fn inherit(path: str, base: str, mut stack: Vec<str>, mut result: Project)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if stack.contains(path) || stack.len() >= 128 {
@@ -280,6 +303,7 @@ priv fn inherit(path: str, base: str, mut stack: Vec<str>, mut result: Project)
         if layer.defined.contains("references") { result.defined.insert("references") }
         if !layer.parents.is_empty() { result.defined.insert("extends") }
         for reference in layer.references { result.references.push(rooted(dir, reference)) }
+        result.written.references = layer.written.references.clone()
     } else if !result.inherited_issues.any({ item => item.origin.path == path }) {
         let issues = option_issues(source)
         if !issues.is_empty() {
@@ -313,8 +337,15 @@ priv fn inherit(path: str, base: str, mut stack: Vec<str>, mut result: Project)
     for key in ["files", "include", "exclude"] { if layer.defined.contains(key) { result.defined.insert(key.clone()) } }
     let (from, to) = (anchored(dir)?, anchored(base)?)
     if layer.defined.contains("files") { result.files = rebase_files(layer.files, from, to) }
-    if layer.defined.contains("include") { result.include = rebase(layer.include, from, to) }
-    if layer.defined.contains("exclude") { result.exclude = rebase(layer.exclude, from, to) }
+    if layer.defined.contains("include") { result.include = inherited_specs(layer.include, from, stack)? }
+    if layer.defined.contains("exclude") { result.exclude = inherited_specs(layer.exclude, from, stack)? }
+    for name in layer.written.cleared() {
+        let _ = result.flags.remove("--$name")
+        let _ = result.values.remove("--$name")
+        if name == "outDir" { result.out_dir = "" }
+        if name == "paths" { result.aliases = Map.new() }
+    }
+    result.written.add_layer(layer.written, from, to)
     if layer.defined.contains("paths") {
         result.aliases = Map.new()
         for key in layer.aliases.keys_view() {

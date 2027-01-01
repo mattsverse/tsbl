@@ -127,6 +127,23 @@ priv fn config_directory(path: str) -> str {
     if dir.is_empty() { "." } else { dir }
 }
 
+/// Prints the project `config`, read from `path`, for `--showConfig`. Prints only errors if there are
+/// any, and returns whether there are none.
+priv fn show_project(mut log: tsbl.report.Log, output: Output, config: tsbl.config.Project, path: str, invalid: bool) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let files = tsbl.config.roots(config, output.base)?
+    // An empty list of files is an error even if patterns find some.
+    if files.is_empty() || config.defined.contains("files") && config.files.is_empty() {
+        if tsbl.config.no_inputs(config, absolute(log.cwd, path), output.syntax.source) is .Some(issue) {
+            report(mut log, output, issue.start, issue.code, issue.message)
+            return false
+        }
+    }
+    if invalid { return false }
+    let found = files.map { file => absolute(log.cwd, file) }
+    std.sys.Stdio.write_out(config.show(absolute(log.cwd, output.config_dir), found))?
+    true
+}
+
 /// Explains why `config` contains each of the root files, by absolute path.
 priv fn root_reasons(config: tsbl.config.Project, output: Output, files: Vec<str>) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let cwd = std.path.resolve(".")?
@@ -678,6 +695,9 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
     let config_path = ""
     let diagnostics_path = ""
     let ignore_config = false
+    let show_config = false
+    // Options that are `null` among the arguments.
+    let cleared: Vec<str> = []
     log.cwd = std.path.resolve(".")?
     let args = std.os.args()
     let bools = tsbl.config.boolean_options()
@@ -752,26 +772,38 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             }
             continue
         }
-        // Option names on the command line can use either dash
-        // spelling and ignore case. Config keys retain their spelling.
+        // Command-line options ignore case and accept one dash or two.
+        // Leave the spelling of keys in the project file alone.
+        if arg == "-d" { arg = "--declaration" }
         if arg.starts_with("-") {
             let at: u64 = if arg.starts_with("--") { 2 } else { 1 }
             let name = arg[at..arg.len()]
             if at == 1 || !bools.contains(name) {
                 let key = name.lower()
-                for option in bools {
-                    if option.lower() == key { arg = "--$option"; break }
+                if key == "showconfig" { arg = "--showConfig" }
+                else {
+                    for option in bools {
+                        if option.lower() == key { arg = "--$option"; break }
+                    }
                 }
             }
         }
-        if (arg is "--composite" | "--listFilesOnly" | "--listFiles" | "--listEmittedFiles") &&
-            i < args.len() && args[i] == "null" {
-            flags.insert(move arg, false)
-            i += 1
+        if arg == "--showConfig" {
+            show_config = i == args.len() || !(args[i] is "false" | "null")
+            if i < args.len() && args[i] is "true" | "false" | "null" { i += 1 }
             continue
         }
-        if arg == "-d" { flags.insert("--declaration", true); continue }
         if arg == "--captureSuggestions" || arg.starts_with("--") && bools.contains(arg[2..arg.len()]) {
+            // Clearing a flag drops its inherited setting. For example,
+            // strictNullChecks then once again takes its value from strict.
+            let name = arg[2..arg.len()]
+            if !cleared.is_empty() { cleared.retain({ old => old != name }) }
+            if i < args.len() && args[i] == "null" {
+                let _ = flags.remove(arg)
+                cleared.push(name.clone())
+                i += 1
+                continue
+            }
             let value = true
             if i < args.len() && (args[i] == "true" || args[i] == "false") {
                 value = args[i] == "true"
@@ -810,7 +842,7 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             return 0
         }
         else if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]\n")?
+            std.sys.Stdio.write_out("Usage: tsbl [--noEmit | --stdout | --listFilesOnly | --showConfig] [-p tsconfig.json | file.ts ...]\n")?
             return 0
         } else if arg.starts_with("-") {
             fault(mut log, 5023, "Unknown compiler option '$arg'.")
@@ -857,6 +889,17 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             fault(mut log, 5112, "tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.")
             return 1
         }
+    }
+    if show_config && config_path.is_empty() {
+        if files.is_empty() {
+            fault(mut log, 5081, "Cannot find a tsconfig.json file at the current directory: ${log.cwd}.")
+            return 1
+        }
+        let config = tsbl.config.loose_project(true)
+        config.command_line(values, flags, output.dir, cleared, log.cwd, log.cwd)
+        config.exclude = []
+        std.sys.Stdio.write_out(config.show(log.cwd, files))?
+        return 0
     }
     // Virtual projects pass the already selected roots and options
     // separately from the configuration used for source positions.
@@ -907,6 +950,7 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
             return 1
         }
         if mapper_errors(mut log, config) { invalid_options = true }
+        for name in cleared { let _ = config.flags.remove("--$name") }
         output.reference(config)?
         output.aliases = config.aliases.clone()
         output.paths_dir = config.paths_dir.clone()
@@ -921,6 +965,10 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
         for issue in tsbl.config.spec_issues(config, output.syntax.source) {
             report(mut log, output, issue.start, issue.code, issue.message)
             invalid_options = true
+        }
+        if show_config {
+            config.command_line(values, flags, output.dir, cleared, output.config_dir, log.cwd)
+            return if show_project(mut log, output, config, config_path, invalid_options)? { 0 } else { 1 }
         }
         files = tsbl.config.roots(config, output.base)?
         if files.is_empty() {
@@ -1067,7 +1115,7 @@ priv fn run(mut log: tsbl.report.Log) -> u8 needs { std.sys.Host } fails { std.s
     }
     output.no_resolve = flags.lookup("--noResolve") ?? false
     if files.is_empty() || (output.stdout && (output.no_emit || files.len() != 1)) {
-        log.note("Usage: tsbl [--noEmit | --stdout | --listFilesOnly] [-p tsconfig.json | file.ts ...]")
+        log.note("Usage: tsbl [--noEmit | --stdout | --listFilesOnly | --showConfig] [-p tsconfig.json | file.ts ...]")
         return 1
     }
     let strict = flags.lookup("--strict") ?? true
