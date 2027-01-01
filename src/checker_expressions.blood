@@ -276,6 +276,54 @@ pub fn Checker.merged_symbol(mut c: Checker, name: str) -> Option<u64> {
     .Some(if field.ty == SYMB { c.mk(Ty { kind: .UniqueSymbol, name: "typeof Symbol.$name" }) } else { field.ty })
 }
 
+/// Whether an expression names the library's Object, which a declaration
+/// in scope can shadow.
+pub fn Checker.object_constructor(c: Checker, x: u64) -> bool {
+    let n = c.n[c.unparenthesized(x)]
+    n.kind == .Identifier && n.s == "Object" && c.find_val("Object") == 0 && c.global_value("Object")
+}
+
+/// The signatures of a static method of Object, however a program reads it.
+pub fn Checker.object_static(mut c: Checker, name: str, at: u64) -> Option<u64> {
+    let builtin = c.object_builtin(name, at)
+    let .Some(id) = c.sc[0].types.lookup("ObjectConstructor") else { return builtin }
+    if c.syms[id].kind != .Interface { return builtin }
+    let receiver = c.mk(Ty { kind: .Reference, sym: id, name: "ObjectConstructor" })
+    let .Some(field) = c.prop(receiver, name) else { return builtin }
+    if field.name != name || field.index_key != 0 { return builtin }
+    let extra = c.receiver_member(receiver, field)
+    let .Some(base) = builtin else { return .Some(extra) }
+    if !has(field.fl, METHOD) || !(c.ty[extra].kind is .Function | .Overloads) { return .Some(extra) }
+    .Some(c.extended_method(base, extra))
+}
+
+priv fn Checker.object_builtin(mut c: Checker, name: str, at: u64) -> Option<u64> {
+    if name == "keys" {
+        let result = c.arr(STR)
+        let base = c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: OBJECT }], ret: result, library_overload: true })
+        if !c.library.files.contains("es2015.core") { return .Some(base) }
+        let boxed = c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: c.mk(Ty { kind: .Object }) }], ret: result })
+        return .Some(c.mk(Ty { kind: .Overloads, xs: [base, boxed] }))
+    }
+    if name == "assign" && c.library.files.contains("es2015.core") { return .Some(c.assign_signatures(at)) }
+    if name == "fromEntries" && c.library.files.contains("es2019.object") { return .Some(c.entries_signatures(at)) }
+    if name == "getOwnPropertyDescriptors" && c.library.files.contains("es2017.object") { return .Some(c.own_descriptors(at)) }
+    if name == "defineProperty" { return .Some(c.define_property()) }
+    if name == "defineProperties" { return .Some(c.define_properties()) }
+    if name == "create" { return .Some(c.create_object()) }
+    if name == "freeze" { return .Some(c.freeze_signatures()) }
+    .None
+}
+
+/// The static of Object that a destructuring entry selects. A computed key
+/// selects one when its type is a single name.
+pub fn Checker.object_entry(mut c: Checker, entry: Node) -> Option<u64> {
+    if entry.c == 0 { return c.object_static(entry.s, entry.t) }
+    let key = c.peek(entry.c, 0)
+    if !c.is_k(key, .StringLiteral) { return .None }
+    c.object_static(c.ty[key].name.clone(), entry.t)
+}
+
 priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
     let receiver = c.n[c.unparenthesized(n.a)]
     if receiver.kind == .ElementAccess && receiver.b != 0 { let _ = c.member_receivers.insert(receiver.b) }
@@ -377,21 +425,8 @@ priv fn Checker.member(mut c: Checker, n: Node, writing: bool) -> u64 {
     }
     if raw == ANY && n.s == "withResolvers" && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Promise" && c.find_val("Promise") == 0 &&
         c.library.files.contains("es2024.promise") { return c.resolvers_signature(n.c) }
-    if raw == ANY && c.n[n.a].kind == .Identifier && c.n[n.a].s == "Object" && c.find_val("Object") == 0 && c.global_value("Object") {
-        if n.s == "keys" {
-            let result = c.arr(STR)
-            let base = c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: OBJECT }], ret: result, library_overload: true })
-            if !c.library.files.contains("es2015.core") { return base }
-            let boxed = c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: c.mk(Ty { kind: .Object }) }], ret: result })
-            return c.mk(Ty { kind: .Overloads, xs: [base, boxed] })
-        }
-        if n.s == "assign" && c.library.files.contains("es2015.core") { return c.assign_signatures(n.c) }
-        if n.s == "fromEntries" && c.library.files.contains("es2019.object") { return c.entries_signatures(n.c) }
-        if n.s == "getOwnPropertyDescriptors" && c.library.files.contains("es2017.object") { return c.own_descriptors(n.c) }
-        if n.s == "defineProperty" { return c.define_property() }
-        if n.s == "defineProperties" { return c.define_properties() }
-        if n.s == "create" { return c.create_object() }
-        if n.s == "freeze" { return c.freeze_signatures() }
+    if raw == ANY && c.object_constructor(n.a) {
+        if c.object_static(n.s, n.c) is .Some(member) { return member }
         if c.quiet == 0 && !one_of(n.s, OBJ_MEMBERS) && c.find_type("ObjectConstructor") == 0 {
             let owner = c.mk(Ty { kind: .Library, name: "ObjectConstructor" })
             let names = c.builtin_requirements(owner)
@@ -1893,6 +1928,7 @@ pub fn Checker.assign_path(mut c: Checker, x: u64, t: u64, source: u64, definite
     if c.n[x].kind is .ArrayLiteral | .ObjectLiteral {
         let array = c.n[x].kind == .ArrayLiteral
         let children = c.n[x].xs.clone()
+        let statics = !array && t == ANY && c.object_constructor(source)
         if !array && children.is_empty() && c.options.strict_nulls { let _ = c.object(x, if t == VOID { UNDEF } else { t }, false) }
         for i in 0..children.len() {
             let child = children[i]
@@ -1939,6 +1975,7 @@ pub fn Checker.assign_path(mut c: Checker, x: u64, t: u64, source: u64, definite
                     }
                 }
             }
+            if statics && item.kind == .PropertyAssignment && c.object_entry(item) is .Some(member) { value = member }
             let read = binding_path(source_path, array, i, item.s, item.kind == .Spread || key != 0)
             if !read.is_empty() && c.narrowed(read) is .Some(narrow) && c.ok(narrow, value) { value = narrow }
             let default_value = NEVER
@@ -2417,6 +2454,9 @@ priv fn Checker.indexed(mut c: Checker, n: Node, writing: bool) -> u64 {
     if o == NEVER {
         if !writing && source != o && has(n.fl, OPT) { c.chain_skips = true }
         return NEVER
+    }
+    if o == ANY && c.is_k(i, .StringLiteral) && c.object_constructor(n.a) {
+        if c.object_static(c.ty[i].name.clone(), c.n[n.b].t) is .Some(member) { return member }
     }
     if o == ANY || i == ANY && !c.is_k(o, .EnumObject) && !c.surely_any(n.b) && !c.unresolved_value(n.b) { return ANY }
     if c.n[n.a].kind == .This && c.is_k(source, .Reference) && c.ty[source].sym == c.cls && c.cls != 0 &&
