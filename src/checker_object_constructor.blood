@@ -1,0 +1,144 @@
+namespace tsbl.checker
+
+/// A read of Object, including an alias or a type query, sees the same
+/// callable and constructable interface. Each library fragment contributes
+/// only the members available at the selected target.
+pub fn Checker.standard_object(mut c: Checker) -> u64 {
+    if c.object_ctor != 0 { return c.object_ctor }
+    let instance = c.mk(Ty { kind: .Library, name: "Object" })
+    let empty = c.mk(Ty { kind: .Function, ret: ANY })
+    let convert = c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: ANY }], ret: ANY })
+    let call = c.mk(Ty { kind: .Overloads, xs: [empty, convert] })
+    let create = c.mk(Ty { kind: .Function, ps: [Prop { name: "value", ty: ANY, fl: OPT }], ret: instance })
+    let fields: Vec<Prop> = [Prop { name: "new", ty: create }, Prop { name: "()", ty: call }]
+    let name = "ObjectConstructor"
+    let owner = c.sc[0].types.lookup(name) ?? 0
+    let shape = c.mk(Ty { kind: .Library, name: name.clone() })
+    for member in c.builtin_keys(shape, true) {
+        if member == "prototype" {
+            fields.push(Prop { name: member.clone(), ty: instance, fl: RO, owner })
+        } else {
+            fields.push(Prop { name: member.clone(), ty: c.object_method_type(member), fl: METHOD, owner })
+        }
+    }
+    if owner != 0 && c.library_interface(owner) {
+        // A type in the augmentation can itself mention typeof Object.
+        c.object_ctor = c.mk(Ty { kind: .Object, name: name.clone(), ps: fields.clone() })
+        let custom = c.mk(Ty { kind: .Reference, sym: owner, name: name.clone() })
+        for field in c.members_of(custom) { c.merge_member(mut fields, field, .Declared) }
+    }
+    c.object_ctor = c.mk(Ty { kind: .Object, name, ps: move fields })
+    c.object_ctor
+}
+
+priv fn Checker.object_method_type(mut c: Checker, name: str) -> u64 {
+    if name == "keys" {
+        let result = c.arr(STR)
+        let base = c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: OBJECT }], ret: result, library_overload: true })
+        if !c.library.files.contains("es2015.core") { return base }
+        let boxed = c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: c.mk(Ty { kind: .Object }) }], ret: result })
+        return c.mk(Ty { kind: .Overloads, xs: [base, boxed] })
+    }
+    if name == "seal" || name == "preventExtensions" {
+        let parameter = c.add(Node { kind: .TypeParameter, s: "T" })
+        let value = c.type_key(parameter)
+        return c.mk(Ty { kind: .Function, xs: [parameter], ps: [Prop { name: "o", ty: value }], ret: value })
+    }
+    if name == "assign" { return c.assign_signatures() }
+    if name == "fromEntries" { return c.entries_signatures() }
+    if name == "entries" || name == "values" { return c.enumeration_signatures(name == "entries") }
+    if name == "getOwnPropertyDescriptors" { return c.own_descriptors() }
+    if name == "defineProperty" { return c.define_property() }
+    if name == "defineProperties" { return c.define_properties() }
+    if name == "create" { return c.create_object() }
+    if name == "freeze" { return c.freeze_signatures() }
+    if name == "is" {
+        return c.mk(Ty { kind: .Function, ps: [Prop { name: "value1", ty: ANY }, Prop { name: "value2", ty: ANY }], ret: BOOL })
+    }
+    if name == "groupBy" { return c.object_group_signature() }
+    let ps: Vec<Prop> = [Prop { name: "o", ty: if name == "hasOwn" { OBJECT } else { ANY } }]
+    if name == "setPrototypeOf" { ps.push(Prop { name: "proto", ty: c.union([OBJECT, NULL]) }) }
+    if name == "getOwnPropertyDescriptor" || name == "hasOwn" {
+        let key = c.aliased(c.union([STR, NUM, SYMB]), "PropertyKey", [])
+        ps.push(Prop { name: if name == "hasOwn" { "v" } else { "p" }, ty: key })
+    }
+    let ret = match name {
+        "getOwnPropertyNames" => c.arr(STR),
+        "getOwnPropertySymbols" => c.arr(SYMB),
+        "getOwnPropertyDescriptor" => c.union([c.property_descriptor(false), UNDEF]),
+        "isFrozen" | "isSealed" | "isExtensible" | "hasOwn" => BOOL,
+        _ => ANY,
+    }
+    c.mk(Ty { kind: .Function, ps: move ps, ret })
+}
+
+priv fn Checker.object_group_signature(mut c: Checker) -> u64 {
+    let k = c.add(Node { kind: .TypeParameter, s: "K" })
+    let t = c.add(Node { kind: .TypeParameter, s: "T" })
+    c.set_bound(k, c.aliased(c.union([STR, NUM, SYMB]), "PropertyKey", []))
+    let key = c.type_key(k)
+    let item = c.type_key(t)
+    let source = c.mk(Ty { kind: .Library, name: "Iterable", xs: [item] })
+    let callback = c.mk(Ty { kind: .Function, ps: [Prop { name: "item", ty: item }, Prop { name: "index", ty: NUM }], ret: key })
+    let ret = c.utility("Partial", [c.utility("Record", [key, c.arr(item)])])
+    let ps: Vec<Prop> = [Prop { name: "items", ty: source }, Prop { name: "keySelector", ty: callback }]
+    c.object_group = c.mk(Ty { kind: .Function, xs: [k, t], ps: move ps, ret })
+    c.object_group
+}
+
+/// ES2015 Object.assign intersects the target with up to three sources.
+/// Its variadic overload requires an object and returns any.
+priv fn Checker.assign_signatures(mut c: Checker) -> u64 {
+    let signatures: Vec<u64> = []
+    let names = ["T", "U", "V", "W"]
+    for count in 2..5 {
+        let params: Vec<u64> = []
+        let parts: Vec<u64> = []
+        let args: Vec<Prop> = []
+        for i in 0..count {
+            let id = c.add(Node { kind: .TypeParameter, s: names[i].clone() })
+            if i == 0 { c.set_bound(id, c.mk(Ty { kind: .Object })) }
+            params.push(id)
+            let ty = c.type_key(id)
+            parts.push(ty)
+            let name = if i == 0 { "target" } else if count == 2 { "source" } else { "source$i" }
+            args.push(Prop { name, ty })
+        }
+        signatures.push(c.mk(Ty { kind: .Function, ps: move args, xs: move params, ret: c.meet(parts) }))
+    }
+    signatures.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "target", ty: OBJECT }, Prop { name: "sources", ty: c.arr(ANY), fl: REST }], ret: ANY }))
+    c.mk(Ty { kind: .Overloads, xs: move signatures })
+}
+
+/// ES2019 Object.fromEntries maps text to the values of the entries.
+/// Entries that are not pairs still give an object, of type any.
+priv fn Checker.entries_signatures(mut c: Checker) -> u64 {
+    let id = c.add(Node { kind: .TypeParameter, s: "T" })
+    c.defaults.insert(id, ANY)
+    let value = c.type_key(id)
+    let key = c.aliased(c.union([STR, NUM, SYMB]), "PropertyKey", [])
+    let entry = c.mk(Ty { kind: .Tuple, xs: [key, value], readonly: true })
+    let entries = c.mk(Ty { kind: .Library, name: "Iterable", xs: [entry] })
+    let result = c.mk(Ty { kind: .Object, ps: [Prop { name: INDEX_NAME, ty: value, index_key: STR, index_name: "k" }] })
+    let loose = c.mk(Ty { kind: .Library, name: "Iterable", xs: [c.mk(Ty { kind: .Array, xs: [ANY], readonly: true })] })
+    let typed = c.mk(Ty { kind: .Function, ps: [Prop { name: "entries", ty: entries }], xs: [id], ret: result })
+    c.mk(Ty { kind: .Overloads, xs: [typed, c.mk(Ty { kind: .Function, ps: [Prop { name: "entries", ty: loose }], ret: ANY })] })
+}
+
+/// Object.entries and Object.values first infer from an index signature
+/// or an array-like source. The fallback overload accepts any non-null object.
+priv fn Checker.enumeration_signatures(mut c: Checker, entries: bool) -> u64 {
+    let parameter = c.add(Node { kind: .TypeParameter, s: "T" })
+    let element = c.type_key(parameter)
+    let indexed = c.mk(Ty { kind: .Object, ps: [Prop { name: INDEX_NAME, ty: element, index_key: STR, index_name: "s" }] })
+    let array = c.mk(Ty { kind: .Library, name: "ArrayLike", xs: [element] })
+    let input = c.union([indexed, array])
+    let signatures: Vec<u64> = []
+    for value in [element, ANY] {
+        let item = if entries { c.mk(Ty { kind: .Tuple, xs: [STR, value] }) } else { value }
+        let source = if value == ANY { c.mk(Ty { kind: .Object }) } else { input }
+        let params: Vec<u64> = if value == ANY { [] } else { [parameter] }
+        signatures.push(c.mk(Ty { kind: .Function, ps: [Prop { name: "o", ty: source }], xs: move params, ret: c.arr(item) }))
+    }
+    c.mk(Ty { kind: .Overloads, xs: move signatures })
+}
